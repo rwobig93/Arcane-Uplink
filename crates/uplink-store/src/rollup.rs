@@ -12,6 +12,7 @@ use rusqlite::params;
 use uplink_core::time::Timestamp;
 
 use crate::error::StoreError;
+use crate::repos::process_usage::UsageRollup;
 use crate::timeutil::{from_unix_ms, to_unix_ms};
 use crate::writer::StoreWriter;
 
@@ -27,8 +28,8 @@ impl RollupJob {
     }
 
     /// Computes (or re-computes) `rollup_1m` for the single minute bucket
-    /// starting at `bucket_start` (should be minute-aligned; non-aligned
-    /// timestamps are floored).
+    /// (and the per-app usage minute bucket) starting at `bucket_start`
+    /// (should be minute-aligned; non-aligned timestamps are floored).
     pub async fn compute_minute_bucket(
         &self,
         writer: &StoreWriter,
@@ -53,13 +54,15 @@ impl RollupJob {
                      GROUP BY sr.series_id",
                     params![start_ms, end_ms],
                 )?;
+                UsageRollup::minute(tx, start_ms)?;
                 Ok(())
             })
             .await
     }
 
     /// Computes (or re-computes) `rollup_1h` for the single hour bucket
-    /// starting at `bucket_start`, aggregating from `rollup_1m`.
+    /// starting at `bucket_start`, aggregating from `rollup_1m`. The per-app
+    /// usage hour bucket is rolled up alongside.
     /// `avg_value` is a simple mean of the contributing minute averages
     /// (not weighted by per-minute sample count) - an acceptable
     /// approximation for the dashboard/chart use case this serves.
@@ -87,6 +90,7 @@ impl RollupJob {
                      GROUP BY r.series_id",
                     params![start_ms, end_ms],
                 )?;
+                UsageRollup::hour(tx, start_ms)?;
                 Ok(())
             })
             .await

@@ -12,6 +12,7 @@ use crate::repos::installs::InstallsRepo;
 use crate::repos::metrics::MetricsRepo;
 use crate::repos::network::NetworkRepo;
 use crate::repos::probes::ProbesRepo;
+use crate::repos::process_usage::ProcessUsageRepo;
 use crate::repos::settings::SettingsRepo;
 use crate::schema::open_writer_connection;
 use crate::writer::StoreWriter;
@@ -112,6 +113,13 @@ impl Store {
         }
     }
 
+    pub fn process_usage(&self) -> ProcessUsageRepo {
+        ProcessUsageRepo {
+            writer: self.writer.clone(),
+            pool: self.pool.clone(),
+        }
+    }
+
     pub fn alerts(&self) -> AlertsRepo {
         AlertsRepo {
             writer: self.writer.clone(),
@@ -138,6 +146,18 @@ impl Store {
             writer: self.writer.clone(),
             pool: self.pool.clone(),
         }
+    }
+
+    /// Writes a consistent copy of the database, including changes still in
+    /// the WAL, to `path` (`VACUUM INTO`). Fails when `path` exists. Blocks
+    /// for as long as the copy takes.
+    pub fn snapshot_to(&self, path: &std::path::Path) -> Result<(), StoreError> {
+        let conn = self.pool.get()?;
+        conn.execute(
+            "VACUUM INTO ?1",
+            rusqlite::params![path.to_string_lossy().into_owned()],
+        )?;
+        Ok(())
     }
 
     #[cfg(test)]

@@ -120,6 +120,42 @@ pub struct EventsPruneStats {
     pub orphaned_reads: usize,
 }
 
+/// Finds one recorded row by the kind, time and dedup key it was written
+/// with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventLocator {
+    pub kind: String,
+    pub ts_unix_ms: i64,
+    pub dedup_key: String,
+}
+
+/// Turns the rows of two events that were really one change into one row.
+/// Either row may be missing (never recorded, or pruned since).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventPairRewrite {
+    /// Rewritten into `replacement` when found, so its id and read state
+    /// survive.
+    pub kept: Option<EventLocator>,
+    /// Deleted, or rewritten in place of a missing `kept` row.
+    pub dropped: Option<EventLocator>,
+    /// The surviving row's new content; `None` deletes both rows.
+    pub replacement: Option<NewEvent>,
+}
+
+/// Rows changed by [`EventPairRewrite`]s.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct EventRewriteStats {
+    pub rewritten: usize,
+    pub deleted: usize,
+}
+
+impl std::ops::AddAssign for EventRewriteStats {
+    fn add_assign(&mut self, other: Self) {
+        self.rewritten += other.rewritten;
+        self.deleted += other.deleted;
+    }
+}
+
 const EVENT_COLUMNS: &str =
     "e.id, e.ts_unix_ms, e.kind, e.criticality, e.title, e.summary, e.details, e.source_ref, e.dedup_key, e.fields, e.path";
 
@@ -540,6 +576,63 @@ impl EventsRepo {
                 })
             })
             .await
+    }
+
+    /// Applies `rewrite` inside a caller's transaction. A deleted row's
+    /// single reads go with it.
+    pub(crate) fn rewrite_pair_in(
+        tx: &Transaction<'_>,
+        rewrite: &EventPairRewrite,
+    ) -> rusqlite::Result<EventRewriteStats> {
+        let kept = Self::locate_in(tx, rewrite.kept.as_ref())?;
+        let dropped = Self::locate_in(tx, rewrite.dropped.as_ref())?;
+        let mut stats = EventRewriteStats::default();
+        let (survivor, doomed): (Option<i64>, Vec<i64>) = match (&rewrite.replacement, kept) {
+            (Some(_), Some(kept)) => (Some(kept), dropped.into_iter().collect()),
+            (Some(_), None) => (dropped, Vec::new()),
+            (None, kept) => (None, kept.into_iter().chain(dropped).collect()),
+        };
+        if let (Some(id), Some(event)) = (survivor, &rewrite.replacement) {
+            stats.rewritten += tx.execute(
+                "UPDATE events SET ts_unix_ms = ?2, kind = ?3, criticality = ?4, title = ?5,
+                     summary = ?6, details = ?7, source_ref = ?8, dedup_key = ?9, fields = ?10, path = ?11
+                 WHERE id = ?1",
+                params![
+                    id,
+                    event.ts_unix_ms,
+                    event.kind,
+                    event.criticality.as_i64(),
+                    event.title,
+                    event.summary,
+                    event.details,
+                    event.source_ref,
+                    event.dedup_key,
+                    Self::encode_fields(&event.fields),
+                    event.path
+                ],
+            )?;
+        }
+        for id in doomed {
+            stats.deleted += tx.execute("DELETE FROM events WHERE id = ?1", params![id])?;
+            tx.execute("DELETE FROM event_reads WHERE event_id = ?1", params![id])?;
+        }
+        Ok(stats)
+    }
+
+    fn locate_in(
+        tx: &Transaction<'_>,
+        locator: Option<&EventLocator>,
+    ) -> rusqlite::Result<Option<i64>> {
+        let Some(locator) = locator else {
+            return Ok(None);
+        };
+        tx.query_row(
+            "SELECT id FROM events WHERE dedup_key = ?1 AND ts_unix_ms = ?2 AND kind = ?3
+             ORDER BY id LIMIT 1",
+            params![locator.dedup_key, locator.ts_unix_ms, locator.kind],
+            |row| row.get(0),
+        )
+        .optional()
     }
 
     /// Maps one row; sets `bad_fields` when its `fields` JSON is unreadable

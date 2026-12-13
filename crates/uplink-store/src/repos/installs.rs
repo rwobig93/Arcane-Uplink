@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::StoreError;
 use crate::pool::ReaderPool;
 use crate::query::RowQuery;
+use crate::repos::events::{EventPairRewrite, EventRewriteStats, EventsRepo};
+use crate::repos::settings::SettingsRepo;
 use crate::repos::ColumnCodec;
 use crate::writer::StoreWriter;
 
@@ -169,6 +171,43 @@ pub struct InstallEventRow {
     pub detected_by: String,
 }
 
+/// A stored install event with its row id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredInstallEvent {
+    pub id: i64,
+    pub event: InstallEventRow,
+}
+
+/// A stored removal and install that are one update: the install row
+/// becomes `updated` from `from_version` and keeps its id, time, precision
+/// and package; the removal row is deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallPairing {
+    pub remove_id: i64,
+    pub install_id: i64,
+    pub from_version: Option<String>,
+}
+
+/// Everything one history repair changes, applied all or nothing by
+/// [`InstallsRepo::apply_pairings`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstallRepair {
+    pub pairings: Vec<InstallPairing>,
+    /// The matching rows of the unified event log.
+    pub events: Vec<EventPairRewrite>,
+    /// Settings `(key, value)` committed with the changes, such as a
+    /// completion marker.
+    pub settings: Vec<(String, Vec<u8>)>,
+    pub now_unix_ms: i64,
+}
+
+/// What [`InstallsRepo::apply_pairings`] changed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct InstallRepairStats {
+    pub pairs_merged: usize,
+    pub events: EventRewriteStats,
+}
+
 /// `PackageRow` fields stored in `package_json`.
 #[derive(Serialize, Deserialize)]
 struct PackageDetails {
@@ -245,6 +284,27 @@ impl PackageRow {
     }
 }
 
+impl InstallEventRow {
+    /// Reads `package_key, name, version, source, app_identity_id,
+    /// package_json, ts_unix_ms, change_kind, precision, detected_by,
+    /// from_version, failure_reason` starting at column `first`.
+    fn from_row(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Self> {
+        let change_kind: String = row.get(first + 7)?;
+        let precision: String = row.get(first + 8)?;
+        Ok(InstallEventRow {
+            package: PackageRow::from_row(row, first)?,
+            ts_unix_ms: row.get(first + 6)?,
+            change: InstallChange::from_columns(
+                &change_kind,
+                row.get(first + 10)?,
+                row.get(first + 11)?,
+            ),
+            precision: TimePrecision::parse(&precision),
+            detected_by: row.get(first + 9)?,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct InstallsRepo {
     pub(crate) writer: StoreWriter,
@@ -312,24 +372,99 @@ impl InstallsRepo {
                     source,
                     query.limit
                 ],
-                |row| {
-                    let change_kind: String = row.get(7)?;
-                    let precision: String = row.get(8)?;
-                    Ok(InstallEventRow {
-                        package: PackageRow::from_row(row, 0)?,
-                        ts_unix_ms: row.get(6)?,
-                        change: InstallChange::from_columns(
-                            &change_kind,
-                            row.get(10)?,
-                            row.get(11)?,
-                        ),
-                        precision: TimePrecision::parse(&precision),
-                        detected_by: row.get(9)?,
-                    })
-                },
+                |row| InstallEventRow::from_row(row, 0),
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Every event at or after `since_unix_ms` with its row id, oldest
+    /// first, for planning a history repair.
+    pub fn load_events_for_repair(
+        &self,
+        since_unix_ms: i64,
+    ) -> Result<Vec<StoredInstallEvent>, StoreError> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, package_key, name, version, source, app_identity_id, package_json,
+                    ts_unix_ms, change_kind, precision, detected_by, from_version, failure_reason
+             FROM installs_events
+             WHERE ts_unix_ms >= ?1
+             ORDER BY ts_unix_ms, id",
+        )?;
+        let rows = stmt
+            .query_map(params![since_unix_ms], |row| {
+                Ok(StoredInstallEvent {
+                    id: row.get(0)?,
+                    event: InstallEventRow::from_row(row, 1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Applies `repair` in one write. Every pairing must still find its
+    /// `installed` and `uninstalled` rows; if any does not, or any statement
+    /// fails, nothing of `repair` is kept (other writes sharing the batch
+    /// are unaffected) and the error is returned.
+    pub async fn apply_pairings(
+        &self,
+        repair: InstallRepair,
+    ) -> Result<InstallRepairStats, StoreError> {
+        let rows = repair.pairings.len() + repair.events.len();
+        self.writer
+            .submit_rows_returning(rows, move |tx| {
+                tx.execute_batch("SAVEPOINT install_repair")?;
+                match Self::apply_repair_in(tx, &repair) {
+                    Ok(stats) => {
+                        tx.execute_batch("RELEASE install_repair")?;
+                        Ok(Ok(stats))
+                    }
+                    Err(message) => {
+                        tx.execute_batch("ROLLBACK TO install_repair; RELEASE install_repair")?;
+                        Ok(Err(message))
+                    }
+                }
+            })
+            .await?
+            .map_err(StoreError::WriteFailed)
+    }
+
+    fn apply_repair_in(
+        tx: &rusqlite::Transaction<'_>,
+        repair: &InstallRepair,
+    ) -> Result<InstallRepairStats, String> {
+        let sql = |err: rusqlite::Error| err.to_string();
+        let mut stats = InstallRepairStats::default();
+        for pairing in &repair.pairings {
+            let updated = tx
+                .execute(
+                    "UPDATE installs_events SET change_kind = 'updated', from_version = ?2
+                     WHERE id = ?1 AND change_kind = 'installed'",
+                    params![pairing.install_id, pairing.from_version],
+                )
+                .map_err(sql)?;
+            let deleted = tx
+                .execute(
+                    "DELETE FROM installs_events WHERE id = ?1 AND change_kind = 'uninstalled'",
+                    params![pairing.remove_id],
+                )
+                .map_err(sql)?;
+            if updated != 1 || deleted != 1 {
+                return Err(format!(
+                    "install event {} or removal {} is no longer stored as planned",
+                    pairing.install_id, pairing.remove_id
+                ));
+            }
+            stats.pairs_merged += 1;
+        }
+        for rewrite in &repair.events {
+            stats.events += EventsRepo::rewrite_pair_in(tx, rewrite).map_err(sql)?;
+        }
+        for (key, value) in &repair.settings {
+            SettingsRepo::set_in(tx, key, value, repair.now_unix_ms).map_err(sql)?;
+        }
+        Ok(stats)
     }
 
     /// Returns the last saved inventory for `scan_source` in saved order
@@ -881,5 +1016,278 @@ mod tests {
             Some(1_700_000_000_123),
             "a registry install date is left untouched"
         );
+    }
+
+    mod repair {
+        use super::*;
+        use crate::query::TimeRange;
+        use crate::repos::events::{
+            EventCriticality, EventFilter, EventLocator, EventPairRewrite, NewEvent,
+        };
+
+        const USER: &str = "win:S-1-5-21-1-1001";
+        const MARKER: &str = "installs.repair.pairing";
+
+        fn change(key: &str, version: &str, change: InstallChange, ts: i64) -> InstallEventRow {
+            let mut package = sparse_package();
+            package.key = key.into();
+            package.name = key.into();
+            package.version = Some(version.into());
+            InstallEventRow {
+                package,
+                change,
+                ts_unix_ms: ts,
+                precision: TimePrecision::Detected,
+                detected_by: "dpkg".into(),
+            }
+        }
+
+        fn row(kind: &str, ts: i64, key: &str, version: &str) -> NewEvent {
+            NewEvent {
+                ts_unix_ms: ts,
+                kind: kind.into(),
+                criticality: EventCriticality::Notify,
+                title: format!("{kind}: {key}"),
+                summary: format!("{key} {version}"),
+                details: None,
+                source_ref: Some(format!(r#"{{"InstallPackage":{{"key":"{key}"}}}}"#)),
+                dedup_key: Some(format!("install:{kind}:{key}:{version}")),
+                fields: Vec::new(),
+                path: None,
+            }
+        }
+
+        fn locate(event: &NewEvent) -> EventLocator {
+            EventLocator {
+                kind: event.kind.clone(),
+                ts_unix_ms: event.ts_unix_ms,
+                dedup_key: event.dedup_key.clone().expect("dedup key"),
+            }
+        }
+
+        fn updated_row(ts: i64) -> NewEvent {
+            NewEvent {
+                fields: vec![("from_version".into(), "1.0".into())],
+                ..row("install_updated", ts, "dpkg:tool-2", "2.0")
+            }
+        }
+
+        /// Removal of `tool-1` 1.0, install of `tool-2` 2.0 a minute later,
+        /// and an unrelated install, in both tables. Returns the store, the
+        /// three install event ids and the two event-log ids of the pair.
+        async fn fixture() -> (crate::Store, [i64; 3], [i64; 2]) {
+            let store = open_test_store().await;
+            store
+                .installs()
+                .record_events(vec![
+                    change("dpkg:tool-1", "1.0", InstallChange::Uninstalled, 1_000),
+                    change("dpkg:tool-2", "2.0", InstallChange::Installed, 61_000),
+                    change("dpkg:other", "5.0", InstallChange::Installed, 62_000),
+                ])
+                .await
+                .expect("record");
+            let ids: Vec<i64> = store
+                .installs()
+                .load_events_for_repair(i64::MIN)
+                .expect("load")
+                .iter()
+                .map(|stored| stored.id)
+                .collect();
+            let events = store.events();
+            events.ensure_user(USER, 0).await.expect("user");
+            let removed = events
+                .insert(row("install_removed", 1_000, "dpkg:tool-1", "1.0"))
+                .await
+                .expect("removed row");
+            let added = events
+                .insert(row("install_added", 61_000, "dpkg:tool-2", "2.0"))
+                .await
+                .expect("added row");
+            events
+                .insert(row("install_added", 62_000, "dpkg:other", "5.0"))
+                .await
+                .expect("other");
+            (store, [ids[0], ids[1], ids[2]], [removed, added])
+        }
+
+        fn pair_repair(ids: [i64; 3]) -> InstallRepair {
+            InstallRepair {
+                pairings: vec![InstallPairing {
+                    remove_id: ids[0],
+                    install_id: ids[1],
+                    from_version: Some("1.0".into()),
+                }],
+                events: vec![EventPairRewrite {
+                    kept: Some(locate(&row("install_added", 61_000, "dpkg:tool-2", "2.0"))),
+                    dropped: Some(locate(&row("install_removed", 1_000, "dpkg:tool-1", "1.0"))),
+                    replacement: Some(updated_row(61_000)),
+                }],
+                settings: vec![(MARKER.into(), vec![1])],
+                now_unix_ms: 99,
+            }
+        }
+
+        fn snapshot(store: &crate::Store) -> (Vec<StoredInstallEvent>, Vec<(i64, String, bool)>) {
+            let installs = store
+                .installs()
+                .load_events_for_repair(i64::MIN)
+                .expect("load");
+            let events = store
+                .events()
+                .list(
+                    USER,
+                    &EventFilter::new(TimeRange::from_unix_ms(i64::MIN, i64::MAX), 100),
+                )
+                .expect("list")
+                .into_iter()
+                .map(|row| (row.id, row.kind, row.read))
+                .collect();
+            (installs, events)
+        }
+
+        #[tokio::test]
+        async fn load_for_repair_returns_ids_oldest_first() {
+            let (store, ids, _) = fixture().await;
+            let loaded = store
+                .installs()
+                .load_events_for_repair(61_000)
+                .expect("load");
+            let seen: Vec<_> = loaded.iter().map(|s| (s.id, s.event.ts_unix_ms)).collect();
+            assert_eq!(seen, vec![(ids[1], 61_000), (ids[2], 62_000)]);
+            assert!(ids[0] < ids[1] && ids[1] < ids[2]);
+        }
+
+        #[tokio::test]
+        async fn a_pairing_merges_into_the_install_row_and_keeps_its_read_state() {
+            let (store, ids, [removed, added]) = fixture().await;
+            let events = store.events();
+            events.mark_read(USER, vec![added], 5).await.expect("read");
+            assert_eq!(events.unread_count(USER).expect("count"), 2);
+
+            let stats = store
+                .installs()
+                .apply_pairings(pair_repair(ids))
+                .await
+                .expect("apply");
+            assert_eq!(stats.pairs_merged, 1);
+            assert_eq!(stats.events.rewritten, 1);
+            assert_eq!(stats.events.deleted, 1);
+
+            let (installs, rows) = snapshot(&store);
+            assert_eq!(installs.len(), 2);
+            assert_eq!(installs[0].id, ids[1], "the install row keeps its id");
+            assert_eq!(
+                installs[0].event.change,
+                InstallChange::Updated {
+                    from_version: Some("1.0".into())
+                }
+            );
+            assert_eq!(installs[0].event.ts_unix_ms, 61_000);
+            assert_eq!(installs[0].event.precision, TimePrecision::Detected);
+            assert_eq!(installs[0].event.package.key, "dpkg:tool-2");
+            assert_eq!(installs[1].id, ids[2]);
+            assert_eq!(installs[1].event.change, InstallChange::Installed);
+
+            assert!(rows.iter().all(|(id, _, _)| *id != removed));
+            assert!(rows.contains(&(added, "install_updated".into(), true)));
+            assert_eq!(events.unread_count(USER).expect("count"), 1);
+            let merged = events.get(USER, added).expect("get").expect("row");
+            assert_eq!(
+                merged.dedup_key.as_deref(),
+                Some("install:install_updated:dpkg:tool-2:2.0")
+            );
+            assert_eq!(
+                merged.fields,
+                vec![("from_version".to_string(), "1.0".to_string())]
+            );
+            assert_eq!(merged.criticality, EventCriticality::Notify);
+
+            let marker = store.settings().get(MARKER).expect("get").expect("marker");
+            assert_eq!(marker.value, vec![1]);
+            assert_eq!(marker.updated_at_unix_ms, 99);
+        }
+
+        #[tokio::test]
+        async fn a_stale_pairing_leaves_everything_untouched() {
+            let (store, ids, _) = fixture().await;
+            let before = snapshot(&store);
+            let mut repair = pair_repair(ids);
+            repair.pairings.push(InstallPairing {
+                remove_id: ids[2],
+                install_id: ids[1],
+                from_version: None,
+            });
+
+            let err = store
+                .installs()
+                .apply_pairings(repair)
+                .await
+                .expect_err("stale");
+            assert!(
+                err.to_string().contains("no longer stored as planned"),
+                "{err}"
+            );
+            assert_eq!(snapshot(&store), before);
+            assert!(store.settings().get(MARKER).expect("get").is_none());
+        }
+
+        #[tokio::test]
+        async fn a_failed_repair_does_not_fail_other_writes_in_its_batch() {
+            let (store, ids, _) = fixture().await;
+            let mut repair = pair_repair(ids);
+            repair.pairings[0].remove_id = ids[2];
+            let installs = store.installs();
+            let other = installs.save_cursor("dpkg", "cursor-1");
+            let (repaired, saved) = tokio::join!(installs.apply_pairings(repair), other);
+            assert!(repaired.is_err());
+            saved.expect("the unrelated write commits");
+            assert_eq!(
+                installs.load_cursor("dpkg").expect("cursor").as_deref(),
+                Some("cursor-1")
+            );
+            assert_eq!(
+                installs
+                    .load_events_for_repair(i64::MIN)
+                    .expect("load")
+                    .len(),
+                3
+            );
+        }
+
+        #[tokio::test]
+        async fn a_missing_kept_row_rewrites_the_dropped_one_and_no_replacement_deletes_both() {
+            let (store, ids, [removed, _]) = fixture().await;
+            let mut repair = pair_repair(ids);
+            repair.events[0].kept = Some(locate(&row("install_added", 61_000, "dpkg:gone", "2.0")));
+            let stats = store
+                .installs()
+                .apply_pairings(repair)
+                .await
+                .expect("apply");
+            assert_eq!((stats.events.rewritten, stats.events.deleted), (1, 0));
+            let merged = store
+                .events()
+                .get(USER, removed)
+                .expect("get")
+                .expect("row");
+            assert_eq!(merged.kind, "install_updated");
+            assert_eq!(merged.ts_unix_ms, 61_000);
+
+            let (store, ids, [removed, added_again]) = fixture().await;
+            let mut repair = pair_repair(ids);
+            repair.events[0].replacement = None;
+            let stats = store
+                .installs()
+                .apply_pairings(repair)
+                .await
+                .expect("apply");
+            assert_eq!((stats.events.rewritten, stats.events.deleted), (0, 2));
+            assert!(store.events().get(USER, removed).expect("get").is_none());
+            assert!(store
+                .events()
+                .get(USER, added_again)
+                .expect("get")
+                .is_none());
+        }
     }
 }

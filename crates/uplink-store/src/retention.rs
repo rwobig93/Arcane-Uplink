@@ -16,12 +16,16 @@ use crate::writer::StoreWriter;
 /// information density), then `probe_runs` (with its hops through the
 /// foreign key cascade), then `rollup_1m`, then `network_flows_1m`, and
 /// `rollup_1h` last since it is the most compact representation of the oldest
-/// history.
-const SIZE_CAP_TRIM_ORDER: [(&str, &str, &str); 5] = [
+/// history. Each per-app usage table follows the system table of the same
+/// granularity (the 1 hour one before `rollup_1h`).
+const SIZE_CAP_TRIM_ORDER: [(&str, &str, &str); 8] = [
     ("samples_raw", "series_id", "ts_unix_ms"),
+    ("process_usage_10s", "metric", "bucket_start_unix_ms"),
     ("probe_runs", "id", "started_unix_ms"),
     ("rollup_1m", "series_id", "bucket_start_unix_ms"),
+    ("process_usage_1m", "metric", "bucket_start_unix_ms"),
     ("network_flows_1m", "id", "bucket_start_unix_ms"),
+    ("process_usage_1h", "metric", "bucket_start_unix_ms"),
     ("rollup_1h", "series_id", "bucket_start_unix_ms"),
 ];
 
@@ -38,9 +42,18 @@ pub struct RetentionStats {
     pub size_cap_rollup_1m_trimmed: i64,
     pub size_cap_network_flows_trimmed: i64,
     pub size_cap_rollup_1h_trimmed: i64,
+    pub process_usage_10s_deleted: i64,
+    pub process_usage_1m_deleted: i64,
+    pub process_usage_1h_deleted: i64,
+    pub size_cap_process_usage_10s_trimmed: i64,
+    pub size_cap_process_usage_1m_trimmed: i64,
+    pub size_cap_process_usage_1h_trimmed: i64,
     /// `series_metadata` rows deleted because no sample or rollup row
     /// referenced them any more.
     pub orphan_series_pruned: i64,
+    /// `process_apps` rows deleted because no usage row referenced them any
+    /// more.
+    pub orphan_process_apps_pruned: i64,
 }
 
 /// How long a newly registered series is exempt from the orphan prune.
@@ -102,6 +115,18 @@ impl RetentionJob {
                     "DELETE FROM rollup_1h WHERE bucket_start_unix_ms < ?1",
                     params![rollup_1h_cutoff_ms],
                 )?;
+                let usage_10s_deleted = tx.execute(
+                    "DELETE FROM process_usage_10s WHERE bucket_start_unix_ms < ?1",
+                    params![raw_cutoff_ms],
+                )?;
+                let usage_1m_deleted = tx.execute(
+                    "DELETE FROM process_usage_1m WHERE bucket_start_unix_ms < ?1",
+                    params![rollup_1m_cutoff_ms],
+                )?;
+                let usage_1h_deleted = tx.execute(
+                    "DELETE FROM process_usage_1h WHERE bucket_start_unix_ms < ?1",
+                    params![rollup_1h_cutoff_ms],
+                )?;
 
                 // `auto_vacuum = INCREMENTAL` was set at db creation
                 // (see migrations/0001_init.sql); this reclaims the
@@ -111,6 +136,9 @@ impl RetentionJob {
                     raw_deleted: raw_deleted as i64,
                     rollup_1m_deleted: rollup_1m_deleted as i64,
                     rollup_1h_deleted: rollup_1h_deleted as i64,
+                    process_usage_10s_deleted: usage_10s_deleted as i64,
+                    process_usage_1m_deleted: usage_1m_deleted as i64,
+                    process_usage_1h_deleted: usage_1h_deleted as i64,
                     ..Default::default()
                 })
             })
@@ -119,6 +147,7 @@ impl RetentionJob {
 
         self.enforce_size_cap(writer, db_path, &mut stats).await?;
         stats.orphan_series_pruned = self.prune_orphan_series(writer, now).await?;
+        stats.orphan_process_apps_pruned = self.prune_orphan_process_apps(writer, now).await?;
         Ok(stats)
     }
 
@@ -145,6 +174,31 @@ impl RetentionJob {
                        AND NOT EXISTS (SELECT 1 FROM rollup_1m WHERE series_id = series_metadata.id)
                        AND NOT EXISTS (SELECT 1 FROM rollup_1h WHERE series_id = series_metadata.id)",
                     params![registered_before_ms],
+                )?;
+                Ok(n as i64)
+            })
+            .await
+    }
+
+    /// Deletes `process_apps` rows no usage row references, other than apps
+    /// seen within [`Self::orphan_series_grace`] of `now`; the reserved
+    /// `Other` and `Total` rows stay. Returns the number deleted.
+    pub async fn prune_orphan_process_apps(
+        &self,
+        writer: &StoreWriter,
+        now: Timestamp,
+    ) -> Result<i64, StoreError> {
+        let seen_before_ms = to_unix_ms(now - self.orphan_series_grace);
+        writer
+            .submit_returning(move |tx| {
+                let n = tx.execute(
+                    "DELETE FROM process_apps
+                     WHERE id > 2 AND last_seen_unix_ms < ?1
+                       AND id NOT IN (
+                           SELECT app_id FROM process_usage_10s
+                           UNION SELECT app_id FROM process_usage_1m
+                           UNION SELECT app_id FROM process_usage_1h)",
+                    params![seen_before_ms],
                 )?;
                 Ok(n as i64)
             })
@@ -197,6 +251,9 @@ impl RetentionJob {
                     "rollup_1m" => stats.size_cap_rollup_1m_trimmed += n,
                     "network_flows_1m" => stats.size_cap_network_flows_trimmed += n,
                     "rollup_1h" => stats.size_cap_rollup_1h_trimmed += n,
+                    "process_usage_10s" => stats.size_cap_process_usage_10s_trimmed += n,
+                    "process_usage_1m" => stats.size_cap_process_usage_1m_trimmed += n,
+                    "process_usage_1h" => stats.size_cap_process_usage_1h_trimmed += n,
                     _ => unreachable!("SIZE_CAP_TRIM_ORDER only names the tables above"),
                 }
                 if n == 0 {
@@ -894,5 +951,128 @@ mod tests {
             stats.size_cap_samples_raw_trimmed > 0,
             "expected samples_raw to be trimmed under a tight size cap, got {stats:?}"
         );
+    }
+
+    fn insert_usage(tx: &rusqlite::Transaction<'_>, table: &str, bucket: i64, app: i64) {
+        tx.execute(
+            &format!("INSERT INTO {table} VALUES (0, ?1, ?2, 1.0, 1.0)"),
+            params![bucket, app],
+        )
+        .expect("insert usage row");
+    }
+
+    fn usage_count(store: &crate::Store, table: &str) -> i64 {
+        store
+            .reader_for_test()
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .expect("count")
+    }
+
+    #[tokio::test]
+    async fn process_usage_follows_each_retention_window_and_orphan_apps_are_pruned() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("store.db");
+        let store = open_test_store_at(&db_path).await;
+        let now = uplink_core::time::now();
+        let job = RetentionJob::new(&StoreConfig::at_path(&db_path));
+        let ms = |d: time::Duration| to_unix_ms(now - d);
+        let (raw_old, raw_new) = (
+            ms(job.raw_retention + time::Duration::hours(1)),
+            ms(time::Duration::hours(1)),
+        );
+        let (m_old, m_new) = (
+            ms(job.rollup_1m_retention + time::Duration::hours(1)),
+            ms(time::Duration::hours(2)),
+        );
+        let (h_old, h_new) = (
+            ms(job.rollup_1h_retention + time::Duration::hours(1)),
+            ms(time::Duration::hours(3)),
+        );
+        let long_ago = ms(time::Duration::days(1000));
+        let recent = ms(time::Duration::minutes(1));
+        store
+            .writer()
+            .submit(move |tx| {
+                for (id, key, seen) in [
+                    (10, "kept", recent),
+                    (11, "gone", long_ago),
+                    (12, "fresh", recent),
+                ] {
+                    tx.execute(
+                        "INSERT INTO process_apps (id, app_key, label, kind, last_seen_unix_ms)
+                         VALUES (?1, ?2, ?2, 'app', ?3)",
+                        params![id, key, seen],
+                    )?;
+                }
+                insert_usage(tx, "process_usage_10s", raw_old, 10);
+                insert_usage(tx, "process_usage_10s", raw_new, 10);
+                insert_usage(tx, "process_usage_1m", m_old, 10);
+                insert_usage(tx, "process_usage_1m", m_new, 10);
+                insert_usage(tx, "process_usage_1h", h_old, 10);
+                insert_usage(tx, "process_usage_1h", h_new, 10);
+                Ok(())
+            })
+            .await
+            .expect("seed");
+
+        let stats = job
+            .run_once(store.writer(), &db_path, now)
+            .await
+            .expect("run retention");
+
+        assert_eq!(stats.process_usage_10s_deleted, 1);
+        assert_eq!(stats.process_usage_1m_deleted, 1);
+        assert_eq!(stats.process_usage_1h_deleted, 1);
+        for table in ["process_usage_10s", "process_usage_1m", "process_usage_1h"] {
+            assert_eq!(usage_count(&store, table), 1, "{table}");
+        }
+        assert_eq!(stats.orphan_process_apps_pruned, 1);
+        let keys: Vec<String> = store
+            .reader_for_test()
+            .prepare("SELECT app_key FROM process_apps ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(keys, ["__other", "__total", "kept", "fresh"]);
+    }
+
+    #[tokio::test]
+    async fn size_cap_trims_process_usage_after_samples_raw_and_before_probe_runs() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("store.db");
+        let store = open_test_store_at(&db_path).await;
+        let now = uplink_core::time::now();
+        let base = to_unix_ms(now);
+        store
+            .writer()
+            .submit(move |tx| {
+                tx.execute(
+                    "INSERT INTO process_apps (id, app_key, label, kind, last_seen_unix_ms)
+                     VALUES (10, 'a', 'a', 'app', ?1)",
+                    params![base],
+                )?;
+                for i in 0..2000i64 {
+                    insert_usage(tx, "process_usage_10s", base - i * 10_000, 10);
+                }
+                tx.execute(
+                    "INSERT INTO probe_runs (target_id, started_unix_ms, success) VALUES ('t', ?1, 1)",
+                    params![base],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("seed");
+
+        let mut config = StoreConfig::at_path(&db_path);
+        config.max_db_size_bytes = 4096;
+        let stats = RetentionJob::new(&config)
+            .run_once(store.writer(), &db_path, now)
+            .await
+            .expect("run retention");
+
+        assert!(stats.size_cap_process_usage_10s_trimmed > 0, "{stats:?}");
+        assert_eq!(stats.size_cap_samples_raw_trimmed, 0);
     }
 }

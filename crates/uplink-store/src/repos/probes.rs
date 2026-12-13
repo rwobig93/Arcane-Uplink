@@ -14,7 +14,7 @@
 
 use std::net::IpAddr;
 
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::error::StoreError;
@@ -104,6 +104,43 @@ pub struct ReachabilityEventRow {
     pub kind: String,
     pub summary: String,
     pub event_json: String,
+}
+
+/// The stored explanation of one incident, keyed by the same
+/// `(target_id, kind, ts_unix_ms)` triple as its [`ReachabilityEventRow`].
+/// `kind` and `basis` are caller-chosen labels and `analysis_json` the
+/// caller-encoded analysis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeAnalysisRow {
+    pub target_id: String,
+    pub kind: String,
+    pub ts_unix_ms: i64,
+    pub cause_ttl: u8,
+    pub cause_address: Option<IpAddr>,
+    pub cause_asn: Option<u32>,
+    pub basis: String,
+    pub analysis_json: String,
+}
+
+/// Which hop a blame history is about: by address when the hop answered,
+/// otherwise by position on one target's path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlameFilter {
+    Address(IpAddr),
+    TargetHop { target_id: String, ttl: u8 },
+}
+
+/// One past incident that blamed a hop, with the incident summary when the
+/// event row still exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlameRow {
+    pub target_id: String,
+    pub kind: String,
+    pub ts_unix_ms: i64,
+    pub cause_ttl: u8,
+    pub cause_address: Option<IpAddr>,
+    pub basis: String,
+    pub summary: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -358,6 +395,112 @@ impl ProbesRepo {
             .await
     }
 
+    /// Stores the explanation of one incident, replacing an earlier one for the same
+    /// `(target_id, kind, ts_unix_ms)`.
+    pub async fn record_analysis(&self, row: ProbeAnalysisRow) -> Result<(), StoreError> {
+        self.writer
+            .submit(move |tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO reachability_incident_analysis
+                         (target_id, kind, ts_unix_ms, cause_ttl, cause_address, cause_asn, basis, analysis_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        row.target_id,
+                        row.kind,
+                        row.ts_unix_ms,
+                        row.cause_ttl,
+                        row.cause_address.map(|ip| ip.to_string()),
+                        row.cause_asn,
+                        row.basis,
+                        row.analysis_json
+                    ],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// The stored explanation of one incident, `None` for incidents recorded without one.
+    pub fn query_analysis(
+        &self,
+        target_id: &str,
+        kind: &str,
+        ts_unix_ms: i64,
+    ) -> Result<Option<ProbeAnalysisRow>, StoreError> {
+        let conn = self.pool.get()?;
+        let row = conn
+            .query_row(
+                "SELECT target_id, kind, ts_unix_ms, cause_ttl, cause_address, cause_asn, basis, analysis_json
+                 FROM reachability_incident_analysis
+                 WHERE target_id = ?1 AND kind = ?2 AND ts_unix_ms = ?3",
+                params![target_id, kind, ts_unix_ms],
+                |row| {
+                    Ok(ProbeAnalysisRow {
+                        target_id: row.get(0)?,
+                        kind: row.get(1)?,
+                        ts_unix_ms: row.get(2)?,
+                        cause_ttl: row.get(3)?,
+                        cause_address: ColumnCodec::ip(4, row.get(4)?)?,
+                        cause_asn: row.get(5)?,
+                        basis: row.get(6)?,
+                        analysis_json: row.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Incidents in `query`'s range that blamed the hop `filter` names, newest first.
+    pub fn query_blame_history(
+        &self,
+        filter: &BlameFilter,
+        query: RowQuery,
+    ) -> Result<Vec<BlameRow>, StoreError> {
+        let (address, target_id, ttl) = match filter {
+            BlameFilter::Address(address) => (Some(address.to_string()), None, None),
+            BlameFilter::TargetHop { target_id, ttl } => {
+                (None, Some(target_id.as_str()), Some(*ttl))
+            }
+        };
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT a.target_id, a.kind, a.ts_unix_ms, a.cause_ttl, a.cause_address, a.basis,
+                    (SELECT e.summary FROM reachability_events e
+                     WHERE e.target_id = a.target_id AND e.kind = a.kind AND e.ts_unix_ms = a.ts_unix_ms
+                     LIMIT 1)
+             FROM reachability_incident_analysis a
+             WHERE a.ts_unix_ms >= ?1 AND a.ts_unix_ms < ?2
+               AND ((?3 IS NOT NULL AND a.cause_address = ?3)
+                    OR (?3 IS NULL AND a.target_id = ?4 AND a.cause_ttl = ?5))
+             ORDER BY a.ts_unix_ms DESC, a.id DESC LIMIT ?6",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    query.range.start_unix_ms(),
+                    query.range.end_unix_ms(),
+                    address,
+                    target_id,
+                    ttl,
+                    query.limit
+                ],
+                |row| {
+                    Ok(BlameRow {
+                        target_id: row.get(0)?,
+                        kind: row.get(1)?,
+                        ts_unix_ms: row.get(2)?,
+                        cause_ttl: row.get(3)?,
+                        cause_address: ColumnCodec::ip(4, row.get(4)?)?,
+                        basis: row.get(5)?,
+                        summary: row.get(6)?,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Deletes `path_changed` rows older than `cutoff_unix_ms`; other event
     /// kinds are kept. Returns how many rows went.
     pub async fn prune_path_changes(&self, cutoff_unix_ms: i64) -> Result<u64, StoreError> {
@@ -399,11 +542,45 @@ impl ProbesRepo {
     /// Deletes events older than `cutoff_unix_ms` except `path_changed`
     /// (see [`Self::prune_path_changes`]) and an `endpoint_down` with no
     /// later `endpoint_recovered` for its target, which is still open.
-    /// Returns how many rows went.
+    /// Incident analysis follows the same rule. Returns how many event rows went.
     pub async fn prune_events(&self, cutoff_unix_ms: i64) -> Result<u64, StoreError> {
+        // Analysis goes first: whether an outage is open is read from the events, which the
+        // second step then deletes.
+        self.prune_analysis_in_batches(cutoff_unix_ms, PRUNE_BATCH_ROWS)
+            .await?;
         self.prune_events_in_batches(cutoff_unix_ms, PRUNE_BATCH_ROWS)
             .await
             .map(|(deleted, _)| deleted)
+    }
+
+    /// SQL for "this `endpoint_down` row of `table` has no later `endpoint_recovered`".
+    fn unresolved_outage(table: &str) -> String {
+        format!(
+            "({table}.kind = 'endpoint_down' AND NOT EXISTS (
+                 SELECT 1 FROM reachability_events r
+                 WHERE r.target_id = {table}.target_id
+                   AND r.kind = 'endpoint_recovered'
+                   AND r.ts_unix_ms > {table}.ts_unix_ms))"
+        )
+    }
+
+    async fn prune_analysis_in_batches(
+        &self,
+        cutoff_unix_ms: i64,
+        batch_rows: i64,
+    ) -> Result<(u64, u64), StoreError> {
+        let table = "reachability_incident_analysis";
+        let sql = format!(
+            "DELETE FROM {table} WHERE id IN (
+                 SELECT id FROM {table}
+                 WHERE ts_unix_ms < ?1 AND NOT {}
+                 ORDER BY ts_unix_ms LIMIT ?2)",
+            Self::unresolved_outage(table)
+        );
+        self.prune_in_batches(batch_rows, move |tx, limit| {
+            tx.execute(&sql, params![cutoff_unix_ms, limit])
+        })
+        .await
     }
 
     async fn prune_events_in_batches(
@@ -411,19 +588,17 @@ impl ProbesRepo {
         cutoff_unix_ms: i64,
         batch_rows: i64,
     ) -> Result<(u64, u64), StoreError> {
+        let table = "reachability_events";
+        let sql = format!(
+            "DELETE FROM {table} WHERE id IN (
+                 SELECT id FROM {table}
+                 WHERE kind <> 'path_changed' AND ts_unix_ms < ?1
+                   AND NOT {}
+                 ORDER BY ts_unix_ms LIMIT ?2)",
+            Self::unresolved_outage(table)
+        );
         self.prune_in_batches(batch_rows, move |tx, limit| {
-            tx.execute(
-                "DELETE FROM reachability_events WHERE id IN (
-                     SELECT id FROM reachability_events
-                     WHERE kind <> 'path_changed' AND ts_unix_ms < ?1
-                       AND NOT (kind = 'endpoint_down' AND NOT EXISTS (
-                           SELECT 1 FROM reachability_events r
-                           WHERE r.target_id = reachability_events.target_id
-                             AND r.kind = 'endpoint_recovered'
-                             AND r.ts_unix_ms > reachability_events.ts_unix_ms))
-                     ORDER BY ts_unix_ms LIMIT ?2)",
-                params![cutoff_unix_ms, limit],
-            )
+            tx.execute(&sql, params![cutoff_unix_ms, limit])
         })
         .await
     }
@@ -752,6 +927,151 @@ mod tests {
                 ("t1".to_string(), 9_000, "high_latency".to_string()),
                 ("t2".to_string(), 150, "endpoint_down".to_string()),
             ]
+        );
+    }
+
+    fn analysis_row(
+        target: &str,
+        kind: &str,
+        ts: i64,
+        ttl: u8,
+        address: Option<IpAddr>,
+    ) -> ProbeAnalysisRow {
+        ProbeAnalysisRow {
+            target_id: target.into(),
+            kind: kind.into(),
+            ts_unix_ms: ts,
+            cause_ttl: ttl,
+            cause_address: address,
+            cause_asn: Some(64_500),
+            basis: "LastAnsweringHop".into(),
+            analysis_json: format!(r#"{{"ts":{ts}}}"#),
+        }
+    }
+
+    fn lan(last: u8) -> Option<IpAddr> {
+        Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last)))
+    }
+
+    #[tokio::test]
+    async fn analysis_survives_a_restart_and_is_replaced_for_the_same_incident() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("store.db");
+        {
+            let store = crate::test_support::open_test_store_at(&db_path).await;
+            let repo = store.probes();
+            repo.record_analysis(analysis_row("t1", "endpoint_down", 1_000, 4, lan(4)))
+                .await
+                .expect("record");
+            let mut updated = analysis_row("t1", "endpoint_down", 1_000, 5, lan(5));
+            updated.analysis_json = "{\"v\":2}".into();
+            repo.record_analysis(updated).await.expect("replace");
+        }
+        let store = crate::test_support::open_test_store_at(&db_path).await;
+        let repo = store.probes();
+        let stored = repo
+            .query_analysis("t1", "endpoint_down", 1_000)
+            .expect("query")
+            .expect("row");
+        assert_eq!((stored.cause_ttl, stored.cause_address), (5, lan(5)));
+        assert_eq!(stored.analysis_json, "{\"v\":2}");
+        assert_eq!(
+            repo.query_analysis("t1", "hop_failure", 1_000)
+                .expect("query"),
+            None,
+            "an incident without analysis has no row"
+        );
+    }
+
+    #[tokio::test]
+    async fn blame_history_follows_the_address_or_the_target_hop_newest_first() {
+        let store = open_test_store().await;
+        let repo = store.probes();
+        repo.record_event(ReachabilityEventRow {
+            target_id: "t1".into(),
+            ts_unix_ms: 3_000,
+            kind: "endpoint_down".into(),
+            summary: "t1 went down".into(),
+            event_json: "{}".into(),
+        })
+        .await
+        .expect("event");
+        for row in [
+            analysis_row("t1", "endpoint_down", 1_000, 4, lan(4)),
+            analysis_row("t2", "endpoint_down", 2_000, 6, lan(4)),
+            analysis_row("t1", "endpoint_down", 3_000, 4, lan(4)),
+            analysis_row("t1", "packet_loss", 4_000, 7, lan(7)),
+            analysis_row("t1", "endpoint_down", 5_000, 3, None),
+            analysis_row("t1", "hop_failure", 6_000, 3, None),
+        ] {
+            repo.record_analysis(row).await.expect("record");
+        }
+
+        let by_address = repo
+            .query_blame_history(&BlameFilter::Address(lan(4).unwrap()), all())
+            .expect("by address");
+        let seen: Vec<_> = by_address
+            .iter()
+            .map(|r| (r.target_id.as_str(), r.ts_unix_ms))
+            .collect();
+        assert_eq!(seen, [("t1", 3_000), ("t2", 2_000), ("t1", 1_000)]);
+        assert_eq!(by_address[0].summary.as_deref(), Some("t1 went down"));
+        assert_eq!(by_address[1].summary, None, "the event row may be gone");
+
+        let silent = repo
+            .query_blame_history(
+                &BlameFilter::TargetHop {
+                    target_id: "t1".into(),
+                    ttl: 3,
+                },
+                RowQuery::new(TimeRange::from_unix_ms(0, 10_000), 1),
+            )
+            .expect("by target hop");
+        assert_eq!(silent.len(), 1, "limited");
+        assert_eq!(silent[0].ts_unix_ms, 6_000);
+    }
+
+    #[tokio::test]
+    async fn pruning_analysis_keeps_unresolved_outages_and_removes_old_rows() {
+        let store = open_test_store().await;
+        let repo = store.probes();
+        let event = |target: &str, ts: i64, kind: &str| ReachabilityEventRow {
+            target_id: target.into(),
+            ts_unix_ms: ts,
+            kind: kind.into(),
+            summary: "s".into(),
+            event_json: "{}".into(),
+        };
+        for row in [
+            event("t1", 100, "endpoint_down"),
+            event("t1", 200, "endpoint_recovered"),
+            event("t2", 150, "endpoint_down"),
+            event("t2", 160, "packet_loss"),
+        ] {
+            repo.record_event(row).await.expect("record");
+        }
+        for row in [
+            analysis_row("t1", "endpoint_down", 100, 4, lan(4)),
+            analysis_row("t2", "endpoint_down", 150, 4, lan(4)),
+            analysis_row("t2", "packet_loss", 160, 4, lan(4)),
+            analysis_row("t1", "packet_loss", 9_000, 4, lan(4)),
+        ] {
+            repo.record_analysis(row).await.expect("record");
+        }
+
+        repo.prune_events(5_000).await.expect("prune");
+
+        let kept: Vec<_> = repo
+            .query_blame_history(&BlameFilter::Address(lan(4).unwrap()), all())
+            .expect("query")
+            .into_iter()
+            .map(|r| (r.target_id, r.ts_unix_ms))
+            .collect();
+        assert_eq!(kept, [("t1".to_string(), 9_000), ("t2".to_string(), 150)]);
+        assert_eq!(
+            repo.query_analysis("t1", "endpoint_down", 100).expect("q"),
+            None,
+            "a resolved outage's analysis is pruned with its event"
         );
     }
 

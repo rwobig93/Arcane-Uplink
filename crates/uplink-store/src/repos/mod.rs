@@ -11,6 +11,7 @@ pub mod installs;
 pub mod metrics;
 pub mod network;
 pub mod probes;
+pub mod process_usage;
 pub mod settings;
 
 use std::net::IpAddr;

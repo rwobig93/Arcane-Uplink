@@ -43,6 +43,10 @@ fn migrations() -> &'static Migrations<'static> {
             M::up(include_str!(
                 "../migrations/0013_probe_runs_started_index.sql"
             )),
+            M::up(include_str!(
+                "../migrations/0014_reachability_incident_analysis.sql"
+            )),
+            M::up(include_str!("../migrations/0015_process_usage.sql")),
         ])
     })
 }
@@ -128,12 +132,25 @@ mod tests {
         "install_inventory",
         "install_cursors",
         "reachability_events",
+        "reachability_incident_analysis",
         "reliability_events",
         "events",
         "event_read_marks",
         "event_reads",
         "device_baseline",
+        "process_apps",
+        "process_usage_10s",
+        "process_usage_1m",
+        "process_usage_1h",
     ];
+
+    /// `user_version` of a database migrated to the newest schema.
+    fn latest_user_version() -> i64 {
+        let mut conn = Connection::open_in_memory().expect("open");
+        migrations().to_latest(&mut conn).expect("migrate");
+        conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("user_version")
+    }
 
     #[test]
     fn migrating_a_brand_new_empty_database_creates_every_table() {
@@ -744,7 +761,7 @@ mod tests {
             .reader_for_test()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 13);
+        assert_eq!(version, latest_user_version());
     }
 
     /// A database at 0008 with an existing event row upgrades to 0009: the old
@@ -880,7 +897,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 13);
+        assert_eq!(version, latest_user_version());
 
         let columns: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('events') ORDER BY cid")
@@ -1069,6 +1086,77 @@ mod tests {
             )
             .unwrap();
         assert!(plan.contains("idx_probe_runs_started"), "{plan}");
+    }
+
+    /// Upgrading a 0013 database keeps its events and adds an empty analysis
+    /// table with a unique incident triple. Fails if 0014 is removed from
+    /// [`migrations`].
+    #[test]
+    fn migration_0014_adds_the_incident_analysis_table() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut conn = Connection::open(dir.path().join("store.db")).expect("open");
+        apply_common_pragmas(&conn).expect("pragmas");
+        migrations()
+            .to_version(&mut conn, 13)
+            .expect("apply to 0013");
+        conn.execute(
+            "INSERT INTO reachability_events (target_id, ts_unix_ms, kind, summary, event_json)
+             VALUES ('t', 1, 'endpoint_down', 's', '{}')",
+            [],
+        )
+        .expect("seed");
+
+        migrations().to_latest(&mut conn).expect("apply 0014");
+
+        let events: i64 = conn
+            .query_row("SELECT COUNT(*) FROM reachability_events", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(events, 1);
+        let insert = "INSERT INTO reachability_incident_analysis
+             (target_id, kind, ts_unix_ms, cause_ttl, basis, analysis_json)
+             VALUES ('t', 'endpoint_down', 1, 4, 'LastAnsweringHop', '{}')";
+        conn.execute(insert, []).expect("first analysis row");
+        assert!(
+            conn.execute(insert, []).is_err(),
+            "one analysis per incident triple"
+        );
+    }
+
+    /// Upgrading a 0013 database keeps its rows, adds the per-app usage
+    /// tables and seeds the reserved Other and Total apps; reopening is a
+    /// no-op.
+    #[test]
+    fn migration_0015_adds_process_usage_tables() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("store.db");
+        {
+            let mut conn = Connection::open(&path).expect("open");
+            apply_common_pragmas(&conn).expect("pragmas");
+            migrations()
+                .to_version(&mut conn, 13)
+                .expect("apply to 0013");
+            conn.execute(
+                "INSERT INTO probe_runs (target_id, started_unix_ms, success) VALUES ('t', 1, 1)",
+                [],
+            )
+            .expect("seed");
+            migrations().to_latest(&mut conn).expect("apply latest");
+        }
+        let conn = open_writer_connection(&path).expect("reopen is a no-op");
+        let runs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM probe_runs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(runs, 1);
+        let reserved: Vec<String> = conn
+            .prepare("SELECT app_key FROM process_apps ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(reserved, ["__other", "__total"]);
     }
 
     #[test]

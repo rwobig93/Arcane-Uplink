@@ -2,7 +2,7 @@
 //! with change timestamps. Callers choose the encoding; [`SettingsRepo::set_json`]
 //! and [`SettingsRepo::get_json`] are typed JSON helpers over the same rows.
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, Transaction};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
@@ -34,15 +34,24 @@ impl SettingsRepo {
     ) -> Result<(), StoreError> {
         let key = key.into();
         self.writer
-            .submit(move |tx| {
-                tx.execute(
-                    "INSERT INTO settings (key, value, updated_at_unix_ms) VALUES (?1, ?2, ?3)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at_unix_ms = excluded.updated_at_unix_ms",
-                    params![key, value, updated_at_unix_ms],
-                )?;
-                Ok(())
-            })
+            .submit(move |tx| Self::set_in(tx, &key, &value, updated_at_unix_ms))
             .await
+    }
+
+    /// [`Self::set`] inside a caller's transaction, so a setting can commit
+    /// together with the change it records.
+    pub(crate) fn set_in(
+        tx: &Transaction<'_>,
+        key: &str,
+        value: &[u8],
+        updated_at_unix_ms: i64,
+    ) -> rusqlite::Result<()> {
+        tx.execute(
+            "INSERT INTO settings (key, value, updated_at_unix_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at_unix_ms = excluded.updated_at_unix_ms",
+            params![key, value, updated_at_unix_ms],
+        )?;
+        Ok(())
     }
 
     /// Returns the setting stored under `key`, if any.
