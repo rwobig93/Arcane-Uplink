@@ -1,0 +1,41 @@
+{
+  "version": 2,
+  "keepOpenWhenMainClosed": false,
+  "widgets": [
+    {
+      "id": "mx5cifmt0",
+      "kind": "full",
+      "mode": "dock",
+      "open": true,
+      "geometry": {
+        "x": 0.0,
+        "y": 0.0,
+        "width": 1488.0,
+        "height": 48.0
+      },
+      "minSize": {
+        "width": 572.0,
+        "height": 48.0
+      },
+      "settings": {
+        "tiles": ["cpu-load", "memory", "network-in", "network-out", "disk-busy:", "disk:"]
+      },
+      "monitor": "\\\\.\\DISPLAY1"
+    },
+    {
+      "id": "k2p9a",
+      "kind": "summary",
+      "mode": "alwaysOnTop",
+      "open": false,
+      "geometry": {
+        "x": 1200.0,
+        "y": 640.0,
+        "width": 320.0,
+        "height": 180.0
+      },
+      "minSize": null,
+      "settings": {},
+      "clickThrough": true
+    }
+  ]
+}

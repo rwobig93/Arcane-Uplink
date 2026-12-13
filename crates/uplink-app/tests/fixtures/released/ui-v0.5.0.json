@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "theme_id": "neon-dusk",
+  "title_bar": "system",
+  "click_target": "alerts",
+  "reduced_motion": "reduce",
+  "renderer": "software",
+  "effects_tier": "low",
+  "background_speed": "slow",
+  "control_fill": "solid",
+  "tray_badge_colours": "high_contrast",
+  "network_rate_unit": "bytes",
+  "overview_disk": "C:",
+  "sidebar_collapsed": true,
+  "tray_visible_confirmed": true,
+  "home_location": {
+    "lat": 52.52,
+    "lon": 13.405
+  },
+  "home_banner_ignored": true,
+  "system_notifications": false,
+  "use_xwayland": false,
+  "smooth_chart_scroll": false,
+  "run_elevated": true,
+  "time_zone": "Europe/Berlin",
+  "time_format": "h12",
+  "rounded_corners": false,
+  "corner_radius": 16,
+  "ui_state": {
+    "events.log.unread_only": true,
+    "resources.live.cores_open": true
+  }
+}

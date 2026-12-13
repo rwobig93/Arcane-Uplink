@@ -296,6 +296,42 @@ pub(crate) mod tests {
         assert!(!TraySettingsStore::in_dir(&dir).take_hidden_at_update_exit());
     }
 
+    /// `tray.json` exactly as the 0.5.0 release wrote it (0.1.0 used the same shape).
+    const RELEASED_V0_5_0: &str = include_str!("testdata/released/tray-v0.5.0.json");
+
+    #[test]
+    fn a_released_0_5_0_file_loads_and_round_trips() {
+        let dir = scratch_dir("released-0.5.0");
+        let path = dir.join(SETTINGS_FILE_NAME);
+        fs::write(&path, RELEASED_V0_5_0).unwrap();
+
+        let store = TraySettingsStore::in_dir(&dir);
+        assert!(store.requested());
+        assert!(!store.take_hidden_at_update_exit());
+
+        store.set_requested(false);
+        store.set_requested(true);
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let released: serde_json::Value = serde_json::from_str(RELEASED_V0_5_0).unwrap();
+        assert_eq!(written, released);
+    }
+
+    #[test]
+    fn loading_a_newer_file_leaves_it_untouched() {
+        let dir = scratch_dir("newer-untouched");
+        let path = dir.join(SETTINGS_FILE_NAME);
+        let newer = format!(
+            r#"{{ "version": {}, "closeToTrayEnabled": true, "somethingNewer": 42 }}"#,
+            SETTINGS_VERSION + 1
+        );
+        fs::write(&path, &newer).unwrap();
+
+        assert!(TraySettingsStore::in_dir(&dir).requested());
+        assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+        assert!(!path.with_extension("json.bad").exists());
+    }
+
     #[test]
     fn hidden_at_update_exit_round_trips_across_a_restart() {
         let dir = scratch_dir("hidden-flag-roundtrip");

@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "theme_id": "glass",
+  "title_bar": "themed",
+  "click_target": "overview",
+  "reduced_motion": "auto",
+  "renderer": "gpu",
+  "effects_tier": "auto",
+  "network_rate_unit": "bits",
+  "overview_disk": null,
+  "sidebar_collapsed": false,
+  "tray_visible_confirmed": true,
+  "home_location": null,
+  "home_banner_ignored": false,
+  "system_notifications": true
+}

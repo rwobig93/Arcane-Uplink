@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "keepOpenWhenMainClosed": true,
+  "widgets": [
+    {
+      "id": "mx5cifmt0",
+      "kind": "full",
+      "mode": "alwaysOnTop",
+      "open": false,
+      "geometry": {
+        "x": -1.0,
+        "y": 0.0,
+        "width": 1488.0,
+        "height": 48.0
+      },
+      "minSize": {
+        "width": 572.0,
+        "height": 48.0
+      },
+      "settings": {
+        "tiles": ["cpu-load", "memory", "network-in", "network-out", "disk-busy:", "disk:"]
+      }
+    }
+  ]
+}

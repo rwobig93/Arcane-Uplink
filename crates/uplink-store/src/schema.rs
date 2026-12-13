@@ -104,12 +104,37 @@ pub(crate) const WRITER_CACHE_SIZE_KIB: i64 = -8 * 1024;
 pub(crate) fn open_writer_connection(db_path: &std::path::Path) -> Result<Connection, StoreError> {
     let mut conn = Connection::open(db_path)?;
     apply_common_pragmas(&conn)?;
+    ensure_schema_not_newer(&conn)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT_PAGES)?;
     conn.pragma_update(None, "cache_size", WRITER_CACHE_SIZE_KIB)?;
     migrations().to_latest(&mut conn)?;
     Ok(conn)
+}
+
+/// Schema version (`user_version`) of a database migrated by this build.
+pub(crate) fn supported_schema_version() -> u32 {
+    static VERSION: OnceLock<u32> = OnceLock::new();
+    *VERSION.get_or_init(|| {
+        let conn = Connection::open_in_memory().expect("open an in-memory database");
+        let pending = migrations()
+            .pending_migrations(&conn)
+            .expect("count migrations");
+        u32::try_from(pending).expect("a positive migration count")
+    })
+}
+
+/// Refuses a database a newer build migrated past this build's schema,
+/// before any pragma could touch the file (an older build cannot undo
+/// migrations it does not know).
+fn ensure_schema_not_newer(conn: &Connection) -> Result<(), StoreError> {
+    let found: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let supported = supported_schema_version();
+    if found > supported {
+        return Err(StoreError::SchemaTooNew { found, supported });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

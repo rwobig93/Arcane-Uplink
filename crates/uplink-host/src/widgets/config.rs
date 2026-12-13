@@ -626,6 +626,68 @@ pub(crate) mod tests {
         assert_eq!(fs::read_to_string(store.path()).unwrap(), FIXTURE);
     }
 
+    /// `widgets.json` exactly as the 0.1.0 and 0.5.0 releases wrote it.
+    const RELEASED_V0_1_0: &str = include_str!("../testdata/released/widgets-v0.1.0.json");
+    const RELEASED_V0_5_0: &str = include_str!("../testdata/released/widgets-v0.5.0.json");
+
+    #[test]
+    fn a_released_0_1_0_file_loads_and_round_trips_as_the_current_version() {
+        let store = ConfigStore::in_dir(&scratch_dir("released-0.1.0"));
+        fs::write(store.path(), RELEASED_V0_1_0).unwrap();
+
+        let file = store.load();
+        assert_eq!(file.version, CONFIG_VERSION);
+        assert!(file.keep_open_when_main_closed);
+        let widget = &file.widgets[0];
+        assert_eq!(widget.id, "mx5cifmt0");
+        assert_eq!(widget.mode, WidgetMode::AlwaysOnTop);
+        assert!(!widget.open);
+        assert_eq!(widget.geometry.x, Some(-1.0));
+        assert_eq!(widget.min_size.map(|size| size.width), Some(572.0));
+        assert_eq!(widget.settings["tiles"][5], "disk:");
+        assert_eq!(widget.monitor, None);
+
+        store.save(&file).unwrap();
+        assert_eq!(store.load(), file);
+    }
+
+    #[test]
+    fn a_released_0_5_0_file_loads_and_round_trips_unchanged() {
+        let store = ConfigStore::in_dir(&scratch_dir("released-0.5.0"));
+        fs::write(store.path(), RELEASED_V0_5_0).unwrap();
+
+        let file = store.load();
+        assert_eq!(file.version, CONFIG_VERSION);
+        assert!(!file.keep_open_when_main_closed);
+        assert_eq!(file.widgets.len(), 2);
+        assert_eq!(file.widgets[0].mode, WidgetMode::Dock);
+        assert_eq!(file.widgets[0].monitor.as_deref(), Some(r"\\.\DISPLAY1"));
+        assert_eq!(file.widgets[1].min_size, None);
+        assert!(file.widgets[1].click_through);
+
+        store.save(&file).unwrap();
+        let written: Value =
+            serde_json::from_str(&fs::read_to_string(store.path()).unwrap()).unwrap();
+        let released: Value = serde_json::from_str(RELEASED_V0_5_0).unwrap();
+        assert_eq!(written, released);
+    }
+
+    #[test]
+    fn loading_a_newer_file_leaves_it_untouched() {
+        let store = ConfigStore::in_dir(&scratch_dir("newer-untouched"));
+        let newer = RELEASED_V0_5_0.replace(
+            "\"version\": 2",
+            &format!("\"version\": {}", CONFIG_VERSION + 1),
+        );
+        fs::write(store.path(), &newer).unwrap();
+
+        let file = store.load();
+        assert_eq!(file.version, CONFIG_VERSION + 1);
+        assert_eq!(file.widgets.len(), 2);
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), newer);
+        assert!(!store.path().with_extension("json.bad").exists());
+    }
+
     #[test]
     fn modes_serialise_as_camel_case() {
         assert_eq!(

@@ -52,7 +52,9 @@ pub struct Store {
 
 impl Store {
     /// Opens (creating if necessary) the database at `config.db_path`,
-    /// applies all pending migrations, and spawns the writer task.
+    /// applies all pending migrations, and spawns the writer task. A
+    /// database written by a newer build fails with
+    /// [`StoreError::SchemaTooNew`] and is left unchanged.
     pub async fn open(config: StoreConfig) -> Result<Self, StoreError> {
         if let Some(parent) = config.db_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -65,6 +67,12 @@ impl Store {
             writer,
             pool,
         })
+    }
+
+    /// Schema version (`PRAGMA user_version`) this build migrates to. A
+    /// database above it is refused with [`StoreError::SchemaTooNew`].
+    pub fn supported_schema_version() -> u32 {
+        crate::schema::supported_schema_version()
     }
 
     pub fn config(&self) -> &StoreConfig {
