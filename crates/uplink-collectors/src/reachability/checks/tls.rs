@@ -51,9 +51,15 @@ impl<'a> TlsCheck<'a> {
         let roots = RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
-        let config = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        // The provider is named explicitly: other crates in the agent enable the
+        // `ring` backend too, which makes rustls refuse to pick a default.
+        let config = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ProbeError::Io(format!("TLS configuration failed: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(config));
 
         let started = Instant::now();
