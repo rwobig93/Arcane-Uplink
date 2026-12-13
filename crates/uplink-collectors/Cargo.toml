@@ -40,6 +40,8 @@ flate2 = { version = "1.1.10", default-features = false, features = ["rust_backe
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 libc = "0.2"
 notify = { version = "8.2.0", default-features = false }
+# hickory-proto enables once_cell/critical-section without a provider; std selects the std backend so a standalone package build links
+once_cell = { version = "1", default-features = false, features = ["std"] }
 nvml-wrapper = "0.12"
 rusqlite = { version = "0.41", default-features = false, features = ["bundled"], optional = true }
 socket2 = "0.6"
