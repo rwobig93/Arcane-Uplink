@@ -108,6 +108,10 @@ fn a_sparse_file_allocates_far_below_its_length() {
     }
     file.set_len(64 * 1024 * 1024).unwrap();
     drop(file);
+    if !kept_sparse(&path) {
+        eprintln!("skipped: the file system did not keep the file sparse");
+        return;
+    }
     let tree = scan(&root);
     let totals = tree.totals();
     assert_eq!(totals.logical, 64 * 1024 * 1024);
@@ -139,6 +143,20 @@ fn make_sparse(file: &std::fs::File) -> bool {
 
 #[cfg(not(windows))]
 fn make_sparse(_file: &std::fs::File) -> bool {
+    true
+}
+
+/// Whether the file system kept the file sparse; some (bind mounts and
+/// network or overlay volumes) allocate the full length on `set_len`.
+#[cfg(unix)]
+fn kept_sparse(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).unwrap();
+    meta.blocks() * 512 < meta.len() / 2
+}
+
+#[cfg(not(unix))]
+fn kept_sparse(_path: &std::path::Path) -> bool {
     true
 }
 
