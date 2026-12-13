@@ -59,12 +59,12 @@ the latest `v*` tag (`cargo xtask version next`):
 
 | Commit | Release |
 |---|---|
-| `!` after the type/scope, or a `BREAKING CHANGE:` footer | major (minor while the version is `0.x`) |
+| `!` after the type/scope, or a `BREAKING CHANGE:` footer | major (minor while the version is `0.x`; the 0.x rule stops applying from `1.0.0`) |
 | `feat` | minor |
 | `fix`, `perf`, `refactor` | patch |
 | `docs`, `ci`, `chore`, `test`, `style`, `build` only | none - the release pipeline skips cleanly |
 
-The first release is the declared `0.1.0`. Releases are tag-only: CI stamps
+A `Release-As: X.Y.Z` footer on any commit since the latest tag sets the next version explicitly, overriding the table (for example `Release-As: 1.0.0` cuts `1.0.0` from `0.x`). The value must be a plain `X.Y.Z` strictly above the latest tag - `commits:conventional` rejects a malformed footer and `version next` ignores one that is not above the tag. Releases are tag-only: CI stamps
 the version into the job workspace (`cargo xtask version write`) and creates
 tag `v<version>` on the merge commit - nothing is committed back.
 

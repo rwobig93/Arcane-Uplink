@@ -24,7 +24,7 @@ mod notes;
 
 /// A parsed `major.minor.patch` version. No pre-release/build metadata -
 /// every version field this project stamps (`Cargo.toml`) is a plain `X.Y.Z`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
     pub major: u64,
     pub minor: u64,
@@ -60,21 +60,6 @@ impl Version {
                 .parse()
                 .with_context(|| format!("'{input}' has an invalid patch version '{patch}'"))?,
         })
-    }
-
-    /// The version this project ships as its first release, per the plan
-    /// ("first release `0.1.0`") - also the workspace's own starting
-    /// `[workspace.package] version`. Only exercised by tests today (real
-    /// callers read the declared version from `Cargo.toml` itself via
-    /// [`WorkspaceFiles::declared_version`]); kept `pub` as documentation of
-    /// that starting value and a stable fixture for tests.
-    #[allow(dead_code)]
-    pub const fn initial() -> Self {
-        Self {
-            major: 0,
-            minor: 1,
-            patch: 0,
-        }
     }
 
     fn bump_patch(self) -> Self {
@@ -119,6 +104,12 @@ pub struct ParsedCommit {
     /// `type(scope)?!?: subject` grammar (lowercase type, non-empty scope
     /// when parens are present, non-empty subject after the colon).
     pub conforms: bool,
+    /// The version named by a `Release-As: X.Y.Z` footer, when well-formed.
+    pub release_as: Option<Version>,
+    /// The raw value of a `Release-As:` footer that is not a valid
+    /// `X.Y.Z`, so `version lint` can reject it instead of silently
+    /// skipping the override.
+    pub release_as_invalid: Option<String>,
 }
 
 /// How much a single commit contributes to the next release, ordered so the
@@ -158,6 +149,7 @@ impl VersionPlanner {
             let trimmed = line.trim_start();
             trimmed.starts_with("BREAKING CHANGE:") || trimmed.starts_with("BREAKING-CHANGE:")
         });
+        let (release_as, release_as_invalid) = Self::parse_release_as(body);
 
         let Some(colon) = subject.find(':') else {
             return ParsedCommit {
@@ -165,6 +157,8 @@ impl VersionPlanner {
                 scope: None,
                 breaking: breaking_footer,
                 conforms: false,
+                release_as,
+                release_as_invalid,
             };
         };
         let (prefix, rest) = subject.split_at(colon);
@@ -177,6 +171,8 @@ impl VersionPlanner {
                 scope: None,
                 breaking: breaking_footer,
                 conforms: false,
+                release_as,
+                release_as_invalid,
             };
         }
 
@@ -208,6 +204,28 @@ impl VersionPlanner {
             scope,
             breaking: header_breaking || breaking_footer,
             conforms: type_valid && scope_ok,
+            release_as,
+            release_as_invalid,
+        }
+    }
+
+    /// Reads the last `Release-As:` trailer line in `body`. Returns the
+    /// version when it is a plain `X.Y.Z` (no `v` prefix), or the raw value
+    /// when it is not.
+    fn parse_release_as(body: &str) -> (Option<Version>, Option<String>) {
+        const KEY: &str = "release-as:";
+        let value = body.lines().rev().find_map(|line| {
+            let trimmed = line.trim();
+            let head = trimmed.get(..KEY.len())?;
+            head.eq_ignore_ascii_case(KEY)
+                .then(|| trimmed[KEY.len()..].trim())
+        });
+        match value {
+            None => (None, None),
+            Some(raw) => match Version::parse(raw) {
+                Ok(version) if !raw.starts_with('v') => (Some(version), None),
+                _ => (None, Some(raw.to_string())),
+            },
         }
     }
 
@@ -256,9 +274,30 @@ impl VersionPlanner {
         }
     }
 
+    /// The highest `Release-As:` version in `commits` that is strictly above
+    /// `base`.
+    pub fn release_override(base: Version, commits: &[ParsedCommit]) -> Option<Version> {
+        commits
+            .iter()
+            .filter_map(|commit| commit.release_as)
+            .filter(|version| *version > base)
+            .max()
+    }
+
+    /// `Release-As:` versions in `commits` that are not above `base` and so
+    /// are ignored by [`Self::release_override`].
+    pub fn ignored_overrides(base: Version, commits: &[ParsedCommit]) -> Vec<Version> {
+        commits
+            .iter()
+            .filter_map(|commit| commit.release_as)
+            .filter(|version| *version <= base)
+            .collect()
+    }
+
     /// `version next`'s whole decision, pure: no tag -> the declared
-    /// version; a tag but no release-worthy commit since it -> nothing to
-    /// release; otherwise the tag's version bumped by the highest impact in
+    /// version; a `Release-As:` footer above the tag -> that version; a tag
+    /// but no release-worthy commit since it -> nothing to release;
+    /// otherwise the tag's version bumped by the highest impact in
     /// `commits`.
     pub fn plan_next(
         tag_version: Option<Version>,
@@ -268,6 +307,9 @@ impl VersionPlanner {
         let Some(base) = tag_version else {
             return NextOutcome::Version(declared_version);
         };
+        if let Some(forced) = Self::release_override(base, commits) {
+            return NextOutcome::Version(forced);
+        }
         match Self::bump(base, Self::overall_impact(commits)) {
             Some(next) => NextOutcome::Version(next),
             None => NextOutcome::NothingToRelease,
@@ -693,6 +735,13 @@ pub fn run(repo_root: &Path, args: &[String]) -> Result<i32> {
                     .collect(),
                 None => Vec::new(),
             };
+            if let Some(base) = tag_version {
+                for ignored in VersionPlanner::ignored_overrides(base, &commits) {
+                    eprintln!(
+                        "version next: ignoring Release-As: {ignored} - not above the latest tag {base}"
+                    );
+                }
+            }
             match VersionPlanner::plan_next(tag_version, declared, &commits) {
                 NextOutcome::Version(version) => {
                     println!("{version}");
@@ -760,7 +809,21 @@ pub fn run(repo_root: &Path, args: &[String]) -> Result<i32> {
                 .collect();
             let offenders = VersionPlanner::non_conforming(borrowed);
 
-            if offenders.is_empty() {
+            let bad_footers: Vec<String> = commits
+                .iter()
+                .filter_map(|(hash, subject, body)| {
+                    let parsed = VersionPlanner::parse_commit(subject, body);
+                    parsed.release_as_invalid.map(|raw| {
+                        let short: String = hash.chars().take(9).collect();
+                        format!("{short}: Release-As: {raw}")
+                    })
+                })
+                .collect();
+            for footer in &bad_footers {
+                eprintln!("version lint: malformed Release-As footer (expected X.Y.Z): {footer}");
+            }
+
+            if offenders.is_empty() && bad_footers.is_empty() {
                 eprintln!(
                     "version lint: all {} commit subject(s) in '{range}' are Conventional Commits",
                     labelled.len()
@@ -771,8 +834,9 @@ pub fn run(repo_root: &Path, args: &[String]) -> Result<i32> {
                     eprintln!("version lint: non-Conventional subject: {offender}");
                 }
                 bail!(
-                    "version lint: {} non-Conventional commit subject(s) found in '{range}'",
-                    offenders.len()
+                    "version lint: {} non-Conventional commit subject(s) and {} malformed Release-As footer(s) found in '{range}'",
+                    offenders.len(),
+                    bad_footers.len()
                 );
             }
         }
@@ -786,6 +850,20 @@ pub fn run(repo_root: &Path, args: &[String]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ZERO_ONE: Version = Version {
+        major: 0,
+        minor: 1,
+        patch: 0,
+    };
+
+    fn v(major: u64, minor: u64, patch: u64) -> Version {
+        Version {
+            major,
+            minor,
+            patch,
+        }
+    }
 
     // -- Version --------------------------------------------------------
 
@@ -966,10 +1044,7 @@ mod tests {
 
     #[test]
     fn bump_none_yields_no_version() {
-        assert_eq!(
-            VersionPlanner::bump(Version::initial(), ReleaseImpact::None),
-            None
-        );
+        assert_eq!(VersionPlanner::bump(ZERO_ONE, ReleaseImpact::None), None);
     }
 
     // -- next: no-tag and nothing-to-release ------------------------------
@@ -997,7 +1072,7 @@ mod tests {
                 minor: 0,
                 patch: 0,
             }),
-            Version::initial(),
+            ZERO_ONE,
             &commits,
         );
         assert_eq!(outcome, NextOutcome::NothingToRelease);
@@ -1016,7 +1091,7 @@ mod tests {
                 minor: 2,
                 patch: 3,
             }),
-            Version::initial(),
+            ZERO_ONE,
             &commits,
         );
         assert_eq!(
@@ -1026,6 +1101,72 @@ mod tests {
                 minor: 3,
                 patch: 0
             })
+        );
+    }
+
+    // -- Release-As footer ---------------------------------------------------
+
+    #[test]
+    fn release_as_footer_is_parsed_from_the_body() {
+        let parsed =
+            VersionPlanner::parse_commit("chore: cut 1.0", "Notes.\n\nRelease-As: 1.0.0\n");
+        assert_eq!(parsed.release_as, Some(v(1, 0, 0)));
+        assert_eq!(parsed.release_as_invalid, None);
+    }
+
+    #[test]
+    fn release_as_malformed_values_are_flagged() {
+        for raw in ["1.0", "v1.0.0", "1.0.0-rc1", "soon", ""] {
+            let parsed = VersionPlanner::parse_commit("chore: x", &format!("Release-As: {raw}"));
+            assert_eq!(parsed.release_as, None, "{raw}");
+            assert_eq!(parsed.release_as_invalid.as_deref(), Some(raw), "{raw}");
+        }
+    }
+
+    #[test]
+    fn plan_next_release_as_wins_over_the_0x_rule() {
+        let commits = vec![
+            VersionPlanner::parse_commit("feat!: big change", ""),
+            VersionPlanner::parse_commit("chore: cut", "Release-As: 1.0.0"),
+        ];
+        let outcome = VersionPlanner::plan_next(Some(v(0, 5, 0)), ZERO_ONE, &commits);
+        assert_eq!(outcome, NextOutcome::Version(v(1, 0, 0)));
+    }
+
+    #[test]
+    fn plan_next_release_as_releases_even_without_release_worthy_commits() {
+        let commits = vec![VersionPlanner::parse_commit(
+            "chore: cut",
+            "Release-As: 1.0.0",
+        )];
+        let outcome = VersionPlanner::plan_next(Some(v(0, 5, 0)), ZERO_ONE, &commits);
+        assert_eq!(outcome, NextOutcome::Version(v(1, 0, 0)));
+    }
+
+    #[test]
+    fn plan_next_highest_release_as_wins() {
+        let commits = vec![
+            VersionPlanner::parse_commit("chore: a", "Release-As: 1.0.0"),
+            VersionPlanner::parse_commit("chore: b", "Release-As: 2.0.0"),
+        ];
+        let outcome = VersionPlanner::plan_next(Some(v(0, 5, 0)), ZERO_ONE, &commits);
+        assert_eq!(outcome, NextOutcome::Version(v(2, 0, 0)));
+    }
+
+    #[test]
+    fn plan_next_release_as_not_above_the_tag_is_ignored() {
+        let commits = vec![
+            VersionPlanner::parse_commit("fix: bug", ""),
+            VersionPlanner::parse_commit("chore: stale", "Release-As: 1.0.0"),
+        ];
+        let base = v(1, 0, 0);
+        assert_eq!(
+            VersionPlanner::plan_next(Some(base), ZERO_ONE, &commits),
+            NextOutcome::Version(v(1, 0, 1))
+        );
+        assert_eq!(
+            VersionPlanner::ignored_overrides(base, &commits),
+            vec![v(1, 0, 0)]
         );
     }
 

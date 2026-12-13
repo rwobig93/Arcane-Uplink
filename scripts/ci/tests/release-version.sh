@@ -141,5 +141,16 @@ run TAURI_SIGNING_PRIVATE_KEY=x "$env_file" --plan "$child"
 check "plan: visible signing key fails" 1 "$rc"
 [[ ! -e "$child" ]] || fail "plan: visible signing key left a child config"
 
+# A `Release-As: 1.0.0` commit on top of v0.5.0 plans v1.0.0 (xtask picks the
+# version; the script only requires it to be above the highest tag).
+git -C "$repo" tag -d v1.0.0 >/dev/null
+git -C "$repo" push --quiet origin :refs/tags/v1.0.0
+git -C "$repo" tag v0.5.0 HEAD~1
+git -C "$repo" push --quiet origin refs/tags/v0.5.0
+git -C "$repo" commit --quiet --allow-empty -m "chore: cut 1.0.0" -m "Release-As: 1.0.0"
+run FAKE_CURRENT=0.5.0 FAKE_NEXT=1.0.0 "$env_file" --plan "$child"
+check "plan: Release-As 1.0.0 above v0.5.0 releases" 0 "$rc"
+expect_release_child "plan: Release-As 1.0.0" v1.0.0
+
 [[ "$failures" -eq 0 ]] || { printf '%s test(s) failed\n' "$failures" >&2; exit 1; }
 printf 'all tests passed\n'
