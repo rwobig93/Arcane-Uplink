@@ -131,6 +131,7 @@ where
     on_press: Option<M>,
     id: Option<Id>,
     on_context: Option<Box<dyn Fn(Rectangle) -> M + 'a>>,
+    on_press_at: Option<Box<dyn Fn(Rectangle) -> M + 'a>>,
     palette: Palette,
     ring_radius: f32,
 }
@@ -157,6 +158,7 @@ where
             on_press: None,
             id: None,
             on_context: None,
+            on_press_at: None,
             palette: p,
             ring_radius: DEFAULT_RING_RADIUS,
         }
@@ -214,6 +216,14 @@ where
     /// Shift+F10 or the Menu key, so a menu can anchor at the row.
     pub fn on_context(mut self, on_context: impl Fn(Rectangle) -> M + 'a) -> Self {
         self.on_context = Some(Box::new(on_context));
+        self
+    }
+
+    /// Publishes the button bounds (window coordinates) instead of the `on_press` message when
+    /// the button is pressed by pointer or by Enter or Space, so a menu can anchor at the button.
+    /// The button still needs an `on_press` message to be enabled.
+    pub fn on_press_at(mut self, on_press_at: impl Fn(Rectangle) -> M + 'a) -> Self {
+        self.on_press_at = Some(Box::new(on_press_at));
         self
     }
 
@@ -325,6 +335,18 @@ where
             shell.request_redraw();
         }
 
+        let left_press = matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+        );
+        if let (true, true, Some(on_press_at)) = (enabled, left_press, &self.on_press_at) {
+            if cursor.is_over(layout.bounds()) {
+                shell.publish(on_press_at(layout.bounds()));
+                shell.capture_event();
+                return;
+            }
+        }
+
         self.inner_mut().update(
             &mut tree.children[0],
             event,
@@ -349,7 +371,9 @@ where
             let state = tree.state.downcast_mut::<FocusState>();
             match state.on_key(key, *modifiers, *repeat, enabled) {
                 KeyAction::Press => {
-                    if let Some(message) = &self.on_press {
+                    if let Some(on_press_at) = &self.on_press_at {
+                        shell.publish(on_press_at(layout.bounds()));
+                    } else if let Some(message) = &self.on_press {
                         shell.publish(message.clone());
                     }
                     shell.capture_event();
