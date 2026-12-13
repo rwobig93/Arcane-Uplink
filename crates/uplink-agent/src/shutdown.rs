@@ -12,6 +12,26 @@ use tokio::sync::watch;
 /// failure and restart the service.
 pub const RESTART_EXIT_CODE: u8 = 75;
 
+/// Exit status of a start that a restart cannot fix (`EX_CONFIG`), such as a
+/// database written by a newer version. The systemd unit lists it in
+/// `RestartPreventExitStatus=` so it does not restart in a loop.
+pub const UNRECOVERABLE_EXIT_CODE: u8 = 78;
+
+/// Exit status of a run that ended with `err`: [`UNRECOVERABLE_EXIT_CODE`]
+/// when a restart cannot help, otherwise 1.
+pub fn failure_exit_code(err: &anyhow::Error) -> u8 {
+    let unrecoverable = err.chain().any(|cause| {
+        cause
+            .downcast_ref::<uplink_store::StoreError>()
+            .is_some_and(uplink_store::StoreError::is_schema_too_new)
+    });
+    if unrecoverable {
+        UNRECOVERABLE_EXIT_CODE
+    } else {
+        1
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
     /// Ctrl+C, SIGTERM or a service-manager stop.
@@ -97,6 +117,20 @@ mod tests {
     fn a_restart_exits_with_the_restart_status() {
         assert_eq!(StopReason::Restart.exit_code(), 75);
         assert_eq!(StopReason::Terminated.exit_code(), 0);
+    }
+
+    #[test]
+    fn a_store_from_a_newer_version_exits_with_the_unrecoverable_status() {
+        let too_new = anyhow::Error::new(uplink_store::StoreError::SchemaTooNew {
+            found: 99,
+            supported: 15,
+        })
+        .context("opening store at store.db");
+        assert_eq!(failure_exit_code(&too_new), UNRECOVERABLE_EXIT_CODE);
+        assert_eq!(UNRECOVERABLE_EXIT_CODE, 78);
+        let other = anyhow::Error::new(uplink_store::StoreError::WriterClosed)
+            .context("opening store at store.db");
+        assert_eq!(failure_exit_code(&other), 1);
     }
 
     #[tokio::test]

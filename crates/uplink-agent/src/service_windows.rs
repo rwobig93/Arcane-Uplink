@@ -74,13 +74,24 @@ fn set_status(
     exit_code: ServiceExitCode,
     wait_hint: Duration,
 ) -> anyhow::Result<()> {
+    set_status_at(handle, state, accept, exit_code, wait_hint, 0)
+}
+
+fn set_status_at(
+    handle: &ServiceStatusHandle,
+    state: ServiceState,
+    accept: ServiceControlAccept,
+    exit_code: ServiceExitCode,
+    wait_hint: Duration,
+    checkpoint: u32,
+) -> anyhow::Result<()> {
     handle
         .set_service_status(ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
             current_state: state,
             controls_accepted: accept,
             exit_code,
-            checkpoint: 0,
+            checkpoint,
             wait_hint,
             process_id: None,
         })
@@ -126,6 +137,52 @@ fn run_service(options: RunOptions) -> anyhow::Result<()> {
     result.map(|_| ())
 }
 
+/// Keeps the SCM told that the service is still starting while a slow start
+/// step (such as a database repair) runs: each report moves the checkpoint on
+/// and renews the wait hint. Stops reporting when dropped.
+struct StartProgress {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl StartProgress {
+    const INTERVAL: Duration = Duration::from_secs(5);
+    const WAIT_HINT: Duration = Duration::from_secs(30);
+
+    fn begin(handle: ServiceStatusHandle) -> Self {
+        let task = tokio::spawn(async move {
+            let mut checkpoint = 1;
+            loop {
+                tokio::time::sleep(Self::INTERVAL).await;
+                let reported = set_status_at(
+                    &handle,
+                    ServiceState::StartPending,
+                    ServiceControlAccept::empty(),
+                    ServiceExitCode::Win32(0),
+                    Self::WAIT_HINT,
+                    checkpoint,
+                );
+                if let Err(err) = reported {
+                    tracing::warn!(error = %format!("{err:#}"), "reporting start progress failed");
+                }
+                checkpoint += 1;
+            }
+        });
+        Self { task }
+    }
+
+    /// Ends the reports, so none can follow the `Running` status.
+    async fn finish(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
+}
+
+impl Drop for StartProgress {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// How `serve` ended.
 struct ServeOutcome {
     reason: StopReason,
@@ -149,7 +206,18 @@ fn stopped_exit_code(result: &anyhow::Result<ServeOutcome>) -> ServiceExitCode {
             ..
         }) => ServiceExitCode::Win32(0),
         Ok(outcome) => ServiceExitCode::ServiceSpecific(u32::from(outcome.reason.exit_code())),
-        Err(_) => ServiceExitCode::ServiceSpecific(1),
+        // The recovery actions restart on any non-zero exit code, so a start
+        // that a restart cannot fix (a database from a newer version) stops
+        // cleanly instead of restarting every minute; the log says why.
+        Err(err)
+            if crate::shutdown::failure_exit_code(err)
+                == crate::shutdown::UNRECOVERABLE_EXIT_CODE =>
+        {
+            ServiceExitCode::Win32(0)
+        }
+        Err(err) => {
+            ServiceExitCode::ServiceSpecific(u32::from(crate::shutdown::failure_exit_code(err)))
+        }
     }
 }
 
@@ -212,6 +280,7 @@ fn serve(
     })?;
 
     runtime()?.block_on(async {
+        let start_progress = StartProgress::begin(*handle);
         let endpoint = endpoint(&options);
         let transport = PlatformTransport::new(TransportOptions::default());
         let agent_runtime = Runtime::open(
@@ -230,6 +299,7 @@ fn serve(
         let running = agent_runtime
             .start(builder, PillarFactories::platform(), &transport, &endpoint)
             .await?;
+        start_progress.finish().await;
         let running_accept = ServiceControlAccept::STOP
             | ServiceControlAccept::SHUTDOWN
             | ServiceControlAccept::PAUSE_CONTINUE;
@@ -297,6 +367,9 @@ fn serve(
             restart_helper_started,
         })
     })
+    // Logged here while the file logger is still alive; `service_main` runs
+    // after it is gone.
+    .inspect_err(|err| tracing::error!(error = %format!("{err:#}"), "agent service failed"))
 }
 
 /// Whether the current process token has the Administrators group enabled.
@@ -478,5 +551,10 @@ mod tests {
             stopped_exit_code(&Err(anyhow::anyhow!("bind failed"))),
             ServiceExitCode::ServiceSpecific(1)
         );
+        let too_new = anyhow::Error::new(uplink_store::StoreError::SchemaTooNew {
+            found: 99,
+            supported: 15,
+        });
+        assert_eq!(stopped_exit_code(&Err(too_new)), ServiceExitCode::Win32(0));
     }
 }

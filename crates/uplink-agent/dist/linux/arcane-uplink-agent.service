@@ -50,6 +50,9 @@ RestartSec=2
 # Exit status 75 is the agent's restart request; force a restart for it even if
 # the restart policy is overridden to a stricter mode.
 RestartForceExitStatus=75
+# Exit status 78 is a start a restart cannot fix (a database written by a newer
+# version); stay failed instead of restarting in a loop.
+RestartPreventExitStatus=78
 
 # --- Filesystem/namespace hardening ---
 ProtectSystem=strict
