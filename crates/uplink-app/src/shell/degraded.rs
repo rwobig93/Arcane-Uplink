@@ -3,6 +3,7 @@
 use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Color, Element, Length, Task};
 use uplink_proto::client::ConnectionStatus;
+use uplink_proto::handshake::OutdatedSide;
 
 use super::ctx::AppCtx;
 use super::Message;
@@ -62,9 +63,18 @@ impl DegradedMode {
     pub fn guidance_kind(&self) -> GuidanceKind {
         if self.access_denied {
             GuidanceKind::NoAccess
+        } else if let Some(side) = self.outdated() {
+            GuidanceKind::Outdated(side)
         } else {
             GuidanceKind::NotRunning
         }
+    }
+
+    /// The half to update when the service refused this app's protocol version.
+    pub fn outdated(&self) -> Option<OutdatedSide> {
+        self.last_error
+            .as_deref()
+            .and_then(OutdatedSide::from_error_text)
     }
 }
 
@@ -75,6 +85,25 @@ pub enum GuidanceKind {
     NotRunning,
     /// The service runs but this account may not use it.
     NoAccess,
+    /// The app and the service are too many versions apart to talk.
+    Outdated(OutdatedSide),
+}
+
+/// Steps when the app and the service have no protocol version in common.
+/// The same on every platform: the installer or package updates both halves.
+fn outdated_guidance(side: OutdatedSide) -> Guidance {
+    match side {
+        OutdatedSide::Service => Guidance {
+            prose: "The Arcane Uplink service is older than this app. Install the latest \
+                    Arcane Uplink, which updates the service too, then reopen the app.",
+            commands: &[],
+        },
+        OutdatedSide::App => Guidance {
+            prose: "This app is older than the Arcane Uplink service. Close Arcane Uplink and \
+                    open it again. If this message stays, install the latest Arcane Uplink.",
+            commands: &[],
+        },
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +172,7 @@ impl Platform {
         match kind {
             GuidanceKind::NotRunning => self.agent_install_guidance(),
             GuidanceKind::NoAccess => self.agent_access_guidance(),
+            GuidanceKind::Outdated(side) => outdated_guidance(side),
         }
     }
 }
@@ -187,14 +217,17 @@ impl GuidanceBlocks {
         match kind {
             GuidanceKind::NotRunning => self.not_running,
             GuidanceKind::NoAccess => self.no_access,
+            GuidanceKind::Outdated(side) => outdated_guidance(side),
         }
     }
 
-    /// Position of the first block of `kind` in the shared list.
+    /// Position of the first block of `kind` in the shared list. Outdated
+    /// guidance has no commands, so its position is past the end.
     fn first_block(&self, kind: GuidanceKind) -> usize {
         match kind {
             GuidanceKind::NotRunning => 0,
             GuidanceKind::NoAccess => self.not_running.commands.len(),
+            GuidanceKind::Outdated(_) => self.blocks.len(),
         }
     }
 
@@ -256,6 +289,10 @@ pub fn guidance_modal<'a>(
         }
         GuidanceKind::NoAccess => {
             "The app cannot use the Arcane Uplink service, so it shows limited data."
+        }
+        GuidanceKind::Outdated(_) => {
+            "The app and the Arcane Uplink service are different versions, so the app shows \
+             limited data."
         }
     };
     let body = column![
@@ -326,6 +363,26 @@ fn banner_text(info: &DegradedMode, restarting: bool) -> Option<BannerText> {
             tone: Tone::Warning,
             fixable: true,
         }
+    } else if let Some(side) = info.outdated() {
+        BannerText {
+            headline: match side {
+                OutdatedSide::Service => "The Arcane Uplink service needs an update",
+                OutdatedSide::App => "This app needs an update",
+            },
+            detail: match side {
+                OutdatedSide::Service => {
+                    "Limited mode: the service is older than this app. Install the latest \
+                     Arcane Uplink to update it."
+                }
+                OutdatedSide::App => {
+                    "Limited mode: the service is newer than this app. Restart the app or \
+                     install the latest Arcane Uplink."
+                }
+            },
+            badge: "Limited mode",
+            tone: Tone::Warning,
+            fixable: true,
+        }
     } else {
         BannerText {
             headline: "Not connected to the Arcane Uplink service",
@@ -355,7 +412,7 @@ pub fn banner<'a>(
     if let Some(error) = info
         .last_error
         .as_deref()
-        .filter(|_| text_of.fixable && !no_access)
+        .filter(|_| text_of.fixable && !no_access && info.outdated().is_none())
     {
         body = body.push(text(plain_reason(error)).size(12).color(p.text_muted));
     }
@@ -543,6 +600,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn version_mismatch(server_supported: Vec<u16>) -> DegradedMode {
+        use uplink_proto::client::ClientError;
+        use uplink_proto::handshake::{HandshakeError, HandshakeRejection};
+        let error = ClientError::from(HandshakeError::Rejected {
+            reason: HandshakeRejection::VersionMismatch,
+            server_supported,
+        });
+        DegradedMode::derive(&ConnectionStatus::Disconnected {
+            last_error: Some(error.to_string()),
+            access_denied: false,
+            retry_in_ms: 500,
+        })
+    }
+
+    #[test]
+    fn a_service_two_versions_behind_is_named_as_the_half_to_update() {
+        let info = version_mismatch(vec![uplink_proto::handshake::PROTOCOL_VERSION - 2]);
+        assert_eq!(
+            info.guidance_kind(),
+            GuidanceKind::Outdated(OutdatedSide::Service)
+        );
+        let text = banner_text(&info, false).unwrap();
+        assert_eq!(text.headline, "The Arcane Uplink service needs an update");
+        assert!(text.detail.contains("Install the latest Arcane Uplink"));
+        assert!(text.fixable);
+        let guidance = Platform::Windows.guidance(info.guidance_kind());
+        assert!(guidance
+            .prose
+            .starts_with("The Arcane Uplink service is older"));
+        assert!(guidance.commands.is_empty());
+    }
+
+    #[test]
+    fn a_service_newer_than_this_app_names_the_app() {
+        let info = version_mismatch(vec![uplink_proto::handshake::PROTOCOL_VERSION + 1]);
+        assert_eq!(
+            info.guidance_kind(),
+            GuidanceKind::Outdated(OutdatedSide::App)
+        );
+        let text = banner_text(&info, false).unwrap();
+        assert_eq!(text.headline, "This app needs an update");
+        assert!(text.detail.contains("Restart the app"));
+        let blocks = GuidanceBlocks::for_platform(Platform::Linux);
+        assert_eq!(
+            blocks.first_block(info.guidance_kind()),
+            blocks.blocks.len()
+        );
+    }
+
+    #[test]
+    fn a_previous_version_service_is_not_degraded() {
+        let info = DegradedMode::derive(&ConnectionStatus::Connected {
+            protocol_version: uplink_proto::handshake::PREVIOUS_PROTOCOL_VERSION,
+            agent_version: "0.5.0".into(),
+        });
+        assert!(!info.degraded);
+        assert_eq!(info.outdated(), None);
+        assert!(banner_text(&info, false).is_none());
     }
 
     #[test]

@@ -35,7 +35,8 @@ const RESTART_WATCH_SECS: u64 = 600;
 const RESTART_UPTIME_SLACK_SECS: u64 = 2;
 /// Seconds between probes once a restart is reported as failed.
 const FAILED_PROBE_SECS: u64 = 5;
-/// First service version that understands the restart command.
+/// First service version that understands the restart command. A feature gate on the
+/// service's release version, independent of the protocol version the handshake negotiates.
 const RESTART_MIN_VERSION: (u32, u32, u32) = (0, 1, 0);
 
 /// What the app currently sees of the restarting service.

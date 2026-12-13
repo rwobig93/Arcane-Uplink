@@ -11,10 +11,12 @@ use uplink_agent::host::{AgentHost, RunningAgent};
 use uplink_core::tier::PermissionTier;
 use uplink_proto::agent;
 use uplink_proto::client::{ClientError, Connection, ConnectionConfig};
-use uplink_proto::envelope::{Request, Subscribe};
+use uplink_proto::codec::FrameCodec;
+use uplink_proto::envelope::{Envelope, Message, Request, Response, Subscribe};
 use uplink_proto::error::ErrorCode;
 use uplink_proto::handshake::{
-    client_handshake, ClientHello, HandshakeError, HandshakeRejection, PROTOCOL_VERSION,
+    client_handshake, ClientHello, HandshakeError, HandshakeRejection, PREVIOUS_PROTOCOL_VERSION,
+    PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS,
 };
 use uplink_proto::transport::{
     Endpoint, PeerCredentials, PlatformTransport, ServerTrust, Transport, TransportOptions,
@@ -173,7 +175,7 @@ async fn protocol_version_mismatch_and_bad_magic_are_rejected_then_closed() {
                 server_supported,
             } => {
                 assert_eq!(reason, expected);
-                assert_eq!(server_supported, vec![PROTOCOL_VERSION]);
+                assert_eq!(server_supported, SUPPORTED_PROTOCOL_VERSIONS.to_vec());
             }
             other => panic!("expected rejection, got {other:?}"),
         }
@@ -186,6 +188,42 @@ async fn protocol_version_mismatch_and_bad_magic_are_rejected_then_closed() {
             "agent must close after rejecting"
         );
     }
+    running.shutdown().await.unwrap();
+}
+
+/// An app one protocol version behind connects and is answered on its version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_previous_version_client_connects_and_is_answered_on_its_version() {
+    let (running, endpoint) =
+        start_agent(Arc::new(FixedTier(PermissionTier::Read)), "previous").await;
+    let mut stream = dev_transport().connect(&endpoint).await.unwrap();
+    let hello = ClientHello {
+        supported_versions: vec![PREVIOUS_PROTOCOL_VERSION],
+        ..ClientHello::new("previous-ui")
+    };
+    let negotiated = client_handshake(&mut stream, &hello).await.unwrap();
+    assert_eq!(negotiated.version, PREVIOUS_PROTOCOL_VERSION);
+
+    let codec = FrameCodec::default();
+    let request = Request::from_command(&status_command()).unwrap();
+    let envelope = Envelope::with_version(PREVIOUS_PROTOCOL_VERSION, 1, Message::Request(request));
+    codec.write_message(&mut stream, &envelope).await.unwrap();
+    let reply: Envelope = tokio::time::timeout(TIMEOUT, codec.read_message(&mut stream))
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("a reply");
+
+    assert_eq!(reply.version, PREVIOUS_PROTOCOL_VERSION);
+    assert_eq!(reply.id, 1);
+    match reply.message {
+        Message::Response(Response::Ok { body }) => {
+            let status: agent::Response = FrameCodec::decode(&body).unwrap();
+            assert!(matches!(status, agent::Response::Status(_)));
+        }
+        other => panic!("unexpected reply {other:?}"),
+    }
+    drop(stream);
     running.shutdown().await.unwrap();
 }
 

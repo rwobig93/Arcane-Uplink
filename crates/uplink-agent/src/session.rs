@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use uplink_proto::codec::{FrameCodec, FrameError, DEFAULT_MAX_FRAME_LEN};
+use uplink_proto::compat::PeerCompat;
 use uplink_proto::envelope::{Envelope, EventPush, Message, Response, SubscriptionId};
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::handshake::{
@@ -189,6 +190,7 @@ async fn run_session<C: ServerConnection>(
                 let out_tx = out_tx.clone();
                 requests.spawn(async move {
                     let response = dispatcher.handle_request(&request, &ctx).await;
+                    let response = PeerCompat::new(version).adapt_reply(&request.pillar, response);
                     let _ = out_tx.send(response_envelope(version, id, response)).await;
                     drop(permit);
                 });

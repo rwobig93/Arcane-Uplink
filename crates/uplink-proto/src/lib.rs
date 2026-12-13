@@ -22,6 +22,7 @@
 
 pub mod client;
 pub mod codec;
+pub mod compat;
 pub mod envelope;
 pub mod error;
 pub mod handshake;

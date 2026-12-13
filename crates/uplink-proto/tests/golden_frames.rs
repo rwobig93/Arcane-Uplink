@@ -1,0 +1,257 @@
+//! Golden frames for the current protocol version and the previous one.
+//!
+//! `fixtures/frames/v2/` holds frames encoded by the 0.5.0 release (protocol
+//! version 2), the previous version this build still accepts; they never
+//! change. `fixtures/frames/v3/` holds the same frames as this tree encodes
+//! them; a change to any of them is a wire change to review. Regenerate them
+//! with `UPDATE_GOLDEN_FRAMES=1 cargo test -p uplink-proto --test golden_frames`.
+
+use std::path::PathBuf;
+
+use uplink_proto::codec::FrameCodec;
+use uplink_proto::compat::PeerCompat;
+use uplink_proto::envelope::{Envelope, EventPush, Message, Request, Response, SubscriptionId};
+use uplink_proto::events::{
+    self, Criticality, EntityExclusion, EventField, EventKind, EventRecord, EventSettings,
+    SourceRef,
+};
+use uplink_proto::handshake::{
+    evaluate_client_hello, ClientHello, ServerHello, PREVIOUS_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    SUPPORTED_PROTOCOL_VERSIONS,
+};
+use uplink_proto::resources::{self, ResourceMetric, SeriesDescriptor, SeriesKey};
+
+/// The frames each version's fixtures hold.
+const FRAMES: [&str; 6] = [
+    "client_hello",
+    "server_hello",
+    "read_request",
+    "read_reply",
+    "event_push",
+    "configure_request",
+];
+
+fn fixture_dir(version: u16) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/frames")
+        .join(format!("v{version}"))
+}
+
+fn fixture(version: u16, name: &str) -> Vec<u8> {
+    let path = fixture_dir(version).join(format!("{name}.msgpack"));
+    std::fs::read(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+}
+
+fn encode<T: serde::Serialize>(value: &T) -> Vec<u8> {
+    FrameCodec::encode(value).unwrap()
+}
+
+fn series_reply(metrics: &[(ResourceMetric, Option<&str>)]) -> resources::Response {
+    resources::Response::Series(
+        metrics
+            .iter()
+            .map(|(metric, instance)| SeriesDescriptor {
+                key: SeriesKey::new(*metric, instance.map(str::to_string)),
+                unit: "%".into(),
+            })
+            .collect(),
+    )
+}
+
+/// The series list of the previous version's `read_reply`, plus a metric it
+/// cannot decode.
+fn current_series() -> resources::Response {
+    series_reply(&[
+        (ResourceMetric::CpuTotalPct, None),
+        (ResourceMetric::DiskBusyPct, Some("C:")),
+        (ResourceMetric::NetworkUtilPct, None),
+        (ResourceMetric::PressureMemoryFullAvg10, None),
+    ])
+}
+
+fn reply_body(envelope: &Envelope) -> &[u8] {
+    match &envelope.message {
+        Message::Response(Response::Ok { body }) => body,
+        other => panic!("expected an Ok reply, got {other:?}"),
+    }
+}
+
+/// The frames this tree sends, in [`FRAMES`] order.
+fn current_frames() -> Vec<Vec<u8>> {
+    let read = resources::Command::Read(resources::ReadCommand::ListSeries);
+    let record = EventRecord {
+        id: 42,
+        ts_unix_ms: 1_765_620_000_000,
+        kind: EventKind::NetworkFirstSeen,
+        criticality: Criticality::Notify,
+        title: "New network app: Code.exe".into(),
+        summary: "Code.exe made its first tcp connection".into(),
+        details: None,
+        source_ref: Some(SourceRef::NetworkApp {
+            app_identity_id: "app-1".into(),
+        }),
+        dedup_key: Some("first-seen:app-1".into()),
+        read: false,
+        fields: vec![EventField::new("app_id", "app-1")],
+        path: None,
+    };
+    let settings = EventSettings::default().with_exclusion(
+        &EventKind::NetworkThroughput,
+        EntityExclusion::new("app-1", "Code.exe", Some(r"C:\Apps\Code.exe".into())),
+    );
+    let configure = events::Command::Configure(events::ConfigureCommand::SetSettings(settings));
+    vec![
+        encode(&ClientHello::new("uplink-ui")),
+        encode(&ServerHello::Accepted {
+            version: PROTOCOL_VERSION,
+            agent_version: "1.0.0".into(),
+        }),
+        encode(&Envelope::new(
+            1,
+            Message::Request(Request::from_command(&read).unwrap()),
+        )),
+        encode(&Envelope::new(
+            1,
+            Message::Response(Response::Ok {
+                body: encode(&current_series()),
+            }),
+        )),
+        encode(&Envelope::new(
+            0,
+            Message::Event(EventPush {
+                subscription: SubscriptionId(1),
+                body: encode(&events::Event::Appended(record)),
+            }),
+        )),
+        encode(&Envelope::new(
+            2,
+            Message::Request(Request::from_command(&configure).unwrap()),
+        )),
+    ]
+}
+
+#[test]
+fn current_frames_match_the_reviewed_golden_files() {
+    let dir = fixture_dir(PROTOCOL_VERSION);
+    let update = std::env::var_os("UPDATE_GOLDEN_FRAMES").is_some();
+    for (name, bytes) in FRAMES.iter().zip(current_frames()) {
+        let path = dir.join(format!("{name}.msgpack"));
+        if update {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+        } else {
+            assert_eq!(
+                fixture(PROTOCOL_VERSION, name),
+                bytes,
+                "{name}: the wire encoding changed; review it and regenerate the golden frames"
+            );
+        }
+    }
+}
+
+#[test]
+fn previous_version_frames_decode_with_the_current_types() {
+    let previous = PREVIOUS_PROTOCOL_VERSION;
+
+    let hello: ClientHello = FrameCodec::decode(&fixture(previous, "client_hello")).unwrap();
+    assert_eq!(
+        evaluate_client_hello(&hello, SUPPORTED_PROTOCOL_VERSIONS),
+        Ok(previous)
+    );
+
+    let accepted: ServerHello = FrameCodec::decode(&fixture(previous, "server_hello")).unwrap();
+    match accepted {
+        ServerHello::Accepted { version, .. } => {
+            assert!(ClientHello::new("uplink-ui")
+                .supported_versions
+                .contains(&version));
+        }
+        other => panic!("expected an accepted hello, got {other:?}"),
+    }
+
+    let request: Envelope = FrameCodec::decode(&fixture(previous, "read_request")).unwrap();
+    assert_eq!(request.version, previous);
+    let Message::Request(request) = request.message else {
+        panic!("expected a request");
+    };
+    assert_eq!(request.pillar, resources::PILLAR);
+    assert_eq!(
+        FrameCodec::decode::<resources::Command>(&request.body).unwrap(),
+        resources::Command::Read(resources::ReadCommand::ListSeries)
+    );
+
+    let reply: Envelope = FrameCodec::decode(&fixture(previous, "read_reply")).unwrap();
+    let series: resources::Response = FrameCodec::decode(reply_body(&reply)).unwrap();
+    assert_eq!(
+        series,
+        series_reply(&[
+            (ResourceMetric::CpuTotalPct, None),
+            (ResourceMetric::DiskBusyPct, Some("C:")),
+            (ResourceMetric::NetworkUtilPct, None),
+        ])
+    );
+
+    let push: Envelope = FrameCodec::decode(&fixture(previous, "event_push")).unwrap();
+    let Message::Event(push) = push.message else {
+        panic!("expected an event push");
+    };
+    match FrameCodec::decode::<events::Event>(&push.body).unwrap() {
+        events::Event::Appended(record) => {
+            assert_eq!(record.kind, EventKind::NetworkFirstSeen);
+            assert_eq!(record.criticality, Criticality::Notify);
+            assert_eq!(record.fields, vec![EventField::new("app_id", "app-1")]);
+        }
+        other => panic!("expected an appended event, got {other:?}"),
+    }
+
+    let configure: Envelope = FrameCodec::decode(&fixture(previous, "configure_request")).unwrap();
+    let Message::Request(configure) = configure.message else {
+        panic!("expected a request");
+    };
+    match FrameCodec::decode::<events::Command>(&configure.body).unwrap() {
+        events::Command::Configure(events::ConfigureCommand::SetSettings(settings)) => {
+            assert!(settings.is_excluded(&EventKind::NetworkThroughput, "app-1"));
+            let entry = settings
+                .exclusions_for(&EventKind::NetworkThroughput)
+                .iter()
+                .next()
+                .unwrap();
+            assert_eq!(entry.label, "Code.exe");
+            assert_eq!(entry.detail.as_deref(), Some(r"C:\Apps\Code.exe"));
+        }
+        other => panic!("expected event settings, got {other:?}"),
+    }
+}
+
+/// A series list sent to a previous-version peer is byte for byte what the
+/// previous release itself sent, so that release decodes it.
+#[test]
+fn the_shim_sends_previous_version_peers_what_they_can_decode() {
+    let previous_reply: Envelope =
+        FrameCodec::decode(&fixture(PREVIOUS_PROTOCOL_VERSION, "read_reply")).unwrap();
+    let previous_body = reply_body(&previous_reply).to_vec();
+
+    let current = Response::Ok {
+        body: encode(&current_series()),
+    };
+    assert_ne!(reply_body_of(&current), previous_body.as_slice());
+
+    let adapted =
+        PeerCompat::new(PREVIOUS_PROTOCOL_VERSION).adapt_reply(resources::PILLAR, current);
+    assert_eq!(reply_body_of(&adapted), previous_body.as_slice());
+
+    let untouched = PeerCompat::new(PREVIOUS_PROTOCOL_VERSION).adapt_reply(
+        resources::PILLAR,
+        Response::Ok {
+            body: previous_body.clone(),
+        },
+    );
+    assert_eq!(reply_body_of(&untouched), previous_body.as_slice());
+}
+
+fn reply_body_of(response: &Response) -> &[u8] {
+    match response {
+        Response::Ok { body } => body,
+        other => panic!("expected an Ok reply, got {other:?}"),
+    }
+}
