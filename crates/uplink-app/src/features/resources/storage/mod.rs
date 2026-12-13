@@ -7,33 +7,44 @@
 
 pub mod attribution;
 pub mod cache;
+pub mod cleanup_hint;
+pub mod explorer;
 pub mod fast_scan;
+pub mod menu;
 pub mod model;
 pub mod runner;
+mod row_menu;
+pub mod deleted_open;
 mod volumes;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iced::event::{self, Event, Status as EventStatus};
 use iced::keyboard::{self, key::Named, Key};
-use iced::widget::{column, container, row, space, text};
+use iced::widget::{column, container, row, space, stack, text};
 use iced::{Alignment, Element, Length, Subscription, Task};
 use uplink_osops::attribution::{KnownLocations, PackageOwners, ServiceLocations};
-use uplink_osops::scan::{ScanTree, SizeMode};
+use uplink_osops::scan::{DirId, ScanTree, SizeMode};
 use uplink_osops::volumes::{VolumeList, DEFAULT_PROBE_TIMEOUT};
 use uplink_proto::installs::PackageRecord;
 
 use self::attribution::{Attribution, Attributor};
+use self::cleanup_hint::CleanupHint;
+use self::explorer::rescan::RescanEvent;
+use self::explorer::{Explorer, RowKey, View};
+use self::menu::StorageAction;
 use self::cache::{CacheLoad, CacheSave, StorageCache, CORRUPT_TOAST};
 use self::model::{
     banners, BannerTone, Remedy, ScanDecision, ScanEnv, ScanPlan, ScanSlot, StorageModel,
     VolumeView,
 };
+use self::row_menu::{ActiveRescan, Lookups, MenuPrep};
 use self::runner::{RunEnd, RunEvent, ScanRun};
 use crate::config::keys;
+use crate::entity::{EntityActionFlow, EntityActions, EntityFacts, EntityTarget, FlowMessage};
 use crate::features::installs::client::InstallsClient;
 use crate::format::units::format_size;
 use crate::kit::bar::BarState;
@@ -41,7 +52,11 @@ use crate::kit::empty_state::EmptyState;
 use crate::kit::form::{action_button, chip, small_button};
 use crate::kit::last_updated::now_ms;
 use crate::kit::panel::Panel;
+use crate::kit::modal::{Modal, ModalSize};
+use crate::kit::table::TableKey;
 use crate::kit::toast::ToastOptions;
+use crate::kit::uninstall_dialog::{UninstallAction, UninstallDialog, UninstallMessage};
+use crate::platform::uninstall::UninstallError;
 use crate::motion::{Animate, MotionClock};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::{ButtonKind, Palette};
@@ -78,6 +93,7 @@ pub enum Message {
         volume: String,
         tree: Arc<ScanTree>,
         attribution: Arc<Attribution>,
+        lookups: Arc<Lookups>,
     },
     Saved {
         volume: String,
@@ -86,6 +102,34 @@ pub enum Message {
     },
     /// Escape was pressed.
     Dismiss,
+    Explorer(explorer::Message),
+    /// A choice in a row menu.
+    Menu(StorageAction),
+    /// What a row menu needed has been read.
+    Prepared {
+        key: RowKey,
+        trigger: crate::kit::context_area::ContextTrigger,
+        prep: Arc<MenuPrep>,
+    },
+    Rescan {
+        run: u64,
+        event: RescanEvent,
+    },
+    Flow(FlowMessage),
+    FlowEscape,
+    Facts(Box<EntityFacts>),
+    ConfirmMeasure,
+    ConfirmEndApp,
+    Cleanup(cleanup_hint::Message),
+    Uninstall(UninstallMessage),
+    UninstallLaunched(Result<(), UninstallError>),
+    #[cfg(target_os = "linux")]
+    DeletedOpen(deleted_open::Message),
+    #[cfg(target_os = "linux")]
+    DeletedLoaded {
+        everyone: bool,
+        result: Result<deleted_open::Request, String>,
+    },
     Noop,
 }
 
@@ -95,6 +139,12 @@ enum Pending {
     /// Stop `running` to scan `wanted` instead.
     StopRunning { running: String, wanted: String },
     ConfirmNetwork(String),
+    /// Measure an unreadable folder with administrator rights.
+    ConfirmMeasure(DirId),
+    EndApp {
+        app: String,
+        processes: Vec<EntityTarget>,
+    },
 }
 
 struct ActiveRun {
@@ -117,6 +167,16 @@ pub struct State {
     pending: Option<Pending>,
     /// A scan to start as soon as the one being stopped has ended.
     queued: Option<String>,
+    explorer: Explorer,
+    flow: EntityActionFlow,
+    lookups: Arc<Lookups>,
+    rescan: Option<ActiveRescan>,
+    uninstall: Option<UninstallDialog>,
+    cleanup: Option<CleanupHint>,
+    /// Processes still to end after the one being confirmed.
+    queue: VecDeque<EntityTarget>,
+    #[cfg(target_os = "linux")]
+    deleted: deleted_open::Load,
 }
 
 impl fmt::Debug for State {
@@ -139,6 +199,11 @@ impl State {
             .ui
             .ui_state_bool(keys::STORAGE_FAST_SCAN, env.fast_scan_default());
         let selected = ctx.ui.ui_state::<String>(keys::STORAGE_SELECTED_VOLUME);
+        let view = ctx
+            .ui
+            .ui_state::<String>(keys::STORAGE_VIEW)
+            .and_then(|slug| View::from_slug(&slug))
+            .unwrap_or(View::Folders);
         Self {
             model: StorageModel::new(env, size_mode, fast_scan, selected),
             bars: HashMap::new(),
@@ -152,10 +217,25 @@ impl State {
             next_run: 0,
             pending: None,
             queued: None,
+            explorer: Explorer::new(view),
+            flow: EntityActionFlow::new(EntityActions::new(ctx.host.clone())),
+            lookups: Arc::new(Lookups::default()),
+            rescan: None,
+            uninstall: None,
+            cleanup: None,
+            queue: VecDeque::new(),
+            #[cfg(target_os = "linux")]
+            deleted: deleted_open::Load::default(),
         }
     }
 
     pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
+        let task = self.dispatch(message, ctx);
+        let sync = self.sync_explorer(ctx);
+        Task::batch([task, sync])
+    }
+
+    fn dispatch(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
         match message {
             Message::Refresh => self.refresh(),
             Message::Listed { generation, result } => self.on_listed(generation, result, ctx),
@@ -202,8 +282,14 @@ impl State {
                 }
                 Task::none()
             }
-            Message::DismissPending | Message::Dismiss => {
+            Message::DismissPending => {
                 self.pending = None;
+                Task::none()
+            }
+            Message::Dismiss => {
+                if self.pending.take().is_none() {
+                    let _ = self.explorer.clear_filters();
+                }
                 Task::none()
             }
             Message::Run { run, event } => self.on_run(run, event, ctx),
@@ -211,8 +297,83 @@ impl State {
                 volume,
                 tree,
                 attribution,
+                lookups,
             } => {
-                self.model.attributed(&volume, &tree, attribution);
+                if self.model.attributed(&volume, &tree, attribution) {
+                    self.lookups = lookups;
+                    self.explorer.attribution_changed();
+                }
+                Task::none()
+            }
+            Message::Explorer(message) => {
+                let event = self.explorer.update(message);
+                self.handle_event(event, ctx)
+            }
+            Message::Menu(action) => self.run_action(action, ctx),
+            Message::Prepared { key, trigger, prep } => {
+                self.on_prepared(&key, trigger, &prep, ctx);
+                Task::none()
+            }
+            Message::Rescan { run, event } => self.on_rescan(run, event, ctx),
+            Message::Flow(message) => {
+                let (task, outcome) = self.flow.update(message, ctx);
+                let follow = match outcome {
+                    Some(outcome) => self.on_outcome(outcome, ctx),
+                    None => Task::none(),
+                };
+                Task::batch([task.map(Message::Flow), follow])
+            }
+            Message::FlowEscape => match self.flow.escape() {
+                Some(message) => self.dispatch(Message::Flow(message), ctx),
+                None => Task::none(),
+            },
+            Message::Facts(facts) => {
+                self.flow.actions_mut().apply(*facts);
+                Task::none()
+            }
+            Message::ConfirmMeasure => match self.pending.take() {
+                Some(Pending::ConfirmMeasure(id)) => self.confirm_measure(id, ctx),
+                other => {
+                    self.pending = other;
+                    Task::none()
+                }
+            },
+            Message::ConfirmEndApp => match self.pending.take() {
+                Some(Pending::EndApp { processes, .. }) => self.confirm_end_app(processes, ctx),
+                other => {
+                    self.pending = other;
+                    Task::none()
+                }
+            },
+            Message::Cleanup(message) => {
+                match message {
+                    cleanup_hint::Message::Close => self.cleanup = None,
+                    other => {
+                        if let Some(copied) = self.cleanup.as_mut().and_then(|hint| hint.update(other)) {
+                            ctx.toast(copied.toast());
+                            return copied.write();
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::Uninstall(message) => self.update_uninstall(message, ctx),
+            #[cfg(target_os = "linux")]
+            Message::DeletedOpen(message) => self.on_deleted_open(message, ctx),
+            #[cfg(target_os = "linux")]
+            Message::DeletedLoaded { everyone, result } => {
+                self.on_deleted_loaded(everyone, result);
+                Task::none()
+            }
+            Message::UninstallLaunched(result) => {
+                match result {
+                    Ok(()) => self.uninstall = None,
+                    Err(error) => {
+                        if let Some(dialog) = self.uninstall.as_mut() {
+                            dialog.failed(error.to_string());
+                        }
+                    }
+                }
                 Task::none()
             }
             Message::Saved {
@@ -243,10 +404,67 @@ impl State {
         if let Some(pending) = self.pending_view(p) {
             page = page.push(pending);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(panel) = self.deleted_panel(p) {
+            page = page.push(panel);
+        }
         if let Some(view) = self.model.selected_view() {
             page = page.push(self.detail(view, p));
         }
-        crate::kit::scroll::ScrollPage::new(page).view(p)
+        let page: Element<'a, Message> = crate::kit::scroll::ScrollPage::new(page).view(p);
+        let page = match self.flow.view(ctx) {
+            Some(dialog) => stack![page, dialog.map(Message::Flow)].into(),
+            None => page,
+        };
+        let page = match &self.cleanup {
+            Some(hint) => Modal::new(
+                page,
+                hint.body(p).map(Message::Cleanup),
+                Message::Cleanup(cleanup_hint::Message::Close),
+            )
+            .title(hint.title().to_owned())
+            .footer(hint.footer(p).map(Message::Cleanup))
+            .size(ModalSize::Standard)
+            .view(p),
+            None => page,
+        };
+        match &self.uninstall {
+            Some(dialog) => Modal::new(
+                page,
+                dialog.body(p).map(Message::Uninstall),
+                Message::Uninstall(UninstallMessage::Close),
+            )
+            .title(dialog.title())
+            .footer(dialog.footer(p).map(Message::Uninstall))
+            .size(ModalSize::Standard)
+            .view(p),
+            None => page,
+        }
+    }
+
+    fn update_uninstall(&mut self, message: UninstallMessage, ctx: &mut AppCtx) -> Task<Message> {
+        let Some(dialog) = self.uninstall.as_mut() else {
+            return Task::none();
+        };
+        match dialog.update(message) {
+            UninstallAction::None => Task::none(),
+            UninstallAction::Close => {
+                self.uninstall = None;
+                Task::none()
+            }
+            UninstallAction::Copied(copied) => {
+                ctx.toast(copied.toast());
+                copied.write()
+            }
+            UninstallAction::Launch(entry) => Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || entry.launch())
+                        .await
+                        .unwrap_or_else(|error| Err(UninstallError::Launch(error.to_string())))
+                },
+                Message::UninstallLaunched,
+            ),
+        }
     }
 
     /// Tells the tab whether it is on screen; showing it reads the drives again.
@@ -256,7 +474,7 @@ impl State {
         }
         self.visible = visible;
         if visible {
-            self.refresh()
+            Task::batch([self.refresh(), self.flow.actions().refresh().map(Message::Facts)])
         } else {
             self.pending = None;
             Task::none()
@@ -273,15 +491,18 @@ impl State {
             return Subscription::none();
         }
         let mut subscriptions = vec![iced::time::every(REFRESH).map(|_| Message::Refresh)];
-        if self.pending.is_some() {
-            subscriptions.push(event::listen_with(escape_message));
-        }
+        subscriptions.push(if self.flow.is_open() {
+            event::listen_with(flow_escape)
+        } else {
+            event::listen_with(key_message)
+        });
         Subscription::batch(subscriptions)
     }
 
     /// Only the usage bars ease.
     pub fn is_animating(&self, clock: &MotionClock) -> bool {
-        self.visible && self.bars.values().any(|bar| bar.is_animating(clock))
+        self.visible
+            && (self.bars.values().any(|bar| bar.is_animating(clock)) || self.flow.wants_frames(clock))
     }
 
     fn refresh(&mut self) -> Task<Message> {
@@ -419,6 +640,7 @@ impl State {
     }
 
     fn start(&mut self, id: &str, plan: ScanPlan) -> Task<Message> {
+        self.rescan = None;
         self.model.begin(id, &plan, Instant::now());
         self.launch(id, Some(plan))
     }
@@ -530,14 +752,15 @@ impl State {
                 let inventory = client.inventory().await.unwrap_or_default();
                 let joined = tree.clone();
                 let attribution =
-                    tokio::task::spawn_blocking(move || join(&joined, &inventory)).await;
+                    tokio::task::spawn_blocking(move || join(&joined, inventory)).await;
                 (volume, tree, attribution.ok())
             },
             |(volume, tree, attribution)| match attribution {
-                Some(attribution) => Message::Attributed {
+                Some((attribution, lookups)) => Message::Attributed {
                     volume,
                     tree,
                     attribution: Arc::new(attribution),
+                    lookups: Arc::new(lookups),
                 },
                 None => Message::Noop,
             },
@@ -566,6 +789,14 @@ impl State {
                 Message::ConfirmNetwork,
                 "Cancel",
             ),
+            pending @ Pending::ConfirmMeasure(_) => {
+                let (question, yes) = self.pending_text(pending)?;
+                (question, yes, Message::ConfirmMeasure, "Cancel")
+            }
+            pending @ Pending::EndApp { .. } => {
+                let (question, yes) = self.pending_text(pending)?;
+                (question, yes, Message::ConfirmEndApp, "Cancel")
+            }
         };
         let content = row![
             text(question).size(13).color(p.text).width(Length::Fill),
@@ -633,7 +864,12 @@ impl State {
                 .description(reason.as_str())
                 .action_button("Retry", ButtonKind::Primary, Message::Scan(id))
                 .view(p),
-            ScanSlot::Ready(ready) => self.result(view, ready, p),
+            ScanSlot::Ready(ready) => column![
+                self.result(view, ready, p),
+                self.explorer.view(p, &self.explorer_info())
+            ]
+            .spacing(12)
+            .into(),
         }
     }
 
@@ -727,12 +963,28 @@ fn elapsed_label(elapsed: Duration) -> String {
     }
 }
 
-fn escape_message(event: Event, status: EventStatus, _window: iced::window::Id) -> Option<Message> {
+fn key_message(event: Event, status: EventStatus, _window: iced::window::Id) -> Option<Message> {
+    let Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) = event else {
+        return None;
+    };
+    if status != EventStatus::Ignored {
+        return None;
+    }
+    match key {
+        Key::Named(Named::Escape) => Some(Message::Dismiss),
+        Key::Named(Named::ArrowLeft) => Some(Message::Explorer(explorer::Message::Fold(false))),
+        Key::Named(Named::ArrowRight) => Some(Message::Explorer(explorer::Message::Fold(true))),
+        other => TableKey::from_key(&other).map(|key| Message::Explorer(explorer::Message::Key(key))),
+    }
+}
+
+fn flow_escape(event: Event, _status: EventStatus, _window: iced::window::Id) -> Option<Message> {
     match event {
-        Event::Keyboard(keyboard::Event::KeyPressed {
-            key: Key::Named(Named::Escape),
-            ..
-        }) if status == EventStatus::Ignored => Some(Message::Dismiss),
+        Event::Keyboard(keyboard::Event::KeyPressed { key, .. })
+            if crate::kit::modal::is_escape(&key) =>
+        {
+            Some(Message::FlowEscape)
+        }
         _ => None,
     }
 }
@@ -789,7 +1041,7 @@ fn save_scan(
 }
 
 /// Blocking: the installed-app, service and known-location join for one tree.
-fn join(tree: &ScanTree, inventory: &[PackageRecord]) -> Attribution {
+fn join(tree: &ScanTree, inventory: Vec<PackageRecord>) -> (Attribution, Lookups) {
     let attributor = Attributor::current();
     let services = ServiceLocations::load();
     let known = KnownLocations::for_current_user();
@@ -799,7 +1051,14 @@ fn join(tree: &ScanTree, inventory: &[PackageRecord]) -> Attribution {
     } else {
         PackageOwners::system().lookup(&queries).owners
     };
-    attributor.build(tree, inventory, &services.services, &known, &owners)
+    let attribution = attributor.build(tree, &inventory, &services.services, &known, &owners);
+    (
+        attribution,
+        Lookups {
+            inventory,
+            services: services.services,
+        },
+    )
 }
 
 #[cfg(test)]

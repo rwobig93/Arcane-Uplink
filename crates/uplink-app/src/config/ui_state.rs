@@ -23,6 +23,8 @@ pub mod keys {
     pub const STORAGE_SELECTED_VOLUME: &str = "resources.storage.selected_volume";
     /// Whether eligible volumes are scanned through the NTFS file table; the default depends on administrator access.
     pub const STORAGE_FAST_SCAN: &str = "resources.storage.fast_scan";
+    /// The explorer view open under a scan: `folders` (default), `files`, `types`, `apps`, `services` or `categories`.
+    pub const STORAGE_VIEW: &str = "resources.storage.view";
 }
 
 impl UiConfig {

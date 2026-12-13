@@ -17,6 +17,14 @@ pub use linux::ProcessHandle;
 #[cfg(windows)]
 pub use windows::ProcessHandle;
 
+/// The systemd unit (`name.service`) a process belongs to, from its cgroup. Linux only; `None`
+/// for processes outside a system service or that cannot be read.
+#[cfg(target_os = "linux")]
+pub fn unit_of(pid: u32) -> Option<String> {
+    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    crate::holders::procscan::parse_cgroup_service(&cgroup)
+}
+
 /// How long callers wait for a process to exit when they have no reason to
 /// choose otherwise.
 pub const DEFAULT_EXIT_TIMEOUT: Duration = Duration::from_secs(5);

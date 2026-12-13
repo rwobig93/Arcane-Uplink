@@ -9,7 +9,7 @@ use uplink_app::kit::table::{
 };
 use uplink_app::theme::Palette;
 
-const ROWS: u32 = 50_000;
+const ROWS: u32 = 100_000;
 
 struct Row {
     id: u32,

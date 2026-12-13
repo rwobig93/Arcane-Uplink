@@ -437,6 +437,48 @@ impl StorageModel {
         self.selected.as_deref().and_then(|id| self.get(id))
     }
 
+    /// The finished scan of a volume, for editing after an action.
+    pub fn ready_mut(&mut self, id: &str) -> Option<&mut ReadyScan> {
+        match &mut self.get_mut(id)?.slot {
+            ScanSlot::Ready(ready) => Some(ready),
+            _ => None,
+        }
+    }
+
+    /// Makes the selected volume's tree sort by the active size mode. Returns the new tree when it
+    /// had to change (its roll-ups no longer match and must be joined again).
+    pub fn sync_selected_tree_mode(&mut self) -> Option<Arc<ScanTree>> {
+        let mode = self.size_mode;
+        let id = self.selected.clone()?;
+        let ready = self.ready_mut(&id)?;
+        if ready.tree.size_mode() == mode {
+            return None;
+        }
+        Arc::make_mut(&mut ready.tree).set_size_mode(mode);
+        ready.attribution = None;
+        Some(ready.tree.clone())
+    }
+
+    /// Replaces the tree after an in-place change and drops the roll-ups that no longer match it.
+    pub fn tree_edited(&mut self, id: &str, edit: impl FnOnce(&mut ScanTree)) -> Option<Arc<ScanTree>> {
+        let ready = self.ready_mut(id)?;
+        edit(Arc::make_mut(&mut ready.tree));
+        ready.attribution = None;
+        ready.refresh_summary();
+        Some(ready.tree.clone())
+    }
+
+    /// Stores a rescanned tree for the volume.
+    pub fn tree_replaced(&mut self, id: &str, tree: Arc<ScanTree>) -> bool {
+        let Some(ready) = self.ready_mut(id) else {
+            return false;
+        };
+        ready.tree = tree;
+        ready.attribution = None;
+        ready.refresh_summary();
+        true
+    }
+
     /// The volume with a scan running or waiting for approval.
     pub fn running(&self) -> Option<&VolumeView> {
         self.volumes.iter().find(|view| view.slot.is_busy())
@@ -661,14 +703,16 @@ impl StorageModel {
     }
 
     /// Attaches the join when it still belongs to the volume's tree.
-    pub fn attributed(&mut self, id: &str, tree: &Arc<ScanTree>, attribution: Arc<Attribution>) {
+    pub fn attributed(&mut self, id: &str, tree: &Arc<ScanTree>, attribution: Arc<Attribution>) -> bool {
         if let Some(view) = self.get_mut(id) {
             if let ScanSlot::Ready(ready) = &mut view.slot {
                 if Arc::ptr_eq(&ready.tree, tree) {
                     ready.attribution = Some(attribution);
+                    return true;
                 }
             }
         }
+        false
     }
 
     pub fn save_note(&mut self, id: &str, tree: &Arc<ScanTree>, note: String) {

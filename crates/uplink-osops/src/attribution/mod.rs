@@ -5,6 +5,7 @@
 
 pub mod known;
 pub mod owners_linux;
+pub mod runtime;
 pub mod services;
 #[cfg(target_os = "linux")]
 mod services_linux;
@@ -13,6 +14,7 @@ mod services_windows;
 
 pub use known::{KnownLocation, KnownLocations, PathEnv};
 pub use owners_linux::{PackageDb, PackageOwners, UsrMerge};
+pub use runtime::{RunState, ServiceRuntime};
 pub use services::{ServiceKind, ServiceLocation, ServiceLocations};
 
 use std::collections::HashMap;
