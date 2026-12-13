@@ -17,6 +17,12 @@ pub mod keys {
     pub const EVENTS_LOG_UNREAD_ONLY: &str = "events.log.unread_only";
     /// Whether the Overview uses its compact Zen layout; off unless stored as `true`.
     pub const OVERVIEW_ZEN: &str = "overview.zen";
+    /// Which size the Storage tab shows: `allocated` (default) or `logical`.
+    pub const STORAGE_SIZE_MODE: &str = "resources.storage.size_mode";
+    /// The volume open on the Storage tab.
+    pub const STORAGE_SELECTED_VOLUME: &str = "resources.storage.selected_volume";
+    /// Whether eligible volumes are scanned through the NTFS file table; the default depends on administrator access.
+    pub const STORAGE_FAST_SCAN: &str = "resources.storage.fast_scan";
 }
 
 impl UiConfig {

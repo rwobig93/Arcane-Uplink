@@ -4,6 +4,7 @@
 pub mod history;
 pub mod live;
 pub mod processes;
+pub mod storage;
 
 use std::time::Instant;
 
@@ -25,32 +26,48 @@ pub enum Tab {
     History,
     Processes,
     Temperatures,
-    /// Linux only; offered when the service reports pressure stall data.
+    /// Volumes, scans and what uses the space; works without the agent.
+    Storage,
+    /// Pressure stall information on Linux, counter-based estimates on Windows.
     Pressure,
 }
 
 impl Tab {
+    /// Every tab in display order; Pressure is always offered; the tab itself says when the agent has no data.
+    pub const ALL: [Tab; 6] = [
+        Tab::Overview,
+        Tab::History,
+        Tab::Processes,
+        Tab::Temperatures,
+        Tab::Storage,
+        Tab::Pressure,
+    ];
+
+    /// Stable lowercase name used by deep links; unlike the label it never changes wording.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::History => "history",
+            Self::Processes => "processes",
+            Self::Temperatures => "temperatures",
+            Self::Storage => "storage",
+            Self::Pressure => "pressure",
+        }
+    }
+
     const fn label(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
             Self::History => "History",
             Self::Processes => "Processes",
             Self::Temperatures => "Temperatures",
+            Self::Storage => "Storage",
             Self::Pressure => "Waiting",
         }
     }
 
-    fn offered(pressure_available: bool) -> Vec<Self> {
-        let mut tabs = vec![
-            Self::Overview,
-            Self::History,
-            Self::Processes,
-            Self::Temperatures,
-        ];
-        if pressure_available {
-            tabs.push(Self::Pressure);
-        }
-        tabs
+    fn offered() -> Vec<Self> {
+        Self::ALL.to_vec()
     }
 }
 
@@ -59,6 +76,7 @@ pub struct State {
     live: live::State,
     history: history::State,
     processes: processes::State,
+    storage: storage::State,
     tabs: TabsState,
     offered: Vec<Tab>,
     tab_items: Vec<TabItem>,
@@ -73,15 +91,19 @@ pub enum Message {
     Live(live::Message),
     History(history::Message),
     Processes(processes::Message),
+    Storage(storage::Message),
+    /// The Storage tab can be seen (screen shown, window visible), connected or not.
+    StorageShown(bool),
 }
 
 impl State {
     pub fn new(ctx: &AppCtx) -> Self {
-        let offered = Tab::offered(false);
+        let offered = Tab::offered();
         Self {
             live: live::State::new(ctx),
             history: history::State::new(ctx),
             processes: processes::State::new(ctx),
+            storage: storage::State::new(ctx),
             tabs: TabsState::new(0),
             tab_items: items(&offered),
             offered,
@@ -106,13 +128,16 @@ impl State {
             }
             Message::Live(message) => {
                 let task = self.live.update(message, ctx).map(Message::Live);
-                self.sync_tabs(ctx);
+                self.history
+                    .set_pressure_estimate(self.live.pressure_is_estimate());
                 Task::batch([task, self.sync_visibility(ctx)])
             }
             Message::History(message) => self.history.update(message, ctx).map(Message::History),
             Message::Processes(message) => {
                 self.processes.update(message, ctx).map(Message::Processes)
             }
+            Message::Storage(message) => self.storage.update(message, ctx).map(Message::Storage),
+            Message::StorageShown(_) => self.sync_visibility(ctx),
         }
     }
 
@@ -138,6 +163,7 @@ impl State {
             Tab::Pressure => live_tab(self.live.pressure(p, ctx.clock).map(Message::Live), p),
             Tab::History => self.history.view(ctx).map(Message::History),
             Tab::Processes => self.processes.view(ctx).map(Message::Processes),
+            Tab::Storage => self.storage.view(ctx).map(Message::Storage),
         };
         column![
             header,
@@ -161,6 +187,9 @@ impl State {
                 Subscription::none()
             },
             self.processes.subscription().map(Message::Processes),
+            Subscription::run_with(Self::storage_wanted(ctx), storage_wanted_changes)
+                .map(Message::StorageShown),
+            self.storage.subscription().map(Message::Storage),
         ])
     }
 
@@ -170,6 +199,7 @@ impl State {
             || self.live.is_animating(&ctx.clock)
             || self.history.is_animating(&ctx.clock)
             || self.processes.is_animating(&ctx.clock)
+            || self.storage.is_animating(&ctx.clock)
     }
 
     /// The live feed only runs while somebody can see it and the agent can answer.
@@ -179,7 +209,12 @@ impl State {
             && ctx.main_visible
     }
 
-    /// Tells the History and Processes tabs which of them is on screen.
+    /// Storage scans on this machine, so it needs no agent: only the screen and window matter.
+    fn storage_wanted(ctx: &AppCtx) -> bool {
+        ctx.route == Route::Resources && ctx.main_visible
+    }
+
+    /// Tells the History, Processes and Storage tabs which of them is on screen.
     fn sync_visibility(&mut self, ctx: &AppCtx) -> Task<Message> {
         let shown = Self::feed_wanted(ctx);
         let selected = self.selected();
@@ -190,6 +225,9 @@ impl State {
             self.processes
                 .set_visible(shown && selected == Tab::Processes)
                 .map(Message::Processes),
+            self.storage
+                .set_visible(Self::storage_wanted(ctx) && selected == Tab::Storage)
+                .map(Message::Storage),
         ])
     }
 
@@ -211,24 +249,6 @@ impl State {
             Task::none()
         }
     }
-
-    /// Adds or removes the Pressure tab as the agent's capabilities change; a selection that
-    /// disappears falls back to Overview.
-    fn sync_tabs(&mut self, ctx: &AppCtx) {
-        let offered = Tab::offered(self.live.pressure_available());
-        if offered == self.offered {
-            return;
-        }
-        let selected = self.selected();
-        self.offered = offered;
-        self.tab_items = items(&self.offered);
-        let index = self
-            .offered
-            .iter()
-            .position(|tab| *tab == selected)
-            .unwrap_or(0);
-        self.tabs.select(index, &ctx.clock);
-    }
 }
 
 fn items(offered: &[Tab]) -> Vec<TabItem> {
@@ -246,19 +266,24 @@ fn activity_changes(active: &bool) -> impl Stream<Item = bool> + use<> {
     stream::once(std::future::ready(*active)).chain(stream::pending())
 }
 
+/// Separate from [`activity_changes`] so the two subscriptions never share an identity.
+fn storage_wanted_changes(wanted: &bool) -> impl Stream<Item = bool> + use<> {
+    stream::once(std::future::ready(*wanted)).chain(stream::pending())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn pressure_tab_is_offered_only_with_capability() {
-        assert_eq!(Tab::offered(false).len(), 4);
-        assert_eq!(Tab::offered(true).last(), Some(&Tab::Pressure));
+    fn pressure_tab_is_always_offered() {
+        assert_eq!(Tab::offered().len(), 6);
+        assert_eq!(Tab::offered().last(), Some(&Tab::Pressure));
     }
 
     #[test]
     fn tab_order_matches_the_screen() {
-        let labels: Vec<_> = Tab::offered(true).into_iter().map(Tab::label).collect();
+        let labels: Vec<_> = Tab::offered().into_iter().map(Tab::label).collect();
         assert_eq!(
             labels,
             [
@@ -266,6 +291,7 @@ mod tests {
                 "History",
                 "Processes",
                 "Temperatures",
+                "Storage",
                 "Waiting"
             ]
         );
