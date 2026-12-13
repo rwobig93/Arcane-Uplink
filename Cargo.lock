@@ -7231,6 +7231,7 @@ dependencies = [
  "uplink-collectors",
  "uplink-core",
  "uplink-enrich",
+ "uplink-osops",
  "uplink-proto",
  "uplink-store",
  "windows 0.62.2",
@@ -7254,14 +7255,15 @@ dependencies = [
  "jiff",
  "notify",
  "notify-rust",
- "open",
  "petgraph",
  "png 0.18.1",
  "raw-window-handle",
  "regex",
  "rfd",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "tauri-winrt-notification",
  "thiserror 2.0.20",
  "time",
@@ -7271,6 +7273,7 @@ dependencies = [
  "tray-icon",
  "uplink-core",
  "uplink-host",
+ "uplink-osops",
  "uplink-proto",
  "widestring",
  "window-vibrancy",
@@ -7364,6 +7367,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "dirs",
+ "open",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -7381,6 +7385,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "uplink-osops"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "libc",
+ "rayon",
+ "rmp-serde",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tracing",
+ "uplink-core",
+ "windows 0.62.2",
+ "windows-registry 0.100.0",
+]
+
+[[package]]
 name = "uplink-proto"
 version = "0.1.0"
 dependencies = [
@@ -7394,6 +7416,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uplink-core",
+ "uuid",
  "windows 0.62.2",
 ]
 
