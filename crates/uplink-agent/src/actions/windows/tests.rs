@@ -34,8 +34,15 @@ use crate::actions::policy::{ActionPolicy, TargetGuard};
 type Log = Arc<Mutex<Vec<String>>>;
 
 fn guard(acknowledged: bool) -> TargetGuard {
+    // The scratch folders live in the repo, which may sit inside the signed-in
+    // user's profile; that profile is the requester's own so they need no
+    // acknowledgement.
+    let profile = std::env::var("USERPROFILE")
+        .ok()
+        .filter(|value| !value.is_empty());
     TargetGuard::new(
-        ActionPolicy::new(PathEnv::windows(r"C:\Windows"), OsFlavor::Windows),
+        ActionPolicy::new(PathEnv::windows(r"C:\Windows"), OsFlavor::Windows)
+            .with_current_profile(profile),
         acknowledged,
     )
 }
