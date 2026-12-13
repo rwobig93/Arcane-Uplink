@@ -65,6 +65,7 @@ pub fn parse_proc_swaps(text: &str) -> Vec<String> {
 #[cfg(windows)]
 mod windows_env {
     use windows::core::PCWSTR;
+    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE,
         KEY_READ, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
@@ -124,12 +125,27 @@ mod windows_env {
             return None;
         }
         let path = read_string(&format!(r"{PROFILE_LIST}\{sid}"), "ProfileImagePath")?;
-        let root = read_string(CURRENT_VERSION_NT, "SystemRoot")?;
-        let drive = root.get(..2).unwrap_or("C:");
-        Some(
-            path.replace("%SystemDrive%", drive)
-                .replace("%SystemRoot%", &root),
-        )
+        Some(expand_environment(&path))
+    }
+
+    /// Expands `%VAR%` references from the machine environment, so the stored
+    /// REG_EXPAND_SZ form (for example `%systemroot%\system32\config\systemprofile`)
+    /// becomes a real path. Unknown references are left as they are.
+    pub(super) fn expand_environment(value: &str) -> String {
+        let source = win::wide(value);
+        // SAFETY: a null destination asks for the required length.
+        let needed = unsafe { ExpandEnvironmentStringsW(PCWSTR(source.as_ptr()), None) };
+        if needed == 0 {
+            return value.to_string();
+        }
+        let mut buffer = vec![0u16; needed as usize];
+        // SAFETY: the buffer holds `needed` writable elements.
+        let written =
+            unsafe { ExpandEnvironmentStringsW(PCWSTR(source.as_ptr()), Some(&mut buffer)) };
+        if written == 0 || written > needed {
+            return value.to_string();
+        }
+        win::from_wide(&buffer)
     }
 
     fn read_string(key: &str, value: &str) -> Option<String> {
@@ -195,7 +211,7 @@ mod windows_env {
             }
             let sid = String::from_utf16_lossy(&name[..len as usize]);
             if let Some(path) = read_string(&format!(r"{PROFILE_LIST}\{sid}"), "ProfileImagePath") {
-                paths.push(path);
+                paths.push(expand_environment(&path));
             }
         }
         // SAFETY: closes the key opened above.
@@ -238,6 +254,12 @@ mod tests {
             "{profile}"
         );
         assert!(!profile.contains('%'));
+        let expanded = windows_env::expand_environment(r"%systemroot%\system32");
+        assert!(!expanded.contains('%'), "{expanded}");
+        assert_eq!(
+            windows_env::expand_environment("%NoSuchVariableHere%\\x"),
+            "%NoSuchVariableHere%\\x"
+        );
         assert_eq!(HostPathEnv::profile_of_sid(r"S-1-5-18\..\x"), None);
         assert_eq!(HostPathEnv::profile_of_sid("S-1-5-21-1-2-3-999999"), None);
     }
