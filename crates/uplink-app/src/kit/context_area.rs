@@ -7,7 +7,30 @@
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{tree, Operation, Tree};
 use iced::advanced::{mouse, overlay, renderer, Clipboard, Shell, Widget};
+use iced::keyboard;
 use iced::{Element, Event, Length, Point, Rectangle, Size, Vector};
+
+use super::focus_button::is_context_key;
+
+/// How a context menu was requested.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ContextTrigger {
+    /// Right press at this window position.
+    Pointer(Point),
+    /// Shift+F10 or the Menu key; the bounds of the control that handled it.
+    Key(Rectangle),
+}
+
+impl ContextTrigger {
+    /// Where a menu opened by this trigger anchors: the pointer, or the bottom-left corner of the
+    /// control.
+    pub fn anchor_point(self) -> Point {
+        match self {
+            Self::Pointer(point) => point,
+            Self::Key(bounds) => Point::new(bounds.x, bounds.y + bounds.height),
+        }
+    }
+}
 
 /// Wraps `content`; a right press that nothing inside captured publishes
 /// `on_right_press(position)` with the pointer position in window coordinates, which is what
@@ -15,6 +38,7 @@ use iced::{Element, Event, Length, Point, Rectangle, Size, Vector};
 pub struct ContextArea<'a, Message, Theme = iced::Theme, Renderer = iced::Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
     on_right_press: Box<dyn Fn(Point) -> Message + 'a>,
+    on_key: Option<Box<dyn Fn(Rectangle) -> Message + 'a>>,
 }
 
 impl<'a, Message, Theme, Renderer> ContextArea<'a, Message, Theme, Renderer> {
@@ -25,7 +49,16 @@ impl<'a, Message, Theme, Renderer> ContextArea<'a, Message, Theme, Renderer> {
         Self {
             content: content.into(),
             on_right_press: Box::new(on_right_press),
+            on_key: None,
         }
+    }
+
+    /// Also publishes the content bounds on Shift+F10 or the Menu key that nothing inside
+    /// captured. The area does not track focus, so enable this only on the row the keyboard
+    /// currently addresses (a selected row).
+    pub fn on_key(mut self, on_key: impl Fn(Rectangle) -> Message + 'a) -> Self {
+        self.on_key = Some(Box::new(on_key));
+        self
     }
 }
 
@@ -37,6 +70,15 @@ fn right_press_at(event: &Event, cursor: mouse::Cursor, bounds: Rectangle) -> Op
         }
         _ => None,
     }
+}
+
+/// Whether `event` is Shift+F10 or the Menu key.
+fn is_context_chord(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, repeat: false, .. })
+            if is_context_key(key, *modifiers)
+    )
 }
 
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
@@ -110,6 +152,12 @@ where
         if let Some(position) = right_press_at(event, cursor, layout.bounds()) {
             shell.publish((self.on_right_press)(position));
             shell.capture_event();
+        }
+        if let Some(on_key) = &self.on_key {
+            if is_context_chord(event) {
+                shell.publish(on_key(layout.bounds()));
+                shell.capture_event();
+            }
         }
     }
 
@@ -202,6 +250,54 @@ mod tests {
         assert_eq!(
             right_press_at(&press(mouse::Button::Right), cursor, BOUNDS),
             Some(Point::new(30.0, 25.0))
+        );
+    }
+
+    fn key_press(key: keyboard::Key, modifiers: keyboard::Modifiers) -> Event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    }
+
+    #[test]
+    fn shift_f10_and_the_menu_key_are_context_chords() {
+        use keyboard::key::Named;
+        use keyboard::{Key, Modifiers};
+        assert!(is_context_chord(&key_press(
+            Key::Named(Named::F10),
+            Modifiers::SHIFT
+        )));
+        assert!(is_context_chord(&key_press(
+            Key::Named(Named::ContextMenu),
+            Modifiers::empty()
+        )));
+        assert!(!is_context_chord(&key_press(
+            Key::Named(Named::F10),
+            Modifiers::empty()
+        )));
+        assert!(!is_context_chord(&key_press(
+            Key::Named(Named::F10),
+            Modifiers::SHIFT | Modifiers::CTRL
+        )));
+    }
+
+    #[test]
+    fn a_key_trigger_anchors_at_the_bottom_left_of_the_control() {
+        assert_eq!(
+            ContextTrigger::Key(BOUNDS).anchor_point(),
+            Point::new(10.0, 60.0)
+        );
+        assert_eq!(
+            ContextTrigger::Pointer(Point::new(1.0, 2.0)).anchor_point(),
+            Point::new(1.0, 2.0)
         );
     }
 

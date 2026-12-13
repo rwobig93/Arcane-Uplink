@@ -2,12 +2,14 @@
 //! severity-coloured curves.
 //!
 //! Node colours, positions and appearance ease when a new run changes the layout (snapping
-//! under reduced motion). Drag pans, the wheel zooms around the cursor, right-click resets the
-//! view, and hovering a node shows its details. Danger edges carry a travelling pulse while
+//! under reduced motion). Drag pans, the wheel zooms around the cursor, a click on a node opens
+//! it, right-click on a node asks for its menu and right-click elsewhere resets the view, and
+//! hovering a node shows its details. Danger edges carry a travelling pulse while
 //! motion is allowed; the canvas paces its own window for it, so the pulse never asks the app
 //! for frames.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,6 +51,8 @@ const MIN_SCALE: f32 = 0.2;
 const MAX_SCALE: f32 = 2.0;
 /// Below this scale node text would be unreadable, so only shapes are drawn.
 const TEXT_MIN_SCALE: f32 = 0.35;
+/// A press released within this distance of where it started is a click, not a pan.
+const CLICK_SLOP: f32 = 4.0;
 const PULSE_PERIOD: Duration = Duration::from_millis(1600);
 const TIP_SIZE: f32 = 11.0;
 const TIP_CHAR_W: f32 = TIP_SIZE * 0.6;
@@ -108,6 +112,7 @@ struct GraphKey {
     scale: f32,
     offset: Vector,
     palette: Palette,
+    selected: Option<u8>,
 }
 
 #[derive(Debug, Default)]
@@ -194,16 +199,25 @@ impl PathGraph {
     /// The canvas wrapped so the hovered node's details draw in an overlay layer above every
     /// node's text: a canvas draws all its geometry into one layer, where text always lands
     /// over meshes, so a tooltip drawn inside it would sit under the nodes' text.
+    ///
+    /// `selected` is the hop number drawn with a selection ring. `open` receives the hop a click
+    /// landed on; `context` also receives the window position of a right press on it.
     pub fn view<'a, M: 'a>(
         &'a self,
         palette: Palette,
         clock: &MotionClock,
         height: f32,
+        selected: Option<u8>,
+        open: impl Fn(u8, Option<IpAddr>) -> M + 'a,
+        context: impl Fn(u8, Option<IpAddr>, Point) -> M + 'a,
     ) -> Element<'a, M> {
         let canvas = Canvas::new(GraphProgram {
             graph: self,
             palette,
             clock: *clock,
+            selected,
+            open: Box::new(open),
+            context: Box::new(context),
         })
         .width(Length::Fill)
         .height(height);
@@ -342,20 +356,23 @@ impl Default for ViewState {
     }
 }
 
-struct GraphProgram<'a> {
+struct GraphProgram<'a, M> {
     graph: &'a PathGraph,
     palette: Palette,
     clock: MotionClock,
+    selected: Option<u8>,
+    open: Box<dyn Fn(u8, Option<IpAddr>) -> M + 'a>,
+    context: Box<dyn Fn(u8, Option<IpAddr>, Point) -> M + 'a>,
 }
 
-impl GraphProgram<'_> {
+impl<M> GraphProgram<'_, M> {
     fn base(&self, size: Size) -> Viewport {
         Viewport::fit(size, self.graph.content_bounds())
     }
 
     /// Records a redraw of the canvas's window and asks that window alone for the next one
     /// while the pulses travel.
-    fn pace_pulses<M>(
+    fn pace_pulses(
         &self,
         view: &mut ViewState,
         event: &Event,
@@ -385,6 +402,13 @@ impl GraphProgram<'_> {
             let c = self.graph.position(node, &self.clock);
             (world.x - c.x).abs() <= NODE_W / 2.0 && (world.y - c.y).abs() <= NODE_H / 2.0
         })
+    }
+
+    /// The hop (never the origin) under `cursor`.
+    fn hop_at(&self, vp: Viewport, cursor: Point) -> Option<(u8, Option<IpAddr>)> {
+        self.node_at(vp, cursor)
+            .filter(|node| !node.is_origin())
+            .map(|node| (node.ttl, node.address))
     }
 
     fn edge_points(&self, vp: Viewport, source: &PathNode, target: &PathNode) -> [Point; 4] {
@@ -476,6 +500,19 @@ impl GraphProgram<'_> {
         let top_left = Point::new(centre.x - size.width / 2.0, centre.y - size.height / 2.0);
         let shape = rune_frame(top_left, size, CLIP * s);
 
+        if self.selected == Some(node.ttl) && !node.is_origin() {
+            let ring = rune_frame(
+                Point::new(top_left.x - 6.0 * s, top_left.y - 6.0 * s),
+                Size::new(size.width + 12.0 * s, size.height + 12.0 * s),
+                (CLIP + 4.0) * s,
+            );
+            frame.stroke(
+                &ring,
+                Stroke::default()
+                    .with_color(with_alpha(p.accent, alpha))
+                    .with_width(2.0 * s.max(0.7)),
+            );
+        }
         if node.blamed {
             let halo = rune_frame(
                 Point::new(top_left.x - 3.0 * s, top_left.y - 3.0 * s),
@@ -633,7 +670,7 @@ impl GraphProgram<'_> {
     }
 }
 
-impl<M> canvas::Program<M> for GraphProgram<'_> {
+impl<M> canvas::Program<M> for GraphProgram<'_, M> {
     type State = ViewState;
 
     fn update(
@@ -655,10 +692,27 @@ impl<M> canvas::Program<M> for GraphProgram<'_> {
                 Some(Action::request_redraw().and_capture())
             }
             mouse::Event::ButtonReleased(Button::Left) => {
-                view.drag.take().map(|_| Action::request_redraw())
+                let (anchor, pan) = view.drag.take()?;
+                let Some(p) = position.filter(|p| distance(*p, anchor) <= CLICK_SLOP) else {
+                    return Some(Action::request_redraw());
+                };
+                view.pan = pan;
+                let vp = self.viewport(bounds.size(), view);
+                match self.hop_at(vp, p) {
+                    Some((ttl, address)) => Some(Action::publish((self.open)(ttl, address))),
+                    None => Some(Action::request_redraw()),
+                }
             }
             mouse::Event::ButtonPressed(Button::Right) => {
-                position?;
+                let p = position?;
+                let vp = self.viewport(bounds.size(), view);
+                if let Some((ttl, address)) = self.hop_at(vp, p) {
+                    let window = Point::new(bounds.x + p.x, bounds.y + p.y);
+                    self.graph.set_hover(None);
+                    return Some(
+                        Action::publish((self.context)(ttl, address, window)).and_capture(),
+                    );
+                }
                 view.zoom = 1.0;
                 view.pan = Vector::ZERO;
                 self.graph.set_hover(None);
@@ -735,6 +789,7 @@ impl<M> canvas::Program<M> for GraphProgram<'_> {
             scale: vp.scale,
             offset: vp.offset,
             palette: self.palette,
+            selected: self.selected,
         };
         let mut layers = vec![self.graph.cache.draw(renderer, size, key, |frame| {
             frame.with_clip(Rectangle::with_size(size), |frame| {
@@ -761,11 +816,22 @@ impl<M> canvas::Program<M> for GraphProgram<'_> {
         if view.drag.is_some() {
             mouse::Interaction::Grabbing
         } else if cursor.is_over(bounds) {
-            mouse::Interaction::Grab
+            let over_hop = cursor
+                .position_in(bounds)
+                .is_some_and(|p| self.hop_at(self.viewport(bounds.size(), view), p).is_some());
+            if over_hop {
+                mouse::Interaction::Pointer
+            } else {
+                mouse::Interaction::Grab
+            }
         } else {
             mouse::Interaction::default()
         }
     }
+}
+
+fn distance(a: Point, b: Point) -> f32 {
+    (a.x - b.x).hypot(a.y - b.y)
 }
 
 /// Which colour a tooltip row takes.
@@ -1233,6 +1299,119 @@ mod tests {
         smooth_scroll: true,
     };
 
+    fn silent(graph: &PathGraph, clock: MotionClock) -> GraphProgram<'_, ()> {
+        GraphProgram {
+            graph,
+            palette: Palette::default(),
+            clock,
+            selected: None,
+            open: Box::new(|_, _| ()),
+            context: Box::new(|_, _, _| ()),
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Sent {
+        Open(u8),
+        Context(u8, Point),
+    }
+
+    fn recording(graph: &PathGraph, clock: MotionClock) -> GraphProgram<'_, Sent> {
+        GraphProgram {
+            graph,
+            palette: Palette::default(),
+            clock,
+            selected: None,
+            open: Box::new(|ttl, _| Sent::Open(ttl)),
+            context: Box::new(|ttl, _, at| Sent::Context(ttl, at)),
+        }
+    }
+
+    /// The window point at the centre of the first hop's node.
+    fn first_hop_cursor(program: &GraphProgram<'_, Sent>, bounds: Rectangle) -> Point {
+        let view = ViewState::default();
+        let vp = program.viewport(bounds.size(), &view);
+        let node = program
+            .graph
+            .layout
+            .nodes
+            .iter()
+            .find(|n| !n.is_origin())
+            .unwrap();
+        vp.to_screen(program.graph.position(node, &program.clock))
+    }
+
+    fn published(action: Option<Action<Sent>>) -> Option<Sent> {
+        action.and_then(|a| a.into_inner().0)
+    }
+
+    #[test]
+    fn a_press_and_release_on_a_hop_opens_it_but_a_drag_does_not() {
+        let clock = MotionClock::new(Instant::now(), false);
+        let graph = single_hop_graph(&clock);
+        let program = recording(&graph, clock);
+        let bounds = Rectangle::new(Point::new(50.0, 40.0), Size::new(600.0, 300.0));
+        let local = first_hop_cursor(&program, bounds);
+        let at = Point::new(bounds.x + local.x, bounds.y + local.y);
+        let mut view = ViewState::default();
+        let send = |view: &mut ViewState, event: mouse::Event, at: Point| {
+            canvas::Program::<Sent>::update(
+                &program,
+                view,
+                &Event::Mouse(event),
+                bounds,
+                Cursor::Available(at),
+            )
+        };
+
+        send(&mut view, mouse::Event::ButtonPressed(Button::Left), at);
+        let click = send(&mut view, mouse::Event::ButtonReleased(Button::Left), at);
+        assert_eq!(published(click), Some(Sent::Open(1)));
+        assert_eq!(view.pan, Vector::ZERO);
+
+        send(&mut view, mouse::Event::ButtonPressed(Button::Left), at);
+        let moved = Point::new(at.x + 30.0, at.y);
+        send(
+            &mut view,
+            mouse::Event::CursorMoved { position: moved },
+            moved,
+        );
+        let drag = send(&mut view, mouse::Event::ButtonReleased(Button::Left), moved);
+        assert_eq!(published(drag), None);
+        assert_eq!(view.pan, Vector::new(30.0, 0.0));
+    }
+
+    #[test]
+    fn a_right_press_on_a_hop_asks_for_its_menu_and_elsewhere_resets_the_view() {
+        let clock = MotionClock::new(Instant::now(), false);
+        let graph = single_hop_graph(&clock);
+        let program = recording(&graph, clock);
+        let bounds = Rectangle::new(Point::new(50.0, 40.0), Size::new(600.0, 300.0));
+        let local = first_hop_cursor(&program, bounds);
+        let at = Point::new(bounds.x + local.x, bounds.y + local.y);
+        let mut view = ViewState {
+            pan: Vector::new(5.0, 5.0),
+            ..ViewState::default()
+        };
+        let send = |view: &mut ViewState, at: Point| {
+            canvas::Program::<Sent>::update(
+                &program,
+                view,
+                &Event::Mouse(mouse::Event::ButtonPressed(Button::Right)),
+                bounds,
+                Cursor::Available(at),
+            )
+        };
+
+        let menu = published(send(&mut view, at));
+        assert_eq!(menu, Some(Sent::Context(1, at)));
+        assert_eq!(view.pan, Vector::new(5.0, 5.0), "the view is kept");
+
+        let empty = Point::new(bounds.x + 2.0, bounds.y + 2.0);
+        assert_eq!(published(send(&mut view, empty)), None);
+        assert_eq!(view.pan, Vector::ZERO);
+    }
+
     /// A settled graph whose only hop is lossy enough to carry a danger pulse.
     fn danger_graph(clock: &MotionClock) -> PathGraph {
         let mut graph = PathGraph::new();
@@ -1249,14 +1428,10 @@ mod tests {
         at: Instant,
         gate: ScrollGate,
     ) -> Option<iced::window::RedrawRequest> {
-        let program = GraphProgram {
-            graph,
-            palette: Palette::default(),
-            clock,
-        };
+        let program = silent(graph, clock);
         let event = Event::Window(iced::window::Event::RedrawRequested(at));
         program
-            .pace_pulses::<()>(view, &event, gate)
+            .pace_pulses(view, &event, gate)
             .map(|action| action.into_inner().1)
     }
 
@@ -1354,11 +1529,7 @@ mod tests {
         let clock = MotionClock::new(Instant::now(), false);
         let mut graph = PathGraph::new();
         graph.set_layout(compute_path_layout(&[hop(1, 0.0)], None, None), &clock);
-        let program = GraphProgram {
-            graph: &graph,
-            palette: Palette::default(),
-            clock,
-        };
+        let program = silent(&graph, clock);
         let bounds = Rectangle::new(Point::new(50.0, 40.0), Size::new(600.0, 300.0));
         let mut view = ViewState::default();
         let send = |view: &mut ViewState, event: mouse::Event, at: Point| {
@@ -1454,11 +1625,7 @@ mod tests {
     fn hovering_a_node_publishes_once_and_leaving_clears_it() {
         let clock = MotionClock::new(Instant::now(), false);
         let graph = single_hop_graph(&clock);
-        let program = GraphProgram {
-            graph: &graph,
-            palette: Palette::default(),
-            clock,
-        };
+        let program = silent(&graph, clock);
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(600.0, 300.0));
         let mut view = ViewState::default();
         let vp = program.viewport(bounds.size(), &view);

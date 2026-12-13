@@ -20,6 +20,8 @@ use uplink_proto::client::ConnectionStatus;
 use super::chrome::ChromeState;
 use super::degraded::DegradedMode;
 use super::events_feed::EventsFeed;
+use super::destination::Destination;
+use super::scope::RouteScope;
 use super::startup::StartupState;
 use super::theming::ThemeSource;
 use crate::client::Failure;
@@ -110,8 +112,13 @@ pub struct AppCtx {
     pub can_request_elevation: bool,
     /// When the service restart in progress was acknowledged; the shell banner reads it.
     pub service_restart_since: Option<Instant>,
+    /// An entity action dialog is open; no second one opens until it closes.
+    pub entity_flow_open: bool,
     pending_config: Option<ConfigChanged>,
     pending_route: Option<Route>,
+    pending_tab: Option<Destination>,
+    pending_scope: Option<RouteScope>,
+    pending_entity_menu: Option<super::entity_menu::EntityMenuRequest>,
 }
 
 impl AppCtx {
@@ -162,8 +169,12 @@ impl AppCtx {
             single_instance: single_instance::State::default(),
             can_request_elevation: false,
             service_restart_since: None,
+            entity_flow_open: false,
             pending_config: None,
             pending_route: None,
+            pending_tab: None,
+            pending_scope: None,
+            pending_entity_menu: None,
         }
     }
 
@@ -189,6 +200,11 @@ impl AppCtx {
         ctx
     }
 
+    /// Builds lookup and search links from the providers chosen in Settings.
+    pub fn url_builder(&self) -> uplink_host::shell_actions::UrlBuilder {
+        uplink_host::shell_actions::UrlBuilder::new(&self.ui.lookup_providers)
+    }
+
     /// Applies a configuration change and queues the shell's reaction to it.
     pub fn update_config(&mut self, change: impl FnOnce(&mut UiConfig)) {
         if let Some(changed) = self.config.update(change) {
@@ -205,6 +221,20 @@ impl AppCtx {
     /// Asks the shell to show `route`.
     pub fn navigate(&mut self, route: Route) {
         self.pending_route = Some(route);
+        self.pending_tab = None;
+        self.pending_scope = None;
+    }
+
+    /// Asks the shell to show `destination`, selecting its tab when it names one.
+    pub fn navigate_destination(&mut self, destination: Destination) {
+        self.navigate(destination.route);
+        self.pending_tab = Some(destination);
+    }
+
+    /// Asks the shell to show `route` and hand `scope` to the screen that owns it.
+    pub fn navigate_scoped(&mut self, route: Route, scope: RouteScope) {
+        self.navigate(route);
+        self.pending_scope = Some(scope);
     }
 
     pub fn toast(&mut self, options: ToastOptions) -> u64 {
@@ -232,6 +262,23 @@ impl AppCtx {
 
     pub fn take_route_request(&mut self) -> Option<Route> {
         self.pending_route.take()
+    }
+
+    pub fn take_tab_request(&mut self) -> Option<Destination> {
+        self.pending_tab.take()
+    }
+
+    pub fn take_scope_request(&mut self) -> Option<RouteScope> {
+        self.pending_scope.take()
+    }
+
+    /// Asks the shell to open the context menu of an entity.
+    pub fn request_entity_menu(&mut self, request: super::entity_menu::EntityMenuRequest) {
+        self.pending_entity_menu = Some(request);
+    }
+
+    pub fn take_entity_menu_request(&mut self) -> Option<super::entity_menu::EntityMenuRequest> {
+        self.pending_entity_menu.take()
     }
 
     /// Re-resolves reduced motion from the setting and the OS preference.

@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 use iced::widget::{button, checkbox, column, container, row, scrollable, text, Column, Row};
 use iced::{time, window, Alignment, Element, Length, Subscription, Task, Theme};
 use uplink_app::kit::bar::BarState;
-use uplink_app::kit::chart::{ChartData, ChartKind, ChartState, Series, Tone, ValueFormat, YAxis};
+use uplink_app::kit::chart::{
+    ChartData, ChartId, ChartKind, ChartState, HoverSync, Series, Tone, TooltipOrder, ValueFormat,
+    YAxis,
+};
 use uplink_app::kit::gauge::GaugeState;
 use uplink_app::kit::heatgrid::HeatGridState;
 use uplink_app::kit::range_picker::{RangePicker, TimeRangePreset};
@@ -27,6 +30,9 @@ const LIVE_POINTS: usize = 300;
 const CORES: usize = 16;
 const SPARK_BASE: [f32; 3] = [40.0, 12.0, 25.0];
 const HISTORY_WIDTH_PX: f32 = 900.0;
+const LINKED_POINTS: i64 = 60;
+const LINKED_LINE: ChartId = ChartId(1);
+const LINKED_STACK: ChartId = ChartId(2);
 
 fn main() -> iced::Result {
     iced::application(Gallery::new, Gallery::update, Gallery::view)
@@ -70,6 +76,7 @@ enum Message {
     Reduced(bool),
     Live(bool),
     Theme(String),
+    LinkedHover(ChartId, Option<i64>),
 }
 
 struct Gallery {
@@ -85,6 +92,9 @@ struct Gallery {
     live_chart: ChartState,
     history: ChartState,
     stacked: ChartState,
+    linked_line: ChartState,
+    linked_stack: ChartState,
+    linked: HoverSync,
     gauges: Vec<(String, GaugeState)>,
     bars: Vec<BarState>,
     sparks: Vec<(String, Tone, SparklineState)>,
@@ -117,6 +127,14 @@ impl Gallery {
                 .with_y_axis(YAxis::AutoFromZero)
                 .with_value_format(ValueFormat::new(|v| format!("{v:.1} MB/s"))),
             stacked: ChartState::new(ChartKind::StackedBar),
+            linked_line: ChartState::new(ChartKind::Line)
+                .with_y_axis(YAxis::AutoFromZero)
+                .with_value_format(ValueFormat::new(|v| format!("{v:.0}%"))),
+            linked_stack: ChartState::new(ChartKind::StackedBar)
+                .with_value_format(ValueFormat::new(|v| format!("{v:.0}%")))
+                .with_tooltip_order(TooltipOrder::ValueDesc)
+                .with_tooltip_total("Total"),
+            linked: HoverSync::new(),
             gauges: ["CPU", "Memory", "Disk"]
                 .into_iter()
                 .map(|l| (l.to_owned(), GaugeState::new(0.0, Tone::Success)))
@@ -142,6 +160,7 @@ impl Gallery {
         gallery.theme.set_reduced_motion(reduced);
         gallery.seed_live();
         gallery.seed_sparks();
+        gallery.seed_linked();
         gallery.tick_heat();
         gallery.load_history(TimeRangePreset::OneHour.window_ending_at(now_unix_ms()));
         gallery.shuffle();
@@ -233,6 +252,42 @@ impl Gallery {
                 .collect();
             spark.replace(&history, &self.clock);
         }
+    }
+
+    fn seed_linked(&mut self) {
+        let end = now_unix_ms() / 1_000 * 1_000;
+        let xs: Vec<i64> = (0..LINKED_POINTS)
+            .map(|i| end - (LINKED_POINTS - 1 - i) * 10_000)
+            .collect();
+        let apps = ["Browser", "Editor", "Build", "Sync"];
+        let columns: Vec<Vec<f32>> = apps
+            .iter()
+            .map(|_| {
+                let mut v = 5.0 + self.rng.unit() * 25.0;
+                (0..LINKED_POINTS)
+                    .map(|_| {
+                        v = self.rng.walk(v, 6.0, 0.0, 40.0);
+                        v
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut line = ChartData::new(xs.clone());
+        let mut stack = ChartData::new(xs);
+        for (app, values) in apps.iter().zip(&columns) {
+            let values: Vec<Option<f32>> = values.iter().copied().map(Some).collect();
+            stack = stack.with_series(Series::new(*app, values));
+        }
+        let totals: Vec<Option<f32>> = (0..LINKED_POINTS as usize)
+            .map(|i| Some(columns.iter().map(|c| c[i]).sum::<f32>()))
+            .collect();
+        line = line.with_series(Series::new("Total", totals));
+        let other: Vec<Option<f32>> = (0..LINKED_POINTS)
+            .map(|_| Some(self.rng.unit() * 60.0))
+            .collect();
+        stack = stack.with_series(Series::new("Other", other).pinned_last());
+        self.linked_line.set_data(line, &self.clock);
+        self.linked_stack.set_data(stack, &self.clock);
     }
 
     fn tick_heat(&mut self) {
@@ -335,6 +390,14 @@ impl Gallery {
             }
             Message::Live(live) => self.live = live,
             Message::Theme(id) => self.theme.select(&id, self.clock.now()),
+            Message::LinkedHover(chart, ts) => {
+                if self.linked.update(chart, ts) {
+                    self.linked_line
+                        .set_guide(self.linked.guide_for(LINKED_LINE));
+                    self.linked_stack
+                        .set_guide(self.linked.guide_for(LINKED_STACK));
+                }
+            }
         }
         Task::none()
     }
@@ -428,6 +491,20 @@ impl Gallery {
         ]
         .spacing(6);
 
+        let linked = column![
+            self.linked_line
+                .view(clock, &p)
+                .height(120)
+                .wheel_zoom(false)
+                .on_hover(|ts| Message::LinkedHover(LINKED_LINE, ts)),
+            self.linked_stack
+                .view(clock, &p)
+                .height(160)
+                .wheel_zoom(false)
+                .on_hover(|ts| Message::LinkedHover(LINKED_STACK, ts)),
+        ]
+        .spacing(6);
+
         let gauges = Row::with_children(
             self.gauges
                 .iter()
@@ -486,6 +563,10 @@ impl Gallery {
                 self.panel("Gauges", gauges),
             ]
             .spacing(14),
+            self.panel(
+                "Linked charts (hover one, the other follows; stacked tooltip sorts by value with Other last and a total)",
+                linked
+            ),
             row![self.panel("Bars", bars), self.panel("Sparklines", sparks),].spacing(14),
             self.panel(
                 "Per-core load (heat grid)",

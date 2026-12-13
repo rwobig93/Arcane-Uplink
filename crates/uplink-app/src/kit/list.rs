@@ -5,7 +5,7 @@
 //! an optional header. Tables use `kit::table` instead.
 
 use iced::widget::{column, container, row};
-use iced::{Alignment, Background, Element, Length, Padding, Theme};
+use iced::{Alignment, Background, Element, Length, Padding, Rectangle, Theme};
 
 use super::focus_button::focus_button;
 use crate::theme::color::with_alpha;
@@ -21,6 +21,7 @@ pub struct ListRow<'a, M> {
     leading: Option<Element<'a, M>>,
     selected: bool,
     on_press: Option<M>,
+    on_context: Option<Box<dyn Fn(Rectangle) -> M + 'a>>,
     highlight: f32,
     padding: Padding,
 }
@@ -32,6 +33,7 @@ impl<'a, M: Clone + 'a> ListRow<'a, M> {
             leading: None,
             selected: false,
             on_press: None,
+            on_context: None,
             highlight: 0.0,
             padding: Padding::from(ROW_PADDING),
         }
@@ -45,6 +47,13 @@ impl<'a, M: Clone + 'a> ListRow<'a, M> {
 
     pub fn on_press(mut self, message: M) -> Self {
         self.on_press = Some(message);
+        self
+    }
+
+    /// Publishes the row bounds (window coordinates) when the focused row receives Shift+F10 or
+    /// the Menu key. Pair with `ContextRow` for the right press.
+    pub fn on_context(mut self, on_context: impl Fn(Rectangle) -> M + 'a) -> Self {
+        self.on_context = Some(Box::new(on_context));
         self
     }
 
@@ -67,58 +76,53 @@ impl<'a, M: Clone + 'a> ListRow<'a, M> {
         self
     }
 
-    pub fn view(self, p: Palette) -> Element<'a, M> {
-        let Self {
-            content,
-            leading,
-            selected,
-            on_press,
-            highlight,
-            padding,
-        } = self;
-
-        let Some(leading) = leading else {
-            return surface(p, content, selected, on_press, highlight, padding, true);
+    pub fn view(mut self, p: Palette) -> Element<'a, M> {
+        let Some(leading) = self.leading.take() else {
+            return self.surface(p, true);
         };
         // The border and idle fill belong to the container; the button only adds the hover and
         // selected wash, so the checkbox stays inside the same edge without being part of the press.
-        let press = surface(p, content, selected, on_press, highlight, padding, false);
+        let press = self.surface(p, false);
         container(row![leading, press].spacing(10).align_y(Alignment::Center))
             .padding([0.0, 4.0])
             .width(Length::Fill)
             .style(p.list_surface())
             .into()
     }
-}
 
-fn surface<'a, M: Clone + 'a>(
-    p: Palette,
-    content: Element<'a, M>,
-    selected: bool,
-    on_press: Option<M>,
-    highlight: f32,
-    padding: Padding,
-    bordered: bool,
-) -> Element<'a, M> {
-    let base = p.list_row(selected);
-    let quiet = p.row_button(selected);
-    focus_button(p, content)
-        .ring_radius(ROW_RADIUS)
-        .width(Length::Fill)
-        .padding(padding)
-        .on_press_maybe(on_press)
-        .style(move |theme: &Theme, status| {
-            let mut style = if bordered {
-                base(theme, status)
-            } else {
-                quiet(theme, status)
-            };
-            if highlight > 0.0 {
-                style.background = Some(Background::Color(with_alpha(p.accent, highlight)));
-            }
-            style
-        })
-        .into()
+    fn surface(self, p: Palette, bordered: bool) -> Element<'a, M> {
+        let Self {
+            content,
+            selected,
+            on_press,
+            on_context,
+            highlight,
+            padding,
+            ..
+        } = self;
+        let base = p.list_row(selected);
+        let quiet = p.row_button(selected);
+        let mut button = focus_button(p, content)
+            .ring_radius(ROW_RADIUS)
+            .width(Length::Fill)
+            .padding(padding)
+            .on_press_maybe(on_press)
+            .style(move |theme: &Theme, status| {
+                let mut style = if bordered {
+                    base(theme, status)
+                } else {
+                    quiet(theme, status)
+                };
+                if highlight > 0.0 {
+                    style.background = Some(Background::Color(with_alpha(p.accent, highlight)));
+                }
+                style
+            });
+        if let Some(on_context) = on_context {
+            button = button.on_context(on_context);
+        }
+        button.into()
+    }
 }
 
 /// A column of [`ListRow`]s under an optional header.

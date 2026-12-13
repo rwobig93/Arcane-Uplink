@@ -7,7 +7,9 @@ use uplink_proto::reachability::TargetStatus;
 use super::client::{fetch_and_save_report, Failure};
 use super::hop_table::HopRow;
 use super::model::export::{incidents_table, targets_table};
-use super::model::incident_events::{latest_blamed_hop, latest_path_change};
+use super::model::incident_events::{latest_path_change, ActiveCause};
+use super::model::incident_list::{visible_incidents, IncidentFilter};
+use super::model::incident_report::report_theme;
 use super::model::path_layout::compute_path_layout;
 use super::model::runs_history::{
     hop_latency_history_from_runs, hop_loss_history_from_runs, loss_history_from_runs,
@@ -15,7 +17,7 @@ use super::model::runs_history::{
 use super::target_editor::TargetEditor;
 use super::{
     HopChoice, Loadable, Message, State, TargetChoice, CONTEXT_RANGE, HISTORY_CHART_WIDTH,
-    HISTORY_MAX_POINTS, HISTORY_TAB, PATH_HISTORY_RANGE,
+    HISTORY_MAX_POINTS, HISTORY_TAB, INCIDENTS_TAB, PATH_HISTORY_RANGE, PATH_TAB,
 };
 use crate::format::{ExportFormat, ExportTable};
 use crate::kit::chart::{ChartData, ChartState, PointCountOptions, Series};
@@ -24,7 +26,9 @@ use crate::kit::focus_reveal::scroll_body_to_top;
 use crate::kit::toast::ToastOptions;
 use crate::motion::MotionClock;
 use crate::shell::ctx::AppCtx;
+use crate::shell::entity_actions::EntityShell;
 use uplink_core::time::now_unix_ms;
+use uplink_host::shell_actions::ShellActions;
 
 impl State {
     pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
@@ -36,16 +40,24 @@ impl State {
                     self.pending_delete = None;
                 } else if self.editor.as_ref().is_some_and(|e| !e.is_saving()) {
                     self.editor = None;
-                } else if self.pending_delete.is_none() && self.editor.is_none() {
+                } else if self.pending_delete.is_none()
+                    && self.editor.is_none()
+                    && self.hop_detail.take().is_none()
+                    && self.incident_detail.take().is_none()
+                {
                     self.path_history.close();
                 }
                 Task::none()
             }
             Message::Tab(index) => {
                 self.filter.clear();
+                self.incident_filter = IncidentFilter::default();
                 self.tabs.select(index, &ctx.clock);
                 if index == HISTORY_TAB {
                     return self.load_history();
+                }
+                if self.incident_target.take().is_some() {
+                    return self.load_incidents();
                 }
                 Task::none()
             }
@@ -73,6 +85,7 @@ impl State {
                     if let Ok(records) = result {
                         self.context.set_history(records);
                         self.recompute_path(&ctx.clock);
+                        return self.refresh_hop_incident();
                     }
                 }
                 Task::none()
@@ -105,11 +118,10 @@ impl State {
                 self.path_history.toggle(ts_unix_ms);
                 Task::none()
             }
-            Message::HopTable(message) => {
-                self.hop_table
-                    .update(message, &self.hop_rows, &self.hop_columns);
-                Task::none()
-            }
+            Message::HopTable(message) => self.on_hop_table(message, ctx),
+            Message::HopTableKey(key) => self.on_hop_key(key),
+            Message::HopMenu(ttl, address, at) => self.on_graph_menu(ttl, address, at, ctx),
+            Message::ShowHopHistory(ttl, address) => self.show_hop_history(ttl, address, ctx),
 
             Message::HistoryRange(range) => {
                 self.history_range = range;
@@ -164,10 +176,44 @@ impl State {
                 Task::none()
             }
             Message::ExportIncidents(format) => export(
-                incidents_table(self.incidents.records()),
+                incidents_table(&visible_incidents(
+                    self.incidents.records(),
+                    &self.incident_filter,
+                )),
                 "reachability-incidents".into(),
                 format,
             ),
+            Message::IncidentTarget(target) => {
+                self.incident_target = target;
+                self.load_incidents()
+            }
+            Message::IncidentScopeChanged(scope) => {
+                self.incident_filter.set_scope(scope);
+                Task::none()
+            }
+            Message::ToggleIncidentKind(kind) => {
+                self.incident_filter.toggle_kind(kind);
+                Task::none()
+            }
+            Message::IncidentMenu(key, trigger) => {
+                self.request_incident_menu(key, trigger, ctx);
+                Task::none()
+            }
+            Message::ShowTargetPath(target_id) => {
+                let select = self.select(Some(target_id), ctx);
+                self.tabs.select(PATH_TAB, &ctx.clock);
+                select
+            }
+            Message::RevealReport(path) => Task::perform(
+                ShellActions::reveal_async(path.to_string_lossy().into_owned()),
+                Message::Revealed,
+            ),
+            Message::Revealed(result) => {
+                if let Some(toast) = EntityShell::toast_for(&result) {
+                    ctx.toast(toast);
+                }
+                Task::none()
+            }
             Message::SaveReport(key, format) => {
                 if self.report_busy.is_some() {
                     return Task::none();
@@ -175,15 +221,20 @@ impl State {
                 self.report_errors.remove(&key);
                 self.report_busy = Some((key.clone(), format));
                 let client = self.client.clone();
+                // Captured now, so a theme change while the agent renders does not matter.
+                let spec = ctx.theme.spec();
+                let theme = report_theme(&spec.name, &spec.palette);
                 Task::perform(
-                    fetch_and_save_report(client, key.clone(), format),
+                    fetch_and_save_report(client, key.clone(), format, theme),
                     move |result| Message::ReportSaved(key, result),
                 )
             }
             Message::ReportSaved(key, result) => {
-                self.report_busy = None;
+                let format = self.report_busy.take().map(|(_, format)| format);
+                self.report_retry.remove(&key);
                 match result {
                     Ok(ExportOutcome::Saved(path)) => {
+                        self.saved_reports.insert(key, path.clone());
                         ctx.toast(
                             ToastOptions::success(path.display().to_string())
                                 .title("Incident report saved"),
@@ -191,11 +242,63 @@ impl State {
                     }
                     Ok(ExportOutcome::Cancelled) => {}
                     Ok(ExportOutcome::Failed(reason)) => {
+                        self.report_retry.extend(format.map(|f| (key.clone(), f)));
                         self.report_errors.insert(key, reason);
                     }
                     Err(failure) => {
+                        self.report_retry.extend(format.map(|f| (key.clone(), f)));
                         self.report_errors.insert(key, failure.message());
                     }
+                }
+                Task::none()
+            }
+
+            Message::OpenIncident(key) => self.open_incident(key, ctx),
+            Message::CloseIncident => {
+                self.incident_detail = None;
+                Task::none()
+            }
+            Message::IncidentLoaded(key, result) => self.on_incident_loaded(key, result),
+            Message::IncidentFollowingLoaded(key, result) => {
+                if let Some(detail) = &mut self.incident_detail {
+                    detail.set_following(&key, result);
+                }
+                Task::none()
+            }
+            Message::IncidentAnalysisLoaded(key, result) => {
+                if let Some(detail) = &mut self.incident_detail {
+                    detail.set_analysis(&key, result);
+                }
+                Task::none()
+            }
+            Message::ShowIncidentList => {
+                self.incident_detail = None;
+                self.tabs.select(INCIDENTS_TAB, &ctx.clock);
+                Task::none()
+            }
+            Message::OpenIncidentHop(target_id, ttl, address) => {
+                self.open_incident_hop(target_id, ttl, address, ctx)
+            }
+            Message::OpenHop(ttl, address) => self.open_hop_from_graph(ttl, address),
+            Message::CloseHop => {
+                self.hop_detail = None;
+                Task::none()
+            }
+            Message::HopAnalysisLoaded(key, result) => {
+                if let Some(detail) = &mut self.hop_detail {
+                    detail.set_analysis(&key, result);
+                }
+                Task::none()
+            }
+            Message::HopHistoryLoaded(key, result) => {
+                if let Some(detail) = &mut self.hop_detail {
+                    detail.set_history(&key, result);
+                }
+                Task::none()
+            }
+            Message::HopHistoryPage(page) => {
+                if let Some(detail) = &mut self.hop_detail {
+                    detail.go_to_page(page);
                 }
                 Task::none()
             }
@@ -349,6 +452,7 @@ impl State {
             ),
             self.reload_targets(),
             self.load_incidents(),
+            self.retry_incident(),
         ];
         if let Some(id) = self.selected.clone() {
             tasks.push(self.load_path(id));
@@ -393,16 +497,20 @@ impl State {
                     .filter(|id| targets.iter().any(|s| &s.target.id == *id))
                     .cloned();
                 let first = targets.first().map(|s| s.target.id.clone());
+                let state_before = self.selected_target().map(|s| s.state);
                 self.targets = Loadable::Ready(targets);
                 match keep {
                     Some(_) => {
                         // A first run can arrive through a reload rather than the live topic.
-                        if self.latest_run.is_none() {
+                        let first_run = self.latest_run.is_none();
+                        if first_run {
                             self.latest_run =
                                 self.selected_target().and_then(|s| s.last_run.clone());
-                            if self.latest_run.is_some() {
-                                self.recompute_path(&ctx.clock);
-                            }
+                        }
+                        // The likely cause follows the target state, which only a reload carries.
+                        let state_changed = self.selected_target().map(|s| s.state) != state_before;
+                        if state_changed || (first_run && self.latest_run.is_some()) {
+                            self.recompute_path(&ctx.clock);
                         }
                         self.refresh_hop_choices();
                     }
@@ -435,6 +543,7 @@ impl State {
         self.rolling_hops = Loadable::Idle;
         self.context.reset(id.clone());
         self.path_history.close();
+        self.hop_detail = None;
         self.path_graph.clear();
         self.hop_table.select(None);
         self.history_hop = None;
@@ -490,7 +599,12 @@ impl State {
             return;
         };
         let records = self.context.records();
-        let blamed = latest_blamed_hop(records, &target_id).cloned();
+        let blamed = self
+            .selected_target()
+            .and_then(|status| {
+                ActiveCause::resolve(records, &target_id, status.state, self.latest_run.as_ref())
+            })
+            .cloned();
         let change = latest_path_change(records, &target_id);
         let hops = self.displayed_hops().to_vec();
         self.hop_rows = HopRow::rows(&hops, blamed.as_ref());
@@ -599,13 +713,14 @@ impl State {
     }
 
     pub(super) fn load_incidents(&mut self) -> Task<Message> {
-        self.incidents.reset(None);
+        self.incidents.reset(self.incident_target.clone());
         self.incidents_status = Loadable::Loading;
         let range = self.incidents_range;
         Task::perform(
-            self.client
-                .clone()
-                .events(None, range.window_ending_at(now_unix_ms())),
+            self.client.clone().events(
+                self.incident_target.clone(),
+                range.window_ending_at(now_unix_ms()),
+            ),
             move |r| Message::IncidentsLoaded(range, r),
         )
     }

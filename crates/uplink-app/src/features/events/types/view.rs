@@ -15,7 +15,7 @@ use super::model::{
 };
 use super::{direction_slot, slot, Browse, Load, Message, Save, TypesState};
 use crate::config::UiConfig;
-use crate::copy::{event_kind_label, CriticalityLabels};
+use crate::copy::{event_kind_label, CriticalityLabels, ExclusionCopy};
 use crate::kit::badge::Badge;
 use crate::kit::collapsible::Collapsible;
 use crate::kit::empty_state::EmptyState;
@@ -133,15 +133,17 @@ fn options_body<'a>(
         return None;
     }
     Some(match kind {
-        EventKind::NetworkThroughput => throughput_threshold(state, editable, p),
         EventKind::SystemFileChanged => system_files(state, editable, p),
         _ => {
             let mut body = column![].spacing(14);
+            if *kind == EventKind::NetworkThroughput {
+                body = body.push(throughput_threshold(state, editable, p));
+            }
             if NetworkFirstSeenOptions::applies_to(kind) {
                 body = body.push(ignore_system(state, kind, editable, p));
             }
-            if kind.supports_exclusions() {
-                body = body.push(exclusions_block(state, kind, editable, p));
+            if let Some(block) = exclusions_block(state, kind, editable, p) {
+                body = body.push(block);
             }
             body.into()
         }
@@ -322,6 +324,14 @@ fn kind_row(row_data: &Row, editable: bool, p: Palette) -> Element<'static, Mess
     })
     .size(12)
     .color(p.text_muted);
+    let mut notes = column![default_note].spacing(2).width(110);
+    if !row_data.excluded.is_empty() {
+        notes = notes.push(
+            text(format!("{} excluded", row_data.excluded.len()))
+                .size(12)
+                .color(p.text_secondary),
+        );
+    }
     let reset = small_button(
         p,
         "Reset to default",
@@ -333,7 +343,7 @@ fn kind_row(row_data: &Row, editable: bool, p: Palette) -> Element<'static, Mess
         switch,
         labels,
         levels,
-        column![default_note].width(110),
+        notes,
         reset,
     ]
     .spacing(12)
@@ -358,31 +368,29 @@ fn throughput_threshold(state: &TypesState, editable: bool, p: Palette) -> Eleme
     for direction in DIRECTIONS {
         block = block.push(direction_row(state, direction, editable, p));
     }
-    column![
-        block,
-        exclusions_block(state, &EventKind::NetworkThroughput, editable, p)
-    ]
-    .spacing(14)
-    .into()
+    block.into()
 }
 
-/// The apps excluded from `kind`, each with an X that removes it. Apps are added from an event's
-/// details, since their ids are opaque hashes.
+/// The entities excluded from `kind`, each with an X that removes it, or `None` for a kind
+/// without excludable entities. Entities are added from an event's details, since their keys
+/// are opaque.
 fn exclusions_block<'a>(
     state: &'a TypesState,
     kind: &EventKind,
     editable: bool,
     p: Palette,
-) -> Element<'a, Message> {
+) -> Option<Element<'a, Message>> {
+    let copy = ExclusionCopy(kind.exclusion_subject()?);
     let items = state
         .draft
         .exclusions(kind)
         .iter()
         .map(|entry| {
-            let subtitle = entry
-                .exe_path
-                .clone()
-                .unwrap_or_else(|| entry.app_identity_id.clone());
+            let subtitle = match (&entry.detail, copy.shows_key()) {
+                (Some(detail), _) => detail.clone(),
+                (None, true) => entry.key.clone(),
+                (None, false) => String::new(),
+            };
             ExclusionItem::new(entry.label.clone(), subtitle)
         })
         .collect();
@@ -391,24 +399,20 @@ fn exclusions_block<'a>(
         Message::RemoveExclusion(remove_kind.clone(), index)
     })
     .editable(editable)
-    .empty_text("No apps are excluded")
+    .empty_text(copy.empty())
     .view(p);
-    column![
-        text("Excluded apps").size(13).color(p.text),
-        text(format!(
-            "Apps listed here never raise {} events. Add one from an event's details, or \
-             remove it here.",
-            event_kind_label(kind)
-        ))
-        .size(12)
-        .color(p.text_secondary),
-        list,
-        text("Add from an event's details")
-            .size(12)
-            .color(p.text_muted),
-    ]
-    .spacing(6)
-    .into()
+    Some(
+        column![
+            text(copy.title()).size(13).color(p.text),
+            text(copy.description(kind)).size(12).color(p.text_secondary),
+            list,
+            text("Add from an event's details")
+                .size(12)
+                .color(p.text_muted),
+        ]
+        .spacing(6)
+        .into(),
+    )
 }
 
 fn direction_row(
@@ -614,15 +618,16 @@ mod tests {
             .filter(|row| options_body(&state, &row.kind, true, p).is_some())
             .map(|row| row.kind)
             .collect();
-        assert_eq!(
-            with_body,
-            [
-                EventKind::NetworkFirstSeen,
-                EventKind::NetworkServiceFirstSeen,
-                EventKind::NetworkThroughput,
-                EventKind::SystemFileChanged
-            ]
-        );
+        let expected: Vec<_> = state
+            .draft
+            .rows()
+            .into_iter()
+            .map(|row| row.kind)
+            .filter(|kind| kind.supports_exclusions() || *kind == EventKind::SystemFileChanged)
+            .collect();
+        assert_eq!(with_body, expected);
+        assert!(with_body.contains(&EventKind::InstallAdded));
+        assert!(!with_body.contains(&EventKind::AgentUpdateAvailable));
     }
 
     #[test]
@@ -640,29 +645,42 @@ mod tests {
     #[test]
     fn the_exclusions_block_builds_with_and_without_entries() {
         let p = Palette::default();
-        let kind = EventKind::NetworkThroughput;
+        use uplink_proto::events::{EntityExclusion, EventSettings};
         let mut state = ready();
-        let _ = exclusions_block(&state, &kind, true, p);
+        let kinds: Vec<_> = state
+            .draft
+            .rows()
+            .into_iter()
+            .map(|row| row.kind)
+            .filter(EventKind::supports_exclusions)
+            .collect();
+        assert!(kinds.len() > 1);
         let _ = throughput_threshold(&state, true, p);
-        let settings = uplink_proto::events::EventSettings::default()
-            .with_exclusion(
-                &kind,
-                uplink_proto::events::AppExclusion::new(
-                    "app-1",
-                    "chrome.exe",
-                    Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".into()),
-                ),
-            )
-            .with_exclusion(
-                &kind,
-                uplink_proto::events::AppExclusion::new("app-2", "backup", None),
-            );
-        state.draft = super::super::Draft::new(settings);
-        for editable in [true, false] {
-            let _ = exclusions_block(&state, &kind, editable, p);
-            let _ = options_body(&state, &kind, editable, p).expect("a body");
+        for kind in &kinds {
+            assert!(exclusions_block(&state, kind, true, p).is_some());
         }
-        let _ = tab(&state, p, &UiConfig::default());
+        assert!(exclusions_block(&state, &EventKind::AgentUpdateAvailable, true, p).is_none());
+        for count in [1, 3] {
+            let mut settings = EventSettings::default();
+            for kind in &kinds {
+                for index in 0..count {
+                    let entry = EntityExclusion::new(
+                        format!("key-{index}"),
+                        format!("name {index}"),
+                        (index == 0).then(|| "/opt/tool".to_owned()),
+                    );
+                    settings = settings.with_exclusion(kind, entry);
+                }
+            }
+            state.draft = super::super::Draft::new(settings);
+            for kind in &kinds {
+                for editable in [true, false] {
+                    let _ = exclusions_block(&state, kind, editable, p).expect("a block");
+                    let _ = options_body(&state, kind, editable, p).expect("a body");
+                }
+            }
+            let _ = tab(&state, p, &UiConfig::default());
+        }
     }
 
     #[test]

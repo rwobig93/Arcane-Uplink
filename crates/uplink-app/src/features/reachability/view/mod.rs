@@ -1,6 +1,9 @@
 //! Rendering for the reachability screen.
 
 mod history;
+mod evidence;
+mod hop_detail;
+mod incident_detail;
 mod incidents;
 mod path;
 mod path_history;
@@ -127,6 +130,12 @@ fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Eleme
             .footer(footer)
             .dismissible(!state.deleting)
             .view(p);
+    }
+    if let Some(detail) = &state.hop_detail {
+        return hop_detail::dialog(state, detail, p, page);
+    }
+    if let Some(detail) = &state.incident_detail {
+        return incident_detail::dialog(state, detail, p, page);
     }
     if state.path_history.is_open() {
         return path_history::dialog(state, p, page);

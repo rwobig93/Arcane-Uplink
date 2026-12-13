@@ -1,7 +1,8 @@
-//! Data storage tab: how long history is kept, the database size cap and the reading interval.
+//! Data storage tab: how long history is kept, the database size cap, the reading interval and
+//! whether per-app usage is recorded.
 //!
-//! The retention windows live in the agent's storage settings and the reading interval in its
-//! resources settings, so one Save writes whichever of the two changed.
+//! The retention windows live in the agent's storage settings and the reading interval and the
+//! per-app switch in its resources settings, so one Save writes whichever of the two changed.
 
 use std::ops::RangeInclusive;
 
@@ -19,6 +20,7 @@ use super::validation::{
     parse_number, seconds_text, validate_sampling_seconds, validate_whole_in,
     MAX_SAMPLE_INTERVAL_MS,
 };
+use crate::kit::checkbox;
 use crate::kit::modal::Modal;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::{ButtonKind, Palette};
@@ -45,6 +47,7 @@ pub enum Message {
     NetworkHistory(String),
     MaxSize(String),
     Sampling(String),
+    ProcessHistory(bool),
     Save,
     ConfirmSave,
     CancelSave,
@@ -62,6 +65,7 @@ struct Inputs {
     network_history: String,
     max_size: String,
     sampling: String,
+    process_history: bool,
 }
 
 impl Inputs {
@@ -76,6 +80,7 @@ impl Inputs {
             network_history: storage.network_history_days.to_string(),
             max_size: storage.max_database_gb.to_string(),
             sampling: seconds_text(resources.sample_interval_ms),
+            process_history: resources.process_history_enabled,
         }
     }
 }
@@ -247,6 +252,7 @@ impl State {
             Message::NetworkHistory(text) => self.edit(|i| i.network_history = text),
             Message::MaxSize(text) => self.edit(|i| i.max_size = text),
             Message::Sampling(text) => self.edit(|i| i.sampling = text),
+            Message::ProcessHistory(on) => self.edit(|i| i.process_history = on),
             Message::Save => {
                 let Some((storage, _)) = self.pending_change() else {
                     return Task::none();
@@ -293,7 +299,10 @@ impl State {
             return None;
         }
         let (storage, ms) = Checked::new(&self.inputs).valid()?;
-        (storage != loaded.0 || ms != loaded.1.sample_interval_ms).then_some((storage, ms))
+        let changed = storage != loaded.0
+            || ms != loaded.1.sample_interval_ms
+            || self.inputs.process_history != loaded.1.process_history_enabled;
+        changed.then_some((storage, ms))
     }
 
     fn start_save(&mut self, client: &SettingsClient) -> Task<Message> {
@@ -302,6 +311,7 @@ impl State {
             return Task::none();
         };
         let (old_storage, old_resources) = (loaded.0, loaded.1.clone());
+        let process_history = self.inputs.process_history;
         self.save = Save::Pending;
         let client = client.clone();
         Task::perform(
@@ -311,9 +321,12 @@ impl State {
                 } else {
                     old_storage
                 };
-                let saved_resources = if ms != old_resources.sample_interval_ms {
+                let saved_resources = if ms != old_resources.sample_interval_ms
+                    || process_history != old_resources.process_history_enabled
+                {
                     let mut resources = old_resources;
                     resources.sample_interval_ms = ms;
+                    resources.process_history_enabled = process_history;
                     client.save_resource_settings(resources).await?
                 } else {
                     old_resources
@@ -461,7 +474,23 @@ impl State {
                 input(Message::Sampling),
                 checked.sampling.as_ref().err(),
                 p,
-            ));
+            ))
+            .push({
+                let label = "Record which apps use CPU, memory and disk";
+                let toggle = if editable {
+                    checkbox::labelled(&p, label, self.inputs.process_history, Message::ProcessHistory)
+                } else {
+                    checkbox::disabled(&p, self.inputs.process_history, Some(label.to_owned()))
+                };
+                column![
+                    toggle,
+                    hint(
+                        "Feeds the per-app charts on the Resources History tab with one reading every 10 seconds. Turning it off stops new recording; what is stored ages out with the history windows above.",
+                        p,
+                    ),
+                ]
+                .spacing(4)
+            });
         if let Some(order) = checked.order {
             body = body.push(error_line(order, p));
         }
@@ -620,6 +649,26 @@ mod tests {
         let _ = state.update(Message::MaxSize("2".into()), &client, &mut ctx);
         let _ = state.update(Message::Save, &client, &mut ctx);
         assert!(state.confirming);
+    }
+
+    #[test]
+    fn turning_per_app_recording_off_is_a_savable_change() {
+        let (_rt, client, mut ctx) = fixture();
+        let mut state = ready(&client, &mut ctx);
+        assert!(state.inputs.process_history, "recording is on by default");
+        assert!(state.pending_change().is_none());
+
+        let _ = state.update(Message::ProcessHistory(false), &client, &mut ctx);
+        assert!(state.pending_change().is_some());
+        let _ = state.update(Message::Save, &client, &mut ctx);
+        assert!(!state.confirming);
+        assert!(state.save.is_pending());
+
+        let mut saved = loaded();
+        saved.1.process_history_enabled = false;
+        let _ = state.update(Message::Saved(Ok(saved)), &client, &mut ctx);
+        assert!(!state.inputs.process_history);
+        assert!(state.pending_change().is_none());
     }
 
     #[test]

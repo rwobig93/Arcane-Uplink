@@ -11,6 +11,7 @@ use super::model::incident_events::live_incident_record;
 use super::{Loadable, Message, State, HISTORY_TAB, OWNER, PATH_TAB, STATUS_TAB};
 use crate::features::Route;
 use crate::kit::modal;
+use crate::kit::table::TableKey;
 use crate::motion::{Animate, MotionClock};
 use crate::shell::ctx::AppCtx;
 use crate::shell::pillar::PillarEvent;
@@ -24,9 +25,15 @@ impl State {
         } else {
             Subscription::none()
         };
+        let hop_keys = if visible && self.hop_table_has_keyboard() {
+            iced::event::listen_with(hop_key_pressed)
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
             Subscription::run_with((connected, visible), activity_changes),
             escape,
+            hop_keys,
         ])
     }
 
@@ -162,6 +169,22 @@ impl State {
             self.recompute_path(&ctx.clock);
         }
         self.reload_targets()
+    }
+}
+
+fn hop_key_pressed(
+    event: iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    if status == iced::event::Status::Captured {
+        return None;
+    }
+    match event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) => {
+            TableKey::from_key(&key).map(Message::HopTableKey)
+        }
+        _ => None,
     }
 }
 

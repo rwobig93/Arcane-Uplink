@@ -33,6 +33,7 @@ use self::client::{stream_source, Failure, FirstSeenHistory, NetworkClient, Stre
 use self::geoip::{database_missing, GeoIp};
 use self::grid::Grid;
 use self::history::History;
+pub use self::history::HistoryScope;
 use self::history_entries::{HistoryEntries, Slot};
 use self::home::HomeLocationPrompt;
 use self::lib::degraded_labels::NetworkDataAvailability;
@@ -61,6 +62,8 @@ const HOSTS_TAB: usize = 1;
 const HISTORY_TAB: usize = 2;
 const MAP_TAB: usize = 3;
 const NEW_APPS_TAB: usize = 4;
+/// Deep-link names of the tabs, in tab order.
+pub const TAB_SLUGS: [&str; 5] = ["live", "hosts", "history", "map", "new-apps"];
 const TABLE_HEIGHT: f32 = 360.0;
 const DETAIL_HEIGHT: f32 = 240.0;
 
@@ -111,6 +114,10 @@ pub enum Message {
     CloseLiveDetail,
     CloseHostDetail,
     HistoryApp(ComboboxMessage<AppChoice>),
+    /// Opens the History tab scoped to one app.
+    OpenHistory(HistoryScope),
+    /// Drops the app scope and the entries filter; the range stays.
+    HistoryResetScope,
     HistoryApps {
         generation: u64,
         result: Result<Vec<AppRef>, Failure>,
@@ -225,30 +232,16 @@ impl State {
                 Task::batch([load, map])
             }
             Message::Key(key) => self.on_key(key, ctx),
-            Message::Tab(index) => {
-                self.tabs.select(index, &ctx.clock);
-                if !self.filter.is_empty() {
-                    self.filter.clear();
-                    self.rebuild(ctx);
-                }
-                let new_apps = if index == NEW_APPS_TAB {
-                    self.load_new_apps()
-                } else {
-                    Task::none()
-                };
-                let apps = if index == HISTORY_TAB {
-                    self.history.load_apps(&self.client, now_unix_ms())
-                } else {
-                    Task::none()
-                };
-                let geoip = if index == HOSTS_TAB && self.geoip.needs_load() {
-                    Task::perform(self.client.clone().geoip(), Message::GeoipLoaded)
-                } else {
-                    Task::none()
-                };
-                let map = self.tick_map();
-                self.sync_map(ctx, true);
-                Task::batch([self.load_history_if_needed(ctx), new_apps, apps, geoip, map])
+            Message::Tab(index) => self.select_tab(index, ctx),
+            Message::OpenHistory(scope) => {
+                self.history
+                    .select_app(scope.app_identity_id, scope.display_name);
+                self.select_tab(HISTORY_TAB, ctx)
+            }
+            Message::HistoryResetScope => {
+                self.history.clear_scope();
+                self.history_entries.set_filter(String::new());
+                self.load_history_if_needed(ctx)
             }
             Message::Filter(query) => {
                 self.filter = query;
@@ -379,12 +372,14 @@ impl State {
                 task
             }
             Message::NewAppsLoaded(result) => {
-                if let Ok(history) = result {
+                match result {
                     // A reply for a range the user has since left must not replace the list.
-                    if self.new_apps.expects(history.range) {
+                    Ok(history) if self.new_apps.expects(history.range) => {
                         self.new_apps
                             .on_history(&history.records, history.recorded, &ctx.clock);
                     }
+                    Ok(_) => {}
+                    Err(failure) => self.new_apps.set_load_error(failure.message()),
                 }
                 Task::none()
             }
@@ -495,7 +490,7 @@ impl State {
             .map(Message::Map)
     }
 
-    /// Loads recorded first-seen events; a failure leaves the live entries as they are.
+    /// Loads recorded first-seen events; a failure keeps the live entries and is shown on the tab.
     fn load_new_apps(&mut self) -> Task<Message> {
         let range = self.new_apps.begin_load(now_unix_ms());
         Task::perform(
@@ -689,6 +684,32 @@ impl State {
             unit,
             geoip_missing,
         ));
+    }
+
+    fn select_tab(&mut self, index: usize, ctx: &mut AppCtx) -> Task<Message> {
+        self.tabs.select(index, &ctx.clock);
+        if !self.filter.is_empty() {
+            self.filter.clear();
+            self.rebuild(ctx);
+        }
+        let new_apps = if index == NEW_APPS_TAB {
+            self.load_new_apps()
+        } else {
+            Task::none()
+        };
+        let apps = if index == HISTORY_TAB {
+            self.history.load_apps(&self.client, now_unix_ms())
+        } else {
+            Task::none()
+        };
+        let geoip = if index == HOSTS_TAB && self.geoip.needs_load() {
+            Task::perform(self.client.clone().geoip(), Message::GeoipLoaded)
+        } else {
+            Task::none()
+        };
+        let map = self.tick_map();
+        self.sync_map(ctx, true);
+        Task::batch([self.load_history_if_needed(ctx), new_apps, apps, geoip, map])
     }
 
     /// Loads the history chart when its tab is shown and it is not showing the effective app.
@@ -938,6 +959,65 @@ mod tests {
         assert_eq!(state.filter, "example");
         let _ = state.update(Message::Tab(HOSTS_TAB), &mut ctx);
         assert!(state.filter.is_empty());
+    }
+
+    #[test]
+    fn opening_the_history_scopes_it_and_reset_clears_scope_and_entries_filter() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        let mut state = State::new(&ctx);
+        let _ = state.update(Message::Filter("example".into()), &mut ctx);
+        let _ = state.update(
+            Message::OpenHistory(HistoryScope {
+                app_identity_id: "app-1".into(),
+                display_name: "Alpha".into(),
+            }),
+            &mut ctx,
+        );
+        assert_eq!(state.tabs.selected(), HISTORY_TAB);
+        assert_eq!(state.history.selected_app(), Some("app-1"));
+        assert_eq!(state.history.selected_name(), "Alpha");
+        assert!(state.filter.is_empty());
+
+        let _ = state.update(Message::HistoryFilter("curl".into()), &mut ctx);
+        assert_eq!(state.history_entries.filter(), "curl");
+        let _ = state.update(Message::HistoryResetScope, &mut ctx);
+        assert_eq!(state.history.selected_app(), None);
+        assert_eq!(state.history_entries.filter(), "");
+        assert_eq!(state.tabs.selected(), HISTORY_TAB);
+    }
+
+    #[test]
+    fn a_scoped_history_without_traffic_shows_the_notice_and_the_reset_button() {
+        use crate::shell::ctx::ViewCtx;
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        let mut state = State::new(&ctx);
+        let _ = state.update(
+            Message::OpenHistory(HistoryScope {
+                app_identity_id: "app-1".into(),
+                display_name: "Alpha".into(),
+            }),
+            &mut ctx,
+        );
+        let _ = state.update(
+            Message::HistoryLoaded {
+                generation: state.history.generation(),
+                result: Ok(TrafficHistory {
+                    app_identity_id: Some("app-1".into()),
+                    tx_bps: Vec::new(),
+                    rx_bps: Vec::new(),
+                }),
+            },
+            &mut ctx,
+        );
+        assert!(state.history.scope_is_empty());
+        assert_eq!(state.history.selected_name(), "Alpha");
+        let view = ViewCtx::new(&ctx);
+        let _ = state.view(&view);
+
+        let _ = state.update(Message::HistoryResetScope, &mut ctx);
+        assert!(!state.history.scope_is_empty());
     }
 
     #[test]

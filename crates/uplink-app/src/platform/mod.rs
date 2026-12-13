@@ -2,15 +2,16 @@
 
 pub mod autostart;
 pub mod display_server;
+pub mod elevated_request;
 pub mod elevation;
 pub mod frame_probe;
 pub mod icon;
 pub mod notifications;
 pub mod relaunch;
 pub mod renderer;
-pub mod reveal;
 pub mod single_instance;
 pub mod tray;
+pub mod uninstall;
 pub mod ui_thread;
 pub mod window_shape;
 

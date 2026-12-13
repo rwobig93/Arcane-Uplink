@@ -1,17 +1,22 @@
-//! Temperatures tab: CPU and motherboard, GPU, drive and battery sensors, plus the actions that
-//! bring back the CPU package sensor on Windows PCs without one: install PawnIO, start its
-//! stopped driver, repair it, or show the manual steps.
-
-use std::path::PathBuf;
-use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+//! Temperatures tab: CPU and motherboard, GPU, drive and battery sensors, plus the one action
+//! that brings back the CPU package sensor on Windows PCs without one, chosen by the agent's
+//! diagnosis of PawnIO: install, repair, turn on or restart its device, start a legacy driver,
+//! or show the manual steps.
 
 use iced::widget::{column, row, space, text};
 use iced::{Alignment, Element, Length, Task};
+use uplink_core::SafeUrl;
+use uplink_host::shell_actions::ShellActions;
 use uplink_proto::resources::{
-    CpuTempCause, GpuStats, ResourceCapabilities, TemperatureKind, TemperatureReading,
+    CpuSensorRemedy, CpuSensorState, CpuSensorStatus, CpuTempCause, GpuStats, ResourceCapabilities,
+    TemperatureKind, TemperatureReading,
 };
 
+use super::cpu_sensor_details::{CpuSensorDetails, DetailsMessage};
+use super::cpu_sensor_repair::{
+    is_valid_instance_id, CheckPhase, CpuSensorRepair, RemedyAction, RepairMessage,
+};
+use crate::format::time::format_time_of_day_local;
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::command_block::{self, CommandBlock};
 use crate::kit::empty_state::EmptyState;
@@ -19,7 +24,7 @@ use crate::kit::focus_button::focus_button;
 use crate::kit::form::action_button;
 use crate::kit::modal::Modal;
 use crate::kit::panel::Panel;
-use crate::platform::elevation::{ElevatedLaunch, Elevation, ElevationError};
+use crate::kit::toast::ToastOptions;
 use crate::shell::ctx::AppCtx;
 use crate::theme::{ButtonKind, Palette};
 
@@ -31,44 +36,20 @@ const NO_SENSOR_DETAIL: &str = "Windows reads the thermal zones the firmware rep
 /// Start of the reason the agent sends on a virtual machine.
 const VIRTUAL_MACHINE_REASON_PREFIX: &str = "This PC is a virtual machine";
 const VIRTUAL_MACHINE_TITLE: &str = "No CPU temperature sensor in a virtual machine";
-const ENABLE_LABEL: &str = "Enable CPU temperature";
-const ENABLE_HELP: &str = "Installs the PawnIO driver, which reads the CPU's own temperature \
-                           sensor. Windows asks for administrator approval.";
-const ENABLE_INSTALLING: &str = "Installing PawnIO. Approve the Windows prompt to continue.";
-const ENABLE_INSTALLED: &str = "PawnIO is installed. The CPU temperature appears in a few seconds.";
-const ENABLE_RESTART: &str =
-    "PawnIO is installed. Restart Windows if the CPU temperature does not appear.";
-const ENABLE_DECLINED: &str =
-    "PawnIO was not installed because administrator approval was declined. Select Enable CPU \
-     temperature to try again.";
-const ENABLE_MISSING_SETUP: &str =
-    "The PawnIO installer is missing from this installation. Reinstall Arcane Uplink and try \
-     again.";
-const START_LABEL: &str = "Start PawnIO";
-const START_HELP: &str = "Starts the PawnIO driver. Windows asks for administrator approval.";
-const START_STARTING: &str = "Starting PawnIO. Approve the Windows prompt to continue.";
-const START_WAITING: &str = "Starting...";
-const START_DECLINED: &str =
-    "PawnIO was not started because administrator approval was declined. Select Start PawnIO to \
-     try again.";
-const REPAIR_LABEL: &str = "Repair PawnIO";
-const REPAIR_HELP: &str = "PawnIO still is not running. Repair reruns the PawnIO installer, which \
-                           can restore its driver. Windows asks for administrator approval.";
+const SENSOR_WORKING: &str =
+    "The CPU package sensor is working. The first reading appears in a moment.";
 const HOW_TO_LABEL: &str = "How to enable";
 const HOW_TO_TITLE: &str = "Enable the CPU temperature";
-/// The installer the Arcane Uplink installer bundles next to the app.
-const PAWNIO_SETUP: [&str; 2] = ["pawnio", "PawnIO_setup.exe"];
-/// Exit code PawnIO's installer returns in silent mode when Windows needs a restart.
-const ERROR_SUCCESS_REBOOT_REQUIRED: u32 = 3010;
-/// `sc.exe start` exit code when the service already runs; the goal is reached.
-const ERROR_SERVICE_ALREADY_RUNNING: u32 = 1056;
-/// How long after a start the agent needs to probe again (it retries a stopped driver every 5
-/// seconds) before a still-stopped report counts as a failed start.
-const START_SETTLE: Duration = Duration::from_secs(8);
+const DRIVER_BLOCKED_GUIDANCE: &str = "Arcane Uplink does not ask you to turn off Windows \
+     security features, so the CPU temperature stays unavailable on this PC.";
+const ACCESS_DENIED_GUIDANCE: &str = "The Arcane Uplink service could not open PawnIO. Make sure \
+     the Arcane Uplink service is installed and running.";
+const RESTART_GUIDANCE: &str = "Restart Windows to finish the PawnIO change.";
 
 const WINGET_COMMAND: &str = "winget install namazso.PawnIO";
 const SC_START_COMMAND: &str = "sc.exe start PawnIO";
 const PAWNIO_URL: &str = "https://pawnio.eu";
+const OPEN_URL_LABEL: &str = "Open pawnio.eu";
 
 /// What the CPU / motherboard panel shows.
 #[derive(Debug, Clone, PartialEq)]
@@ -85,43 +66,9 @@ pub enum CpuSection {
         check_again: bool,
         /// What the agent says keeps the CPU package sensor off, when it says.
         cause: Option<CpuTempCause>,
+        /// The agent's structured status, when it sends one.
+        status: Option<Box<CpuSensorStatus>>,
     },
-}
-
-/// Which resolve buttons the panel offers for a cause.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CpuActions {
-    /// Install PawnIO with the bundled installer.
-    pub enable: bool,
-    /// Start the stopped PawnIO driver.
-    pub start: bool,
-    /// Rerun the bundled installer because the driver stayed stopped after a start.
-    pub repair: bool,
-    /// Show the manual steps, for when there is no bundled installer.
-    pub how_to: bool,
-}
-
-impl CpuActions {
-    pub fn of(cause: Option<&CpuTempCause>, installer_bundled: bool, still_stopped: bool) -> Self {
-        match cause {
-            Some(CpuTempCause::PawnioMissing) => Self {
-                enable: installer_bundled,
-                how_to: !installer_bundled,
-                ..Self::default()
-            },
-            Some(CpuTempCause::DriverNotRunning { .. }) => Self {
-                start: true,
-                repair: installer_bundled && still_stopped,
-                how_to: !installer_bundled,
-                ..Self::default()
-            },
-            _ => Self::default(),
-        }
-    }
-
-    fn any(self) -> bool {
-        self.enable || self.start || self.repair || self.how_to
-    }
 }
 
 /// `(label, formatted value)` rows of one panel.
@@ -164,34 +111,7 @@ impl TemperatureSections {
                 hint,
             }
         } else {
-            match capabilities.cpu_temps_requires.as_deref().map(str::trim) {
-                Some(reason) if reason.starts_with(VIRTUAL_MACHINE_REASON_PREFIX) => {
-                    CpuSection::Unavailable {
-                        title: VIRTUAL_MACHINE_TITLE,
-                        detail: reason.to_string(),
-                        check_again: false,
-                        cause: None,
-                    }
-                }
-                Some(reason) if !reason.is_empty() => {
-                    let cause = CpuTempCause::parse(reason).map(|(cause, _)| cause);
-                    let line = cause
-                        .as_ref()
-                        .map_or_else(|| reason.to_string(), CpuTempCause::describe);
-                    CpuSection::Unavailable {
-                        title: NO_SENSOR_TITLE,
-                        detail: format!("{line}\n{NO_SENSOR_DETAIL}"),
-                        check_again: true,
-                        cause,
-                    }
-                }
-                _ => CpuSection::Unavailable {
-                    title: NO_SENSOR_TITLE,
-                    detail: NO_SENSOR_DETAIL.to_string(),
-                    check_again: true,
-                    cause: None,
-                },
-            }
+            Self::unavailable(capabilities)
         };
         Self {
             cpu,
@@ -200,274 +120,127 @@ impl TemperatureSections {
             battery: format_rows(&rows_of(|k| k == TemperatureKind::Battery)),
         }
     }
+
+    /// The CPU panel without a CPU or board reading: the agent's structured status first, its
+    /// tagged reason text second.
+    fn unavailable(capabilities: &ResourceCapabilities) -> CpuSection {
+        let status = capabilities.cpu_sensor.clone();
+        let reason = capabilities
+            .cpu_temps_requires
+            .as_deref()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty());
+        let says_virtual_machine = reason
+            .into_iter()
+            .chain(status.as_ref().map(|s| s.detail.as_str()))
+            .any(|text| text.starts_with(VIRTUAL_MACHINE_REASON_PREFIX));
+        if says_virtual_machine {
+            return CpuSection::Unavailable {
+                title: VIRTUAL_MACHINE_TITLE,
+                detail: reason
+                    .map(str::to_owned)
+                    .or_else(|| status.as_ref().map(|s| s.detail.clone()))
+                    .unwrap_or_default(),
+                check_again: false,
+                cause: None,
+                status: None,
+            };
+        }
+        if status
+            .as_ref()
+            .is_some_and(|s| s.state == CpuSensorState::Reading)
+        {
+            return CpuSection::Unavailable {
+                title: NO_SENSOR_TITLE,
+                detail: SENSOR_WORKING.to_string(),
+                check_again: false,
+                cause: None,
+                status: status.map(Box::new),
+            };
+        }
+        let cause = status
+            .as_ref()
+            .and_then(CpuSensorStatus::cause)
+            .or_else(|| reason.and_then(|r| CpuTempCause::parse(r).map(|(cause, _)| cause)));
+        let line = cause
+            .as_ref()
+            .map(CpuTempCause::describe)
+            .or_else(|| {
+                status
+                    .as_ref()
+                    .map(|s| s.detail.clone())
+                    .filter(|detail| !detail.is_empty())
+            })
+            .or_else(|| reason.map(str::to_owned));
+        CpuSection::Unavailable {
+            title: NO_SENSOR_TITLE,
+            detail: match line {
+                Some(line) => format!("{line}\n{NO_SENSOR_DETAIL}"),
+                None => NO_SENSOR_DETAIL.to_string(),
+            },
+            check_again: true,
+            cause,
+            status: status.map(Box::new),
+        }
+    }
 }
 
 pub fn format_celsius(celsius: f64) -> String {
     format!("{}\u{b0}C", celsius.round() as i64)
 }
 
-/// How a silent PawnIO install ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SetupOutcome {
-    Installed,
-    RestartRequired,
-}
-
-impl SetupOutcome {
-    /// Exit codes 0 and 3010 (`ERROR_SUCCESS_REBOOT_REQUIRED`) are success; Windows is never
-    /// restarted for the user.
-    pub fn from_exit_code(code: u32) -> Result<Self, String> {
-        match code {
-            0 => Ok(Self::Installed),
-            ERROR_SUCCESS_REBOOT_REQUIRED => Ok(Self::RestartRequired),
-            code => Err(format!(
-                "PawnIO setup failed with exit code {code}. Install PawnIO from pawnio.eu and \
-                 try again."
-            )),
-        }
+/// The sentence that stands in for a button when nothing the app can run fixes the cause.
+fn guidance(cause: Option<&CpuTempCause>, remedy: Option<&CpuSensorRemedy>) -> Option<String> {
+    match (cause, remedy) {
+        (_, Some(CpuSensorRemedy::RestartWindows)) => Some(RESTART_GUIDANCE.to_owned()),
+        (Some(CpuTempCause::DriverBlocked { code }), _) => Some(format!(
+            "Windows blocked the PawnIO driver (code {code}). {DRIVER_BLOCKED_GUIDANCE}"
+        )),
+        (Some(CpuTempCause::AccessDenied), _) => Some(ACCESS_DENIED_GUIDANCE.to_owned()),
+        _ => None,
     }
 }
 
-/// The official PawnIO installer bundled next to the app executable.
+/// The manual steps for a remedy: a sentence and the commands to copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PawnIoSetup {
-    path: PathBuf,
+pub struct ManualSteps {
+    prose: &'static str,
+    commands: Vec<String>,
 }
 
-impl PawnIoSetup {
-    /// The bundled installer, or `None` when this build does not carry it. Looked up once per
-    /// process because the panel asks on every frame.
-    pub fn bundled() -> Option<Self> {
-        static BUNDLED: OnceLock<Option<PathBuf>> = OnceLock::new();
-        BUNDLED
-            .get_or_init(|| {
-                if !cfg!(windows) {
-                    return None;
-                }
-                let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-                let path = PAWNIO_SETUP.iter().fold(dir, |path, part| path.join(part));
-                path.is_file().then_some(path)
-            })
-            .clone()
-            .map(|path| Self { path })
-    }
-
-    /// Hidden, silent install; the installer elevates through the single UAC prompt.
-    pub fn launch(&self) -> ElevatedLaunch {
-        ElevatedLaunch::new(&self.path, &["-install".to_owned(), "-silent".to_owned()]).hidden()
-    }
-
-    /// Runs the installer elevated and waits for it. Blocks, so call it from a worker thread.
-    fn run(&self) -> Result<SetupOutcome, String> {
-        let child = Elevation::run_elevated(&self.launch()).map_err(|error| match error {
-            ElevationError::Cancelled => ENABLE_DECLINED.to_string(),
-            ElevationError::Failed(reason) => {
-                format!("Could not start the PawnIO installer: {reason}. Try again.")
+impl ManualSteps {
+    /// `None` for remedies with nothing to type, and for a device id that is not PawnIO's.
+    pub fn of(remedy: &CpuSensorRemedy) -> Option<Self> {
+        let device = |verb: &str, id: &str| {
+            is_valid_instance_id(id).then(|| vec![format!("pnputil /{verb}-device \"{id}\"")])
+        };
+        let (prose, commands) = match remedy {
+            CpuSensorRemedy::InstallPawnIo | CpuSensorRemedy::RepairPawnIo => (
+                "PawnIO reads the CPU's own temperature sensor. Install or repair it from the \
+                 link, or in a terminal run the command, then select Check again.",
+                vec![WINGET_COMMAND.to_owned()],
+            ),
+            CpuSensorRemedy::EnableDevice { instance_id } => (
+                "PawnIO's device is turned off. In a PowerShell window opened as administrator, \
+                 run the command, then select Check again.",
+                device("enable", instance_id)?,
+            ),
+            CpuSensorRemedy::RestartDevice { instance_id } => (
+                "PawnIO's device needs a restart. In a PowerShell window opened as administrator, \
+                 run the command, then select Check again.",
+                device("restart", instance_id)?,
+            ),
+            CpuSensorRemedy::StartDriver => (
+                "PawnIO is installed but its driver is not running. In a PowerShell window opened \
+                 as administrator, run the command. If it does not help, install PawnIO again \
+                 from the link.",
+                vec![SC_START_COMMAND.to_owned()],
+            ),
+            CpuSensorRemedy::RestartWindows | CpuSensorRemedy::ReinstallArcaneUplink => {
+                return None
             }
-        })?;
-        match child.wait() {
-            Some(code) => SetupOutcome::from_exit_code(code),
-            None => Err("Could not tell whether PawnIO was installed. Select Check again.".into()),
-        }
-    }
-}
-
-/// Progress of "Enable CPU temperature".
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum EnablePhase {
-    #[default]
-    Idle,
-    Installing,
-    Done(SetupOutcome),
-    Failed(String),
-}
-
-#[derive(Debug, Clone)]
-pub enum EnableMessage {
-    Start,
-    Finished(Result<SetupOutcome, String>),
-}
-
-/// State of the "Enable CPU temperature" action. The agent notices the new driver on its own
-/// within seconds, so a finished install needs no further request.
-#[derive(Debug, Default)]
-pub struct EnableCpuTemperature {
-    phase: EnablePhase,
-}
-
-impl EnableCpuTemperature {
-    pub fn phase(&self) -> &EnablePhase {
-        &self.phase
-    }
-
-    pub fn update(&mut self, message: EnableMessage) -> Task<EnableMessage> {
-        self.update_with(message, PawnIoSetup::bundled)
-    }
-
-    fn update_with(
-        &mut self,
-        message: EnableMessage,
-        locate: impl FnOnce() -> Option<PawnIoSetup>,
-    ) -> Task<EnableMessage> {
-        match message {
-            EnableMessage::Start => {
-                if self.phase == EnablePhase::Installing {
-                    return Task::none();
-                }
-                let Some(setup) = locate() else {
-                    self.phase = EnablePhase::Failed(ENABLE_MISSING_SETUP.into());
-                    return Task::none();
-                };
-                self.phase = EnablePhase::Installing;
-                Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || setup.run())
-                            .await
-                            .unwrap_or_else(|error| Err(error.to_string()))
-                    },
-                    EnableMessage::Finished,
-                )
-            }
-            EnableMessage::Finished(result) => {
-                self.phase = match result {
-                    Ok(outcome) => EnablePhase::Done(outcome),
-                    Err(message) => EnablePhase::Failed(message),
-                };
-                Task::none()
-            }
-        }
-    }
-
-    /// The line under the buttons for the current phase.
-    pub fn status(&self) -> &str {
-        match &self.phase {
-            EnablePhase::Idle => ENABLE_HELP,
-            EnablePhase::Installing => ENABLE_INSTALLING,
-            EnablePhase::Done(SetupOutcome::Installed) => ENABLE_INSTALLED,
-            EnablePhase::Done(SetupOutcome::RestartRequired) => ENABLE_RESTART,
-            EnablePhase::Failed(message) => message,
-        }
-    }
-}
-
-/// Progress of "Start PawnIO".
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum StartPhase {
-    #[default]
-    Idle,
-    /// Waiting for the elevated `sc.exe`.
-    Starting,
-    /// `sc.exe` finished at this time; waiting for the agent to report the driver.
-    Started(Instant),
-    /// The agent still reports the driver stopped after a start.
-    StillStopped,
-    Failed(String),
-}
-
-#[derive(Debug, Clone)]
-pub enum StartMessage {
-    Start,
-    Finished(Result<(), String>),
-}
-
-/// The stopped-driver fix: `sc.exe start PawnIO` elevated. Nothing starts the driver without the
-/// user's click; the agent notices a started driver on its own.
-#[derive(Debug, Default)]
-pub struct StartPawnIo {
-    phase: StartPhase,
-}
-
-impl StartPawnIo {
-    pub fn phase(&self) -> &StartPhase {
-        &self.phase
-    }
-
-    /// True once a start did not bring the driver up, which is when Repair is offered.
-    pub fn still_stopped(&self) -> bool {
-        self.phase == StartPhase::StillStopped
-    }
-
-    /// The elevated `sc.exe start PawnIO`, by absolute path so nothing on `PATH` can stand in.
-    pub fn launch() -> ElevatedLaunch {
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        let sc = PathBuf::from(root).join("System32").join("sc.exe");
-        ElevatedLaunch::new(sc, &["start".to_owned(), "PawnIO".to_owned()]).hidden()
-    }
-
-    /// Success is `sc.exe` exiting 0, or 1056 when the driver already runs.
-    pub fn outcome_of(exit_code: u32) -> Result<(), String> {
-        match exit_code {
-            0 | ERROR_SERVICE_ALREADY_RUNNING => Ok(()),
-            code => Err(format!(
-                "Windows could not start PawnIO (sc.exe exit code {code})."
-            )),
-        }
-    }
-
-    fn run() -> Result<(), String> {
-        let child = Elevation::run_elevated(&Self::launch()).map_err(|error| match error {
-            ElevationError::Cancelled => START_DECLINED.to_string(),
-            ElevationError::Failed(reason) => {
-                format!("Could not run sc.exe: {reason}. Try again.")
-            }
-        })?;
-        match child.wait() {
-            Some(code) => Self::outcome_of(code),
-            None => Err("Could not tell whether PawnIO started. Select Check again.".into()),
-        }
-    }
-
-    pub fn update(&mut self, message: StartMessage, now: Instant) -> Task<StartMessage> {
-        match message {
-            StartMessage::Start => {
-                if self.phase == StartPhase::Starting {
-                    return Task::none();
-                }
-                self.phase = StartPhase::Starting;
-                Task::perform(
-                    async {
-                        tokio::task::spawn_blocking(Self::run)
-                            .await
-                            .unwrap_or_else(|error| Err(error.to_string()))
-                    },
-                    StartMessage::Finished,
-                )
-            }
-            StartMessage::Finished(result) => {
-                self.phase = match result {
-                    Ok(()) => StartPhase::Started(now),
-                    Err(message) => StartPhase::Failed(message),
-                };
-                Task::none()
-            }
-        }
-    }
-
-    /// Follows the agent's latest report: a driver that came up ends the action, one that is
-    /// still stopped after the agent had time to probe again turns into [`StartPhase::StillStopped`].
-    pub fn on_report(&mut self, cause: Option<&CpuTempCause>, now: Instant) {
-        if !matches!(cause, Some(CpuTempCause::DriverNotRunning { .. })) {
-            if self.phase != StartPhase::Starting {
-                self.phase = StartPhase::Idle;
-            }
-            return;
-        }
-        if let StartPhase::Started(at) = self.phase {
-            if now.duration_since(at) >= START_SETTLE {
-                self.phase = StartPhase::StillStopped;
-            }
-        }
-    }
-
-    /// The line under the buttons, `None` when there is nothing to report yet.
-    pub fn status(&self) -> Option<&str> {
-        match &self.phase {
-            StartPhase::Idle => None,
-            StartPhase::Starting => Some(START_STARTING),
-            StartPhase::Started(_) => Some(START_WAITING),
-            StartPhase::StillStopped => Some(REPAIR_HELP),
-            StartPhase::Failed(message) => Some(message),
-        }
+        };
+        Some(Self { prose, commands })
     }
 }
 
@@ -476,45 +249,35 @@ pub enum HowToMessage {
     Open,
     Close,
     Block(usize, command_block::Message),
+    OpenUrl,
 }
 
-/// The "How to enable" dialog: the manual steps for the cause, as copyable commands.
-#[derive(Debug)]
+/// The "How to enable" dialog: the manual steps for the remedy, as copyable commands.
+#[derive(Debug, Default)]
 pub struct HowToEnable {
     open: bool,
-    blocks: [CommandBlock; 3],
-}
-
-impl Default for HowToEnable {
-    fn default() -> Self {
-        Self {
-            open: false,
-            blocks: [WINGET_COMMAND, SC_START_COMMAND, PAWNIO_URL].map(CommandBlock::new),
-        }
-    }
+    steps: Option<ManualSteps>,
+    blocks: Vec<CommandBlock>,
 }
 
 impl HowToEnable {
-    /// Positions in the block list and the sentence that introduces them, per cause.
-    fn steps(cause: Option<&CpuTempCause>) -> (&'static str, &'static [usize]) {
-        match cause {
-            Some(CpuTempCause::DriverNotRunning { .. }) => (
-                "PawnIO is installed but its driver is not running. In a PowerShell window opened \
-                 as administrator, run the first command. If it does not help, install PawnIO \
-                 again from the link.",
-                &[1, 2],
-            ),
-            _ => (
-                "PawnIO reads the CPU's own temperature sensor. Install it from the link, or in a \
-                 terminal run the first command, then select Check again.",
-                &[0, 2],
-            ),
-        }
-    }
-
-    pub fn update(&mut self, message: HowToMessage, ctx: &mut AppCtx) -> Task<HowToMessage> {
+    /// `remedy` is the one the panel offers when the dialog opens.
+    pub fn update(
+        &mut self,
+        message: HowToMessage,
+        remedy: Option<&CpuSensorRemedy>,
+        ctx: &mut AppCtx,
+    ) -> Task<HowToMessage> {
         match message {
-            HowToMessage::Open => self.open = true,
+            HowToMessage::Open => {
+                self.steps = remedy.and_then(ManualSteps::of);
+                self.blocks = self
+                    .steps
+                    .iter()
+                    .flat_map(|steps| steps.commands.iter().cloned().map(CommandBlock::new))
+                    .collect();
+                self.open = self.steps.is_some();
+            }
             HowToMessage::Close => self.open = false,
             HowToMessage::Block(index, message) => {
                 let copied = self
@@ -526,6 +289,17 @@ impl HowToEnable {
                     return copied.write();
                 }
             }
+            HowToMessage::OpenUrl => {
+                let opened = SafeUrl::parse(PAWNIO_URL, false)
+                    .map_err(|error| error.to_string())
+                    .and_then(|url| {
+                        ShellActions::open_url(&url).map_err(|error| error.to_string())
+                    });
+                if let Err(error) = opened {
+                    tracing::warn!(%error, "could not open the PawnIO link");
+                    ctx.toast(ToastOptions::error(error).title("Could not open the link"));
+                }
+            }
         }
         Task::none()
     }
@@ -534,24 +308,26 @@ impl HowToEnable {
     pub fn view<'a, M: Clone + 'a>(
         &'a self,
         base: Element<'a, M>,
-        cause: Option<&CpuTempCause>,
         wrap: fn(HowToMessage) -> M,
         p: Palette,
     ) -> Element<'a, M> {
-        if !self.open {
+        let Some(steps) = self.steps.as_ref().filter(|_| self.open) else {
             return base;
-        }
-        let (prose, steps) = Self::steps(cause);
-        let mut body = column![text(prose).size(13).color(p.text_secondary)].spacing(8);
-        for &index in steps {
+        };
+        let mut body = column![text(steps.prose).size(13).color(p.text_secondary)].spacing(8);
+        for (index, block) in self.blocks.iter().enumerate() {
             body = body.push(
-                self.blocks[index]
+                block
                     .view(p)
                     .map(move |message| wrap(HowToMessage::Block(index, message))),
             );
         }
         let close = wrap(HowToMessage::Close);
         let footer = row![
+            focus_button(p, text(OPEN_URL_LABEL).size(13))
+                .padding([5, 14])
+                .style(p.button(ButtonKind::Ghost))
+                .on_press(wrap(HowToMessage::OpenUrl)),
             space().width(Length::Fill),
             focus_button(p, text("Close").size(13))
                 .padding([5, 14])
@@ -567,10 +343,11 @@ impl HowToEnable {
 
 /// What the Temperatures tab needs from the screen that owns the action state.
 pub struct CpuControls<'s, M> {
-    pub enable: &'s EnableCpuTemperature,
-    pub on_enable: fn(EnableMessage) -> M,
-    pub start: &'s StartPawnIo,
-    pub on_start: fn(StartMessage) -> M,
+    pub repair: &'s CpuSensorRepair,
+    pub on_repair: fn(RepairMessage) -> M,
+    pub check: &'s CheckPhase,
+    pub details: &'s CpuSensorDetails,
+    pub on_details: fn(DetailsMessage) -> M,
     /// Sent when "How to enable" is pressed.
     pub open_how_to: M,
 }
@@ -581,7 +358,7 @@ pub fn view_with_enable<'a, M: Clone + 'a>(
     gpus: &'a [GpuStats],
     capabilities: &ResourceCapabilities,
     check_again: M,
-    controls: Option<CpuControls<'_, M>>,
+    controls: Option<CpuControls<'a, M>>,
     p: Palette,
 ) -> Element<'a, M> {
     let sections = TemperatureSections::of(temperatures, capabilities);
@@ -598,20 +375,20 @@ pub fn view_with_enable<'a, M: Clone + 'a>(
             detail,
             check_again: recheck,
             cause,
+            status,
         } => {
             let empty = EmptyState::new(title).description(detail);
-            let offered = controls.as_ref().map(|c| {
-                CpuActions::of(
-                    cause.as_ref(),
-                    PawnIoSetup::bundled().is_some(),
-                    c.start.still_stopped(),
-                )
-            });
-            match (controls, offered) {
-                (Some(controls), Some(actions)) if actions.any() => empty
-                    .action(resolve_actions(&controls, actions, check_again, p))
+            match controls {
+                Some(controls) if recheck => empty
+                    .action(resolve_actions(
+                        &controls,
+                        cause.as_ref(),
+                        status.as_deref(),
+                        check_again,
+                        p,
+                    ))
                     .view(p),
-                _ if recheck => empty
+                None if recheck => empty
                     .action_button(CHECK_AGAIN_LABEL, ButtonKind::Ghost, check_again)
                     .view(p),
                 _ => empty.view(p),
@@ -672,48 +449,43 @@ pub fn view_with_enable<'a, M: Clone + 'a>(
     column![top, lower].spacing(16).into()
 }
 
-/// The buttons under the CPU panel's explanation and the line below them.
+/// The buttons under the CPU panel's explanation and the lines below them.
 fn resolve_actions<'a, M: Clone + 'a>(
-    controls: &CpuControls<'_, M>,
-    actions: CpuActions,
+    controls: &CpuControls<'a, M>,
+    cause: Option<&CpuTempCause>,
+    status: Option<&CpuSensorStatus>,
     check_again: M,
     p: Palette,
 ) -> Element<'a, M> {
-    let installing = controls.enable.phase() == &EnablePhase::Installing;
-    let starting = matches!(
-        controls.start.phase(),
-        StartPhase::Starting | StartPhase::Started(_)
-    );
+    let remedy = status.and_then(|status| controls.repair.remedy_for(status));
+    let (action, refusal) = match remedy.as_ref().map(RemedyAction::of) {
+        Some(Ok(action)) => (action, None),
+        Some(Err(refusal)) => (None, Some(refusal)),
+        None => (None, None),
+    };
+    let has_steps = remedy
+        .as_ref()
+        .is_some_and(|r| ManualSteps::of(r).is_some());
+
     let mut buttons = row![].spacing(8);
-    if actions.enable {
+    if let Some(action) = &action {
         buttons = buttons.push(action_button(
             p,
-            ENABLE_LABEL,
+            action.label(),
             ButtonKind::Primary,
-            (!installing).then(|| (controls.on_enable)(EnableMessage::Start)),
+            (!controls.repair.busy()).then(|| (controls.on_repair)(RepairMessage::Run)),
         ));
     }
-    if actions.start {
-        buttons = buttons.push(action_button(
-            p,
-            START_LABEL,
-            ButtonKind::Primary,
-            (!starting).then(|| (controls.on_start)(StartMessage::Start)),
-        ));
-    }
-    if actions.repair {
-        buttons = buttons.push(action_button(
-            p,
-            REPAIR_LABEL,
-            ButtonKind::Primary,
-            (!installing).then(|| (controls.on_enable)(EnableMessage::Start)),
-        ));
-    }
-    if actions.how_to {
+    if has_steps {
+        let kind = if action.is_some() {
+            ButtonKind::Ghost
+        } else {
+            ButtonKind::Primary
+        };
         buttons = buttons.push(action_button(
             p,
             HOW_TO_LABEL,
-            ButtonKind::Primary,
+            kind,
             Some(controls.open_how_to.clone()),
         ));
     }
@@ -721,31 +493,38 @@ fn resolve_actions<'a, M: Clone + 'a>(
         p,
         CHECK_AGAIN_LABEL,
         ButtonKind::Ghost,
-        Some(check_again),
+        (!controls.check.checking()).then_some(check_again),
     ));
-    let status = resolve_status(controls, actions);
-    column![buttons, text(status).size(12).color(p.text_muted)]
-        .spacing(8)
-        .align_x(Alignment::Center)
-        .into()
-}
 
-/// The line under the buttons: what the install or start in progress reports, else what the
-/// offered action does.
-fn resolve_status<M>(controls: &CpuControls<'_, M>, actions: CpuActions) -> String {
-    if controls.enable.phase() != &EnablePhase::Idle {
-        return controls.enable.status().to_owned();
+    let note = |content: String, failed: bool| {
+        text(content)
+            .size(12)
+            .color(if failed { p.danger } else { p.text_muted })
+    };
+    let repair_line = controls.repair.line(status);
+    let mut lines = column![].spacing(4).align_x(Alignment::Center);
+    if let Some(sentence) = guidance(cause, remedy.as_ref()) {
+        lines = lines.push(note(sentence, false));
     }
-    if let Some(status) = controls.start.status() {
-        return status.to_owned();
+    if let Some(refusal) = refusal {
+        lines = lines.push(note(refusal.clone(), true));
     }
-    if actions.start {
-        START_HELP.to_owned()
-    } else if actions.enable {
-        ENABLE_HELP.to_owned()
-    } else {
-        String::new()
+    match (&repair_line, &action) {
+        (Some((line, failed)), _) => lines = lines.push(note(line.clone(), *failed)),
+        (None, Some(action)) => lines = lines.push(note(action.help().to_owned(), false)),
+        (None, None) => {}
     }
+    if let Some((line, failed)) = controls.check.line(format_time_of_day_local) {
+        lines = lines.push(note(line, failed));
+    }
+
+    let mut content = column![buttons, lines]
+        .spacing(8)
+        .align_x(Alignment::Center);
+    if let Some(details) = status.and_then(|s| controls.details.view(s, controls.on_details, p)) {
+        content = content.push(details);
+    }
+    content.into()
 }
 
 fn rows_column<'a, M: 'a>(rows: Vec<(String, String)>, p: Palette) -> iced::widget::Column<'a, M> {
@@ -769,6 +548,7 @@ mod tests {
     use super::*;
 
     const ZONE_REASON: &str = "No usable thermal zone";
+    const ID: &str = r"ROOT\PAWNIO\0000";
 
     fn caps() -> ResourceCapabilities {
         ResourceCapabilities::default()
@@ -852,6 +632,7 @@ mod tests {
                 detail: reason.into(),
                 check_again: false,
                 cause: None,
+                status: None,
             }
         );
         assert_eq!(sections.drives.len(), 1);
@@ -879,6 +660,7 @@ mod tests {
                     detail: NO_SENSOR_DETAIL.into(),
                     check_again: true,
                     cause: None,
+                    status: None,
                 }
             );
         }
@@ -956,14 +738,20 @@ mod tests {
         cause_caps(&CpuTempCause::PawnioMissing)
     }
 
-    fn stopped(exit_code: Option<u32>) -> CpuTempCause {
-        CpuTempCause::DriverNotRunning { exit_code }
-    }
-
     fn cause_of_panel(c: &ResourceCapabilities) -> Option<CpuTempCause> {
         match cpu_of(&[], c) {
             CpuSection::Unavailable { cause, .. } => cause,
             CpuSection::Readings { .. } => panic!("expected the unavailable panel"),
+        }
+    }
+
+    fn status_of(cause: &CpuTempCause, remedy: Option<&CpuSensorRemedy>) -> CpuSensorStatus {
+        CpuSensorStatus {
+            state: CpuSensorState::Waiting,
+            cause: Some(cause.tag()),
+            remedy: remedy.map(CpuSensorRemedy::tag),
+            detail: cause.describe(),
+            ..CpuSensorStatus::default()
         }
     }
 
@@ -976,29 +764,99 @@ mod tests {
             CpuTempCause::ModuleMismatch,
             CpuTempCause::UnsupportedCpu,
             CpuTempCause::KernelSigningUntrusted,
-            stopped(Some(1077)),
+            CpuTempCause::DriverNotRunning {
+                exit_code: Some(1077),
+            },
             CpuTempCause::DeviceError {
                 step: "module load".into(),
+                code: Some(2),
+            },
+            CpuTempCause::DeviceMissing,
+            CpuTempCause::DeviceDisabled,
+            CpuTempCause::DeviceProblem { code: 10 },
+            CpuTempCause::DriverBlocked { code: 48 },
+            CpuTempCause::RestartPending,
+            CpuTempCause::AccessDenied,
+            CpuTempCause::DriverOutdated {
+                version: "1.0.0".into(),
             },
         ];
         for cause in causes {
-            let CpuSection::Unavailable {
-                title,
-                detail,
-                check_again,
-                cause: parsed,
-            } = cpu_of(
-                &[kinded("ssd", 35.0, TemperatureKind::Storage)],
-                &cause_caps(&cause),
-            )
-            else {
-                panic!("expected the unavailable panel");
-            };
-            assert_eq!(title, NO_SENSOR_TITLE);
-            assert_eq!(detail, format!("{}\n{NO_SENSOR_DETAIL}", cause.describe()));
-            assert!(check_again);
-            assert_eq!(parsed, Some(cause));
+            for caps in [cause_caps(&cause), {
+                let mut c = caps();
+                c.cpu_sensor = Some(status_of(&cause, None));
+                c
+            }] {
+                let CpuSection::Unavailable {
+                    title,
+                    detail,
+                    check_again,
+                    cause: parsed,
+                    ..
+                } = cpu_of(&[kinded("ssd", 35.0, TemperatureKind::Storage)], &caps)
+                else {
+                    panic!("expected the unavailable panel");
+                };
+                assert_eq!(title, NO_SENSOR_TITLE);
+                assert_eq!(detail, format!("{}\n{NO_SENSOR_DETAIL}", cause.describe()));
+                assert!(check_again);
+                assert_eq!(parsed, Some(cause.clone()));
+            }
         }
+    }
+
+    #[test]
+    fn a_status_with_an_unknown_cause_shows_its_own_detail() {
+        let mut c = caps();
+        c.cpu_sensor = Some(CpuSensorStatus {
+            cause: Some("from_the_future".into()),
+            detail: "Something new is wrong.".into(),
+            ..CpuSensorStatus::default()
+        });
+        let CpuSection::Unavailable { detail, cause, .. } = cpu_of(&[], &c) else {
+            panic!("expected the unavailable panel");
+        };
+        assert_eq!(cause, None);
+        assert!(detail.starts_with("Something new is wrong."));
+    }
+
+    #[test]
+    fn a_reading_status_without_a_reading_yet_says_the_sensor_works() {
+        let mut c = caps();
+        c.cpu_temps_requires = Some(CpuTempCause::DeviceMissing.reason());
+        c.cpu_sensor = Some(CpuSensorStatus {
+            state: CpuSensorState::Reading,
+            ..CpuSensorStatus::default()
+        });
+        let CpuSection::Unavailable {
+            detail,
+            check_again,
+            cause,
+            ..
+        } = cpu_of(&[], &c)
+        else {
+            panic!("expected the unavailable panel");
+        };
+        assert_eq!(detail, SENSOR_WORKING);
+        assert!(!check_again && cause.is_none());
+    }
+
+    #[test]
+    fn a_virtual_machine_status_hides_the_actions() {
+        let mut c = caps();
+        c.cpu_sensor = Some(CpuSensorStatus {
+            detail: "This PC is a virtual machine; its host does not pass CPU sensors through."
+                .into(),
+            ..CpuSensorStatus::default()
+        });
+        let CpuSection::Unavailable {
+            title, check_again, ..
+        } = cpu_of(&[], &c)
+        else {
+            panic!("expected the unavailable panel");
+        };
+        assert_eq!(title, VIRTUAL_MACHINE_TITLE);
+        assert!(!check_again);
     }
 
     #[test]
@@ -1010,6 +868,7 @@ mod tests {
 
     #[test]
     fn the_stopped_driver_line_shows_the_service_exit_code() {
+        let stopped = |exit_code| CpuTempCause::DriverNotRunning { exit_code };
         let CpuSection::Unavailable { detail, .. } = cpu_of(&[], &cause_caps(&stopped(Some(1077))))
         else {
             panic!("expected the unavailable panel");
@@ -1059,214 +918,123 @@ mod tests {
     }
 
     #[test]
-    fn actions_follow_the_cause_and_the_bundled_installer() {
-        let none = CpuActions::default();
-        // Missing PawnIO: install when bundled, else show the manual steps.
-        let missing = Some(&CpuTempCause::PawnioMissing);
+    fn guidance_covers_the_causes_no_button_fixes() {
+        let blocked = guidance(Some(&CpuTempCause::DriverBlocked { code: 48 }), None).unwrap();
+        assert!(blocked.starts_with("Windows blocked the PawnIO driver (code 48)."));
+        assert!(blocked.contains("does not ask you to turn off Windows security features"));
+        let denied = guidance(Some(&CpuTempCause::AccessDenied), None).unwrap();
+        assert!(denied.contains("service is installed and running"));
         assert_eq!(
-            CpuActions::of(missing, true, false),
-            CpuActions {
-                enable: true,
-                ..none
-            }
+            guidance(
+                Some(&CpuTempCause::RestartPending),
+                Some(&CpuSensorRemedy::RestartWindows)
+            )
+            .as_deref(),
+            Some(RESTART_GUIDANCE)
+        );
+        assert_eq!(guidance(Some(&CpuTempCause::DeviceMissing), None), None);
+        assert_eq!(guidance(None, None), None);
+    }
+
+    #[test]
+    fn manual_steps_follow_the_remedy_and_only_carry_pawnio_device_ids() {
+        let commands = |remedy: &CpuSensorRemedy| ManualSteps::of(remedy).map(|s| s.commands);
+        assert_eq!(
+            commands(&CpuSensorRemedy::InstallPawnIo),
+            Some(vec![WINGET_COMMAND.to_owned()])
         );
         assert_eq!(
-            CpuActions::of(missing, false, false),
-            CpuActions {
-                how_to: true,
-                ..none
-            }
-        );
-        // Stopped driver: Start always, Repair only after a start failed and when bundled.
-        let cause = stopped(Some(1077));
-        let driver = Some(&cause);
-        assert_eq!(
-            CpuActions::of(driver, true, false),
-            CpuActions {
-                start: true,
-                ..none
-            }
+            commands(&CpuSensorRemedy::RepairPawnIo),
+            Some(vec![WINGET_COMMAND.to_owned()])
         );
         assert_eq!(
-            CpuActions::of(driver, true, true),
-            CpuActions {
-                start: true,
-                repair: true,
-                ..none
-            }
+            commands(&CpuSensorRemedy::EnableDevice {
+                instance_id: ID.into()
+            }),
+            Some(vec![format!("pnputil /enable-device \"{ID}\"")])
         );
         assert_eq!(
-            CpuActions::of(driver, false, true),
-            CpuActions {
-                start: true,
-                how_to: true,
-                ..none
-            }
+            commands(&CpuSensorRemedy::RestartDevice {
+                instance_id: ID.into()
+            }),
+            Some(vec![format!("pnputil /restart-device \"{ID}\"")])
         );
-        // Every other cause only explains; an install is never offered for an installed PawnIO.
-        for cause in [
-            CpuTempCause::AgentNotPrivileged,
-            CpuTempCause::ModuleMissing,
-            CpuTempCause::ModuleMismatch,
-            CpuTempCause::UnsupportedCpu,
-            CpuTempCause::KernelSigningUntrusted,
-            CpuTempCause::DeviceError {
-                step: "open".into(),
-            },
-        ] {
-            for bundled in [true, false] {
-                assert_eq!(
-                    CpuActions::of(Some(&cause), bundled, true),
-                    none,
-                    "{cause:?}"
-                );
-            }
-        }
-        assert_eq!(CpuActions::of(None, true, true), none);
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn start_runs_sc_exe_by_absolute_path_hidden() {
-        let launch = StartPawnIo::launch();
-        assert!(launch.program().is_absolute());
-        assert!(launch.program().ends_with(r"System32\sc.exe"));
-        assert_eq!(launch.parameters(), "start PawnIO");
-        assert!(!launch.visible());
-    }
-
-    #[test]
-    fn start_succeeds_on_exit_codes_0_and_1056_only() {
-        assert_eq!(StartPawnIo::outcome_of(0), Ok(()));
-        assert_eq!(StartPawnIo::outcome_of(1056), Ok(()));
-        assert!(StartPawnIo::outcome_of(1058).unwrap_err().contains("1058"));
-    }
-
-    #[test]
-    fn a_start_waits_for_the_agent_then_offers_repair_when_the_driver_stays_stopped() {
-        let t0 = Instant::now();
-        let mut state = StartPawnIo::default();
-        let _ = state.update(StartMessage::Start, t0);
-        assert_eq!(state.status(), Some(START_STARTING));
-        let _ = state.update(StartMessage::Finished(Ok(())), t0);
-        assert_eq!(state.status(), Some(START_WAITING));
-
-        let cause = stopped(Some(1077));
-        state.on_report(Some(&cause), t0 + Duration::from_secs(2));
-        assert_eq!(state.phase(), &StartPhase::Started(t0));
-        assert!(!state.still_stopped());
-
-        state.on_report(Some(&cause), t0 + START_SETTLE);
-        assert!(state.still_stopped());
-        assert_eq!(state.status(), Some(REPAIR_HELP));
-    }
-
-    #[test]
-    fn a_driver_that_comes_up_ends_the_start() {
-        let t0 = Instant::now();
-        let mut state = StartPawnIo::default();
-        let _ = state.update(StartMessage::Finished(Ok(())), t0);
-        state.on_report(None, t0 + Duration::from_secs(3));
-        assert_eq!(state.phase(), &StartPhase::Idle);
-        assert_eq!(state.status(), None);
-    }
-
-    #[test]
-    fn a_failed_start_keeps_its_message_while_the_driver_stays_stopped() {
-        let t0 = Instant::now();
-        let mut state = StartPawnIo::default();
-        let _ = state.update(StartMessage::Finished(Err(START_DECLINED.into())), t0);
-        state.on_report(Some(&stopped(None)), t0);
-        assert_eq!(state.status(), Some(START_DECLINED));
-        assert!(!state.still_stopped());
-    }
-
-    #[test]
-    fn setup_exit_codes_0_and_3010_succeed() {
-        assert_eq!(SetupOutcome::from_exit_code(0), Ok(SetupOutcome::Installed));
         assert_eq!(
-            SetupOutcome::from_exit_code(3010),
-            Ok(SetupOutcome::RestartRequired)
+            commands(&CpuSensorRemedy::StartDriver),
+            Some(vec![SC_START_COMMAND.to_owned()])
         );
-        let failed = SetupOutcome::from_exit_code(1603).unwrap_err();
-        assert!(failed.contains("1603"), "{failed}");
-    }
-
-    #[test]
-    fn the_setup_runs_hidden_and_silent() {
-        let setup = PawnIoSetup {
-            path: PathBuf::from(r"C:\Program Files\Arcane Uplink\pawnio\PawnIO_setup.exe"),
-        };
-        let launch = setup.launch();
-        assert_eq!(launch.program(), setup.path.as_path());
-        assert_eq!(launch.parameters(), "-install -silent");
-        assert!(!launch.visible());
-    }
-
-    #[test]
-    fn enabling_without_a_bundled_setup_explains_it() {
-        let mut state = EnableCpuTemperature::default();
-        let _ = state.update_with(EnableMessage::Start, || None);
         assert_eq!(
-            state.phase(),
-            &EnablePhase::Failed(ENABLE_MISSING_SETUP.into())
-        );
-    }
-
-    #[test]
-    fn a_declined_prompt_keeps_the_action_available_with_a_message() {
-        let mut state = EnableCpuTemperature::default();
-        let _ = state.update_with(EnableMessage::Finished(Err(ENABLE_DECLINED.into())), || {
+            commands(&CpuSensorRemedy::EnableDevice {
+                instance_id: r#"ROOT\X\0000" /x"#.into()
+            }),
             None
-        });
-        assert_eq!(state.status(), ENABLE_DECLINED);
-        assert_ne!(state.phase(), &EnablePhase::Installing);
-    }
-
-    #[test]
-    fn a_finished_install_reports_its_outcome() {
-        let mut state = EnableCpuTemperature::default();
-        assert_eq!(state.status(), ENABLE_HELP);
-        let _ = state.update_with(
-            EnableMessage::Finished(Ok(SetupOutcome::RestartRequired)),
-            || None,
         );
-        assert_eq!(state.status(), ENABLE_RESTART);
-        let _ = state.update_with(EnableMessage::Finished(Ok(SetupOutcome::Installed)), || {
-            None
-        });
-        assert_eq!(state.status(), ENABLE_INSTALLED);
+        assert_eq!(commands(&CpuSensorRemedy::RestartWindows), None);
+        assert_eq!(commands(&CpuSensorRemedy::ReinstallArcaneUplink), None);
     }
 
     #[derive(Debug, Clone)]
+    #[allow(dead_code)]
     enum ScreenMessage {
         CheckAgain,
-        Enable(EnableMessage),
-        Start(StartMessage),
+        Repair(RepairMessage),
+        Details(DetailsMessage),
         HowTo,
     }
 
     #[test]
-    fn the_panel_builds_for_every_action_state() {
-        let enable = EnableCpuTemperature::default();
-        let start = StartPawnIo::default();
-        let causes = [
-            CpuTempCause::PawnioMissing,
-            stopped(Some(1077)),
-            CpuTempCause::ModuleMismatch,
+    fn the_panel_builds_for_every_cause_and_action_state() {
+        let repair = CpuSensorRepair::default();
+        let check = CheckPhase::default();
+        let details = CpuSensorDetails::default();
+        let id = |instance_id: &str| instance_id.to_string();
+        let cases = [
+            (
+                CpuTempCause::PawnioMissing,
+                Some(CpuSensorRemedy::InstallPawnIo),
+            ),
+            (
+                CpuTempCause::DeviceMissing,
+                Some(CpuSensorRemedy::RepairPawnIo),
+            ),
+            (
+                CpuTempCause::DeviceDisabled,
+                Some(CpuSensorRemedy::EnableDevice {
+                    instance_id: id(ID),
+                }),
+            ),
+            (
+                CpuTempCause::DeviceProblem { code: 10 },
+                Some(CpuSensorRemedy::RestartDevice {
+                    instance_id: id(r#"bad" id"#),
+                }),
+            ),
+            (
+                CpuTempCause::DriverNotRunning { exit_code: None },
+                Some(CpuSensorRemedy::StartDriver),
+            ),
+            (
+                CpuTempCause::RestartPending,
+                Some(CpuSensorRemedy::RestartWindows),
+            ),
+            (CpuTempCause::DriverBlocked { code: 48 }, None),
+            (CpuTempCause::ModuleMismatch, None),
         ];
-        for cause in causes {
-            let c = cause_caps(&cause);
+        for (cause, remedy) in cases {
+            let mut c = caps();
+            c.cpu_temps_requires = Some(cause.reason());
+            c.cpu_sensor = Some(status_of(&cause, remedy.as_ref()));
             let _: Element<'_, ScreenMessage> = view_with_enable(
                 &[],
                 &[],
                 &c,
                 ScreenMessage::CheckAgain,
                 Some(CpuControls {
-                    enable: &enable,
-                    on_enable: ScreenMessage::Enable,
-                    start: &start,
-                    on_start: ScreenMessage::Start,
+                    repair: &repair,
+                    on_repair: ScreenMessage::Repair,
+                    check: &check,
+                    details: &details,
+                    on_details: ScreenMessage::Details,
                     open_how_to: ScreenMessage::HowTo,
                 }),
                 Palette::default(),
@@ -1280,16 +1048,6 @@ mod tests {
                 Palette::default(),
             );
         }
-        let enable: fn(EnableMessage) -> ScreenMessage = ScreenMessage::Enable;
-        let start: fn(StartMessage) -> ScreenMessage = ScreenMessage::Start;
-        assert!(matches!(
-            enable(EnableMessage::Start),
-            ScreenMessage::Enable(EnableMessage::Start)
-        ));
-        assert!(matches!(
-            start(StartMessage::Start),
-            ScreenMessage::Start(StartMessage::Start)
-        ));
     }
 
     #[test]

@@ -3,11 +3,56 @@
 use std::collections::HashMap;
 
 use super::combined::ChartSpec;
-use super::groups::{Group, CPU_CORES_SUBGROUP_ID};
+use super::groups::{Group, GroupId, CPU_CORES_SUBGROUP_ID};
 use crate::config::keys::RESOURCES_HISTORY_SECTION_PREFIX;
+use uplink_proto::resources::{ResourceMetric, SeriesDescriptor};
 
 /// Subsections whose series share one chart. Every other series keeps a chart of its own.
 const COMBINED_SUBGROUPS: [&str; 1] = [CPU_CORES_SUBGROUP_ID];
+
+/// The `full` series that shares a chart with a `some` series.
+const fn full_counterpart(metric: ResourceMetric) -> Option<ResourceMetric> {
+    match metric {
+        ResourceMetric::PressureMemorySomeAvg10 => Some(ResourceMetric::PressureMemoryFullAvg10),
+        ResourceMetric::PressureIoSomeAvg10 => Some(ResourceMetric::PressureIoFullAvg10),
+        _ => None,
+    }
+}
+
+fn is_full_metric(metric: ResourceMetric) -> bool {
+    matches!(
+        metric,
+        ResourceMetric::PressureMemoryFullAvg10 | ResourceMetric::PressureIoFullAvg10
+    )
+}
+
+/// Charts of the Waiting section: a `full` series joins its `some` series in one chart when
+/// both exist; every other series keeps a chart of its own.
+fn pressure_specs(series: &[SeriesDescriptor]) -> Vec<ChartSpec> {
+    let partner = |some: &SeriesDescriptor| {
+        let full = full_counterpart(some.key.metric)?;
+        series
+            .iter()
+            .find(|d| d.key.metric == full && d.key.instance == some.key.instance)
+    };
+    series
+        .iter()
+        .filter_map(|descriptor| {
+            let metric = descriptor.key.metric;
+            if is_full_metric(metric)
+                && series
+                    .iter()
+                    .any(|some| partner(some).is_some_and(|full| full.key == descriptor.key))
+            {
+                return None;
+            }
+            Some(match partner(descriptor) {
+                Some(full) => ChartSpec::combined(vec![descriptor.clone(), full.clone()]),
+                None => ChartSpec::single(descriptor.clone()),
+            })
+        })
+        .collect()
+}
 
 /// Key under which a section's open state is persisted.
 pub fn section_state_key(section: &str) -> String {
@@ -58,11 +103,19 @@ impl Layout {
         self.groups = groups
             .iter()
             .map(|group| {
-                let top: Vec<usize> = group
-                    .series
-                    .iter()
-                    .map(|descriptor| {
-                        flat.push(ChartSpec::single(descriptor.clone()));
+                let specs: Vec<ChartSpec> = if group.id == GroupId::Pressure {
+                    pressure_specs(&group.series)
+                } else {
+                    group
+                        .series
+                        .iter()
+                        .map(|descriptor| ChartSpec::single(descriptor.clone()))
+                        .collect()
+                };
+                let top: Vec<usize> = specs
+                    .into_iter()
+                    .map(|spec| {
+                        flat.push(spec);
                         flat.len() - 1
                     })
                     .collect();
@@ -314,6 +367,33 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].section.key, GroupId::Sensors.key());
         assert_eq!(kept[0].section.series.len(), 2);
+    }
+
+    #[test]
+    fn waiting_charts_combine_some_and_full_when_both_exist() {
+        let groups = group_series(&[
+            descriptor(ResourceMetric::PressureCpuSomeAvg10, None),
+            descriptor(ResourceMetric::PressureMemorySomeAvg10, None),
+            descriptor(ResourceMetric::PressureMemoryFullAvg10, None),
+            descriptor(ResourceMetric::PressureIoSomeAvg10, None),
+        ]);
+        let mut layout = Layout::default();
+        let flat = layout.replace(&groups, |_| None);
+        assert_eq!(flat.len(), 3);
+        assert!(!flat[0].combined);
+        assert!(flat[1].combined);
+        assert_eq!(
+            flat[1]
+                .members
+                .iter()
+                .map(|d| d.key.metric)
+                .collect::<Vec<_>>(),
+            [
+                ResourceMetric::PressureMemorySomeAvg10,
+                ResourceMetric::PressureMemoryFullAvg10
+            ]
+        );
+        assert!(!flat[2].combined);
     }
 
     #[test]

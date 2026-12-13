@@ -6,9 +6,10 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 
-use uplink_proto::query::UnixMs;
+use uplink_proto::query::{EventQuery, UnixMs};
 use uplink_proto::reachability::{
-    Event, HopLabel, HopRef, ReachabilityEvent, ReachabilityEventKind, ReachabilityEventRecord,
+    Event, HopLabel, HopRef, ProbeRun, ReachabilityEvent, ReachabilityEventKind,
+    ReachabilityEventRecord, ReadCommand, TargetState,
 };
 
 /// The summarised incident carried by a live `Events` topic message, or `None` for the legacy
@@ -72,16 +73,104 @@ pub fn blamed_hop_of(event: &ReachabilityEvent) -> Option<&HopRef> {
     }
 }
 
-/// Most recent hop blamed for a target across records ordered newest first. The engine already
-/// decided which hop to blame; this only picks the latest one for display.
-pub fn latest_blamed_hop<'a>(
-    records: &'a [ReachabilityEventRecord],
-    target_id: &str,
-) -> Option<&'a HopRef> {
-    records
-        .iter()
-        .filter(|r| r.event.target_id() == target_id)
-        .find_map(|r| blamed_hop_of(&r.event))
+/// How a hop is recognised across incidents: by address when it answered, otherwise by its
+/// position on one target's path, since a silent hop has no address to match on.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum HopIdentity {
+    Address(IpAddr),
+    TargetHop { target_id: String, ttl: u8 },
+}
+
+impl HopIdentity {
+    pub fn of(target_id: &str, hop: &HopRef) -> Self {
+        match hop.address {
+            Some(address) => Self::Address(address),
+            None => Self::TargetHop {
+                target_id: target_id.to_owned(),
+                ttl: hop.ttl,
+            },
+        }
+    }
+
+    /// The blame history request for this hop.
+    pub fn blame_history_command(&self, query: EventQuery) -> ReadCommand {
+        match self {
+            Self::Address(address) => ReadCommand::HopBlameHistory {
+                target_id: None,
+                address: Some(*address),
+                ttl: None,
+                query,
+            },
+            Self::TargetHop { target_id, ttl } => ReadCommand::HopBlameHistory {
+                target_id: Some(target_id.clone()),
+                address: None,
+                ttl: Some(*ttl),
+                query,
+            },
+        }
+    }
+}
+
+/// The hop an incident names only while the target is still in that incident. A blame outlives
+/// its incident in the event log, so the live target state and latest run decide whether it
+/// still applies; the badge, graph halo and hop table all read this one result.
+pub struct ActiveCause;
+
+impl ActiveCause {
+    /// `records` may be in any order. A recovery newer than the blaming event ends the incident.
+    pub fn resolve<'a>(
+        records: &'a [ReachabilityEventRecord],
+        target_id: &str,
+        state: TargetState,
+        latest_run: Option<&ProbeRun>,
+    ) -> Option<&'a HopRef> {
+        Self::resolve_record(records, target_id, state, latest_run)
+            .and_then(|r| blamed_hop_of(&r.event))
+    }
+
+    /// The incident record behind [`Self::resolve`], whether or not it names a hop.
+    pub fn resolve_record<'a>(
+        records: &'a [ReachabilityEventRecord],
+        target_id: &str,
+        state: TargetState,
+        latest_run: Option<&ProbeRun>,
+    ) -> Option<&'a ReachabilityEventRecord> {
+        if !matches!(state, TargetState::Down | TargetState::Degraded) {
+            return None;
+        }
+        let own = || records.iter().filter(|r| r.event.target_id() == target_id);
+        let recovered_at = own()
+            .filter(|r| matches!(r.event, ReachabilityEvent::EndpointRecovered { .. }))
+            .map(|r| r.event.ts_unix_ms())
+            .max();
+        let open = |r: &&ReachabilityEventRecord| {
+            recovered_at.is_none_or(|recovered| r.event.ts_unix_ms() > recovered)
+        };
+        let newest = |blames: fn(&ReachabilityEvent) -> bool| {
+            own()
+                .filter(open)
+                .filter(|r| blames(&r.event))
+                .max_by_key(|r| r.event.ts_unix_ms())
+        };
+        match state {
+            TargetState::Down => newest(|e| {
+                matches!(
+                    e,
+                    ReachabilityEvent::EndpointDown { .. } | ReachabilityEvent::HopFailure { .. }
+                )
+            }),
+            _ => own()
+                .filter(open)
+                .filter(|r| {
+                    matches!(
+                        r.event,
+                        ReachabilityEvent::PacketLoss { threshold_pct, .. }
+                            if latest_run.is_some_and(|run| run.ping.loss_pct >= threshold_pct)
+                    )
+                })
+                .max_by_key(|r| r.event.ts_unix_ms()),
+        }
+    }
 }
 
 /// The baseline and observed hops of a `PathChanged` event, rendered directly by the path graph
@@ -134,7 +223,7 @@ pub fn latest_path_change(
 
 /// Records one feed keeps: what a single history query returns, so a long session of live
 /// appends shows the same depth as a fresh load.
-const FEED_LIMIT: usize = crate::features::reachability::client::EVENTS_LIMIT as usize;
+pub const FEED_LIMIT: usize = crate::features::reachability::client::EVENTS_LIMIT as usize;
 
 /// History for one query (a target or all of them, over a range) plus live appends since it
 /// was loaded, newest first and capped at the query limit. A new query drops the appends: they
@@ -312,20 +401,96 @@ mod tests {
         assert_eq!(blamed_hop_of(&endpoint_recovered(1, "t1")), None);
     }
 
+    fn hop_failure(ts: i64, target: &str, ttl: u8) -> ReachabilityEvent {
+        ReachabilityEvent::HopFailure {
+            target_id: target.into(),
+            hop: hop(ttl, ttl),
+            consecutive_failures: 4,
+            ts_unix_ms: ts,
+        }
+    }
+
+    fn packet_loss(ts: i64, target: &str, threshold: f64) -> ReachabilityEvent {
+        ReachabilityEvent::PacketLoss {
+            target_id: target.into(),
+            loss_pct: 40.0,
+            threshold_pct: threshold,
+            from_hop: Some(hop(3, 3)),
+            ts_unix_ms: ts,
+        }
+    }
+
+    fn run_with_loss(loss_pct: f64) -> ProbeRun {
+        crate::features::reachability::model::runs_history::test_support::run(
+            1,
+            loss_pct,
+            Vec::new(),
+        )
+    }
+
     #[test]
-    fn picks_the_most_recent_blamed_hop_for_the_target_ignoring_other_targets() {
+    fn a_down_target_names_the_newest_blame_ignoring_other_targets() {
         let records = [
             record(endpoint_down(2000, "t1")),
-            record(ReachabilityEvent::HopFailure {
-                target_id: "t1".into(),
-                hop: hop(9, 9),
-                consecutive_failures: 4,
-                ts_unix_ms: 1000,
-            }),
+            record(hop_failure(1000, "t1", 9)),
             record(endpoint_down(5000, "t2")),
         ];
-        assert_eq!(latest_blamed_hop(&records, "t1"), Some(&hop(5, 5)));
-        assert_eq!(latest_blamed_hop(&records, "t3"), None);
+        let cause = |id| ActiveCause::resolve(&records, id, TargetState::Down, None);
+        assert_eq!(cause("t1"), Some(&hop(5, 5)));
+        assert_eq!(cause("t3"), None);
+    }
+
+    #[test]
+    fn a_recovery_newer_than_the_blame_ends_the_cause() {
+        let records = [
+            record(endpoint_recovered(3000, "t1")),
+            record(endpoint_down(2000, "t1")),
+        ];
+        assert_eq!(
+            ActiveCause::resolve(&records, "t1", TargetState::Down, None),
+            None
+        );
+        let again = [record(endpoint_down(4000, "t1")), records[0].clone()];
+        assert_eq!(
+            ActiveCause::resolve(&again, "t1", TargetState::Down, None),
+            Some(&hop(5, 5))
+        );
+    }
+
+    #[test]
+    fn an_up_or_unknown_target_has_no_cause() {
+        let records = [record(endpoint_down(2000, "t1"))];
+        for state in [TargetState::Up, TargetState::Unknown] {
+            assert_eq!(ActiveCause::resolve(&records, "t1", state, None), None);
+        }
+    }
+
+    #[test]
+    fn a_degraded_target_keeps_a_loss_cause_only_while_loss_stays_over_the_threshold() {
+        let records = [record(packet_loss(2000, "t1", 20.0))];
+        let degraded = |loss| {
+            ActiveCause::resolve(
+                &records,
+                "t1",
+                TargetState::Degraded,
+                Some(&run_with_loss(loss)),
+            )
+        };
+        assert_eq!(degraded(35.0), Some(&hop(3, 3)));
+        assert_eq!(degraded(5.0), None);
+        assert_eq!(
+            ActiveCause::resolve(&records, "t1", TargetState::Degraded, None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_down_target_does_not_take_a_loss_blame() {
+        let records = [record(packet_loss(2000, "t1", 20.0))];
+        assert_eq!(
+            ActiveCause::resolve(&records, "t1", TargetState::Down, None),
+            None
+        );
     }
 
     #[test]

@@ -178,7 +178,7 @@ impl GuidanceBlocks {
                 .commands
                 .iter()
                 .chain(no_access.commands)
-                .map(|command| CommandBlock::new(command))
+                .map(|command| CommandBlock::new(*command))
                 .collect(),
         }
     }

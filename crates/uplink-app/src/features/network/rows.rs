@@ -6,6 +6,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use iced::widget::{container, text};
 use iced::Element;
@@ -17,6 +18,7 @@ use super::lib::aggregate_by_host::HostAggregate;
 use super::lib::degraded_labels::NetworkDataAvailability;
 use super::lib::encrypted_dns::{host_label, host_source_label};
 use super::lib::live_activity::{app_idle_secs, flow_idle_secs, flow_row_id, format_rate_or_idle};
+use super::lib::targets::{AppTarget, HostTarget};
 use super::Message;
 use crate::config::NetworkRateUnit;
 use crate::format::{format_size, UNKNOWN};
@@ -141,6 +143,7 @@ pub struct LiveRow {
     pub down: String,
     pub total: String,
     pub connections: u32,
+    pub app_target: Arc<AppTarget>,
     up_sort: Option<f64>,
     down_sort: Option<f64>,
     total_sort: Option<u64>,
@@ -184,6 +187,7 @@ impl LiveRow {
                     down: format_rate_or_idle(app.rx_bps, idle, availability, unit),
                     total: total.map_or_else(|| UNKNOWN.to_owned(), |t| format_size(Some(t))),
                     connections: app.active_flows,
+                    app_target: Arc::new(AppTarget::from_app_ref(&app.app)),
                     up_sort: rate_sort_value(app.tx_bps, idle, availability),
                     down_sort: rate_sort_value(app.rx_bps, idle, availability),
                     total_sort: total,
@@ -245,6 +249,8 @@ pub struct HostRow {
     pub apps: usize,
     pub bytes: String,
     pub connections: u64,
+    /// The server by address; the port stays unset because the row covers every port.
+    pub host_target: Arc<HostTarget>,
     bytes_sort: Option<u64>,
 }
 
@@ -265,6 +271,10 @@ impl HostRow {
                     apps: host.app_identity_ids.len(),
                     bytes: total.map_or_else(|| UNKNOWN.to_owned(), |t| format_size(Some(t))),
                     connections: host.connection_count,
+                    host_target: Arc::new(HostTarget {
+                        port: None,
+                        ..HostTarget::from_remote(&host.remote)
+                    }),
                     bytes_sort: total,
                 }
             })

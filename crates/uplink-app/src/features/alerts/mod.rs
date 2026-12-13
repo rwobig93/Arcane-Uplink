@@ -49,6 +49,8 @@ const HISTORY_TAB: usize = 1;
 const RULES_TAB: usize = 2;
 const CHANNELS_TAB: usize = 3;
 const QUIET_HOURS_TAB: usize = 4;
+/// Deep-link names of the tabs, in tab order.
+pub const TAB_SLUGS: [&str; 5] = ["active", "history", "rules", "channels", "quiet-hours"];
 /// Longest snooze the dialog accepts.
 const SNOOZE_MAX_DAYS: u32 = 14;
 

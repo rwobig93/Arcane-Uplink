@@ -12,6 +12,8 @@ pub mod hop_format;
 pub mod hop_table;
 pub mod model;
 pub mod path_graph;
+mod dialogs;
+mod hop_actions;
 mod subscriptions;
 pub mod target_editor;
 #[cfg(test)]
@@ -26,23 +28,30 @@ use std::net::IpAddr;
 use iced::Element;
 use uplink_proto::query::SeriesPoint;
 use uplink_proto::reachability::{
-    HopStat, ProbeModes, ProbeRun, ReachabilityCapabilities, ReachabilityEventRecord, ReportFormat,
+    HopBlameRecord, HopStat, IncidentAnalysis, ProbeModes, ProbeRun, ReachabilityCapabilities,
+    ReachabilityEventRecord, ReportFormat,
     TargetStatus,
 };
 
 use self::client::{Failure, ReachabilityClient};
 use self::hop_table::HopRow;
 use self::model::export::{time_series_table, NamedSeries};
-use self::model::incident_events::{EventKey, IncidentFeed};
+use self::model::hop_detail::{HopDetail, HopKey};
+pub use self::model::incident_detail::IncidentLink;
+use self::model::incident_detail::IncidentDetail;
+pub use self::model::incident_events::EventKey;
+use self::model::incident_events::IncidentFeed;
+use self::model::incident_list::{IncidentFilter, IncidentScope};
 use self::model::path_history::PathHistory;
 use self::path_graph::PathGraph;
 use self::target_editor::{TargetEdit, TargetEditor};
 use crate::format::{ExportFormat, ExportTable};
+use crate::kit::context_area::ContextTrigger;
 use crate::kit::chart::{ChartKind, ChartState, ValueFormat, YAxis};
 use crate::kit::export::ExportOutcome;
 use crate::kit::range_picker::TimeRangePreset;
 use crate::kit::search_field::matches;
-use crate::kit::table::{Column, TableMessage, TableState};
+use crate::kit::table::{Column, TableKey, TableMessage, TableState};
 use crate::kit::tabs::{TabItem, TabsState};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
@@ -53,6 +62,8 @@ pub(crate) const TARGETS_TAB: usize = 1;
 pub(crate) const PATH_TAB: usize = 2;
 pub(crate) const HISTORY_TAB: usize = 3;
 pub(crate) const INCIDENTS_TAB: usize = 4;
+/// Deep-link names of the tabs, in tab order.
+pub const TAB_SLUGS: [&str; 5] = ["status", "targets", "path", "history", "incidents"];
 /// Incident lookback for the blamed hop and path diff, independent of the incident log range.
 const CONTEXT_RANGE: TimeRangePreset = TimeRangePreset::OneDay;
 /// Lookback for the route change history, the longest the agent retains events.
@@ -164,6 +175,8 @@ pub struct State {
     hop_columns: Vec<Column<HopRow, Message>>,
     hop_table: TableState,
     path_history: PathHistory,
+    incident_detail: Option<IncidentDetail>,
+    hop_detail: Option<HopDetail>,
     path_graph: PathGraph,
 
     history_range: TimeRangePreset,
@@ -184,6 +197,13 @@ pub struct State {
     incidents_status: Loadable<()>,
     report_busy: Option<(EventKey, ReportFormat)>,
     report_errors: HashMap<EventKey, String>,
+    /// Format of the last failed save of each incident, for its Retry button.
+    report_retry: HashMap<EventKey, ReportFormat>,
+    /// Where each incident report was last saved, for its "Show in folder" button.
+    saved_reports: HashMap<EventKey, std::path::PathBuf>,
+    incident_filter: IncidentFilter,
+    /// The target the Incidents tab is narrowed to; `None` is every target.
+    incident_target: Option<String>,
 
     editor: Option<TargetEditor>,
     running: HashSet<String>,
@@ -217,6 +237,11 @@ pub enum Message {
     /// Expands or collapses the route change stamped `ts_unix_ms`.
     TogglePathChange(i64),
     HopTable(TableMessage),
+    HopTableKey(TableKey),
+    /// A right press on a graph node, with the window position of the press.
+    HopMenu(u8, Option<IpAddr>, iced::Point),
+    /// Shows the History tab with the charts narrowed to one hop.
+    ShowHopHistory(u8, Option<IpAddr>),
 
     HistoryRange(TimeRangePreset),
     LatencyLoaded(HistoryQueryKey, Result<Vec<SeriesPoint>, Failure>),
@@ -230,8 +255,32 @@ pub enum Message {
         Result<Vec<ReachabilityEventRecord>, Failure>,
     ),
     ExportIncidents(ExportFormat),
+    IncidentTarget(Option<String>),
+    IncidentScopeChanged(IncidentScope),
+    ToggleIncidentKind(uplink_proto::reachability::ReachabilityEventKind),
+    /// Opens the context menu of one incident row.
+    IncidentMenu(IncidentLink, ContextTrigger),
+    /// Selects a target and shows its path and hops.
+    ShowTargetPath(String),
+    RevealReport(std::path::PathBuf),
+    Revealed(Result<uplink_host::shell_actions::Outcome, uplink_host::shell_actions::ShellActionError>),
     SaveReport(EventKey, ReportFormat),
     ReportSaved(EventKey, Result<ExportOutcome, Failure>),
+    /// Opens the incident dialog on the Incidents tab; the entry point other screens use.
+    OpenIncident(IncidentLink),
+    CloseIncident,
+    IncidentLoaded(IncidentLink, Result<Vec<ReachabilityEventRecord>, Failure>),
+    IncidentFollowingLoaded(IncidentLink, Result<Vec<ReachabilityEventRecord>, Failure>),
+    IncidentAnalysisLoaded(IncidentLink, Result<Option<IncidentAnalysis>, Failure>),
+    /// Closes the incident dialog and shows the full incident list.
+    ShowIncidentList,
+    /// Opens the hop dialog for the hop an incident blames.
+    OpenIncidentHop(String, u8, Option<IpAddr>),
+    OpenHop(u8, Option<IpAddr>),
+    CloseHop,
+    HopAnalysisLoaded(HopKey, Result<Option<IncidentAnalysis>, Failure>),
+    HopHistoryLoaded(HopKey, Result<Vec<HopBlameRecord>, Failure>),
+    HopHistoryPage(usize),
 
     ExportTargets(ExportFormat),
     Exported(ExportOutcome),
@@ -305,8 +354,14 @@ impl State {
             context: IncidentFeed::default(),
             hop_rows: Vec::new(),
             hop_columns: hop_table::columns(),
-            hop_table: TableState::default(),
+            hop_table: {
+                let mut table = TableState::default();
+                table.set_row_context(true);
+                table
+            },
             path_history: PathHistory::default(),
+            incident_detail: None,
+            hop_detail: None,
             path_graph: PathGraph::new(),
             history_range: TimeRangePreset::OneHour,
             latency: Loadable::Idle,
@@ -325,6 +380,10 @@ impl State {
             incidents_status: Loadable::Idle,
             report_busy: None,
             report_errors: HashMap::new(),
+            report_retry: HashMap::new(),
+            saved_reports: HashMap::new(),
+            incident_filter: IncidentFilter::default(),
+            incident_target: None,
             editor: None,
             running: HashSet::new(),
             pending_delete: None,

@@ -7,12 +7,13 @@ use uplink_host::hostlog::HostLog;
 use uplink_host::startup::{effective_close_to_tray, should_show_main_window_at_startup};
 
 use super::ctx::AppCtx;
+use super::destination::Destination;
 use crate::features::Route;
 use crate::platform::elevation::AdminAccess;
 
 /// Argument the autostart entry launches the app with; such a launch stays in the tray.
 pub const AUTOSTART_ARG: &str = "--autostart";
-/// Argument naming the route a launch wants to land on (`--route <name>` or `--route=<name>`).
+/// Argument naming where a launch wants to land: `--route <route>[/<tab>]` or the `=` form.
 pub const ROUTE_ARG: &str = "--route";
 /// Argument naming the pid of a running instance this launch takes over from.
 pub const REPLACE_PID_ARG: &str = "--replace-pid";
@@ -36,7 +37,7 @@ const ROUTES: [Route; 10] = [
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LaunchArgs {
     pub autostart: bool,
-    pub route: Option<Route>,
+    pub route: Option<Destination>,
     /// The instance to take over from instead of forwarding to it.
     pub replace_pid: Option<u32>,
     pub no_elevate: bool,
@@ -58,7 +59,7 @@ impl LaunchArgs {
             } else if arg == NO_ELEVATE_ARG {
                 parsed.no_elevate = true;
             } else if let Some(value) = option_value(arg, ROUTE_ARG, &mut args) {
-                parsed.route = value.as_deref().and_then(route_from_name);
+                parsed.route = value.as_deref().and_then(Destination::parse);
             } else if let Some(value) = option_value(arg, REPLACE_PID_ARG, &mut args) {
                 parsed.replace_pid = value
                     .and_then(|pid| pid.trim().parse().ok())
@@ -69,7 +70,7 @@ impl LaunchArgs {
     }
 
     /// Arguments for an elevated relaunch that takes over from the process `replace_pid`.
-    pub fn handover(route: Option<Route>, replace_pid: u32) -> Self {
+    pub fn handover(route: Option<Destination>,replace_pid: u32) -> Self {
         Self {
             route,
             replace_pid: Some(replace_pid),
@@ -95,7 +96,7 @@ impl LaunchArgs {
             args.push(AUTOSTART_ARG.to_owned());
         }
         if let Some(route) = self.route {
-            args.extend([ROUTE_ARG.to_owned(), route_name(route).to_owned()]);
+            args.extend([ROUTE_ARG.to_owned(), route.encode()]);
         }
         if let Some(pid) = self.replace_pid {
             args.extend([REPLACE_PID_ARG.to_owned(), pid.to_string()]);
@@ -301,10 +302,10 @@ mod tests {
     fn parses_autostart_and_route_forms() {
         let args = LaunchArgs::parse(["--autostart", "--route", "alerts"]);
         assert!(args.autostart);
-        assert_eq!(args.route, Some(Route::Alerts));
+        assert_eq!(args.route, Some(Route::Alerts.into()));
         assert_eq!(
             LaunchArgs::parse(["--route=Events"]).route,
-            Some(Route::Events)
+            Some(Route::Events.into())
         );
         assert_eq!(
             LaunchArgs::parse(["--route=nope", "x"]),
@@ -334,7 +335,7 @@ mod tests {
 
     #[test]
     fn handover_args_round_trip_through_the_parser() {
-        let handover = LaunchArgs::handover(Some(Route::Settings), 1234);
+        let handover = LaunchArgs::handover(Some(Route::Settings.into()), 1234);
         assert_eq!(
             handover.to_args(),
             [
@@ -412,7 +413,7 @@ mod tests {
     fn a_start_up_handover_keeps_the_launch_route_and_autostart() {
         let launch = LaunchArgs {
             autostart: true,
-            route: Some(Route::Alerts),
+            route: Some(Route::Alerts.into()),
             ..LaunchArgs::default()
         };
         let handover = launch.handing_over(99);
@@ -429,6 +430,33 @@ mod tests {
             LaunchArgs::default().handing_over(5),
             LaunchArgs::handover(None, 5)
         );
+    }
+
+    #[test]
+    fn route_arguments_carry_an_optional_tab() {
+        let route = |args: &[&str]| LaunchArgs::parse(args.iter().copied()).route;
+        let settings = route(&["--route", "settings/appearance"]).unwrap();
+        assert_eq!(
+            (settings.route, settings.tab),
+            (Route::Settings, Some("appearance"))
+        );
+        let events = route(&["--route", "events/types"]).unwrap();
+        assert_eq!((events.route, events.tab), (Route::Events, Some("types")));
+        assert_eq!(route(&["--route", "network"]), Some(Route::Network.into()));
+        assert_eq!(
+            route(&["--route", "settings/nope"]),
+            Some(Route::Settings.into())
+        );
+        assert_eq!(route(&["--route", "nope/os"]), None);
+        let os = route(&["--route=settings/os"]).unwrap();
+        assert_eq!((os.route, os.tab), (Route::Settings, Some("os")));
+    }
+
+    #[test]
+    fn a_route_with_a_tab_round_trips_through_the_command_line() {
+        let launch = LaunchArgs::handover(Destination::parse("events/types"), 9);
+        assert_eq!(launch.to_args()[..2], ["--route", "events/types"]);
+        assert_eq!(LaunchArgs::parse(launch.to_args()), launch);
     }
 
     #[test]

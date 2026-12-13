@@ -19,6 +19,7 @@ iced = { version = "0.14", features = ["advanced", "canvas", "tokio", "image", "
 uplink-host = { path = "../uplink-host" }
 uplink-proto = { path = "../uplink-proto" }
 uplink-core = { path = "../uplink-core" }
+uplink-osops = { path = "../uplink-osops" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -40,7 +41,7 @@ interprocess = { version = "2.4.11", features = ["tokio"] }
 auto-launch = "0.6.0"
 tray-icon = { version = "0.27", default-features = false }
 png = "0.18"
-open = "5.4"
+sha2 = "0.11"
 
 [build-dependencies]
 winresource = "0.1.34"
@@ -54,6 +55,10 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Gdi",
   "Win32_Security",
   "Win32_Security_Authorization",
+  # Storage fast scan: the elevated helper's single-use output pipe.
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Pipes",
   "Win32_System_Registry",
   "Win32_System_Threading",
   "Win32_UI_HiDpi",
@@ -67,6 +72,7 @@ tauri-winrt-notification = "0.8.1"
 [target."cfg(target_os = \"linux\")".dependencies]
 notify-rust = "4.19.0"
 tray-icon = { version = "0.27", default-features = false, features = ["ksni"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 # cargo-packager 0.11.8 (serde camelCase keys, unknown keys are rejected). Paths
 # are relative to this file. Binaries are read from the cargo profile dir, so
@@ -133,6 +139,8 @@ depends = [
 [package.metadata.packager.deb.files]
 "../../crates/uplink-agent/dist/linux/arcane-uplink-agent.service" = "/usr/lib/systemd/system/arcane-uplink-agent.service"
 "../../crates/uplink-agent/dist/linux/arcane-uplink-update.service" = "/usr/lib/systemd/system/arcane-uplink-update.service"
+"../../crates/uplink-agent/dist/linux/arcane-uplink-act.socket" = "/usr/lib/systemd/system/arcane-uplink-act.socket"
+"../../crates/uplink-agent/dist/linux/arcane-uplink-act@.service" = "/usr/lib/systemd/system/arcane-uplink-act@.service"
 "../../crates/uplink-agent/dist/linux/dev.arcaneuplink.policy" = "/usr/share/polkit-1/actions/dev.arcaneuplink.policy"
 "../../crates/uplink-agent/dist/linux/50-arcane-uplink.rules" = "/usr/share/polkit-1/rules.d/50-arcane-uplink.rules"
 "../../packaging/linux/agent/sysusers.d/arcane-uplink.conf" = "/usr/lib/sysusers.d/arcane-uplink.conf"
@@ -168,6 +176,8 @@ assets = [
   { source = "target/release/uplink-agent", dest = "/usr/bin/uplink-agent", mode = "755" },
   { source = "../../crates/uplink-agent/dist/linux/arcane-uplink-agent.service", dest = "/usr/lib/systemd/system/arcane-uplink-agent.service", mode = "644" },
   { source = "../../crates/uplink-agent/dist/linux/arcane-uplink-update.service", dest = "/usr/lib/systemd/system/arcane-uplink-update.service", mode = "644" },
+  { source = "../../crates/uplink-agent/dist/linux/arcane-uplink-act.socket", dest = "/usr/lib/systemd/system/arcane-uplink-act.socket", mode = "644" },
+  { source = "../../crates/uplink-agent/dist/linux/arcane-uplink-act@.service", dest = "/usr/lib/systemd/system/arcane-uplink-act@.service", mode = "644" },
   { source = "../../crates/uplink-agent/dist/linux/dev.arcaneuplink.policy", dest = "/usr/share/polkit-1/actions/dev.arcaneuplink.policy", mode = "644" },
   { source = "../../crates/uplink-agent/dist/linux/50-arcane-uplink.rules", dest = "/usr/share/polkit-1/rules.d/50-arcane-uplink.rules", mode = "644" },
   { source = "../../packaging/linux/agent/sysusers.d/arcane-uplink.conf", dest = "/usr/lib/sysusers.d/arcane-uplink.conf", mode = "644" },

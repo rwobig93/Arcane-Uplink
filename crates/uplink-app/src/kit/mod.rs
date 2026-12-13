@@ -1,5 +1,6 @@
 //! Reusable UI components.
 
+pub mod action_dialog;
 pub mod badge;
 pub mod bar;
 pub mod chart;
@@ -10,6 +11,7 @@ pub mod combobox;
 pub mod command_block;
 pub mod context_area;
 pub mod context_menu;
+pub mod context_row;
 pub mod coordinate_field;
 pub mod disclosure;
 pub mod empty_state;
@@ -48,3 +50,4 @@ pub mod timeline;
 pub mod title_bar;
 pub mod toast;
 pub mod tooltip;
+pub mod uninstall_dialog;

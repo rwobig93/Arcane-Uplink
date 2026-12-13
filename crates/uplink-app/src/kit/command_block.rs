@@ -47,7 +47,7 @@ impl Copied {
 }
 
 pub struct CommandBlock {
-    command: &'static str,
+    command: String,
     content: text_editor::Content,
 }
 
@@ -60,15 +60,16 @@ impl fmt::Debug for CommandBlock {
 }
 
 impl CommandBlock {
-    pub fn new(command: &'static str) -> Self {
+    pub fn new(command: impl Into<String>) -> Self {
+        let command = command.into();
         Self {
+            content: text_editor::Content::with_text(&command),
             command,
-            content: text_editor::Content::with_text(command),
         }
     }
 
-    pub fn command(&self) -> &'static str {
-        self.command
+    pub fn command(&self) -> &str {
+        &self.command
     }
 
     /// Applies selection and cursor movement; edits are ignored. `Some` when Copy was pressed.
@@ -80,7 +81,7 @@ impl CommandBlock {
                 }
                 None
             }
-            Message::Copy => Some(Copied(self.command.to_owned())),
+            Message::Copy => Some(Copied(self.command.clone())),
         }
     }
 

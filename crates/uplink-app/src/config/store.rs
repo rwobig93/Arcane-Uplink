@@ -32,8 +32,11 @@ impl ConfigStore {
         let Ok(bytes) = fs::read(&self.path) else {
             return UiConfig::default();
         };
-        match serde_json::from_slice(&bytes) {
-            Ok(config) => config,
+        match serde_json::from_slice::<UiConfig>(&bytes) {
+            Ok(config) => {
+                config.log_invalid_lookup_templates();
+                config
+            }
             Err(err) => {
                 tracing::warn!(path = %self.path.display(), %err, "ui config unreadable, using defaults");
                 let mut bad = self.path.clone().into_os_string();

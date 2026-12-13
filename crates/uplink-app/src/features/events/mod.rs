@@ -4,6 +4,7 @@ mod client;
 mod detail;
 mod fields;
 mod lib;
+mod menu;
 mod timeline;
 pub mod types;
 pub mod unread;
@@ -13,18 +14,19 @@ use std::collections::HashMap;
 
 use iced::futures::{stream, Stream, StreamExt};
 use iced::{keyboard, Element, Subscription, Task};
+use uplink_host::shell_actions::{Outcome, ShellActionError, ShellActions};
 use uplink_proto::events::{Criticality, Event, EventListQuery, EventRecord, EventSettings};
 use uplink_proto::query::TimeRange;
 
 pub use self::client::{EventsClient, Failure, StreamMessage};
-use self::detail::{Detail, ExclusionState, ExclusionTarget};
+use self::detail::{Detail, ExclusionState, ExclusionTarget, FieldAction};
 use self::lib::VisibleRows;
-pub use self::lib::{route_for, EventFilter, EventLog, KindGroup};
+pub use self::lib::{EventFilter, EventLog, GoToTarget, KindGroup};
 use self::timeline::TimelineState;
 use crate::copy::event_kind_label;
-use crate::features::Route;
 use crate::format::ExportFormat;
 use crate::kit::collapsible::UiStateToggle;
+use crate::kit::context_area::ContextTrigger;
 use crate::kit::export::{save_export, ExportOutcome};
 use crate::kit::last_updated::now_ms;
 use crate::kit::modal;
@@ -32,14 +34,16 @@ use crate::kit::range_picker::TimeRangePreset;
 use crate::kit::tabs::{TabItem, TabsState};
 use crate::kit::toast::ToastOptions;
 use crate::motion::{Animate, Animated, Easing, MotionDuration};
-use crate::platform::reveal::{Reveal, RevealError};
 use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::shell::entity_menu::EntityMenuRequest;
 use crate::shell::events_feed::FeedEvent;
 
 const UNREAD_ONLY_DEFAULT: bool = false;
 const LOG_TAB: usize = 0;
 const TIMELINE_TAB: usize = 1;
 const TYPES_TAB: usize = 2;
+/// Deep-link names of the tabs, in tab order.
+pub const TAB_SLUGS: [&str; 3] = ["log", "timeline", "types"];
 const DAY_MS: i64 = 86_400_000;
 
 /// What the page can currently show.
@@ -101,9 +105,13 @@ pub enum Message {
     PathChecked {
         id: i64,
         available: bool,
+        is_dir: bool,
     },
     OpenDirectory,
-    DirectoryOpened(Result<(), RevealError>),
+    DirectoryOpened(Result<Outcome, ShellActionError>),
+    /// A button beside a field value: opens its page in the browser.
+    FieldAction(FieldAction),
+    LinkOpened(Result<(), ShellActionError>),
     CopyPath,
     CopyAll,
     /// Reply to the settings read made when the dialog opened.
@@ -111,12 +119,20 @@ pub enum Message {
         id: i64,
         result: Result<EventSettings, Failure>,
     },
-    ExcludeApp,
+    ExcludeEntity,
     Excluded {
         target: ExclusionTarget,
         result: Result<EventSettings, Failure>,
     },
-    GoTo(Route),
+    GoTo(GoToTarget),
+    /// Opens the context menu of one event row.
+    Menu(i64, ContextTrigger),
+    /// Copies text a menu item prepared.
+    CopyText(String),
+    /// Shows a path of a menu item in the file manager.
+    RevealPath(String),
+    /// Excludes the entity of a menu item; the same save as the dialog button.
+    ExcludeTarget(ExclusionTarget),
     MarkAll,
     /// Flips one event between read and unread.
     ToggleRead(i64),
@@ -260,30 +276,59 @@ impl State {
                 self.detail = None;
                 Task::none()
             }
-            Message::PathChecked { id, available } => {
+            Message::PathChecked {
+                id,
+                available,
+                is_dir,
+            } => {
                 if let Some(open) = self.detail.as_mut().filter(|open| open.id == id) {
                     open.path_available = available;
+                    open.path_is_dir = available && is_dir;
+                }
+                Task::none()
+            }
+            Message::FieldAction(action) => match action.url(&ctx.url_builder()) {
+                Ok(url) => Task::perform(ShellActions::open_url_async(url), Message::LinkOpened),
+                Err(reason) => {
+                    ctx.toast(ToastOptions::error(reason).title("Could not open the link"));
+                    Task::none()
+                }
+            },
+            Message::LinkOpened(result) => {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "could not open the link");
+                    ctx.toast(ToastOptions::error(error.to_string()).title("Could not open the link"));
                 }
                 Task::none()
             }
             Message::OpenDirectory => match self.open_path() {
                 Some(path) => {
-                    Task::perform(Reveal::show_in_folder_async(path), Message::DirectoryOpened)
+                    Task::perform(ShellActions::reveal_async(path), Message::DirectoryOpened)
                 }
                 None => Task::none(),
             },
             Message::DirectoryOpened(result) => {
-                if let Err(error) = result {
+                match result {
+                    Ok(Outcome::OpenedParentOnly) => {
+                        ctx.toast(ToastOptions::info(
+                            "The file manager could not select the file, so its folder was opened.",
+                        ));
+                    }
+                    Ok(Outcome::Done) => {}
+                    Err(error) => {
                     tracing::warn!(%error, "could not open the event directory");
-                    ctx.toast(
-                        ToastOptions::error("Check that the folder still exists and try again.")
-                            .title("Could not open the folder"),
-                    );
+                        ctx.toast(
+                            ToastOptions::error(error.to_string())
+                                .title("Could not open the folder"),
+                        );
+                    }
                 }
                 Task::none()
             }
             Message::CopyPath => match self.open_path() {
-                Some(path) => iced::clipboard::write(path),
+                Some(path) => {
+                    iced::clipboard::write(uplink_core::DisplayPath::normalise(&path).into_owned())
+                }
                 None => Task::none(),
             },
             Message::CopyAll => match self.open_record() {
@@ -294,12 +339,28 @@ impl State {
                 self.on_exclusion_checked(id, result);
                 Task::none()
             }
-            Message::ExcludeApp => self.exclude_open_app(),
+            Message::ExcludeEntity => self.exclude_open_entity(),
             Message::Excluded { target, result } => self.on_excluded(target, result, ctx),
-            Message::GoTo(route) => {
+            Message::GoTo(target) => {
                 self.detail = None;
-                ctx.navigate(route);
+                target.go(ctx);
                 Task::none()
+            }
+            Message::Menu(id, trigger) => {
+                self.open_menu(id, trigger, ctx);
+                Task::none()
+            }
+            Message::CopyText(text) => iced::clipboard::write(text),
+            Message::RevealPath(path) => {
+                Task::perform(ShellActions::reveal_async(path), Message::DirectoryOpened)
+            }
+            Message::ExcludeTarget(target) => {
+                let client = self.client.clone();
+                let sent = target.clone();
+                Task::perform(exclude(client, sent), move |result| Message::Excluded {
+                    target: target.clone(),
+                    result,
+                })
             }
             Message::MarkAll => self.mark_all(),
             Message::ToggleRead(id) => self.toggle_read(id),
@@ -594,8 +655,12 @@ impl State {
         self.detail = Some(detail);
         if let Some(path) = path {
             tasks.push(Task::perform(
-                Reveal::is_available_async(path),
-                move |available| Message::PathChecked { id, available },
+                Self::probe_path(path),
+                move |(available, is_dir)| Message::PathChecked {
+                    id,
+                    available,
+                    is_dir,
+                },
             ));
         }
         let marked_in_log = self.log.mark_read(id);
@@ -609,6 +674,18 @@ impl State {
         Task::batch(tasks)
     }
 
+    /// Whether the path exists now, and whether it is a directory.
+    async fn probe_path(path: String) -> (bool, bool) {
+        tokio::task::spawn_blocking(move || {
+            uplink_host::shell_actions::Reveal::validate(&path)
+                .ok()
+                .filter(|path| path.exists())
+                .map_or((false, false), |path| (true, path.is_dir()))
+        })
+        .await
+        .unwrap_or((false, false))
+    }
+
     fn on_exclusion_checked(&mut self, id: i64, result: Result<EventSettings, Failure>) {
         let Some(open) = self.detail.as_mut().filter(|open| open.id == id) else {
             return;
@@ -617,19 +694,24 @@ impl State {
         if open.exclusion == ExclusionState::Saving {
             return;
         }
+        open.unavailable_reason = None;
         open.exclusion = match (open.target(), result) {
             (Some(target), Ok(settings)) => {
-                if settings.is_excluded(&target.kind, &target.entry.app_identity_id) {
+                if settings.is_excluded(&target.kind, &target.entry.key) {
                     ExclusionState::Excluded
                 } else {
                     ExclusionState::Available
                 }
             }
-            _ => ExclusionState::Unavailable,
+            (_, Err(failure)) => {
+                open.unavailable_reason = Some(failure.message());
+                ExclusionState::Unavailable
+            }
+            (None, Ok(_)) => ExclusionState::Unavailable,
         };
     }
 
-    fn exclude_open_app(&mut self) -> Task<Message> {
+    fn exclude_open_entity(&mut self) -> Task<Message> {
         let Some(open) = self.detail.as_mut() else {
             return Task::none();
         };
@@ -654,14 +736,14 @@ impl State {
         result: Result<EventSettings, Failure>,
         ctx: &mut AppCtx,
     ) -> Task<Message> {
-        let same_app = |open: &Detail| open.target().as_ref() == Some(&target);
+        let same_entity = |open: &Detail| open.target().as_ref() == Some(&target);
         match result {
             Ok(stored) => {
-                if let Some(open) = self.detail.as_mut().filter(|open| same_app(open)) {
+                if let Some(open) = self.detail.as_mut().filter(|open| same_entity(open)) {
                     open.exclusion = ExclusionState::Excluded;
                 }
                 ctx.toast(ToastOptions::success(format!(
-                    "{} will no longer raise {} events",
+                    "{} will no longer raise {} events. Existing events stay",
                     target.label(),
                     event_kind_label(&target.kind)
                 )));
@@ -670,7 +752,7 @@ impl State {
                     .map(Message::Types)
             }
             Err(failure) => {
-                if let Some(open) = self.detail.as_mut().filter(|open| same_app(open)) {
+                if let Some(open) = self.detail.as_mut().filter(|open| same_entity(open)) {
                     open.exclusion = ExclusionState::Available;
                 }
                 ctx.toast_failure("Exclusion not saved", &failure);
@@ -699,6 +781,17 @@ impl State {
             return Task::perform(self.client.clone().mark_unread(vec![id]), Message::Marked);
         }
         Task::none()
+    }
+
+    /// Asks the shell to show the context menu of an event, from the Log or the Timeline list.
+    fn open_menu(&self, id: i64, trigger: ContextTrigger, ctx: &mut AppCtx) {
+        let Some(record) = self.log.get(id).or_else(|| self.timeline.get(id)) else {
+            return;
+        };
+        ctx.request_entity_menu(EntityMenuRequest::custom(
+            menu::EventMenu::build(record),
+            trigger,
+        ));
     }
 
     fn mark_all(&mut self) -> Task<Message> {
@@ -952,6 +1045,7 @@ mod tests {
             Message::PathChecked {
                 id: 2,
                 available: true,
+                is_dir: false,
             },
             &mut ctx,
         );
@@ -960,21 +1054,68 @@ mod tests {
             Message::PathChecked {
                 id: 1,
                 available: true,
+                is_dir: true,
             },
             &mut ctx,
         );
-        assert!(state.detail.as_ref().unwrap().path_available);
+        let open = state.detail.as_ref().unwrap();
+        assert!(open.path_available && open.path_is_dir);
     }
 
     #[test]
-    fn go_to_closes_the_detail_and_navigates() {
+    fn a_refused_field_action_shows_a_toast_and_opens_nothing() {
+        let (_rt, mut ctx, mut state) = state_with(vec![record(1, Criticality::Log, None)]);
+        assert!(ctx.toasts.is_empty());
+        let _ = state.update(
+            Message::FieldAction(FieldAction::OpenRelease("http://a.org/r".into())),
+            &mut ctx,
+        );
+        assert!(!ctx.toasts.is_empty());
+    }
+
+    #[test]
+    fn go_to_closes_the_detail_and_navigates_to_the_scope() {
         let source = SourceRef::InstallPackage { key: "k".into() };
-        assert_eq!(route_for(&source), Some(Route::Installs));
         let (_rt, mut ctx, mut state) = state_with(vec![record(1, Criticality::Log, Some(source))]);
         let _ = state.update(Message::Open(1), &mut ctx);
-        let _ = state.update(Message::GoTo(Route::Installs), &mut ctx);
+        let target = GoToTarget::for_record(state.log.get(1).unwrap()).expect("install target");
+        let _ = state.update(Message::GoTo(target), &mut ctx);
         assert!(state.detail.is_none());
-        assert_eq!(ctx.take_route_request(), Some(Route::Installs));
+        assert_eq!(ctx.take_route_request(), Some(crate::features::Route::Installs));
+        assert_eq!(
+            ctx.take_scope_request(),
+            Some(crate::shell::scope::RouteScope::InstallsPackage {
+                key: "k".into(),
+                at_unix_ms: Some(1_700_000_000_000)
+            })
+        );
+    }
+
+    #[test]
+    fn a_row_menu_requests_the_shell_menu_without_toggling_read() {
+        let (_rt, mut ctx, mut state) = state_with(vec![record(1, Criticality::Event, None)]);
+        let trigger = ContextTrigger::Pointer(iced::Point::new(1.0, 2.0));
+        let _ = state.update(Message::Menu(9, trigger), &mut ctx);
+        assert!(ctx.take_entity_menu_request().is_none());
+        let _ = state.update(Message::Menu(1, trigger), &mut ctx);
+        assert!(ctx.take_entity_menu_request().is_some());
+        assert!(!state.log.get(1).unwrap().read);
+    }
+
+    #[test]
+    fn a_menu_exclusion_saves_like_the_dialog_button() {
+        let (_rt, mut ctx, mut state) = state_with(vec![throughput_record(1)]);
+        let target = detail::ExclusionTarget::from_record(state.log.get(1).unwrap()).unwrap();
+        let _ = state.update(Message::ExcludeTarget(target.clone()), &mut ctx);
+        let stored = EventSettings::default().with_exclusion(&target.kind, target.entry.clone());
+        let _ = state.update(
+            Message::Excluded {
+                target,
+                result: Ok(stored),
+            },
+            &mut ctx,
+        );
+        assert_eq!(ctx.toasts.options().count(), 1);
     }
 
     fn feed(message: StreamMessage) -> Message {
@@ -1309,13 +1450,19 @@ mod tests {
         assert_eq!(exclusion_of(&state), ExclusionState::Excluded);
         let _ = state.update(check(1, Err(Failure::NotConnected)), &mut ctx);
         assert_eq!(exclusion_of(&state), ExclusionState::Unavailable);
+        assert!(state
+            .detail
+            .as_ref()
+            .unwrap()
+            .unavailable_reason
+            .is_some());
     }
 
     #[test]
     fn excluding_saves_toasts_and_refreshes_the_types_page() {
         let (_rt, mut ctx, mut state) = state_with(vec![throughput_record(1)]);
         let _ = state.update(Message::Open(1), &mut ctx);
-        let _ = state.update(Message::ExcludeApp, &mut ctx);
+        let _ = state.update(Message::ExcludeEntity, &mut ctx);
         assert_eq!(exclusion_of(&state), ExclusionState::Unknown);
         let _ = state.update(
             Message::ExclusionChecked {
@@ -1324,7 +1471,10 @@ mod tests {
             },
             &mut ctx,
         );
-        let _ = state.update(Message::ExcludeApp, &mut ctx);
+        let _ = state.update(Message::ExcludeEntity, &mut ctx);
+        assert_eq!(exclusion_of(&state), ExclusionState::Saving);
+        // A second press while saving does nothing.
+        let _ = state.update(Message::ExcludeEntity, &mut ctx);
         assert_eq!(exclusion_of(&state), ExclusionState::Saving);
 
         state.types.load = types::Load::Ready;
@@ -1361,9 +1511,14 @@ mod tests {
 
     #[test]
     fn unroutable_events_have_no_go_to() {
-        let device = SourceRef::Device {
-            device_id: "d".into(),
-        };
-        assert_eq!(route_for(&device), None);
+        let mut device = record(
+            1,
+            Criticality::Event,
+            Some(SourceRef::Device {
+                device_id: "d".into(),
+            }),
+        );
+        device.kind = EventKind::DeviceAdded;
+        assert_eq!(GoToTarget::for_record(&device), None);
     }
 }

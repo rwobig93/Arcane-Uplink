@@ -93,13 +93,15 @@ pub enum PopupKind {
     Tray,
     /// A widget's menu, owned by that widget's window.
     Widget(String),
+    /// An entity menu opened from a page row; owned by the main window.
+    Entity,
 }
 
 impl PopupKind {
     pub fn prefer(&self) -> Prefer {
         match self {
             PopupKind::Tray => Prefer::AboveLeft,
-            PopupKind::Widget(_) => Prefer::BelowRight,
+            PopupKind::Widget(_) | PopupKind::Entity => Prefer::BelowRight,
         }
     }
 
@@ -137,11 +139,31 @@ pub struct PopupRequest {
     pub kind: PopupKind,
     pub menu: ContextMenu<Message>,
     pub anchor: Anchor,
+    /// Opened from the keyboard: the first selectable item starts highlighted.
+    pub from_keyboard: bool,
+    /// Control that takes keyboard focus back when the menu is dismissed without a choice.
+    pub restore_focus: Option<iced::widget::Id>,
 }
 
 impl PopupRequest {
     pub fn new(kind: PopupKind, menu: ContextMenu<Message>, anchor: Anchor) -> Self {
-        Self { kind, menu, anchor }
+        Self {
+            kind,
+            menu,
+            anchor,
+            from_keyboard: false,
+            restore_focus: None,
+        }
+    }
+
+    pub fn from_keyboard(mut self, from_keyboard: bool) -> Self {
+        self.from_keyboard = from_keyboard;
+        self
+    }
+
+    pub fn restore_focus(mut self, id: Option<iced::widget::Id>) -> Self {
+        self.restore_focus = id;
+        self
     }
 
     pub fn into_message(self) -> Message {
@@ -245,6 +267,7 @@ struct OpenPopup {
     owner: Option<window::Id>,
     surface: Surface,
     hovered: Option<usize>,
+    restore_focus: Option<iced::widget::Id>,
     shown_at: Option<Instant>,
     focused: bool,
 }
@@ -417,7 +440,13 @@ impl PopupHost {
     }
 
     fn open(&mut self, request: PopupRequest, env: PopupEnv<'_>, now: Instant) -> Task<Message> {
-        let PopupRequest { kind, menu, anchor } = request;
+        let PopupRequest {
+            kind,
+            menu,
+            anchor,
+            from_keyboard,
+            restore_focus,
+        } = request;
         let recent_loss = self.last_focus_loss.take();
         if kind.toggles() {
             if self.open.as_ref().is_some_and(|popup| popup.kind == kind) {
@@ -435,6 +464,7 @@ impl PopupHost {
             return replaced;
         }
         self.seq += 1;
+        let hovered = from_keyboard.then(|| menu.nav().first()).flatten();
         let mut popup = OpenPopup {
             seq: self.seq,
             owner: owner_of(&kind, env.main, env.windows),
@@ -442,7 +472,8 @@ impl PopupHost {
             menu,
             anchor,
             surface: Surface::Pending,
-            hovered: None,
+            hovered,
+            restore_focus,
             shown_at: None,
             focused: false,
         };
@@ -589,9 +620,15 @@ impl PopupHost {
             return Task::none();
         };
         self.last_focus_loss = (reason == CloseReason::FocusLost).then_some((popup.kind, now));
-        match popup.surface {
+        let closed = match popup.surface {
             Surface::Window(id) => window::close(id),
             Surface::Pending | Surface::Inline { .. } => Task::none(),
+        };
+        match popup.restore_focus {
+            Some(id) if reason == CloseReason::Dismissed => {
+                Task::batch([closed, iced::widget::operation::focus(id)])
+            }
+            _ => closed,
         }
     }
 }
@@ -616,7 +653,7 @@ fn owner_of(
     windows: &HashMap<window::Id, WindowKind>,
 ) -> Option<window::Id> {
     match kind {
-        PopupKind::Tray => Some(main),
+        PopupKind::Tray | PopupKind::Entity => Some(main),
         PopupKind::Widget(widget) => windows.iter().find_map(|(id, window)| {
             matches!(window, WindowKind::Widget(w) if w == widget).then_some(*id)
         }),
@@ -1147,6 +1184,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn entity_menus_stay_inside_the_owner_at_all_four_edges() {
+        let bounds = Size::new(400.0, 300.0);
+        let size = Size::new(240.0, 120.0);
+        let inside = |p: Point| {
+            p.x >= 0.0
+                && p.y >= 0.0
+                && p.x + size.width <= bounds.width
+                && p.y + size.height <= bounds.height
+        };
+        for prefer in [Prefer::BelowRight, Prefer::AboveLeft] {
+            for at in [
+                Point::new(0.0, 150.0),
+                Point::new(400.0, 150.0),
+                Point::new(200.0, 0.0),
+                Point::new(200.0, 300.0),
+                Point::new(0.0, 0.0),
+                Point::new(400.0, 300.0),
+            ] {
+                let placed = place_inline(at, size, bounds, prefer);
+                assert!(inside(placed), "{at:?} {prefer:?} placed at {placed:?}");
+            }
+        }
+        // Right and bottom edges open toward the free side.
+        assert_eq!(
+            place_inline(Point::new(400.0, 150.0), size, bounds, Prefer::BelowRight),
+            Point::new(160.0, 150.0)
+        );
+        assert_eq!(
+            place_inline(Point::new(200.0, 300.0), size, bounds, Prefer::BelowRight),
+            Point::new(160.0, 180.0)
+        );
+        // Left and top edges stay put.
+        assert_eq!(
+            place_inline(Point::new(0.0, 0.0), size, bounds, Prefer::BelowRight),
+            Point::new(0.0, 0.0)
+        );
+        // Taller and wider than the owner: pinned to the origin.
+        let huge = Size::new(500.0, 400.0);
+        assert_eq!(
+            place_inline(Point::new(100.0, 100.0), huge, bounds, Prefer::BelowRight),
+            Point::new(0.0, 0.0)
+        );
+    }
+
     struct Shell {
         main: window::Id,
         widget: window::Id,
@@ -1346,6 +1428,44 @@ mod tests {
         let _ = host.update_at(key(id, Named::ArrowUp), shell.env(), now);
         let _ = host.update_at(key(id, Named::Enter), shell.env(), now);
         assert!(!host.is_open(), "enter runs the highlighted item");
+    }
+
+    #[test]
+    fn an_entity_menu_opened_from_the_keyboard_highlights_the_first_item_and_restores_focus() {
+        use iced::keyboard::key::Named;
+        let mut shell = Shell::new();
+        let mut host = PopupHost::with_strategy(Strategy::Inline);
+        let now = Instant::now();
+        let request = PopupRequest::new(
+            PopupKind::Entity,
+            menu(),
+            Anchor::Pointer {
+                local: Point::new(10.0, 10.0),
+            },
+        )
+        .from_keyboard(true)
+        .restore_focus(Some(iced::widget::Id::new("row")));
+        let _ = host.update_at(PopupMessage::Open(Box::new(request)), shell.env(), now);
+        assert_eq!(host.kind(), Some(&PopupKind::Entity));
+        assert_eq!(host.open.as_ref().unwrap().hovered, Some(1));
+        assert_eq!(
+            host.open.as_ref().unwrap().owner,
+            Some(shell.main),
+            "an entity menu belongs to the main window"
+        );
+        let escape = PopupMessage::Event(shell.main, PopupEvent::Key(Key::Named(Named::Escape)));
+        let _ = host.update_at(escape, shell.env(), now);
+        assert!(!host.is_open());
+
+        let pointer = PopupRequest::new(
+            PopupKind::Entity,
+            menu(),
+            Anchor::Pointer {
+                local: Point::new(10.0, 10.0),
+            },
+        );
+        let _ = host.update_at(PopupMessage::Open(Box::new(pointer)), shell.env(), now);
+        assert_eq!(host.open.as_ref().unwrap().hovered, None);
     }
 
     #[test]

@@ -26,6 +26,7 @@ use crate::kit::panel::{Panel, Section};
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
 use crate::kit::search_field::{matches, SearchField};
 use crate::kit::tabs::Tabs;
+use crate::kit::tooltip::Tooltip;
 use crate::kit::timeline::group_by_day;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::{ButtonKind, Palette};
@@ -259,6 +260,35 @@ fn history_tab<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     ]
     .spacing(8)
     .align_y(Alignment::Center);
+    let picker = if state.history.selected_app().is_some() {
+        picker.push(Tooltip::new(
+            small_button(p, "Reset", ButtonKind::Ghost, Some(Message::HistoryResetScope)),
+            "Show traffic of all apps",
+        )
+        .view(p))
+    } else {
+        picker
+    };
+    let mut picker = column![picker].spacing(4);
+    if state.history.scope_is_empty() {
+        picker = picker.push(
+            text(format!(
+                "No traffic recorded for {} in this range",
+                state.history.selected_name()
+            ))
+            .size(12)
+            .color(p.text_secondary),
+        );
+    }
+    if let Some(reason) = state.history.apps_error() {
+        picker = picker.push(
+            text(format!(
+                "App list unavailable: {reason} - the chart still works for all apps"
+            ))
+            .size(12)
+            .color(p.text_secondary),
+        );
+    }
 
     let chart_body: Element<'a, Message> = match state.history.status() {
         Status::Ready if !state.history.chart().data().xs.is_empty() => column![
@@ -334,6 +364,23 @@ fn new_apps_tab<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     )
     .view();
     let mut sections = column![range].spacing(12);
+    if feed.load_error().is_some() {
+        sections = sections.push(
+            row![
+                Badge::new("Could not load new apps")
+                    .tone(Tone::Warning)
+                    .view(p),
+                small_button(
+                    p,
+                    "Retry",
+                    ButtonKind::Ghost,
+                    Some(Message::NewAppsPreset(feed.preset())),
+                ),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+    }
 
     if feed.is_empty() {
         let mut empty = EmptyState::new(feed.empty_title());

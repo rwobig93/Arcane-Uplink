@@ -8,8 +8,10 @@
 use std::sync::LazyLock;
 
 use geojson::{FeatureCollection, GeometryValue, Position};
+use iced::widget::canvas::Path;
+use iced::Size;
 
-use super::projection::{GeoBounds, GeoPoint};
+use super::projection::{GeoBounds, GeoPoint, Viewport};
 
 static SOURCE: &[u8] = include_bytes!("../../../../assets/map/countries-110m.geojson");
 
@@ -66,8 +68,45 @@ impl Basemap {
         Ok(Self { countries })
     }
 
+    #[cfg(test)]
     pub fn countries(&self) -> &[Country] {
         &self.countries
+    }
+
+    /// One path of every country ring that intersects `cull`, projected with its longitudes
+    /// moved by `shift_lon` degrees; vertices closer than `min_step` pixels are merged.
+    pub fn outline_path(
+        &self,
+        viewport: &Viewport,
+        size: Size,
+        cull: &GeoBounds,
+        shift_lon: f64,
+        min_step: f64,
+    ) -> Path {
+        Path::new(|builder| {
+            for country in self.countries.iter().filter(|c| c.bounds.intersects(cull)) {
+                for ring in &country.rings {
+                    let mut points = ring.iter().map(|p| {
+                        viewport.project(
+                            GeoPoint::new(f64::from(p[0]) + shift_lon, f64::from(p[1])),
+                            size,
+                        )
+                    });
+                    let Some(first) = points.next() else {
+                        continue;
+                    };
+                    builder.move_to(first.to_point());
+                    let mut last = first;
+                    for point in points {
+                        if (point.x - last.x).abs() + (point.y - last.y).abs() >= min_step {
+                            builder.line_to(point.to_point());
+                            last = point;
+                        }
+                    }
+                    builder.close();
+                }
+            }
+        })
     }
 }
 

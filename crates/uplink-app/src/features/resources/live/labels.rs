@@ -22,13 +22,33 @@ pub fn metric_label(metric: ResourceMetric) -> &'static str {
         ResourceMetric::PressureCpuSomeAvg10 => "CPU waiting (10 s average)",
         ResourceMetric::PressureMemorySomeAvg10 => "Memory waiting (10 s average)",
         ResourceMetric::PressureIoSomeAvg10 => "Disk waiting (10 s average)",
+        ResourceMetric::PressureMemoryFullAvg10 => "Memory stalled (10 s average)",
+        ResourceMetric::PressureIoFullAvg10 => "Disk stalled (10 s average)",
         ResourceMetric::TemperatureCelsius => "Temperature",
+    }
+}
+
+/// Label of a metric on an agent whose waiting values are estimates (Windows).
+pub fn estimate_metric_label(metric: ResourceMetric) -> Option<&'static str> {
+    match metric {
+        ResourceMetric::PressureCpuSomeAvg10 => Some("CPU waiting (estimate)"),
+        ResourceMetric::PressureMemorySomeAvg10 => Some("Memory waiting (estimate)"),
+        ResourceMetric::PressureIoSomeAvg10 => Some("Disk waiting (estimate)"),
+        _ => None,
     }
 }
 
 /// Human-readable label for a series, e.g. `Disk read (nvme0n1)`.
 pub fn series_label(key: &SeriesKey) -> String {
-    let base = metric_label(key.metric);
+    series_label_for(key, false)
+}
+
+/// [`series_label`] that names the waiting series as estimates when `estimate` is set.
+pub fn series_label_for(key: &SeriesKey, estimate: bool) -> String {
+    let base = estimate
+        .then(|| estimate_metric_label(key.metric))
+        .flatten()
+        .unwrap_or_else(|| metric_label(key.metric));
     match key.instance.as_deref() {
         Some(instance) if !instance.is_empty() => format!("{base} ({instance})"),
         _ => base.to_owned(),
@@ -59,6 +79,15 @@ mod tests {
             )),
             "CPU total"
         );
+    }
+
+    #[test]
+    fn waiting_series_are_named_estimates_on_windows_only() {
+        let key = SeriesKey::new(ResourceMetric::PressureIoSomeAvg10, None);
+        assert_eq!(series_label_for(&key, true), "Disk waiting (estimate)");
+        assert_eq!(series_label_for(&key, false), "Disk waiting (10 s average)");
+        let other = SeriesKey::new(ResourceMetric::CpuTotalPct, None);
+        assert_eq!(series_label_for(&other, true), "CPU total");
     }
 
     #[test]

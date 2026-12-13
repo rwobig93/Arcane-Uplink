@@ -82,13 +82,20 @@ pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Messa
     context = context.push(space().width(Length::Fill));
     context = context.push(muted_text(
         p,
-        "Drag to pan, scroll to zoom, right-click to reset. Hover a hop for details.",
+        "Click a hop for details. Drag to pan, scroll to zoom, right-click empty space to reset.",
     ));
 
-    let graph = container(state.path_graph.view(p, ctx.clock, GRAPH_HEIGHT))
-        .width(Length::Fill)
-        .clip(true)
-        .style(p.panel());
+    let graph = container(state.path_graph.view(
+        p,
+        ctx.clock,
+        GRAPH_HEIGHT,
+        state.selected_hop_ttl(),
+        Message::OpenHop,
+        Message::HopMenu,
+    ))
+    .width(Length::Fill)
+    .clip(true)
+    .style(p.panel());
 
     column![
         header,

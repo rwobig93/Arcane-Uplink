@@ -2,6 +2,7 @@
 
 mod client;
 mod detail;
+mod detail_cause;
 mod inventory;
 pub mod lib;
 mod reliability;
@@ -11,6 +12,7 @@ mod view;
 use iced::futures::{stream, Stream, StreamExt};
 use iced::keyboard;
 use iced::{Element, Subscription, Task};
+use uplink_host::shell_actions::{Outcome as RevealOutcome, ShellActionError, ShellActions};
 use uplink_proto::client::ConnectionStatus;
 use uplink_proto::installs::{
     Event, InstallEvent, InstallsCapabilities, PackageRecord, PackageSourceKind, ReliabilityEvent,
@@ -21,6 +23,7 @@ use uplink_proto::query::TimeRange;
 use self::client::{Failure, InstallsClient, StreamMessage};
 use self::detail::Detail;
 use self::inventory::InventoryState;
+use self::lib::scope::{ScopeRange, TimelineScope};
 use self::reliability::{unavailable_description, ReliabilityState};
 use self::timeline::TimelineState;
 use crate::format::ExportFormat;
@@ -29,17 +32,20 @@ use crate::kit::export::{save_export, ExportOutcome};
 use crate::kit::modal;
 use crate::kit::range_picker::TimeRangePreset;
 use crate::kit::table::{Outcome, TableKey, TableMessage};
+use crate::shell::entity_menu::EntityMenuRequest;
 use crate::kit::tabs::{TabItem, TabsState};
 use crate::kit::toast::ToastOptions;
 use crate::motion::Animate;
-use crate::platform::reveal::{Reveal, RevealError};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
 use uplink_core::time::now_unix_ms;
 
 pub(crate) const OWNER: &str = "installs";
 const INVENTORY_TAB: usize = 0;
+const TIMELINE_TAB: usize = 1;
 const RELIABILITY_TAB: usize = 2;
+/// Deep-link names of the tabs, in tab order.
+pub const TAB_SLUGS: [&str; 3] = ["inventory", "timeline", "reliability"];
 
 /// What the page can currently show.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,8 +106,9 @@ pub struct State {
     reliability_generation: u64,
     subscription: Option<u64>,
     detail: Option<Detail>,
-    /// Whether the open record's executable folder exists.
-    detail_path_available: bool,
+    /// Whether each file the open record points at (executable, dump, report, core file)
+    /// exists, keyed by display path. Absent until checked.
+    detail_paths: std::collections::HashMap<String, bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +150,12 @@ pub enum Message {
     ToggleReliability(bool),
     Brushed(TimeRange),
     ClearSelection,
+    /// Opens the timeline narrowed to one package, on the range that holds `at_unix_ms`.
+    ShowScope {
+        key: String,
+        at_unix_ms: Option<i64>,
+    },
+    ClearScope,
     ToggleSeries(usize),
     Export(ExportTarget, ExportFormat),
     Exported(ExportOutcome),
@@ -152,12 +165,18 @@ pub enum Message {
     Escape,
     CopyDetails,
     CopyCommand,
-    OpenExeFolder,
-    ExeFolderOpened(Result<(), RevealError>),
-    ExePathChecked {
+    CopyCoredumpCommand,
+    /// Shows one of the record's files in the file manager.
+    RevealPath(String),
+    PathRevealed(Result<RevealOutcome, ShellActionError>),
+    PathChecked {
         path: String,
         available: bool,
     },
+    OpenEventViewer,
+    EventViewerOpened(Result<(), ShellActionError>),
+    SearchWeb,
+    SearchOpened(Result<(), ShellActionError>),
 }
 
 impl State {
@@ -183,7 +202,7 @@ impl State {
             reliability_generation: 0,
             subscription: None,
             detail: None,
-            detail_path_available: false,
+            detail_paths: std::collections::HashMap::new(),
         }
     }
 
@@ -272,11 +291,25 @@ impl State {
             }
             Message::RefreshReliability => self.load_reliability_tab(),
             Message::Table(message) => {
-                self.inventory.update_table(message);
-                self.inventory.scroll_task()
+                let context = match &message {
+                    TableMessage::Context { row, trigger } => Some((*row, *trigger)),
+                    _ => None,
+                };
+                let outcome = self.inventory.update_table(message);
+                if let Some((row, trigger)) = context {
+                    if let Some(entity) = self.inventory.entity_at_row(row) {
+                        ctx.request_entity_menu(EntityMenuRequest::new(entity, trigger));
+                    }
+                }
+                let open = self.open_package(outcome);
+                Task::batch([open, self.inventory.scroll_task()])
             }
             Message::TableKey(key) => match self.tabs.selected() {
-                INVENTORY_TAB => self.inventory.navigate(key),
+                INVENTORY_TAB => {
+                    let (outcome, scroll) = self.inventory.navigate(key);
+                    let open = self.open_package(outcome);
+                    Task::batch([open, scroll])
+                }
                 RELIABILITY_TAB => {
                     let outcome = self.reliability.navigate(key);
                     let open = self.open_activated(outcome);
@@ -325,6 +358,22 @@ impl State {
                 self.timeline.clear_selection();
                 Task::none()
             }
+            Message::ShowScope { key, at_unix_ms } => {
+                self.tabs.select(TIMELINE_TAB, &ctx.clock);
+                let now = now();
+                let outside_history = at_unix_ms.is_some_and(|at| {
+                    let range = ScopeRange::containing(at, now);
+                    self.timeline.set_preset(range.preset, now);
+                    range.outside_history
+                });
+                self.timeline
+                    .set_scope(TimelineScope::new(key), outside_history);
+                self.reload_scoped_timeline()
+            }
+            Message::ClearScope => {
+                self.timeline.clear_scope();
+                self.reload_scoped_timeline()
+            }
             Message::ToggleSeries(index) => {
                 self.timeline.toggle_series(index, &ctx.clock);
                 Task::none()
@@ -362,7 +411,7 @@ impl State {
             }
             Message::CloseDetail | Message::Escape => {
                 self.detail = None;
-                self.detail_path_available = false;
+                self.detail_paths.clear();
                 Task::none()
             }
             Message::CopyDetails => match &self.detail {
@@ -378,25 +427,79 @@ impl State {
                 }
                 _ => Task::none(),
             },
-            Message::ExePathChecked { path, available } => {
-                if self.detail.as_ref().and_then(Detail::exe_path) == Some(path.as_str()) {
-                    self.detail_path_available = available;
+            Message::CopyCoredumpCommand => match &self.detail {
+                Some(Detail::Reliability(event)) => {
+                    match detail::reliability_sections(event).coredump_command {
+                        Some(command) => self.copy(command, ctx),
+                        None => Task::none(),
+                    }
+                }
+                _ => Task::none(),
+            },
+            Message::PathChecked { path, available } => {
+                self.detail_paths.insert(path, available);
+                Task::none()
+            }
+            Message::RevealPath(path) => {
+                Task::perform(ShellActions::reveal_async(path), Message::PathRevealed)
+            }
+            Message::PathRevealed(result) => {
+                match result {
+                    Ok(RevealOutcome::OpenedParentOnly) => {
+                        ctx.toast(ToastOptions::info(
+                            "The file manager could not select the file, so its folder was opened.",
+                        ));
+                    }
+                    Ok(RevealOutcome::Done) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "could not show the file");
+                        ctx.toast(
+                            ToastOptions::error(error.to_string())
+                                .title("Could not open the folder"),
+                        );
+                    }
                 }
                 Task::none()
             }
-            Message::OpenExeFolder => match self.detail.as_ref().and_then(Detail::exe_path) {
-                Some(path) => Task::perform(
-                    Reveal::show_in_folder_async(path.to_owned()),
-                    Message::ExeFolderOpened,
+            Message::OpenEventViewer => match self.detail.as_ref().and_then(Detail::event_viewer) {
+                Some(action) => Task::perform(
+                    ShellActions::open_event_async(action.target()),
+                    Message::EventViewerOpened,
                 ),
                 None => Task::none(),
             },
-            Message::ExeFolderOpened(result) => {
+            Message::EventViewerOpened(result) => {
                 if let Err(error) = result {
-                    tracing::warn!(%error, "could not open the executable directory");
+                    tracing::warn!(%error, "could not open Event Viewer");
                     ctx.toast(
-                        ToastOptions::error("Check that the folder still exists and try again.")
-                            .title("Could not open the folder"),
+                        ToastOptions::error(error.to_string()).title("Could not open Event Viewer"),
+                    );
+                }
+                Task::none()
+            }
+            Message::SearchWeb => {
+                let Some(query) = self.detail.as_ref().and_then(Detail::search_query) else {
+                    return Task::none();
+                };
+                match ctx.url_builder().web_search(&query) {
+                    Ok(link) => Task::perform(
+                        ShellActions::open_url_async(link.url),
+                        Message::SearchOpened,
+                    ),
+                    Err(error) => {
+                        ctx.toast(
+                            ToastOptions::error(error.to_string())
+                                .title("Could not open the browser"),
+                        );
+                        Task::none()
+                    }
+                }
+            }
+            Message::SearchOpened(result) => {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "could not open the browser");
+                    ctx.toast(
+                        ToastOptions::error(error.to_string()).title("Could not open the browser"),
                     );
                 }
                 Task::none()
@@ -530,19 +633,28 @@ impl State {
         Task::none()
     }
 
-    /// Opens the dialog and checks whether the record's executable folder exists.
+    fn open_package(&mut self, outcome: Outcome) -> Task<Message> {
+        if let Outcome::Activated(row) = outcome {
+            if let Some(record) = self.inventory.record_at_row(row) {
+                return self.open_detail(Detail::Package(record.clone()));
+            }
+        }
+        Task::none()
+    }
+
+    /// Opens the dialog and checks which of the files the record points at still exist.
     fn open_detail(&mut self, detail: Detail) -> Task<Message> {
-        self.detail_path_available = false;
-        let check = detail.exe_path().map(str::to_owned).map(|path| {
-            Task::perform(Reveal::is_available_async(path.clone()), move |available| {
-                Message::ExePathChecked {
+        self.detail_paths.clear();
+        let checks = detail.file_paths().into_iter().map(|path| {
+            Task::perform(ShellActions::is_available_async(path.clone()), move |available| {
+                Message::PathChecked {
                     path: path.clone(),
                     available,
                 }
             })
         });
         self.detail = Some(detail);
-        check.unwrap_or_else(Task::none)
+        Task::batch(checks)
     }
 
     fn copy(&self, text: String, ctx: &mut AppCtx) -> Task<Message> {
@@ -590,6 +702,18 @@ impl State {
         });
         self.timeline.refresh_range(now());
         Task::batch([inventory, self.load_timeline()])
+    }
+
+    /// Reads the timeline again after the scope changed; before the screen is ready the first
+    /// load picks the scope up.
+    fn reload_scoped_timeline(&mut self) -> Task<Message> {
+        self.timeline_load = Load::Loading;
+        if self.availability == Availability::Ready {
+            self.timeline.refresh_range(now());
+            self.load_timeline()
+        } else {
+            Task::none()
+        }
     }
 
     fn load_timeline(&mut self) -> Task<Message> {
@@ -660,7 +784,7 @@ mod tests {
     use tokio::runtime::Runtime;
     use uplink_proto::installs::InstallEventKind;
 
-    use super::lib::fixtures::{event, reliability};
+    use super::lib::fixtures::{event, package, reliability};
     use super::*;
 
     fn state_with_records() -> (Runtime, AppCtx, State) {
@@ -701,6 +825,51 @@ mod tests {
         let _ = state.update(Message::OpenEvent(5), &mut ctx);
         let _ = state.update(Message::OpenReliability(5), &mut ctx);
         assert!(state.detail.is_none());
+    }
+
+    fn with_packages(state: &mut State) {
+        state.inventory.set_records(vec![package("Alpha"), package("Beta")]);
+    }
+
+    #[test]
+    fn activating_an_inventory_row_opens_the_package_detail() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        with_packages(&mut state);
+        let _ = state.update(Message::Table(TableMessage::Activate(1)), &mut ctx);
+        match &state.detail {
+            Some(Detail::Package(record)) => assert_eq!(record.name, "Beta"),
+            other => panic!("expected the package dialog, got {other:?}"),
+        }
+        let _ = state.update(Message::Escape, &mut ctx);
+        assert!(state.detail.is_none());
+    }
+
+    #[test]
+    fn an_out_of_range_inventory_row_is_ignored() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        with_packages(&mut state);
+        let _ = state.update(Message::Table(TableMessage::Activate(9)), &mut ctx);
+        assert!(state.detail.is_none());
+    }
+
+    #[test]
+    fn enter_on_the_selected_inventory_row_opens_the_same_dialog() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        with_packages(&mut state);
+        assert_eq!(state.tabs.selected(), INVENTORY_TAB);
+        let _ = state.update(Message::TableKey(TableKey::Down), &mut ctx);
+        let _ = state.update(Message::TableKey(TableKey::Enter), &mut ctx);
+        assert!(matches!(state.detail, Some(Detail::Package(_))));
+    }
+
+    #[test]
+    fn a_reload_with_fewer_records_leaves_the_open_package_dialog_unchanged() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        with_packages(&mut state);
+        let _ = state.update(Message::Table(TableMessage::Activate(0)), &mut ctx);
+        let before = state.detail.clone();
+        state.inventory.set_records(Vec::new());
+        assert_eq!(state.detail, before);
     }
 
     #[test]
@@ -763,6 +932,83 @@ mod tests {
         );
         assert_eq!(state.reliability.total(), 1);
         assert_eq!(state.reliability_load, Load::Ready);
+    }
+
+    #[test]
+    fn showing_a_scope_selects_the_timeline_and_reloads_it() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        ready(&mut state, false);
+        let before = state.timeline_generation;
+        let at = now() - 3 * 86_400_000;
+        let _ = state.update(
+            Message::ShowScope {
+                key: "Widget".into(),
+                at_unix_ms: Some(at),
+            },
+            &mut ctx,
+        );
+        assert_eq!(state.tabs.selected(), TIMELINE_TAB);
+        assert_eq!(state.timeline_generation, before + 1);
+        assert_eq!(state.timeline.preset(), TimeRangePreset::SevenDays);
+        assert!(state.timeline.scope().is_some());
+        assert!(!state.timeline.outside_history());
+        assert_eq!(state.timeline_load, Load::Loading);
+    }
+
+    #[test]
+    fn a_moment_older_than_the_history_flags_the_scope() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        let _ = state.update(
+            Message::ShowScope {
+                key: "Widget".into(),
+                at_unix_ms: Some(now() - 45 * 86_400_000),
+            },
+            &mut ctx,
+        );
+        assert_eq!(state.timeline.preset(), TimeRangePreset::ThirtyDays);
+        assert!(state.timeline.outside_history());
+    }
+
+    #[test]
+    fn clearing_the_scope_keeps_the_range_and_reloads() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        ready(&mut state, false);
+        let _ = state.update(
+            Message::ShowScope {
+                key: "Widget".into(),
+                at_unix_ms: Some(now() - 3 * 86_400_000),
+            },
+            &mut ctx,
+        );
+        let generation = state.timeline_generation;
+        let _ = state.update(Message::ClearScope, &mut ctx);
+        assert!(state.timeline.scope().is_none());
+        assert_eq!(state.timeline.preset(), TimeRangePreset::SevenDays);
+        assert_eq!(state.timeline_generation, generation + 1);
+    }
+
+    #[test]
+    fn a_scoped_load_keeps_only_the_package_and_its_records() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        let ts = now();
+        let _ = state.update(
+            Message::ShowScope {
+                key: "Widget".into(),
+                at_unix_ms: None,
+            },
+            &mut ctx,
+        );
+        let mut other = event(InstallEventKind::Installed, ts);
+        other.package.key = uplink_proto::installs::PackageKey("Other".into());
+        let _ = state.update(
+            Message::EventsLoaded {
+                generation: state.timeline_generation,
+                result: Ok(vec![event(InstallEventKind::Installed, ts), other]),
+            },
+            &mut ctx,
+        );
+        assert_eq!(state.timeline.event_count(), 1);
+        assert_eq!(state.timeline.scope().map(|s| s.label()), Some("Widget"));
     }
 
     #[test]

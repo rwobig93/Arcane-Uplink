@@ -4,7 +4,10 @@
 pub mod check_form;
 pub mod export;
 pub mod field_errors;
+pub mod hop_detail;
+pub mod incident_detail;
 pub mod incident_events;
+pub mod incident_list;
 pub mod incident_report;
 pub mod limits;
 pub mod path_history;

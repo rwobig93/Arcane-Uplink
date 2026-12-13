@@ -370,6 +370,25 @@ impl<'a, M: 'a> Chart<'a, M> {
         }
     }
 
+    /// Sample the overlay marks and where its tooltip hangs: the local cursor wins, otherwise
+    /// the linked chart's guide when it falls inside the window.
+    fn overlay_target(
+        &self,
+        pointer: &Pointer,
+        plot: Plot,
+        window: TimeRange,
+    ) -> Option<(usize, Anchor)> {
+        if let Some(cursor) = pointer.hover {
+            let index = self.nearest_visible(plot, cursor.x)?;
+            return Some((index, Anchor::Cursor(cursor)));
+        }
+        let guide = self.state.guide.filter(|ms| window.contains(*ms))?;
+        let xs = &self.state.data.xs;
+        let index = nearest_index(xs, in_window(xs, window), guide)?;
+        let x = plot.0.x + Decimator::new(window, plot.0.width).x_px(xs[index]);
+        Some((index, Anchor::Guide(Point::new(x, plot.0.y))))
+    }
+
     fn draw_overlay(&self, frame: &mut Frame, pointer: &Pointer, plot: Plot, window: TimeRange) {
         if let Some(from) = pointer.drag_from {
             let (a, b) = (from.min(pointer.drag_to), from.max(pointer.drag_to));
@@ -380,14 +399,12 @@ impl<'a, M: 'a> Chart<'a, M> {
             );
             return;
         }
-        let Some(cursor) = pointer.hover else {
-            return;
-        };
         let data = &self.state.data;
         let dec = Decimator::new(window, plot.0.width);
-        let Some(index) = self.nearest_visible(plot, cursor.x) else {
+        let Some((index, anchor)) = self.overlay_target(pointer, plot, window) else {
             return;
         };
+        let cursor = anchor.point();
         let x = plot.0.x + dec.x_px(data.xs[index]);
         frame.stroke(
             &Path::line(Point::new(x, plot.0.y), Point::new(x, plot.bottom())),
@@ -402,7 +419,7 @@ impl<'a, M: 'a> Chart<'a, M> {
             self.colors.tooltip_text,
         )];
         let mut stack = 0.0_f32;
-        let mut rows: Vec<(Option<f32>, String, Color)> = Vec::new();
+        let mut rows: Vec<TooltipRow<String>> = Vec::new();
         for series in self.visible_indices() {
             let shown = self.state.eased[series].current_at(index, &self.clock);
             let target = data.series[series].values[index];
@@ -419,14 +436,19 @@ impl<'a, M: 'a> Chart<'a, M> {
             }
             let value =
                 target.map_or_else(|| "-".to_owned(), |v| self.state.value_format.format(v));
-            rows.push((
-                target,
-                format!("{}  {value}", data.series[series].label),
+            rows.push(TooltipRow {
+                value: target,
+                content: format!("{}  {value}", data.series[series].label),
                 color,
-            ));
+                pinned_last: data.series[series].pinned_last,
+            });
         }
         sort_tooltip_rows(&mut rows, self.state.tooltip_order);
-        lines.extend(rows.into_iter().map(|(_, text, color)| (text, color)));
+        lines.extend(rows.into_iter().map(|row| (row.content, row.color)));
+        if let Some(label) = &self.state.tooltip_total {
+            let total = self.state.value_format.format(self.state.total_at(index));
+            lines.push((format!("{label}  {total}"), self.colors.tooltip_text));
+        }
 
         let line_height = LABEL_SIZE + 5.0;
         let widest = lines
@@ -480,16 +502,48 @@ impl<'a, M: 'a> Chart<'a, M> {
     }
 }
 
-/// Orders tooltip rows by hovered value; the sort is stable so ties keep series order.
-fn sort_tooltip_rows<T>(rows: &mut [(Option<f32>, T, Color)], order: TooltipOrder) {
-    if order == TooltipOrder::ValueDesc {
-        rows.sort_by(|a, b| match (a.0, b.0) {
-            (Some(x), Some(y)) => y.total_cmp(&x),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => std::cmp::Ordering::Equal,
-        });
+/// Where the tooltip hangs off the crosshair.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Anchor {
+    Cursor(Point),
+    /// Top of the plot at the guide line, so the box stays clear of the hovered chart.
+    Guide(Point),
+}
+
+impl Anchor {
+    /// Point `tooltip_origin` offsets the box from.
+    fn point(self) -> Point {
+        match self {
+            Self::Cursor(p) => p,
+            Self::Guide(p) => Point::new(p.x, p.y - 14.0),
+        }
     }
+}
+
+/// One tooltip line before ordering.
+struct TooltipRow<T> {
+    value: Option<f32>,
+    content: T,
+    color: Color,
+    pinned_last: bool,
+}
+
+/// Orders tooltip rows by hovered value; the sort is stable so ties keep series order.
+/// Pinned rows follow all others in either order.
+fn sort_tooltip_rows<T>(rows: &mut [TooltipRow<T>], order: TooltipOrder) {
+    rows.sort_by(|a, b| {
+        a.pinned_last.cmp(&b.pinned_last).then_with(|| {
+            if order != TooltipOrder::ValueDesc {
+                return std::cmp::Ordering::Equal;
+            }
+            match (a.value, b.value) {
+                (Some(x), Some(y)) => y.total_cmp(&x),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+        })
+    });
 }
 
 /// Horizontal grid lines that fit a plot of this height, about one per 36 px.
@@ -645,7 +699,7 @@ impl<M> canvas::Program<M> for Chart<'_, M> {
                     self.draw_series(f, plot, window, lo, hi)
                 }),
         ];
-        if pointer.hover.is_some() || pointer.drag_from.is_some() {
+        if pointer.hover.is_some() || pointer.drag_from.is_some() || self.state.guide.is_some() {
             let mut frame = Frame::new(renderer, size);
             self.draw_overlay(&mut frame, pointer, plot, window);
             layers.push(frame.into_geometry());
@@ -701,26 +755,57 @@ mod tests {
         assert_ne!(key(1), key(2));
     }
 
+    fn row(
+        value: Option<f32>,
+        content: &'static str,
+        pinned_last: bool,
+    ) -> TooltipRow<&'static str> {
+        TooltipRow {
+            value,
+            content,
+            color: Color::BLACK,
+            pinned_last,
+        }
+    }
+
+    fn names(rows: &[TooltipRow<&'static str>]) -> Vec<&'static str> {
+        rows.iter().map(|r| r.content).collect()
+    }
+
     #[test]
     fn tooltip_value_desc_puts_missing_last() {
-        let c = Color::BLACK;
         let mut rows = vec![
-            (Some(1.0), "a", c),
-            (None, "b", c),
-            (Some(9.0), "c", c),
-            (Some(1.0), "d", c),
+            row(Some(1.0), "a", false),
+            row(None, "b", false),
+            row(Some(9.0), "c", false),
+            row(Some(1.0), "d", false),
         ];
         sort_tooltip_rows(&mut rows, TooltipOrder::ValueDesc);
-        let names: Vec<_> = rows.iter().map(|r| r.1).collect();
-        assert_eq!(names, ["c", "a", "d", "b"]);
+        assert_eq!(names(&rows), ["c", "a", "d", "b"]);
     }
 
     #[test]
     fn tooltip_series_order_is_untouched() {
-        let c = Color::BLACK;
-        let mut rows = vec![(Some(1.0), "a", c), (Some(9.0), "b", c)];
+        let mut rows = vec![row(Some(1.0), "a", false), row(Some(9.0), "b", false)];
         sort_tooltip_rows(&mut rows, TooltipOrder::Series);
-        assert_eq!(rows[0].1, "a");
+        assert_eq!(names(&rows), ["a", "b"]);
+    }
+
+    #[test]
+    fn pinned_rows_stay_last_even_when_largest() {
+        let build = || {
+            vec![
+                row(Some(99.0), "other", true),
+                row(Some(1.0), "a", false),
+                row(Some(5.0), "b", false),
+            ]
+        };
+        let mut rows = build();
+        sort_tooltip_rows(&mut rows, TooltipOrder::ValueDesc);
+        assert_eq!(names(&rows), ["b", "a", "other"]);
+        let mut rows = build();
+        sort_tooltip_rows(&mut rows, TooltipOrder::Series);
+        assert_eq!(names(&rows), ["a", "b", "other"]);
     }
 
     #[test]
@@ -854,5 +939,67 @@ mod hover_tests {
         let chart: Chart<'_, Option<UnixMs>> = state.view(&clock, &Palette::default());
         let mut pointer = Pointer::default();
         assert_eq!(move_to(&chart, &mut pointer, x_at(&chart, 200)), None);
+    }
+
+    fn guided_state(guide: Option<UnixMs>) -> (ChartState, MotionClock) {
+        let (mut state, clock) = state();
+        state.set_guide(guide);
+        (state, clock)
+    }
+
+    #[test]
+    fn a_guide_marks_the_nearest_sample_when_nothing_is_hovered() {
+        let (state, clock) = guided_state(Some(204));
+        let chart: Chart<'_, Option<UnixMs>> = state.view(&clock, &Palette::default());
+        let plot = chart.plot(BOUNDS.size());
+        let window = state.window().unwrap();
+        let (index, anchor) = chart
+            .overlay_target(&Pointer::default(), plot, window)
+            .unwrap();
+        assert_eq!(index, 2);
+        assert!(
+            matches!(anchor, Anchor::Guide(p) if (p.x - x_at(&chart, 200)).abs() < 0.01 && p.y == plot.0.y)
+        );
+    }
+
+    #[test]
+    fn local_hover_overrides_the_guide() {
+        let (state, clock) = guided_state(Some(400));
+        let chart: Chart<'_, Option<UnixMs>> = state.view(&clock, &Palette::default());
+        let plot = chart.plot(BOUNDS.size());
+        let window = state.window().unwrap();
+        let at = Point::new(x_at(&chart, 100), plot.0.y + 10.0);
+        let pointer = Pointer {
+            hover: Some(at),
+            ..Pointer::default()
+        };
+        let (index, anchor) = chart.overlay_target(&pointer, plot, window).unwrap();
+        assert_eq!(index, 1);
+        assert_eq!(anchor, Anchor::Cursor(at));
+    }
+
+    #[test]
+    fn a_guide_outside_the_window_draws_nothing() {
+        let (state, clock) = guided_state(Some(9_000));
+        let chart: Chart<'_, Option<UnixMs>> = state.view(&clock, &Palette::default());
+        let plot = chart.plot(BOUNDS.size());
+        let window = state.window().unwrap();
+        assert!(chart
+            .overlay_target(&Pointer::default(), plot, window)
+            .is_none());
+    }
+
+    #[test]
+    fn an_unchanged_guide_requests_no_redraws() {
+        let (state, clock) = guided_state(Some(200));
+        let chart: Chart<'_, Option<UnixMs>> =
+            state.view(&clock, &Palette::default()).on_hover(|ms| ms);
+        let mut pointer = Pointer::default();
+        assert_eq!(move_to(&chart, &mut pointer, -5.0), None);
+        let outside = Point::new(-5.0, 5.0);
+        let event = Event::Mouse(mouse::Event::CursorMoved { position: outside });
+        assert!(chart
+            .update(&mut pointer, &event, BOUNDS, Cursor::Available(outside))
+            .is_none());
     }
 }

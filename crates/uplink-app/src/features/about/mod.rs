@@ -5,10 +5,13 @@ pub mod links;
 
 use iced::widget::{column, row, scrollable, text};
 use iced::{Alignment, Element, Length, Subscription, Task};
+use uplink_core::SafeUrl;
+use uplink_host::shell_actions::{ShellActionError, ShellActions};
 
 use self::attribution::{ATTRIBUTIONS, DBIP_ATTRIBUTION_TEXT, DBIP_ATTRIBUTION_URL};
 use crate::kit::focus_button::focus_button;
 use crate::kit::panel::Panel;
+use crate::kit::toast::ToastOptions;
 use crate::platform::renderer::RendererInfo;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::{ButtonKind, Palette};
@@ -30,11 +33,17 @@ impl State {
         Self {}
     }
 
-    pub fn update(&mut self, message: Message, _ctx: &mut AppCtx) -> Task<Message> {
+    pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
         match message {
             Message::Open(url) => {
-                if let Err(error) = open::that_detached(&url) {
+                let opened = SafeUrl::parse(&url, false)
+                    .map_err(|error| ShellActionError::Launch(error.to_string()))
+                    .and_then(|url| ShellActions::open_url(&url));
+                if let Err(error) = opened {
                     tracing::warn!(%error, %url, "could not open the link");
+                    ctx.toast(
+                        ToastOptions::error(error.to_string()).title("Could not open the link"),
+                    );
                 }
                 Task::none()
             }

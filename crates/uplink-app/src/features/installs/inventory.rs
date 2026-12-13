@@ -18,6 +18,7 @@ use super::lib::source_labels::{source_key, source_label};
 use super::Message;
 use crate::format::{ExportTable, UNKNOWN};
 use crate::kit::table::{Column, Outcome, SortDirection, TableKey, TableMessage, TableState};
+use crate::shell::entity_menu::EntityRef;
 use crate::theme::color::with_alpha;
 use crate::theme::style::alpha;
 
@@ -188,6 +189,7 @@ impl InventoryState {
         let mut table = TableState::default();
         // Newest-updated first.
         table.set_sort(Some(("last_updated", SortDirection::Descending)));
+        table.set_row_context(true);
         Self {
             records: Vec::new(),
             filters: InventoryFilters::default(),
@@ -326,13 +328,27 @@ impl InventoryState {
         self.table.apply(&self.rows, &self.columns);
     }
 
+    /// The package shown at table index `row`, which follows the display order of the rows.
+    pub fn record_at_row(&self, row: usize) -> Option<&PackageRecord> {
+        self.shown.get(row).and_then(|&i| self.records.get(i))
+    }
+
+    /// The menu subject for the row at table index `row`.
+    pub fn entity_at_row(&self, row: usize) -> Option<EntityRef> {
+        let record = self.records.get(*self.shown.get(row)?)?;
+        Some(EntityRef::Package {
+            key: record.key.0.clone(),
+            name: record.name.clone(),
+        })
+    }
+
     pub fn update_table(&mut self, message: TableMessage) -> Outcome {
         self.table.update(message, &self.rows, &self.columns)
     }
 
-    pub fn navigate(&mut self, key: TableKey) -> Task<Message> {
-        self.table.navigate(key);
-        self.table.scroll_task()
+    pub fn navigate(&mut self, key: TableKey) -> (Outcome, Task<Message>) {
+        let outcome = self.table.navigate(key);
+        (outcome, self.table.scroll_task())
     }
 
     pub fn scroll_task(&mut self) -> Task<Message> {
@@ -379,6 +395,26 @@ mod tests {
         assert!(state.is_selected(&PackageSourceKind::Flatpak));
         state.toggle_source(PackageSourceKind::Flatpak);
         assert_eq!(state.shown(), 3);
+    }
+
+    #[test]
+    fn a_row_maps_to_its_record_after_a_filter_and_a_sort() {
+        let mut state = InventoryState::new();
+        state.set_records(records());
+        assert!(state.record_at_row(3).is_none());
+
+        // Default order is newest-updated first, so the first displayed row is not source row 0.
+        let _ = state.navigate(TableKey::Down);
+        let (outcome, _) = state.navigate(TableKey::Enter);
+        let Outcome::Activated(row) = outcome else {
+            panic!("expected an activation, got {outcome:?}");
+        };
+        assert_eq!(state.record_at_row(row).unwrap().name, "Beta");
+        assert_eq!(state.record_at_row(0).unwrap().name, "Alpha");
+
+        state.set_search("gamma".into());
+        assert_eq!(state.record_at_row(0).unwrap().name, "Gamma");
+        assert!(state.record_at_row(1).is_none());
     }
 
     #[test]

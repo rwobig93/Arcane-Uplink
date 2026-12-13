@@ -65,7 +65,10 @@ fn close_hides_only_with_close_to_tray_and_a_tray() {
 
 #[test]
 fn route_argument_is_parsed() {
-    assert_eq!(args(&["--route", "settings"]).route, Some(Route::Settings));
+    assert_eq!(
+        args(&["--route", "settings"]).route,
+        Some(Route::Settings.into())
+    );
 }
 
 /// Source-level pairing, as the hidden-window config bit has no runtime seam to observe.

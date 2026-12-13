@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use iced::{Element, Task};
 use uplink_proto::events::{
-    AppExclusion, Criticality, EventKind, EventSettings, ThroughputDirection, WatchList,
+    EntityExclusion, Criticality, EventKind, EventSettings, ThroughputDirection, WatchList,
 };
 
 use self::model::SavePlan;
@@ -169,7 +169,7 @@ impl TypesState {
         &mut self,
         stored: EventSettings,
         kind: &EventKind,
-        entry: AppExclusion,
+        entry: EntityExclusion,
     ) -> Task<Message> {
         match self.load {
             Load::Ready => {}
@@ -547,11 +547,11 @@ mod tests {
         let stored = EventSettings::default()
             .with_exclusion(
                 &EventKind::NetworkThroughput,
-                uplink_proto::events::AppExclusion::new("app-1", "one.exe", None),
+                uplink_proto::events::EntityExclusion::new("app-1", "one.exe", None),
             )
             .with_exclusion(
                 &EventKind::NetworkThroughput,
-                uplink_proto::events::AppExclusion::new("app-2", "two.exe", None),
+                uplink_proto::events::EntityExclusion::new("app-2", "two.exe", None),
             );
         let mut state = TypesState::new();
         state.load = Load::Loading;
@@ -600,8 +600,8 @@ mod tests {
         assert_eq!(state.revision, 0);
     }
 
-    fn external_stored(kind: &EventKind, stored: &EventSettings) -> (EventSettings, AppExclusion) {
-        let entry = AppExclusion::new("app-3", "three.exe", None);
+    fn external_stored(kind: &EventKind, stored: &EventSettings) -> (EventSettings, EntityExclusion) {
+        let entry = EntityExclusion::new("app-3", "three.exe", None);
         (stored.with_exclusion(kind, entry.clone()), entry)
     }
 

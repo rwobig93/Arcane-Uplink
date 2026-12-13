@@ -3,8 +3,10 @@
 use iced::widget::{column, container, row, space, text, text_input, toggler, Column, Row};
 use iced::{Alignment, Element, Length};
 
+use super::client::EVENT_LIMIT;
 use super::detail;
 use super::lib::calendar::{display_offset, format_short};
+use super::lib::scope::ScopeRange;
 use super::lib::reliability_labels::reliability_kind_label;
 use super::lib::source_labels::source_label;
 use super::timeline::{EventLine, ListItem, ReliabilityLine, LIST_LIMIT};
@@ -26,6 +28,7 @@ use crate::kit::tabs::Tabs;
 use crate::motion::MotionClock;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::{ButtonKind, Palette};
+use uplink_host::shell_actions::UrlBuilder;
 
 const SKELETON_ROWS: usize = 6;
 
@@ -63,7 +66,10 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         .height(Length::Fill)
         .into();
     match &state.detail {
-        Some(open) => detail::view(page, open, state.detail_path_available, p),
+        Some(open) => {
+            let urls = UrlBuilder::new(&ctx.config.lookup_providers);
+            detail::view(page, open, &state.detail_paths, &urls, p)
+        }
         None => page,
     }
 }
@@ -343,6 +349,27 @@ fn timeline_tab<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Elemen
         .into()
     };
     let controls = row![picker, overlay].spacing(18).align_y(Alignment::Center);
+    let mut scope_row = Row::new().spacing(10).align_y(Alignment::Center);
+    if let Some(scope) = timeline.scope() {
+        scope_row = scope_row
+            .push(text("Showing only").size(12).color(p.text_secondary))
+            .push(chip(
+                p,
+                format!("{} x", scope.label()),
+                true,
+                Message::ClearScope,
+            ));
+        if timeline.outside_history() {
+            scope_row = scope_row.push(
+                text(format!(
+                    "Older activity is outside the {} day history",
+                    ScopeRange::history_days()
+                ))
+                .size(12)
+                .color(p.text_muted),
+            );
+        }
+    }
 
     let body: Element<'a, Message> = match &state.timeline_load {
         Load::Loading => column![
@@ -361,9 +388,11 @@ fn timeline_tab<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Elemen
         .enabled(timeline.event_count() > 0)
         .view();
 
-    let content = column![controls, body, export]
-        .spacing(12)
-        .height(Length::Fill);
+    let mut content = column![controls].spacing(12).height(Length::Fill);
+    if timeline.scope().is_some() {
+        content = content.push(scope_row);
+    }
+    let content = content.push(body).push(export);
     Panel::new(content)
         .title("Install timeline")
         .height(Length::Fill)
@@ -406,6 +435,17 @@ fn timeline_body<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Eleme
         );
     }
 
+    if timeline.scope().is_some() && timeline.hit_event_limit() {
+        footer = footer.push(
+            text(format!(
+                "Showing the newest {} changes; older activity for this package may be missing",
+                group_thousands(u64::from(EVENT_LIMIT))
+            ))
+            .size(12)
+            .color(p.text_muted),
+        );
+    }
+
     column![
         chart,
         timeline.chart().legend(p, Message::ToggleSeries),
@@ -422,6 +462,8 @@ fn details<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
     if timeline.list().is_empty() {
         let message = if timeline.all_series_hidden() && timeline.selection_total() > 0 {
             "All series are hidden - select a legend entry to show them"
+        } else if timeline.scope().is_some() {
+            "No activity for this package in this range"
         } else {
             "No install activity in this range"
         };

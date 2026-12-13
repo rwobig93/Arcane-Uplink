@@ -6,3 +6,4 @@ pub mod encrypted_dns;
 pub mod endpoint_aggregation;
 pub mod geolocation;
 pub mod live_activity;
+pub mod targets;

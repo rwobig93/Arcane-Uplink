@@ -25,6 +25,8 @@ use super::pillar::PillarEvent;
 use super::popup::{PopupEnv, PopupHost, PopupMessage};
 use super::rounded_surface::{self, RoundedSurface, Transition};
 use super::sidebar::{self, SidebarState};
+use super::destination::Destination;
+use super::scope::scope_message;
 use super::startup::{self, CloseDecision, LaunchArgs};
 use super::theming::ThemeSource;
 use crate::config::{
@@ -67,6 +69,8 @@ pub enum Message {
     /// Like [`Message::Navigate`], but Events and Alerts open on their first tab instead of the
     /// one last used. For entry points outside the sidebar.
     NavigateFresh(Route),
+    /// Shows a route on the tab a deep link names, or on its first tab when it names none.
+    NavigateDestination(Destination),
     ShowMain,
     HideMain,
     Feature(Box<FeatureMessage>),
@@ -112,6 +116,20 @@ pub enum Message {
     RestartLater,
     /// The X11 compositor started or stopped.
     CompositingChanged(Compositing),
+    /// A page asked for the context menu of an entity.
+    EntityMenu(Box<super::entity_menu::EntityMenuRequest>),
+    /// The entity menu request passed its path check.
+    EntityMenuReady(Box<super::entity_actions::EntityMenuReady>),
+    /// An entity menu item was chosen.
+    EntityAction(super::entity_menu::EntityAction),
+    /// An OS action started from an entity menu finished.
+    EntityActionDone(Result<uplink_host::shell_actions::Outcome, uplink_host::shell_actions::ShellActionError>),
+    /// A step of the privileged action dialog.
+    EntityFlow(crate::entity::FlowMessage),
+    /// Escape while the privileged action dialog is open.
+    EntityFlowEscape,
+    /// What the service and Windows allow was read.
+    EntityFacts(Box<crate::entity::EntityFacts>),
 }
 
 /// Starts this executable elevated with the given arguments.
@@ -204,6 +222,8 @@ pub struct App {
     glass: GlassState,
     rounded: RoundedSurface,
     popup: PopupHost,
+    /// The dialog of privileged actions chosen from any page menu.
+    entity_flow: crate::entity::EntityActionFlow,
     guidance_open: bool,
     guidance: GuidanceBlocks,
     relaunch: Relaunch,
@@ -359,6 +379,7 @@ impl App {
             &ctx.ui,
             renderer_info,
             RoundedSurface::detect_compositing(renderer_info),
+            glass.support().is_transparent(),
         );
         let (main, open) = window::open(main_window_settings(&ctx, &glass, &rounded));
         frame_probe::register_main(main);
@@ -381,6 +402,8 @@ impl App {
         let restored = widgets
             .sync(&mut ctx, &mut windows)
             .map(Message::WidgetWindow);
+        let entity_flow =
+            crate::entity::EntityActionFlow::new(crate::entity::EntityActions::new(ctx.host.clone()));
         let mut app = Self {
             ctx,
             features,
@@ -395,6 +418,7 @@ impl App {
             glass,
             rounded,
             popup: PopupHost::new(),
+            entity_flow,
             guidance_open: false,
             guidance: GuidanceBlocks::for_platform(Platform::current()),
             relaunch: Elevation::relaunch_elevated,
@@ -416,9 +440,23 @@ impl App {
             app.held_start.widgets = Some(restored);
             Task::none()
         };
+        let landing = app
+            .ctx
+            .startup
+            .args()
+            .route
+            .map_or_else(Task::none, |destination| {
+                Task::done(Message::NavigateDestination(destination))
+            });
         (
             app,
-            Task::batch([open.map(Message::WindowOpened), hooks, restored, elevating]),
+            Task::batch([
+                open.map(Message::WindowOpened),
+                hooks,
+                restored,
+                elevating,
+                landing,
+            ]),
         )
     }
 
@@ -477,6 +515,7 @@ impl App {
             || self.sidebar.is_animating(&ctx.clock)
             || ctx.toasts.is_animating(&ctx.clock)
             || self.features.wants_frames(ctx)
+            || self.entity_flow.wants_frames(&ctx.clock)
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -502,6 +541,11 @@ impl App {
             self.effects.subscription().map(Message::Effects),
             self.widgets.subscription(ctx).map(Message::WidgetWindow),
             self.popup.subscription(),
+            if self.entity_flow.is_open() {
+                iced::event::listen_with(entity_flow_escape)
+            } else {
+                Subscription::none()
+            },
             iced::event::listen_with(focus_move_for_event),
             if self.guidance_open {
                 iced::event::listen_with(guidance_escape)
@@ -575,6 +619,7 @@ impl App {
                 primary_tab_message(route)
                     .map_or_else(Task::none, |m| Task::done(Message::Feature(Box::new(m))))
             }
+            Message::NavigateDestination(destination) => self.destination_task(destination),
             Message::ShowMain => self.show_main(),
             Message::HideMain => self.hide_main(),
             Message::Feature(message) => self.features.update(*message, &mut self.ctx),
@@ -643,6 +688,26 @@ impl App {
                 .update(message, self.main)
                 .map(Message::Effects),
             Message::Glass(event) => self.glass.update(self.main, event).map(Message::Glass),
+            Message::EntityMenu(request) => super::entity_actions::EntityShell::request_menu(*request),
+            Message::EntityMenuReady(ready) => {
+                super::entity_actions::EntityShell::open_menu(&self.ctx, *ready)
+            }
+            Message::EntityAction(action) => {
+                super::entity_actions::EntityShell::run(&mut self.ctx, &mut self.entity_flow, action)
+            }
+            Message::EntityFlow(message) => self.update_entity_flow(message),
+            Message::EntityFlowEscape => match self.entity_flow.escape() {
+                Some(message) => self.update_entity_flow(message),
+                None => Task::none(),
+            },
+            Message::EntityFacts(facts) => {
+                self.entity_flow.actions_mut().apply(*facts);
+                Task::none()
+            }
+            Message::EntityActionDone(result) => {
+                super::entity_actions::EntityShell::finished(&mut self.ctx, result);
+                Task::none()
+            }
             Message::Popup(message) => self.popup.update(
                 message,
                 PopupEnv {
@@ -674,6 +739,15 @@ impl App {
         self.sidebar.set_route(route, &self.ctx.clock);
     }
 
+    /// Shows the destination's route on its tab, or on the first tab when it names none.
+    fn destination_task(&mut self, destination: Destination) -> Task<Message> {
+        self.navigate(destination.route);
+        destination
+            .tab_message()
+            .or_else(|| primary_tab_message(destination.route))
+            .map_or_else(Task::none, |m| Task::done(Message::Feature(Box::new(m))))
+    }
+
     /// Applies a toast message and returns what an action pressed on a toast asks for.
     fn toast_action(&mut self, message: ToastMessage) -> Option<Message> {
         // Expire first: a press that lands after the toast ran out must do nothing.
@@ -688,7 +762,7 @@ impl App {
             return Task::none();
         }
         self.relaunch_elevated(LaunchArgs::handover(
-            Some(self.ctx.route),
+            Some(Destination::route(self.ctx.route)),
             std::process::id(),
         ))
     }
@@ -776,7 +850,7 @@ impl App {
         }
         self.ctx.config.flush();
         self.widgets.flush();
-        let args = LaunchArgs::handover(Some(self.ctx.route), std::process::id()).to_args();
+        let args = LaunchArgs::handover(Some(Destination::route(self.ctx.route)), std::process::id()).to_args();
         match (self.restart)(&args) {
             Ok(mut child) => {
                 HostLog::record(format_args!(
@@ -862,6 +936,15 @@ impl App {
         if let Some(route) = self.ctx.take_route_request() {
             self.navigate(route);
         }
+        if let Some(destination) = self.ctx.take_tab_request() {
+            tasks.push(self.destination_task(destination));
+        }
+        if let Some(scope) = self.ctx.take_scope_request() {
+            tasks.push(Task::done(Message::Feature(Box::new(scope_message(scope)))));
+        }
+        if let Some(request) = self.ctx.take_entity_menu_request() {
+            tasks.push(Task::done(Message::EntityMenu(Box::new(request))));
+        }
         if let Some(reason) = self.ctx.chrome.take_restart_request() {
             if self.relaunching == Relaunching::Idle {
                 self.restart_prompt = Some(RestartPrompt::new(reason));
@@ -902,6 +985,13 @@ impl App {
         }
     }
 
+    /// Steps the privileged action dialog; the shell flow reports its result as a toast, so the
+    /// outcome is dropped.
+    fn update_entity_flow(&mut self, message: crate::entity::FlowMessage) -> Task<Message> {
+        let (task, _outcome) = self.entity_flow.update(message, &mut self.ctx);
+        task.map(Message::EntityFlow)
+    }
+
     fn on_host_events(&mut self, events: Vec<HostEvent>) -> Task<Message> {
         let mut tasks = Vec::new();
         for event in events {
@@ -917,10 +1007,18 @@ impl App {
     fn on_host_event(&mut self, event: HostEvent) -> Task<Message> {
         match event {
             HostEvent::Connection(status) => {
-                if !status.is_connected() {
+                let connected = status.is_connected();
+                if !connected {
                     self.ctx.agent = None;
                 }
                 self.ctx.connection = status;
+                if connected {
+                    return self
+                        .entity_flow
+                        .actions()
+                        .refresh()
+                        .map(Message::EntityFacts);
+                }
             }
             HostEvent::Agent(status) => self.ctx.agent = Some(status),
             HostEvent::PillarMode { agent } => self.ctx.pillars_via_agent = agent,
@@ -1150,7 +1248,10 @@ impl App {
             .toasts
             .view(p, &self.ctx.clock, chrome::title_bar_inset(ctx.config))
             .map(Message::Toast);
-        stack![framed, toasts].into()
+        match self.entity_flow.view(&ctx) {
+            Some(dialog) => stack![framed, dialog.map(Message::EntityFlow), toasts].into(),
+            None => stack![framed, toasts].into(),
+        }
     }
 }
 
@@ -1164,6 +1265,21 @@ fn guidance_escape(
             if crate::kit::modal::is_escape(&key) =>
         {
             Some(Message::Guidance(false))
+        }
+        _ => None,
+    }
+}
+
+fn entity_flow_escape(
+    event: iced::Event,
+    _status: event::Status,
+    _window: window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. })
+            if crate::kit::modal::is_escape(&key) =>
+        {
+            Some(Message::EntityFlowEscape)
         }
         _ => None,
     }
@@ -1364,6 +1480,95 @@ mod tests {
         assert_eq!(app.ctx.route, Route::Alerts);
         let plain = app.update(Message::Navigate(Route::Events));
         assert_eq!(app.ctx.route, Route::Events);
+        assert_eq!(plain.units(), 0);
+    }
+
+    #[test]
+    fn a_scoped_navigation_shows_the_route_and_sends_one_feature_message() {
+        use super::super::scope::RouteScope;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut app = app(&runtime);
+        app.ctx.navigate_scoped(
+            Route::Installs,
+            RouteScope::InstallsPackage {
+                key: "pkg".into(),
+                at_unix_ms: None,
+            },
+        );
+        let task = app.update(Message::Guidance(false));
+        assert_eq!(app.ctx.route, Route::Installs);
+        assert_eq!(task.units(), 1);
+        assert!(app.ctx.take_scope_request().is_none());
+
+        app.ctx.navigate_scoped(
+            Route::Installs,
+            RouteScope::InstallsPackage {
+                key: "pkg".into(),
+                at_unix_ms: None,
+            },
+        );
+        app.ctx.navigate(Route::About);
+        let plain = app.update(Message::Guidance(false));
+        assert_eq!(app.ctx.route, Route::About);
+        assert_eq!(plain.units(), 0, "a stale scope must not follow a plain navigation");
+    }
+
+    #[test]
+    fn a_network_history_scope_shows_the_network_screen_and_sends_one_feature_message() {
+        use super::super::scope::RouteScope;
+        use crate::features::network::HistoryScope;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut app = app(&runtime);
+        app.ctx.navigate_scoped(
+            Route::Network,
+            RouteScope::NetworkHistory(HistoryScope {
+                app_identity_id: "app-1".into(),
+                display_name: "Alpha".into(),
+            }),
+        );
+        let task = app.update(Message::Guidance(false));
+        assert_eq!(app.ctx.route, Route::Network);
+        assert_eq!(task.units(), 1);
+        assert!(app.ctx.take_scope_request().is_none());
+    }
+
+    #[test]
+    fn an_incident_scope_shows_reachability_and_sends_one_feature_message() {
+        use super::super::scope::RouteScope;
+        use crate::features::reachability::IncidentLink;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut app = app(&runtime);
+        app.ctx.navigate_scoped(
+            Route::Reachability,
+            RouteScope::ReachabilityIncident(IncidentLink {
+                kind: uplink_proto::reachability::ReachabilityEventKind::EndpointDown,
+                target_id: "t".into(),
+                ts_unix_ms: 7,
+            }),
+        );
+        let task = app.update(Message::Guidance(false));
+        assert_eq!(app.ctx.route, Route::Reachability);
+        assert_eq!(task.units(), 1);
+    }
+
+    #[test]
+    fn a_destination_selects_its_tab_and_one_without_a_tab_resets_to_the_first() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut app = app(&runtime);
+        let task = app.update(Message::NavigateDestination(
+            Destination::parse("settings/os").unwrap(),
+        ));
+        assert_eq!(app.ctx.route, Route::Settings);
+        assert_eq!(task.units(), 1);
+
+        app.ctx
+            .navigate_destination(Destination::parse("events/types").unwrap());
+        let task = app.update(Message::Guidance(false));
+        assert_eq!(app.ctx.route, Route::Events);
+        assert_eq!(task.units(), 1);
+
+        let plain = app.update(Message::NavigateDestination(Route::Network.into()));
+        assert_eq!(app.ctx.route, Route::Network);
         assert_eq!(plain.units(), 0);
     }
 
@@ -1895,7 +2100,14 @@ mod tests {
                 title_bar: TitleBar::Themed,
                 ..UiConfig::default()
             };
-            RoundedSurface::decide(true, &config, true, compositing, true)
+            RoundedSurface::decide(
+                rounded_surface::Os::Linux,
+                &config,
+                true,
+                compositing,
+                true,
+                false,
+            )
         }
 
         #[test]

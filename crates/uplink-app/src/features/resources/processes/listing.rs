@@ -78,12 +78,16 @@ mod tests {
                     name: "shell".into(),
                     cpu_pct: 5.0,
                     ppid: Some(1),
+                    cpu_total_pct: None,
+                    service: None,
                     ..process(2)
                 },
                 ProcessStats {
                     name: "editor".into(),
                     cpu_pct: 9.0,
                     ppid: Some(1),
+                    cpu_total_pct: None,
+                    service: None,
                     ..process(3)
                 },
             ],

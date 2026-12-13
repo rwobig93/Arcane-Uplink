@@ -1,7 +1,7 @@
 //! Label and value rows for detail dialogs, usually placed inside a `Section`.
 
 use iced::widget::{column, row, text};
-use iced::{Element, Length};
+use iced::{Alignment, Element, Length};
 
 use crate::theme::Palette;
 
@@ -37,9 +37,35 @@ impl FieldList {
     }
 
     pub fn view<'a, M: 'a>(self, p: Palette) -> Element<'a, M> {
+        self.view_with(p, |_| Vec::new())
+    }
+
+    /// Like `view`, with the elements `trailing` returns for a row index placed after its value.
+    pub fn view_with<'a, M: 'a>(
+        self,
+        p: Palette,
+        mut trailing: impl FnMut(usize) -> Vec<Element<'a, M>>,
+    ) -> Element<'a, M> {
         let mut list = column![].spacing(6);
-        for (label, value) in self.rows {
-            list = list.push(field_row(label, value, p));
+        for (index, (label, value)) in self.rows.into_iter().enumerate() {
+            let actions = trailing(index);
+            if actions.is_empty() {
+                list = list.push(field_row(label, value, p));
+                continue;
+            }
+            let mut line = row![
+                text(label)
+                    .size(13)
+                    .color(p.text_secondary)
+                    .width(LABEL_WIDTH),
+                text(value).size(13).color(p.text).width(Length::Fill),
+            ]
+            .spacing(COLUMN_GAP)
+            .align_y(Alignment::Center);
+            for action in actions {
+                line = line.push(action);
+            }
+            list = list.push(line);
         }
         list.into()
     }

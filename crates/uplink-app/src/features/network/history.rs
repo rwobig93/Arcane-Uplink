@@ -36,9 +36,18 @@ pub enum Status {
 /// Id of the entry that clears the selection; real app ids are never empty.
 const ALL_APPS_ID: &str = "";
 
+/// The app a navigation opens the history on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryScope {
+    pub app_identity_id: String,
+    pub display_name: String,
+}
+
 pub struct History {
     picker: ComboboxState<AppChoice>,
     apps_generation: u64,
+    /// Why the last app list request failed; the picker keeps its previous options.
+    apps_error: Option<String>,
     /// The chart's subject as last requested; the inner `None` is the total series.
     loaded: Option<Option<String>>,
     preset: Option<TimeRangePreset>,
@@ -72,6 +81,7 @@ impl Default for History {
         Self {
             picker: ComboboxState::new(vec![all_apps_choice()]),
             apps_generation: 0,
+            apps_error: None,
             loaded: None,
             preset: Some(TimeRangePreset::OneHour),
             last_preset: TimeRangePreset::OneHour,
@@ -117,6 +127,10 @@ impl History {
         &self.picker
     }
 
+    pub fn apps_error(&self) -> Option<&str> {
+        self.apps_error.as_deref()
+    }
+
     /// Id of the chosen app; `None` shows the total series.
     pub fn selected_app(&self) -> Option<&str> {
         self.picker
@@ -141,6 +155,35 @@ impl History {
             }
             other => self.picker.update(other),
         }
+    }
+
+    /// Scopes the history to one app, listing it when the fetched options omit it so the
+    /// picker can show its name.
+    pub fn select_app(&mut self, id: String, name: String) {
+        let choice = AppChoice { id, name };
+        if !self.picker.options().iter().any(|option| option.id == choice.id) {
+            let mut options = self.picker.options().to_vec();
+            options.push(choice.clone());
+            self.picker.set_options(options);
+        }
+        self.picker.select(Some(choice));
+    }
+
+    /// Returns to the total series.
+    pub fn clear_scope(&mut self) {
+        self.update_picker(ComboboxMessage::Selected(all_apps_choice()));
+    }
+
+    #[cfg(test)]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// A chosen app has no traffic in the loaded range.
+    pub fn scope_is_empty(&self) -> bool {
+        self.selected_app().is_some()
+            && matches!(self.status, Status::Ready)
+            && self.chart.data().xs.is_empty()
     }
 
     pub fn select_preset(&mut self, preset: TimeRangePreset) {
@@ -179,7 +222,14 @@ impl History {
         if generation != self.apps_generation {
             return;
         }
-        let Ok(apps) = result else { return };
+        let apps = match result {
+            Ok(apps) => apps,
+            Err(failure) => {
+                self.apps_error = Some(failure.message());
+                return;
+            }
+        };
+        self.apps_error = None;
         let mut options = vec![all_apps_choice()];
         options.extend(apps.iter().map(AppChoice::from));
         self.picker.set_options(options);
@@ -416,8 +466,15 @@ mod tests {
         };
         history.on_apps(1, Ok(vec![app("a", "Alpha")]));
         assert_eq!(history.picker().options().len(), 1);
+        assert_eq!(history.apps_error(), None);
         history.on_apps(2, Err(Failure::Failed("x".into())));
         assert_eq!(history.picker().options().len(), 1);
+        assert!(history.apps_error().is_some());
+        history.on_apps(1, Err(Failure::Failed("stale".into())));
+        assert_ne!(history.apps_error(), Some("stale"));
+        history.on_apps(2, Ok(vec![app("a", "Alpha")]));
+        assert_eq!(history.apps_error(), None);
+        assert_eq!(history.picker().options().len(), 2);
     }
 
     #[test]
@@ -430,6 +487,30 @@ mod tests {
         history.update_picker(ComboboxMessage::Selected(all_apps_choice()));
         assert_eq!(history.selected_app(), None);
         assert_eq!(history.selected_name(), "All apps");
+        assert!(history.needs_load());
+    }
+
+    #[test]
+    fn a_selected_app_missing_from_the_options_keeps_its_name_and_survives_a_new_list() {
+        let mut history = History::default();
+        fetched(&mut history, 1, vec![app("a", "Alpha")]);
+        history.select_app("z".into(), "Zeta".into());
+        assert_eq!(history.selected_app(), Some("z"));
+        assert_eq!(history.selected_name(), "Zeta");
+        assert!(history.needs_load());
+        fetched(&mut history, 2, vec![app("a", "Alpha")]);
+        assert_eq!(history.selected_app(), Some("z"));
+        assert_eq!(history.selected_name(), "Zeta");
+    }
+
+    #[test]
+    fn clearing_the_scope_returns_to_the_total_and_reloads() {
+        let mut history = History::default();
+        history.select_app("z".into(), "Zeta".into());
+        history.loaded = Some(Some("z".into()));
+        assert!(!history.needs_load());
+        history.clear_scope();
+        assert_eq!(history.selected_app(), None);
         assert!(history.needs_load());
     }
 

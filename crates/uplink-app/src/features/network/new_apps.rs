@@ -6,6 +6,7 @@ use uplink_proto::events::{field, EventRecord, SourceRef};
 use uplink_proto::network::ActivityEvent;
 use uplink_proto::query::{TimeRange, MAX_EVENTS_LIMIT};
 
+use super::lib::targets::{AppTarget, HostTarget};
 use crate::format::time::{format_time_of_day_local, LocalOffset};
 use crate::kit::chart::{ChartData, ChartKind, ChartState, Series, Tone as ChartTone};
 use crate::kit::range_picker::TimeRangePreset;
@@ -29,6 +30,9 @@ pub struct NewApp {
     pub app: String,
     pub remote: String,
     pub transport: String,
+    pub app_target: AppTarget,
+    /// `None` for rows that predate the structured remote fields.
+    pub host_target: Option<HostTarget>,
 }
 
 impl NewApp {
@@ -71,12 +75,22 @@ impl NewApp {
                     .map(str::to_owned)
             })
             .unwrap_or_default();
+        let host_target = value(field::REMOTE_IP)
+            .and_then(|ip| ip.parse().ok())
+            .map(|ip| HostTarget {
+                ip,
+                port: value(field::REMOTE_PORT).and_then(|port| port.parse().ok()),
+                host: value(field::REMOTE_HOST).map(str::to_owned),
+            });
+        let app_target = AppTarget::from_event_fields(record, &app);
         Self {
             key,
             ts_unix_ms: record.ts_unix_ms,
             app,
             remote,
             transport,
+            app_target,
+            host_target,
         }
     }
 }
@@ -89,6 +103,8 @@ pub struct NewAppFeed {
     degraded: Option<String>,
     /// Set when the event log does not record first-seen events.
     not_recorded: bool,
+    /// Set when the last first-seen query failed.
+    load_error: Option<String>,
     preset: TimeRangePreset,
     /// The window entries are kept for; its end grows with live arrivals.
     range: TimeRange,
@@ -106,6 +122,7 @@ impl NewAppFeed {
             entries: VecDeque::new(),
             degraded: None,
             not_recorded: false,
+            load_error: None,
             preset: DEFAULT_PRESET,
             range,
             buckets: Vec::new(),
@@ -205,25 +222,40 @@ impl NewAppFeed {
         self.degraded = reason;
     }
 
+    /// Why the last load failed; cleared by the next successful one.
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
+    pub fn set_load_error(&mut self, reason: String) {
+        self.load_error = Some(reason);
+    }
+
     /// Text for the empty list.
     pub fn empty_title(&self) -> &'static str {
-        if self.not_recorded {
+        if self.load_error.is_some() {
+            "New apps could not be loaded"
+        } else if self.not_recorded {
             "First-seen events are turned off"
         } else {
             "No new apps in this range"
         }
     }
 
-    pub fn empty_description(&self) -> Option<&'static str> {
-        if self.not_recorded {
-            Some("Turn on Network first seen in Events > Types to list new apps here.")
-        } else {
-            Some("Choose a longer time range.")
+    pub fn empty_description(&self) -> Option<String> {
+        if let Some(reason) = &self.load_error {
+            return Some(reason.clone());
         }
+        Some(if self.not_recorded {
+            "Turn on Network first seen in Events > Types to list new apps here.".to_owned()
+        } else {
+            "Choose a longer time range.".to_owned()
+        })
     }
 
     /// Merges loaded events with what the live feed already holds.
     pub fn on_history(&mut self, records: &[EventRecord], recorded: bool, clock: &MotionClock) {
+        self.load_error = None;
         self.not_recorded = !recorded;
         for record in records {
             self.insert(NewApp::from_record(record));
@@ -248,6 +280,8 @@ impl NewAppFeed {
             app: app.display_name.clone(),
             remote: format!("{}:{}", remote.ip, remote.port),
             transport: transport.label().to_owned(),
+            app_target: AppTarget::from_app_ref(app),
+            host_target: Some(HostTarget::from_remote(remote)),
         });
         self.rebuild(clock);
     }
@@ -374,6 +408,23 @@ mod tests {
         assert_eq!(app.remote, "example.test:443");
         assert_eq!(app.transport, "udp");
         assert_eq!(app.ts_unix_ms, 5);
+    }
+
+    #[test]
+    fn records_carry_their_action_targets() {
+        let app = NewApp::from_record(&record(
+            1,
+            5,
+            &[
+                (field::EXE_PATH, "/usr/bin/curl"),
+                (field::REMOTE_IP, "1.1.1.1"),
+                (field::REMOTE_PORT, "443"),
+            ],
+        ));
+        assert_eq!(app.app_target.exe_path.as_deref(), Some("/usr/bin/curl"));
+        let host = app.host_target.unwrap();
+        assert_eq!((host.ip.to_string(), host.port), ("1.1.1.1".into(), Some(443)));
+        assert!(NewApp::from_record(&record(1, 5, &[])).host_target.is_none());
     }
 
     #[test]
@@ -522,6 +573,19 @@ mod tests {
         feed.on_history(&[], false, &clock);
         assert!(feed.not_recorded);
         assert!(feed.empty_description().unwrap().contains("Events > Types"));
+    }
+
+    #[test]
+    fn a_failed_load_keeps_live_entries_and_a_later_load_clears_it() {
+        let (mut feed, clock) = setup();
+        feed.on_activity(&event("live", NOW - 10), &clock);
+        feed.set_load_error("query failed".into());
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed.empty_title(), "New apps could not be loaded");
+        assert_eq!(feed.empty_description().as_deref(), Some("query failed"));
+        feed.on_history(&[], true, &clock);
+        assert!(feed.load_error().is_none());
+        assert_eq!(feed.empty_title(), "No new apps in this range");
     }
 
     #[test]

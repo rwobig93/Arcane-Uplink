@@ -23,6 +23,7 @@ use iced::{
 use uplink_proto::network::FlowStat;
 
 use super::basemap::Basemap;
+use super::edge_fade::{EdgeFade, FadeColors};
 use super::model::{MapModel, Marker};
 use super::projection::{GeoBounds, GeoPoint, ScreenPoint, Viewport};
 use super::{arcs, Message, State};
@@ -289,32 +290,23 @@ impl<'a> MapCanvas<'a> {
             self.colors.ocean,
         );
 
+        let scale = mark_scale(size);
+        EdgeFade::for_canvas(size, scale).draw(
+            frame,
+            &viewport,
+            size,
+            &FadeColors {
+                ocean: self.colors.ocean,
+                land: self.colors.land,
+                outline: self.colors.outline,
+            },
+            0.6 * scale,
+            OUTLINE_MIN_STEP_PX,
+        );
+
         let visible = viewport.visible(size);
-        let min_step = OUTLINE_MIN_STEP_PX;
-        let outlines = Path::new(|builder| {
-            for country in Basemap::world().countries() {
-                if !country.bounds.intersects(&visible) {
-                    continue;
-                }
-                for ring in &country.rings {
-                    let mut points = ring.iter().map(|p| {
-                        viewport.project(GeoPoint::new(f64::from(p[0]), f64::from(p[1])), size)
-                    });
-                    let Some(first) = points.next() else {
-                        continue;
-                    };
-                    builder.move_to(first.to_point());
-                    let mut last = first;
-                    for point in points {
-                        if (point.x - last.x).abs() + (point.y - last.y).abs() >= min_step {
-                            builder.line_to(point.to_point());
-                            last = point;
-                        }
-                    }
-                    builder.close();
-                }
-            }
-        });
+        let outlines =
+            Basemap::world().outline_path(&viewport, size, &visible, 0.0, OUTLINE_MIN_STEP_PX);
         frame.fill(
             &outlines,
             Fill {

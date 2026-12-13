@@ -6,6 +6,8 @@
 mod combined;
 mod groups;
 mod layout;
+mod placement;
+mod process_chart;
 
 use std::collections::HashSet;
 use std::fmt;
@@ -13,17 +15,20 @@ use std::time::Duration;
 
 use iced::widget::{column, row, space, text};
 use iced::{Element, Length, Task};
-use uplink_proto::query::TimeRange;
+use uplink_proto::query::{TimeRange, UnixMs};
 use uplink_proto::resources::{
-    Command, ReadCommand, Response, SeriesDescriptor, SeriesHistory, PILLAR,
+    Command, ProcessHistory, ReadCommand, Response, SeriesDescriptor, SeriesHistory, PILLAR,
 };
 
 use self::combined::{reconcile, ChartGroup, Status};
 use self::groups::{group_series, GroupId, NO_TEMPERATURE_SENSORS_NOTE};
 use self::layout::{section_state_key, GroupSections, Layout, Section};
+use self::placement::{arrange, Companion, Slot};
+use self::process_chart::{Body, ProcessUsageChart};
+use super::live::labels::estimate_metric_label;
 use super::live::client::{Failure, ResourcesClient};
 use crate::config::{NetworkRateUnit, UiConfig};
-use crate::kit::chart::PointCountOptions;
+use crate::kit::chart::{ChartId, HoverSync, PointCountOptions};
 use crate::kit::disclosure::Disclosure;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::form::small_button;
@@ -73,6 +78,22 @@ pub enum Message {
     Filter(String),
     /// A keystroke's debounce timer elapsed; ignored when a newer keystroke superseded it.
     FilterSettled(u64),
+    /// A reply to a per-app chart request.
+    AppsLoaded {
+        generation: u64,
+        companion: Companion,
+        result: Result<ProcessHistory, Failure>,
+    },
+    /// Shows or hides one series of a per-app chart.
+    AppsLegend {
+        companion: Companion,
+        index: usize,
+    },
+    /// The pointer moved over a chart (`Some`) or left it; linked charts follow.
+    Hover {
+        chart: ChartId,
+        ts: Option<UnixMs>,
+    },
 }
 
 /// Tags each keystroke so only the timer of the latest one applies the filter.
@@ -158,6 +179,14 @@ pub struct State {
     debounce: FilterDebounce,
     /// Chart series first requested because the filter revealed them; their data snaps in.
     snap_on_load: HashSet<(usize, usize)>,
+    /// Per-app charts, indexed by [`Companion::index`].
+    companions: Vec<ProcessUsageChart>,
+    /// The system chart each per-app chart sits beside, once the series are known.
+    anchors: [Option<usize>; Companion::ALL.len()],
+    /// Hover time shared by every chart on the tab.
+    hover: HoverSync,
+    /// Whether the agent's waiting values are estimates, which the series names say.
+    pressure_estimate: bool,
 }
 
 impl fmt::Debug for State {
@@ -186,6 +215,13 @@ impl State {
             filter: String::new(),
             debounce: FilterDebounce::default(),
             snap_on_load: HashSet::new(),
+            companions: Companion::ALL
+                .into_iter()
+                .map(ProcessUsageChart::new)
+                .collect(),
+            anchors: [None; Companion::ALL.len()],
+            hover: HoverSync::new(),
+            pressure_estimate: false,
         }
     }
 
@@ -199,6 +235,9 @@ impl State {
             Message::Brush(window) => {
                 self.span = Span::Custom(window);
                 for chart in &mut self.charts {
+                    chart.chart_mut().set_window(Some(window), &ctx.clock);
+                }
+                for chart in &mut self.companions {
                     chart.chart_mut().set_window(Some(window), &ctx.clock);
                 }
                 self.reload()
@@ -260,6 +299,29 @@ impl State {
             Message::LegendAll { chart, hidden } => {
                 if let Some(chart) = self.charts.get_mut(chart) {
                     chart.chart_mut().set_all_hidden(hidden, &ctx.clock);
+                }
+                Task::none()
+            }
+            Message::AppsLoaded {
+                generation,
+                companion,
+                result,
+            } => {
+                if let Some(chart) = self.companions.get_mut(companion.index()) {
+                    chart.apply(generation, result, self.window, &ctx.clock);
+                }
+                self.link_companion_search();
+                Task::none()
+            }
+            Message::AppsLegend { companion, index } => {
+                if let Some(chart) = self.companions.get_mut(companion.index()) {
+                    chart.chart_mut().toggle_series(index, &ctx.clock);
+                }
+                Task::none()
+            }
+            Message::Hover { chart, ts } => {
+                if self.hover.update(chart, ts) {
+                    self.apply_guides();
                 }
                 Task::none()
             }
@@ -390,7 +452,26 @@ impl State {
 
     /// Whether a frame subscription is needed to keep the tab's animations moving.
     pub fn is_animating(&self, clock: &MotionClock) -> bool {
-        self.visible && self.charts.iter().any(|c| c.is_animating(clock))
+        self.visible
+            && (self.charts.iter().any(|c| c.is_animating(clock))
+                || self.companions.iter().any(|c| c.is_animating(clock)))
+    }
+
+    /// Names the waiting charts as estimates or not, as the live agent reports.
+    pub fn set_pressure_estimate(&mut self, estimate: bool) {
+        if self.pressure_estimate != estimate {
+            self.pressure_estimate = estimate;
+            self.apply_pressure_estimate();
+        }
+    }
+
+    fn apply_pressure_estimate(&mut self) {
+        let estimate = self.pressure_estimate;
+        for chart in &mut self.charts {
+            if estimate_metric_label(chart.metric()).is_some() {
+                chart.set_estimate(estimate);
+            }
+        }
     }
 
     /// Rebuilds the charts for a new series list, keeping the ones whose series is still there.
@@ -399,6 +480,70 @@ impl State {
             .layout
             .replace(&group_series(&descriptors), |key| ui.ui_state::<bool>(key));
         self.charts = reconcile(&specs, std::mem::take(&mut self.charts));
+        self.apply_pressure_estimate();
+        self.anchors = self.find_anchors();
+        self.link_companion_search();
+    }
+
+    /// The system chart each per-app chart sits beside, whatever the filter.
+    fn find_anchors(&self) -> [Option<usize>; Companion::ALL.len()] {
+        let mut anchors = [None; Companion::ALL.len()];
+        for group in self.layout.matching("", |_| "") {
+            for section in std::iter::once(&group.section).chain(group.nested.as_ref()) {
+                let found = Companion::in_section(section.key, &section.series, |i| {
+                    self.charts.get(i).map(ChartGroup::metric)
+                });
+                if let Some((companion, anchor)) = found {
+                    anchors[companion.index()] = Some(anchor);
+                }
+            }
+        }
+        anchors
+    }
+
+    /// Hands each per-app chart's search text to its system chart, so the filter keeps the pair
+    /// together whichever of the two it matches.
+    fn link_companion_search(&mut self) {
+        for (companion, anchor) in self.companions.iter().zip(self.anchors) {
+            if let Some(chart) = anchor.and_then(|i| self.charts.get_mut(i)) {
+                chart.set_companion_search(companion.search_text());
+            }
+        }
+    }
+
+    /// Gives every chart the time another chart is hovered at, and clears it when the pointer
+    /// leaves.
+    fn apply_guides(&mut self) {
+        for (index, chart) in self.charts.iter_mut().enumerate() {
+            let guide = self.hover.guide_for(system_chart_id(index));
+            chart.chart_mut().set_guide(guide);
+        }
+        for chart in &mut self.companions {
+            let guide = self.hover.guide_for(companion_chart_id(chart.companion()));
+            chart.chart_mut().set_guide(guide);
+        }
+    }
+
+    /// Per-app charts whose section is open and still shown by the filter.
+    fn open_companions(&self) -> Vec<Companion> {
+        let force = self.filtering();
+        let mut open = Vec::new();
+        for group in self.visible_groups() {
+            if !(force || self.layout.is_open(&group.section)) {
+                continue;
+            }
+            let nested = group
+                .nested
+                .as_ref()
+                .filter(|n| force || self.layout.is_open(n));
+            for section in std::iter::once(&group.section).chain(nested) {
+                let found = Companion::in_section(section.key, &section.series, |i| {
+                    self.charts.get(i).map(ChartGroup::metric)
+                });
+                open.extend(found.map(|(companion, _)| companion));
+            }
+        }
+        open
     }
 
     fn filtering(&self) -> bool {
@@ -463,6 +608,24 @@ impl State {
                     },
                 ));
             }
+        }
+        for companion in self.open_companions() {
+            let Some(chart) = self.companions.get_mut(companion.index()) else {
+                continue;
+            };
+            if !chart.needs_load(generation) {
+                continue;
+            }
+            chart.begin_load(generation);
+            let query = chart.query(self.window, ASSUMED_CHART_WIDTH_PX);
+            tasks.push(Task::perform(
+                self.client.clone().process_history(query),
+                move |result| Message::AppsLoaded {
+                    generation,
+                    companion,
+                    result,
+                },
+            ));
         }
         Task::batch(tasks)
     }
@@ -535,17 +698,59 @@ impl State {
             .copied()
             .filter(|&i| !self.chart_is_empty(i))
             .collect();
-        let rows = shown.chunks(CHARTS_PER_ROW).map(|indices| {
+        let slots = arrange(section.key, &shown, |i| {
+            self.charts.get(i).map(ChartGroup::metric)
+        });
+        let rows = slots.chunks(CHARTS_PER_ROW).map(|cells| {
             let mut line = row![].spacing(12);
-            for &index in indices {
-                line = line.push(self.panel(index, ctx));
+            for &cell in cells {
+                line = line.push(match cell {
+                    Slot::Chart(index) => self.panel(index, ctx),
+                    Slot::Apps(companion) => self.apps_panel(companion, ctx),
+                });
             }
-            for _ in indices.len()..CHARTS_PER_ROW {
+            for _ in cells.len()..CHARTS_PER_ROW {
                 line = line.push(space().width(Length::FillPortion(1)));
             }
             Element::from(line)
         });
         column(rows).spacing(12).into()
+    }
+
+    fn apps_panel<'a>(&'a self, companion: Companion, ctx: &ViewCtx) -> Element<'a, Message> {
+        let p = ctx.palette;
+        let Some(usage) = self.companions.get(companion.index()) else {
+            return space().into();
+        };
+        let muted = |label: String| text(label).size(13).color(p.text_muted).into();
+        let body: Element<'a, Message> = match usage.body() {
+            Body::Chart => {
+                let id = companion_chart_id(companion);
+                let mut content = column![
+                    Element::from(
+                        usage
+                            .chart()
+                            .view(ctx.clock, &p)
+                            .height(CHART_HEIGHT)
+                            .wheel_zoom(false)
+                            .on_select(Message::Brush)
+                            .on_hover(move |ts| Message::Hover { chart: id, ts })
+                    ),
+                    usage.legend(p, move |index| Message::AppsLegend { companion, index }),
+                ]
+                .spacing(6);
+                if let Some(note) = usage.note() {
+                    content = content.push(text(note).size(12).color(p.text_muted));
+                }
+                content.into()
+            }
+            Body::Loading => muted("Loading...".to_owned()),
+            Body::Message(message) => muted(message),
+        };
+        Panel::new(body)
+            .title(usage.title())
+            .width(Length::FillPortion(1))
+            .view(p)
     }
 
     fn panel<'a>(&'a self, index: usize, ctx: &ViewCtx) -> Element<'a, Message> {
@@ -585,6 +790,10 @@ impl State {
                             .height(CHART_HEIGHT)
                             .wheel_zoom(false)
                             .on_select(Message::Brush)
+                            .on_hover(move |ts| Message::Hover {
+                                chart: system_chart_id(index),
+                                ts,
+                            })
                     ),
                     legend,
                 ]
@@ -601,6 +810,17 @@ impl State {
             .width(Length::FillPortion(1))
             .view(p)
     }
+}
+
+/// Ids of per-app charts start here, clear of any system chart index.
+const COMPANION_ID_BASE: u32 = 1 << 16;
+
+fn system_chart_id(index: usize) -> ChartId {
+    ChartId(index as u32)
+}
+
+fn companion_chart_id(companion: Companion) -> ChartId {
+    ChartId(COMPANION_ID_BASE + companion.index() as u32)
 }
 
 /// A chart is hidden once its replies are in and none carries a point; until then it stays.
@@ -633,6 +853,8 @@ mod tests {
 
     use uplink_proto::query::SeriesPoint;
     use uplink_proto::resources::{ResourceMetric, SeriesKey};
+
+    use crate::shell::ctx::AppCtx;
 
     use super::combined::ChartSpec;
     use super::*;
@@ -728,5 +950,159 @@ mod tests {
             Span::Custom(TimeRange::new(0, 4000 * 24 * 60 * minute)).tier(),
             TimeRangePreset::OneYear
         );
+    }
+
+    fn descriptor(metric: ResourceMetric, instance: Option<&str>) -> SeriesDescriptor {
+        SeriesDescriptor {
+            key: SeriesKey::new(metric, instance.map(str::to_owned)),
+            unit: "%".into(),
+        }
+    }
+
+    /// A tab with cores, memory, swap and one disk's series loaded into its layout.
+    fn state_with_series() -> (tokio::runtime::Runtime, AppCtx, State) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ctx = AppCtx::detached(runtime.handle().clone());
+        let mut state = State::new(&ctx);
+        state.set_series(
+            vec![
+                descriptor(ResourceMetric::CpuTotalPct, None),
+                descriptor(ResourceMetric::CpuCorePct, Some("0")),
+                descriptor(ResourceMetric::CpuCorePct, Some("1")),
+                descriptor(ResourceMetric::MemoryUsedBytes, None),
+                descriptor(ResourceMetric::SwapUsedBytes, None),
+                descriptor(ResourceMetric::DiskUsedBytes, Some("C:")),
+                descriptor(ResourceMetric::DiskBusyPct, Some("C:")),
+            ],
+            &ctx.ui,
+        );
+        (runtime, ctx, state)
+    }
+
+    fn app_reply(label: &str) -> ProcessHistory {
+        ProcessHistory {
+            metric: uplink_proto::resources::UsageMetric::Cpu,
+            bucket_ms: 10_000,
+            buckets: vec![0, 10_000],
+            apps: vec![uplink_proto::resources::ProcessHistoryApp {
+                key: label.to_lowercase(),
+                label: label.to_owned(),
+                kind: "app".into(),
+                exe_path: None,
+                service: None,
+                average: 1.0,
+                peak: 2.0,
+                values: vec![Some(1.0), Some(2.0)],
+            }],
+            other: vec![None, None],
+            total: vec![Some(1.0), Some(2.0)],
+            io_scope: uplink_proto::resources::ProcessIoScope::Disk,
+            recording: true,
+        }
+    }
+
+    #[test]
+    fn each_per_app_chart_finds_its_system_chart() {
+        let (_rt, _ctx, state) = state_with_series();
+        let metric = |companion: Companion| {
+            state.anchors[companion.index()]
+                .and_then(|i| state.charts.get(i))
+                .map(ChartGroup::metric)
+        };
+        assert_eq!(metric(Companion::Cpu), Some(ResourceMetric::CpuCorePct));
+        assert_eq!(
+            metric(Companion::Memory),
+            Some(ResourceMetric::MemoryUsedBytes)
+        );
+        assert_eq!(metric(Companion::Disk), Some(ResourceMetric::DiskBusyPct));
+    }
+
+    #[test]
+    fn per_app_charts_load_only_while_their_section_is_open() {
+        let (_rt, _ctx, mut state) = state_with_series();
+        // Cores are closed by default; memory and disk are open.
+        let open = state.open_companions();
+        assert!(!open.contains(&Companion::Cpu));
+        assert!(open.contains(&Companion::Memory));
+        assert!(open.contains(&Companion::Disk));
+        state.layout.toggle(groups::CPU_CORES_SUBGROUP_ID, false);
+        assert!(state.open_companions().contains(&Companion::Cpu));
+    }
+
+    #[test]
+    fn the_filter_matches_a_pair_by_the_per_app_title_or_an_app_label() {
+        let (_rt, ctx, mut state) = state_with_series();
+        let visible = |state: &State| -> Vec<&'static str> {
+            state
+                .visible_groups()
+                .iter()
+                .flat_map(|g| std::iter::once(&g.section).chain(g.nested.as_ref()))
+                .filter(|s| !s.series.is_empty())
+                .map(|s| s.key)
+                .collect()
+        };
+
+        state.filter = "memory by app".into();
+        assert_eq!(visible(&state), ["memory"]);
+
+        state.filter = "chrome".into();
+        assert!(visible(&state).is_empty());
+        let generation = 1;
+        let cpu = Companion::Cpu.index();
+        state.companions[cpu].begin_load(generation);
+        let _ = state.update(
+            Message::AppsLoaded {
+                generation,
+                companion: Companion::Cpu,
+                result: Ok(app_reply("Chrome")),
+            },
+            &mut { ctx },
+        );
+        assert_eq!(visible(&state), [groups::CPU_CORES_SUBGROUP_ID]);
+    }
+
+    #[test]
+    fn hovering_one_chart_sets_the_guide_on_the_others_and_leaving_clears_it() {
+        let (_rt, mut ctx, mut state) = state_with_series();
+        let cores = state.anchors[Companion::Cpu.index()].unwrap();
+        let apps = companion_chart_id(Companion::Cpu);
+
+        let _ = state.update(
+            Message::Hover {
+                chart: system_chart_id(cores),
+                ts: Some(5_000),
+            },
+            &mut ctx,
+        );
+        assert_eq!(
+            state.companions[Companion::Cpu.index()].chart().guide(),
+            Some(5_000)
+        );
+        assert_eq!(
+            state.charts[cores].chart().guide(),
+            None,
+            "the hovered chart draws its own"
+        );
+
+        let _ = state.update(
+            Message::Hover {
+                chart: system_chart_id(cores),
+                ts: None,
+            },
+            &mut ctx,
+        );
+        assert_eq!(
+            state.companions[Companion::Cpu.index()].chart().guide(),
+            None
+        );
+
+        let _ = state.update(
+            Message::Hover {
+                chart: apps,
+                ts: Some(7_000),
+            },
+            &mut ctx,
+        );
+        assert_eq!(state.charts[cores].chart().guide(), Some(7_000));
     }
 }

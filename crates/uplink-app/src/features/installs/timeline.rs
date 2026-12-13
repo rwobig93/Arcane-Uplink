@@ -9,7 +9,9 @@ use super::lib::buckets::{
 };
 use super::lib::calendar::{display_offset, format_time};
 use super::lib::precision::precision_display;
+use super::client::EVENT_LIMIT;
 use super::lib::reliability_labels::reliability_kind_label;
+use super::lib::scope::TimelineScope;
 use super::lib::source_labels::source_label;
 use super::lib::timeline::{event_kind_label, group_timeline_by_day, version_diff_for};
 use super::lib::timeline_export::timeline_export_table;
@@ -124,7 +126,15 @@ pub struct TimelineState {
     range: TimeRange,
     events: Vec<InstallEvent>,
     reliability: Vec<ReliabilityEvent>,
+    /// Reliability records as loaded, before the scope narrows them; the scope can learn the
+    /// application identity after they arrive.
+    loaded_reliability: Vec<ReliabilityEvent>,
     show_reliability: bool,
+    scope: Option<TimelineScope>,
+    /// The scoped moment is older than the longest range.
+    outside_history: bool,
+    /// The agent returned as many events as it will, so older ones may be missing.
+    hit_event_limit: bool,
     buckets: Vec<InstallBucket>,
     size: BucketSize,
     chart: ChartState,
@@ -144,7 +154,11 @@ impl TimelineState {
             range,
             events: Vec::new(),
             reliability: Vec::new(),
+            loaded_reliability: Vec::new(),
             show_reliability: false,
+            scope: None,
+            outside_history: false,
+            hit_event_limit: false,
             buckets: Vec::new(),
             size: bucket_size_for(range.start_unix_ms, range.end_unix_ms),
             chart: ChartState::new(ChartKind::StackedBar),
@@ -232,17 +246,49 @@ impl TimelineState {
         self.show_reliability = show;
         if !show {
             self.reliability.clear();
+            self.loaded_reliability.clear();
         }
         self.rebuild(clock, palette);
     }
 
+    pub fn scope(&self) -> Option<&TimelineScope> {
+        self.scope.as_ref()
+    }
+
+    pub fn outside_history(&self) -> bool {
+        self.outside_history
+    }
+
+    pub fn hit_event_limit(&self) -> bool {
+        self.hit_event_limit
+    }
+
+    /// Narrows the timeline to one package; the caller reloads so the events fit the scope.
+    pub fn set_scope(&mut self, scope: TimelineScope, outside_history: bool) {
+        self.scope = Some(scope);
+        self.outside_history = outside_history;
+        self.selection = None;
+    }
+
+    /// Lifts the scope; the caller reloads to bring the other packages back.
+    pub fn clear_scope(&mut self) {
+        self.scope = None;
+        self.outside_history = false;
+    }
+
     pub fn set_events(
         &mut self,
-        events: Vec<InstallEvent>,
+        mut events: Vec<InstallEvent>,
         clock: &MotionClock,
         palette: &Palette,
     ) {
+        self.hit_event_limit = events.len() >= EVENT_LIMIT as usize;
+        if let Some(scope) = &mut self.scope {
+            scope.learn(&events);
+            events.retain(|e| scope.matches_install(e));
+        }
         self.events = events;
+        self.reliability = self.scoped_reliability();
         self.rebuild(clock, palette);
     }
 
@@ -252,8 +298,21 @@ impl TimelineState {
         clock: &MotionClock,
         palette: &Palette,
     ) {
-        self.reliability = events;
+        self.loaded_reliability = events;
+        self.reliability = self.scoped_reliability();
         self.rebuild(clock, palette);
+    }
+
+    fn scoped_reliability(&self) -> Vec<ReliabilityEvent> {
+        match &self.scope {
+            Some(scope) => self
+                .loaded_reliability
+                .iter()
+                .filter(|e| scope.matches_reliability(e))
+                .cloned()
+                .collect(),
+            None => self.loaded_reliability.clone(),
+        }
     }
 
     /// Applies a brushed range, snapped to bucket edges. Returns whether a selection resulted.

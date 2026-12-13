@@ -63,6 +63,17 @@ pub fn journalctl_command(event: &ReliabilityEvent) -> String {
     command
 }
 
+/// `coredumpctl info <pid>` for a journal record of a crashed process. Only a purely numeric
+/// process id is used, so the command can never carry anything else.
+pub fn coredumpctl_command(event: &ReliabilityEvent) -> Option<String> {
+    let pid = event.details.get("Process id")?.trim();
+    (is_journal_record(event)
+        && !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && event.details.contains_key("Signal"))
+    .then(|| format!("coredumpctl info {pid}"))
+}
+
 /// One POSIX shell token: single quoted, control characters dropped, embedded quotes escaped.
 fn quote(value: &str) -> String {
     let clean: String = value.chars().filter(|c| !c.is_control()).collect();
@@ -135,6 +146,20 @@ mod tests {
         event.kind = ReliabilityKind::SystemCrash;
         event.provider = "kernel".into();
         assert!(journalctl_command(&event).ends_with(" -t 'kernel'"));
+    }
+
+    #[test]
+    fn coredumpctl_needs_a_journal_crash_with_a_numeric_pid() {
+        let mut event = reliability(0);
+        event.details.insert("Process id".into(), "4242".into());
+        assert_eq!(coredumpctl_command(&event), None);
+        event.details.insert("Signal".into(), "SIGSEGV".into());
+        assert_eq!(
+            coredumpctl_command(&event).as_deref(),
+            Some("coredumpctl info 4242")
+        );
+        event.details.insert("Process id".into(), "42; rm".into());
+        assert_eq!(coredumpctl_command(&event), None);
     }
 
     #[test]

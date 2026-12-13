@@ -13,6 +13,7 @@ mod general;
 mod hardware;
 mod local_api;
 mod location;
+mod lookups;
 mod network;
 mod startup;
 #[cfg(test)]
@@ -66,6 +67,19 @@ impl Tab {
             Tab::Updates => "Updates",
         }
     }
+
+    /// Stable lowercase name used by deep links; unlike the label it never changes wording.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Tab::Appearance => "appearance",
+            Tab::Data => "data",
+            Tab::Network => "network",
+            Tab::Notifications => "notifications",
+            Tab::Service => "service",
+            Tab::Os => "os",
+            Tab::Updates => "updates",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -77,6 +91,7 @@ pub struct State {
     appearance: appearance::State,
     data: data::State,
     location: location::State,
+    lookups: lookups::State,
     hardware: hardware::State,
     network: network::State,
     agent: agent::State,
@@ -93,6 +108,7 @@ pub enum Message {
     Updates(Box<updates::Message>),
     Data(data::Message),
     Location(location::Message),
+    Lookups(lookups::Message),
     Hardware(hardware::Message),
     Network(network::Message),
     Agent(agent::Message),
@@ -112,6 +128,7 @@ impl State {
             appearance: appearance::State::new(ctx),
             data: data::State::default(),
             location: location::State::default(),
+            lookups: lookups::State::default(),
             hardware: hardware::State::default(),
             network: network::State::default(),
             agent: agent::State::default(),
@@ -155,6 +172,7 @@ impl State {
                     .update(m, ctx, &self.client)
                     .map(Message::Hardware);
             }
+            Message::Lookups(m) => self.lookups.update(m, ctx),
             Message::Network(m) => {
                 return self
                     .network
@@ -220,6 +238,7 @@ impl State {
                         self.location.view_panel(ctx).map(Message::Location),
                         self.network.view_idle(ctx).map(Message::Network),
                         self.network.view_unit(ctx).map(Message::Network),
+                        self.lookups.view(ctx).map(Message::Lookups),
                         self.hardware.view_link_speed(ctx).map(Message::Hardware),
                     ]
                     .spacing(16),

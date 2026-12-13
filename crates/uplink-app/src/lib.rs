@@ -4,6 +4,7 @@ pub mod client;
 pub mod config;
 pub mod copy;
 pub mod effects;
+pub mod entity;
 pub mod features;
 pub mod format;
 pub mod kit;

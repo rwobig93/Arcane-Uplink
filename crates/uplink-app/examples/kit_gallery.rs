@@ -25,6 +25,10 @@ use uplink_app::kit::focus_button::focus_button;
 use uplink_app::kit::form;
 use uplink_app::kit::gauge::GaugeState;
 use uplink_app::kit::gauge_card::GaugeCard;
+use uplink_app::entity::plan::Approval;
+use uplink_app::kit::action_dialog::{
+    awaiting_approval_body, AckState, ConfirmDialog, HolderPicker, ProgressPanel,
+};
 use uplink_app::kit::icon::Icon;
 use uplink_app::kit::last_updated::{self, LastUpdated};
 use uplink_app::kit::list::{List, ListRow};
@@ -87,6 +91,8 @@ enum Message {
     Menu(MenuMessage),
     SnoozeOpen(bool),
     Snooze(SnoozeMessage),
+    /// Shows the sample action dialog with this index, or closes it.
+    ActionDialog(Option<u8>),
     ListPicked(usize),
     Table(TableMessage),
     Pager(usize),
@@ -125,6 +131,8 @@ struct Gallery {
     focus_pressed: Option<&'static str>,
     snooze_open: bool,
     snooze: SnoozeDraft,
+    action_dialog: Option<u8>,
+    action_progress: ProgressPanel,
     snooze_presets: Vec<SnoozeOption>,
     list_picked: usize,
     table: TableState,
@@ -191,6 +199,8 @@ impl Gallery {
             focus_pressed: None,
             snooze_open: false,
             snooze: SnoozeDraft::default(),
+            action_dialog: None,
+            action_progress: sample_progress(),
             snooze_presets: vec![
                 SnoozeOption::new("15 minutes", 15 * 60_000),
                 SnoozeOption::new("1 hour", 60 * 60_000),
@@ -316,6 +326,7 @@ impl Gallery {
             Message::FocusInput(value) => self.focus_input = value,
             Message::FocusPressed(label) => self.focus_pressed = Some(label),
             Message::SnoozeOpen(open) => self.snooze_open = open,
+            Message::ActionDialog(state) => self.action_dialog = state,
             Message::Snooze(message) => self.snooze.update(message),
             Message::ListPicked(index) => self.list_picked = index,
             Message::Table(message) => {
@@ -498,6 +509,10 @@ impl Gallery {
             ghost("Open modal", Message::OpenModal(true)),
             ghost("Open locked modal", Message::OpenModal(false)),
             ghost("Open snooze dialog", Message::SnoozeOpen(true)),
+            ghost("Action: confirm", Message::ActionDialog(Some(0))),
+            ghost("Action: holders", Message::ActionDialog(Some(1))),
+            ghost("Action: awaiting approval", Message::ActionDialog(Some(2))),
+            ghost("Action: progress", Message::ActionDialog(Some(3))),
             ghost("Info toast", Message::Toast(ToastKind::Info)),
             ghost("Success toast", Message::Toast(ToastKind::Success)),
             ghost("Warning toast", Message::Toast(ToastKind::Warning)),
@@ -792,6 +807,9 @@ impl Gallery {
                 Some(Message::CloseModal),
             ))
             .view(p),
+            None if self.action_dialog.is_some() => {
+                action_dialog_view(base, p, clock, self.action_dialog.unwrap_or(0), &self.action_progress)
+            }
             None if self.snooze_open => SnoozeDialog::new(
                 base,
                 &self.snooze,
@@ -928,4 +946,89 @@ fn key_pressed(
         iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) => Some(Message::Key(key)),
         _ => None,
     }
+}
+
+fn sample_progress() -> ProgressPanel {
+    let mut panel = ProgressPanel::new();
+    panel.progress = uplink_proto::actions::JobProgress {
+        items_done: 120,
+        items_total: None,
+        bytes_done: 48_000_000,
+        current: Some(r"C:\Users\me\AppData\Local\Temp\cache\a-very-long-folder-name\file.tmp".into()),
+    };
+    panel
+}
+
+/// The sample dialogs of the entity action flow, one per state.
+fn action_dialog_view<'a>(
+    base: Element<'a, Message>,
+    p: Palette,
+    clock: &MotionClock,
+    state: u8,
+    progress: &'a ProgressPanel,
+) -> Element<'a, Message> {
+    use uplink_proto::actions::{HolderKind, HolderPolicy, LockHolder, ProcessStart, ProcessTarget};
+
+    let close = Message::ActionDialog(None);
+    let holder = |name: &str, policy| LockHolder {
+        process: ProcessTarget {
+            pid: 100,
+            start: ProcessStart::EpochSeconds(1),
+            name: name.into(),
+            exe_path: None,
+        },
+        user: Some("me".into()),
+        services: Vec::new(),
+        kind: HolderKind::OpenFile,
+        paths: vec![r"C:\Temp\report.xlsx".into(), r"C:\Temp\notes.txt".into()],
+        policy,
+    };
+    let (title, body, footer): (&str, Element<'a, Message>, Element<'a, Message>) = match state {
+        0 => {
+            let mut dialog = ConfirmDialog::new("Delete report.xlsx?", "Delete permanently");
+            dialog.lines.push(r"C:\Temp\report.xlsx will be deleted".into());
+            dialog.irreversible =
+                Some("Deleted items don't go to the Recycle Bin and can't be recovered".into());
+            dialog.warning = Some("This folder holds files of a program you have open".into());
+            dialog.approval = Approval::UacConsent;
+            dialog.acks = AckState::default();
+            let body = dialog.body(p, |_, _| Message::ActionDialog(Some(0)));
+            let footer = dialog.footer(p, close.clone(), close.clone());
+            ("Delete report.xlsx?", body, footer)
+        }
+        1 => {
+            let mut picker = HolderPicker::new(
+                vec![
+                    holder("excel.exe", HolderPolicy::Allowed),
+                    holder("explorer.exe", HolderPolicy::Warn { reason: "Ending it closes your taskbar".into() }),
+                    holder("csrss.exe", HolderPolicy::Denied { reason: "Windows needs this program".into() }),
+                ],
+                vec!["Folders a program is only browsing are not detected on Windows.".into()],
+            );
+            picker.restart_offered = true;
+            let body = picker.body(
+                p,
+                |_, _| Message::ActionDialog(Some(1)),
+                |_, _| Message::ActionDialog(Some(1)),
+                |_| Message::ActionDialog(Some(1)),
+            );
+            let footer = form::action_button(p, "Cancel", ButtonKind::Ghost, Some(close.clone()));
+            ("Programs using these items", body, footer)
+        }
+        2 => (
+            "report.xlsx",
+            awaiting_approval_body(p, clock),
+            space().into(),
+        ),
+        _ => (
+            "Deleting cache",
+            progress.body(p, clock, std::time::Duration::from_secs(7)),
+            ProgressPanel::footer(p, Some(close.clone()), false),
+        ),
+    };
+    Modal::new(base, modal::body(p, body), close)
+        .title(title)
+        .footer(footer)
+        .size(ModalSize::Standard)
+        .view(p)
 }

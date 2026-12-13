@@ -1,6 +1,7 @@
 use uplink_proto::installs::ReliabilityEvent;
 
 use super::calendar::{display_offset, format_date_time};
+use super::reliability_actions::{display_path, PATH_DETAIL_KEYS};
 use super::reliability_labels::reliability_kind_label;
 use crate::format::{ExportCell, ExportTable};
 
@@ -20,7 +21,13 @@ pub fn flatten_details(event: &ReliabilityEvent) -> String {
     event
         .details
         .iter()
-        .map(|(key, value)| format!("{key}: {value}"))
+        .map(|(key, value)| {
+            if PATH_DETAIL_KEYS.contains(&key.as_str()) {
+                format!("{key}: {}", display_path(value))
+            } else {
+                format!("{key}: {value}")
+            }
+        })
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -36,7 +43,7 @@ pub fn reliability_export_table<'a>(
             ExportCell::from(reliability_kind_label(event.kind)),
             ExportCell::from(event.app_name.as_str()),
             ExportCell::from(event.app_version.clone()),
-            ExportCell::from(event.exe_path.clone()),
+            ExportCell::from(event.exe_path.as_deref().map(display_path)),
             ExportCell::from(event.provider.as_str()),
             ExportCell::from(event.message.clone()),
             ExportCell::from(flatten_details(event)),
@@ -67,6 +74,19 @@ mod tests {
         assert_eq!(table.columns, HEADERS);
         assert_eq!(table.rows.len(), 2);
         assert_eq!(table.rows[0].len(), HEADERS.len());
+    }
+
+    #[test]
+    fn paths_export_without_the_verbatim_prefix() {
+        let mut event = record();
+        event.exe_path = Some(r"\\?\C:\Apps\w.exe".into());
+        event
+            .details
+            .insert("Report path".into(), r"\\?\C:\WER\r.wer".into());
+        let table = reliability_export_table([&event]);
+        assert_eq!(table.rows[0][4], ExportCell::from(r"C:\Apps\w.exe"));
+        assert!(flatten_details(&event).contains(r"Report path: C:\WER\r.wer"));
+        assert_eq!(event.details["Report path"], r"\\?\C:\WER\r.wer");
     }
 
     #[test]

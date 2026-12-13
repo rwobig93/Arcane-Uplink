@@ -37,6 +37,8 @@ pub struct Series {
     /// Palette role used when no explicit colour is set; resolved at draw time so theme switches recolour it.
     pub tone: Option<Tone>,
     pub values: Vec<Option<f32>>,
+    /// Tooltip rows of pinned series come after all others, whatever the tooltip order.
+    pub pinned_last: bool,
 }
 
 impl Series {
@@ -46,6 +48,7 @@ impl Series {
             color: None,
             tone: None,
             values,
+            pinned_last: false,
         }
     }
 
@@ -56,6 +59,12 @@ impl Series {
 
     pub fn tone(mut self, tone: Tone) -> Self {
         self.tone = Some(tone);
+        self
+    }
+
+    /// Keeps this series' tooltip row last, e.g. an "Other" remainder.
+    pub fn pinned_last(mut self) -> Self {
+        self.pinned_last = true;
         self
     }
 }

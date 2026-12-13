@@ -116,6 +116,8 @@ pub fn metric_label(metric: ResourceMetric) -> &'static str {
         ResourceMetric::PressureCpuSomeAvg10 => "CPU waiting (10 s average)",
         ResourceMetric::PressureMemorySomeAvg10 => "Memory waiting (10 s average)",
         ResourceMetric::PressureIoSomeAvg10 => "Disk waiting (10 s average)",
+        ResourceMetric::PressureMemoryFullAvg10 => "Memory stalled (10 s average)",
+        ResourceMetric::PressureIoFullAvg10 => "Disk stalled (10 s average)",
         ResourceMetric::TemperatureCelsius => "Temperature",
     }
 }
@@ -130,7 +132,9 @@ pub fn metric_unit(metric: ResourceMetric) -> &'static str {
         | ResourceMetric::NetworkUtilPct
         | ResourceMetric::PressureCpuSomeAvg10
         | ResourceMetric::PressureMemorySomeAvg10
-        | ResourceMetric::PressureIoSomeAvg10 => "%",
+        | ResourceMetric::PressureIoSomeAvg10
+        | ResourceMetric::PressureMemoryFullAvg10
+        | ResourceMetric::PressureIoFullAvg10 => "%",
         ResourceMetric::CpuFrequencyMhz => "MHz",
         ResourceMetric::MemoryUsedBytes
         | ResourceMetric::SwapUsedBytes
@@ -145,7 +149,7 @@ pub fn metric_unit(metric: ResourceMetric) -> &'static str {
     }
 }
 
-const ALL_METRICS: [ResourceMetric; 19] = [
+const ALL_METRICS: [ResourceMetric; 21] = [
     ResourceMetric::CpuTotalPct,
     ResourceMetric::CpuCorePct,
     ResourceMetric::CpuFrequencyMhz,
@@ -164,6 +168,8 @@ const ALL_METRICS: [ResourceMetric; 19] = [
     ResourceMetric::PressureCpuSomeAvg10,
     ResourceMetric::PressureMemorySomeAvg10,
     ResourceMetric::PressureIoSomeAvg10,
+    ResourceMetric::PressureMemoryFullAvg10,
+    ResourceMetric::PressureIoFullAvg10,
     ResourceMetric::TemperatureCelsius,
 ];
 

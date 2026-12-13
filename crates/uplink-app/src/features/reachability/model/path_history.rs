@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 
+use uplink_core::reports::{RouteComparison, RouteHop};
 use uplink_proto::reachability::{HopLabel, ReachabilityEventRecord};
 
 use super::incident_events::PathChange;
@@ -51,30 +52,67 @@ fn entry(
     })
 }
 
+/// One recorded path as core route hops, labels reduced to the operator and country.
+fn route(addresses: &[Option<IpAddr>], labels: &[Option<HopLabel>]) -> Vec<RouteHop> {
+    addresses
+        .iter()
+        .enumerate()
+        .map(|(index, address)| {
+            let label = labels.get(index).and_then(Option::as_ref);
+            let operator = label
+                .map(|label| {
+                    let mut words = Vec::new();
+                    if let Some(asn) = label.asn {
+                        words.push(format!("AS{asn}"));
+                    }
+                    words.extend(label.as_name.clone());
+                    words.join(" ")
+                })
+                .filter(|operator| !operator.is_empty());
+            RouteHop {
+                address: address.map(|address| address.to_string()),
+                operator,
+                country: label.and_then(|label| label.country.clone()),
+                rtt_avg_ms: None,
+            }
+        })
+        .collect()
+}
+
 impl PathChange {
-    /// One row per TTL across the longer of the two paths.
+    /// The core comparison, so the dialog and the incident report agree on what
+    /// counts as a route change.
+    fn comparison(&self) -> RouteComparison {
+        RouteComparison::compare(
+            route(&self.baseline, &self.baseline_labels),
+            route(&self.observed, &self.observed_labels),
+        )
+    }
+
+    /// One row per TTL across the longer of the two paths. `differs` follows the
+    /// core verdict; the per-hop entries still carry every address for display.
     pub fn pairs(&self) -> Vec<HopPair> {
-        let len = self.baseline.len().max(self.observed.len());
-        (0..len)
-            .map(|index| {
-                let before = entry(&self.baseline, &self.baseline_labels, index);
-                let after = entry(&self.observed, &self.observed_labels, index);
-                let address = |e: &Option<HopEntry>| e.as_ref().and_then(|e| e.address);
+        self.comparison()
+            .rows
+            .iter()
+            .map(|row| {
+                let index = usize::from(row.ttl) - 1;
                 HopPair {
-                    ttl: u8::try_from(index + 1).unwrap_or(u8::MAX),
-                    differs: address(&before) != address(&after),
-                    before,
-                    after,
+                    ttl: row.ttl,
+                    differs: row.change.is_change(),
+                    before: entry(&self.baseline, &self.baseline_labels, index),
+                    after: entry(&self.observed, &self.observed_labels, index),
                 }
             })
             .collect()
     }
 
     pub fn summary(&self) -> PathSummary {
+        let summary = self.comparison().summary;
         PathSummary {
-            before_hops: self.baseline.len(),
-            after_hops: self.observed.len(),
-            first_differing_ttl: self.pairs().iter().find(|p| p.differs).map(|p| p.ttl),
+            before_hops: summary.before_hops,
+            after_hops: summary.after_hops,
+            first_differing_ttl: summary.first_differing_ttl,
         }
     }
 }
@@ -283,6 +321,23 @@ mod tests {
         };
         assert!(change.pairs().iter().all(|p| !p.differs));
         assert_eq!(change.summary().first_differing_ttl, None);
+    }
+
+    #[test]
+    fn a_one_ttl_shift_and_a_silent_versus_answered_hop_are_not_route_changes() {
+        let shifted = PathChange::from_event(&changed("t1", 1, &[1, 2, 3], &[1, 3, 2]).event)
+            .unwrap();
+        assert!(shifted.pairs().iter().all(|p| !p.differs));
+        assert_eq!(shifted.summary().first_differing_ttl, None);
+        let silent = PathChange {
+            target_id: "t1".into(),
+            baseline: vec![ip(1), ip(2)],
+            observed: vec![ip(1), None],
+            baseline_labels: Vec::new(),
+            observed_labels: Vec::new(),
+            ts_unix_ms: 1,
+        };
+        assert!(silent.pairs().iter().all(|p| !p.differs));
     }
 
     #[test]

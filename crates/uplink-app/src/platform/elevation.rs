@@ -370,11 +370,11 @@ pub use token::{sid_string, ProcessToken};
 /// COM initialised as a single-threaded apartment on the current thread, which
 /// `ShellExecuteExW` needs on a thread that did not initialise it already.
 #[cfg(windows)]
-struct ComApartment(bool);
+pub(crate) struct ComApartment(bool);
 
 #[cfg(windows)]
 impl ComApartment {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 
         // SAFETY: balanced by `CoUninitialize` in `drop` only when this call succeeded; a

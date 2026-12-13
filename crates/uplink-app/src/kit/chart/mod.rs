@@ -15,6 +15,7 @@ mod easing;
 mod hover;
 mod program;
 mod style;
+mod sync;
 mod ticks;
 
 use std::collections::BTreeSet;
@@ -24,7 +25,7 @@ use std::time::Duration;
 
 use iced::widget::{container, row, text, Row};
 use iced::{Alignment, Element};
-use uplink_proto::query::TimeRange;
+use uplink_proto::query::{TimeRange, UnixMs};
 
 pub use cache::KeyedCache;
 pub use data::{ChartData, ChartKind, Series, YAxis};
@@ -33,6 +34,7 @@ pub use easing::{is_moving, EasedPoints};
 pub use hover::{in_window, nearest_index, tooltip_origin};
 pub use program::Chart;
 pub use style::{AnimatedTone, ChartColors, Tone};
+pub use sync::{ChartId, HoverSync};
 pub use ticks::{NiceScale, TimeAxis, TimeTick};
 
 pub(crate) use style::mix;
@@ -113,6 +115,8 @@ pub struct ChartState {
     time_axis: Option<TimeAxis>,
     value_format: ValueFormat,
     tooltip_order: TooltipOrder,
+    tooltip_total: Option<String>,
+    guide: Option<UnixMs>,
     grid_cache: KeyedCache<GridKey>,
     series_cache: KeyedCache<SeriesKey>,
 }
@@ -136,6 +140,8 @@ impl ChartState {
             time_axis: None,
             value_format: ValueFormat::default(),
             tooltip_order: TooltipOrder::default(),
+            tooltip_total: None,
+            guide: None,
             grid_cache: KeyedCache::default(),
             series_cache: KeyedCache::default(),
         }
@@ -171,10 +177,28 @@ impl ChartState {
         self
     }
 
+    /// Adds a final `label  value` tooltip line with the sum of the visible series at the
+    /// hovered sample.
+    pub fn with_tooltip_total(mut self, label: impl Into<String>) -> Self {
+        self.tooltip_total = Some(label.into());
+        self
+    }
+
     /// Time zone used for axis and tooltip labels; the machine local offset by default.
     pub fn with_time_axis(mut self, axis: TimeAxis) -> Self {
         self.time_axis = Some(axis);
         self
+    }
+
+    /// Hover time of a linked chart (see [`HoverSync`]). Drawn as a crosshair and tooltip while
+    /// this chart has no hover of its own; only the overlay layer reads it, so the grid and
+    /// series caches stay valid.
+    pub fn set_guide(&mut self, guide: Option<UnixMs>) {
+        self.guide = guide;
+    }
+
+    pub fn guide(&self) -> Option<UnixMs> {
+        self.guide
     }
 
     pub fn kind(&self) -> ChartKind {
@@ -352,6 +376,13 @@ impl ChartState {
         Row::with_children(entries).spacing(6).wrap().into()
     }
 
+    /// Sum of the visible series at sample `index`; gaps count as nothing.
+    fn total_at(&self, index: usize) -> f32 {
+        self.visible_series()
+            .filter_map(|(_, s)| s.values.get(index).copied().flatten())
+            .sum()
+    }
+
     fn visible_series(&self) -> impl Iterator<Item = (usize, &Series)> {
         self.data
             .series
@@ -521,5 +552,34 @@ mod tests {
         assert_eq!(f.format(3.0), "3");
         assert_eq!(f.format(2.345), "2.35");
         assert_eq!(f.format(f32::NAN), "-");
+    }
+
+    #[test]
+    fn tooltip_total_sums_visible_series_only() {
+        let clock = MotionClock::new(Instant::now(), true);
+        let data = ChartData::new(vec![0, 1])
+            .with_series(Series::new("a", vec![Some(30.0), Some(10.0)]))
+            .with_series(Series::new("b", vec![Some(40.0), None]))
+            .with_series(Series::new("hidden", vec![Some(500.0), Some(500.0)]));
+        let mut chart = ChartState::new(ChartKind::StackedBar).with_tooltip_total("Total");
+        chart.set_data(data, &clock);
+        chart.toggle_series(2, &clock);
+        assert_eq!(chart.total_at(0), 70.0);
+        assert_eq!(chart.total_at(1), 10.0);
+    }
+
+    #[test]
+    fn setting_a_guide_leaves_the_cache_inputs_alone() {
+        let clock = MotionClock::new(Instant::now(), true);
+        let mut chart = ChartState::new(ChartKind::Line);
+        chart.set_data(line(&[1.0, 2.0]), &clock);
+        let (revision, bounds, window) = (chart.revision, chart.y_target(), chart.window());
+        chart.set_guide(Some(500));
+        assert_eq!(chart.guide(), Some(500));
+        assert_eq!(
+            (chart.revision, chart.y_target(), chart.window()),
+            (revision, bounds, window)
+        );
+        assert!(!chart.is_animating(&clock));
     }
 }

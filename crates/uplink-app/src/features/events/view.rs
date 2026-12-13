@@ -1,6 +1,6 @@
 //! Rendering for the events screen.
 
-use iced::widget::{column, container, mouse_area, row, space, text, text_input, toggler, Column};
+use iced::widget::{column, container, row, space, text, text_input, toggler, Column};
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 use uplink_proto::events::{Criticality, EventRecord};
 
@@ -11,6 +11,8 @@ use crate::copy::{service_needed, CriticalityLabels};
 use crate::features::installs::lib::calendar::{display_offset, format_short};
 use crate::features::resources::live::metrics::group_thousands;
 use crate::kit::badge::{Badge, Tone};
+use crate::kit::context_area::ContextTrigger;
+use crate::kit::context_row::ContextRow;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::export::ExportButtons;
 use crate::kit::focus_button::focus_button;
@@ -48,7 +50,8 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     match state.detail.as_ref() {
         Some(open) => {
             let record = state.log.get(open.id).unwrap_or(&open.record);
-            detail::view(page.into(), record, open, p)
+            let links = uplink_host::shell_actions::UrlBuilder::new(&ctx.config.lookup_providers);
+            detail::view(page.into(), record, open, &links, p)
         }
         None => page.into(),
     }
@@ -360,9 +363,12 @@ fn timeline_row<'a>(time: &'a str, record: &'a EventRecord, p: Palette) -> Eleme
     ]
     .spacing(10)
     .align_y(Alignment::Center);
-    ListRow::new(line)
-        .on_press(Message::Open(record.id))
-        .view(p)
+    let id = record.id;
+    let row = ListRow::new(line)
+        .on_press(Message::Open(id))
+        .on_context(move |bounds| Message::Menu(id, ContextTrigger::Key(bounds)))
+        .view(p);
+    ContextRow::wrap(row, false, move |trigger| Message::Menu(id, trigger))
 }
 
 /// Badge and icon tone per level, rising with the level so the four stay
@@ -442,15 +448,14 @@ fn event_row<'a>(
     .spacing(10)
     .align_y(Alignment::Center);
 
+    let id = record.id;
     let list_row = ListRow::new(line)
         .selected(expanded)
-        .on_press(Message::Open(record.id))
+        .on_press(Message::Open(id))
+        .on_context(move |bounds| Message::Menu(id, ContextTrigger::Key(bounds)))
         .highlight(highlight * alpha::ROW_FLASH)
         .view(p);
-
-    mouse_area(list_row)
-        .on_right_press(Message::ToggleRead(record.id))
-        .into()
+    ContextRow::wrap(list_row, false, move |trigger| Message::Menu(id, trigger))
 }
 
 #[cfg(test)]

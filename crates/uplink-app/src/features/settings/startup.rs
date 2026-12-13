@@ -392,6 +392,13 @@ impl State {
         self.set_close_to_tray(false, ctx);
         // The reset turns "always run as administrator" off, which retires the sign-in task.
         self.sync_and_report(None, ctx);
+        if let Some(cache) =
+            crate::features::resources::storage::cache::StorageCache::for_current_user()
+        {
+            if let Err(error) = cache.clear_all() {
+                tracing::warn!(%error, "saved storage scans not cleared");
+            }
+        }
         Ok(backup)
     }
 
@@ -485,7 +492,7 @@ impl State {
             column![
                 text(
                     "This resets your theme, window and display options, home location and tray \
-                     choice to their defaults. A backup copy of your current preferences is \
+                     choice to their defaults and removes saved Storage scans. A backup copy of your current preferences is \
                      saved first. Your alerts, history and service settings are not affected."
                 )
                 .size(13)

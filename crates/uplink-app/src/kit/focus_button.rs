@@ -40,6 +40,8 @@ pub enum KeyAction {
     Swallow,
     /// Focus was dropped; the key stays available to the owner (Escape also closes dialogs).
     Blur,
+    /// Shift+F10 or the Menu key: open the context menu of the focused control.
+    OpenContext,
     Ignore,
 }
 
@@ -68,6 +70,9 @@ impl FocusState {
             return KeyAction::Blur;
         }
         let chorded = modifiers.control() || modifiers.alt() || modifiers.logo();
+        if is_context_key(key, modifiers) {
+            return KeyAction::OpenContext;
+        }
         if !is_activation_key(key) || chorded {
             KeyAction::Ignore
         } else if repeat {
@@ -97,6 +102,18 @@ impl Focusable for FocusState {
     }
 }
 
+/// Shift+F10 or the dedicated Menu key, without Ctrl, Alt or the logo key.
+pub fn is_context_key(key: &Key, modifiers: Modifiers) -> bool {
+    if modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return false;
+    }
+    match key {
+        Key::Named(Named::ContextMenu) => true,
+        Key::Named(Named::F10) => modifiers.shift(),
+        _ => false,
+    }
+}
+
 fn is_activation_key(key: &Key) -> bool {
     match key {
         Key::Named(named) => matches!(named, Named::Enter | Named::Space),
@@ -113,6 +130,7 @@ where
     button: Button<'a, M, Theme, Renderer>,
     on_press: Option<M>,
     id: Option<Id>,
+    on_context: Option<Box<dyn Fn(Rectangle) -> M + 'a>>,
     palette: Palette,
     ring_radius: f32,
 }
@@ -138,6 +156,7 @@ where
             button: Button::new(content),
             on_press: None,
             id: None,
+            on_context: None,
             palette: p,
             ring_radius: DEFAULT_RING_RADIUS,
         }
@@ -188,6 +207,13 @@ where
     /// Lets `operation::focus(id)` target this button.
     pub fn id(mut self, id: impl Into<Id>) -> Self {
         self.id = Some(id.into());
+        self
+    }
+
+    /// Publishes the button bounds (window coordinates) when the focused button receives
+    /// Shift+F10 or the Menu key, so a menu can anchor at the row.
+    pub fn on_context(mut self, on_context: impl Fn(Rectangle) -> M + 'a) -> Self {
+        self.on_context = Some(Box::new(on_context));
         self
     }
 
@@ -330,6 +356,12 @@ where
                 }
                 KeyAction::Swallow => shell.capture_event(),
                 KeyAction::Blur => shell.request_redraw(),
+                KeyAction::OpenContext => {
+                    if let Some(on_context) = &self.on_context {
+                        shell.publish(on_context(layout.bounds()));
+                        shell.capture_event();
+                    }
+                }
                 KeyAction::Ignore => {}
             }
         }
@@ -733,6 +765,58 @@ mod tests {
 
     fn id_text(id: &'static str) -> String {
         format!("{:?}", Some(&Id::from(id)))
+    }
+
+    #[test]
+    fn context_chords_open_the_menu_only_while_focused_and_enabled() {
+        let mut state = FocusState::default();
+        let menu = Key::Named(Named::ContextMenu);
+        let f10 = Key::Named(Named::F10);
+        assert_eq!(
+            state.on_key(&menu, Modifiers::empty(), false, true),
+            KeyAction::Ignore
+        );
+        state.focus();
+        assert_eq!(
+            state.on_key(&menu, Modifiers::empty(), false, true),
+            KeyAction::OpenContext
+        );
+        assert_eq!(
+            state.on_key(&f10, Modifiers::SHIFT, false, true),
+            KeyAction::OpenContext
+        );
+        assert_eq!(
+            state.on_key(&f10, Modifiers::empty(), false, true),
+            KeyAction::Ignore
+        );
+        for chord in [Modifiers::CTRL, Modifiers::ALT, Modifiers::LOGO] {
+            assert_eq!(
+                state.on_key(&f10, Modifiers::SHIFT | chord, false, true),
+                KeyAction::Ignore
+            );
+            assert_eq!(state.on_key(&menu, chord, false, true), KeyAction::Ignore);
+        }
+        assert_eq!(
+            state.on_key(&menu, Modifiers::empty(), false, false),
+            KeyAction::Ignore
+        );
+    }
+
+    #[test]
+    fn the_context_hook_publishes_while_focused() {
+        let root: TestElement<'_> = focus_button(palette(), iced::widget::text("a"))
+            .on_press("press")
+            .on_context(|_| "context")
+            .into();
+        let mut ui = Harness::new(root);
+        assert!(ui
+            .send(key(Key::Named(Named::ContextMenu), false))
+            .is_empty());
+        ui.tab();
+        assert_eq!(
+            ui.send(key(Key::Named(Named::ContextMenu), false)),
+            vec!["context"]
+        );
     }
 
     #[test]

@@ -20,10 +20,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use uplink_host::hostlog::HostLog;
 
-use crate::features::Route;
 use crate::shell::bridge::ReceiverSlot;
 use crate::shell::ctx::AppCtx;
-use crate::shell::startup::{route_from_name, route_name};
+use crate::shell::destination::Destination;
 
 const SOCKET_STEM: &str = "dev.arcaneuplink.app";
 const MAX_LINE: u64 = 256;
@@ -41,15 +40,15 @@ type Release = oneshot::Sender<oneshot::Sender<()>>;
 /// What a later launch asks the running instance to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
-    Show(Option<Route>),
+    Show(Option<Destination>),
 }
 
 impl Request {
-    /// One line on the wire: `show` or `show <route>`.
+    /// One line on the wire: `show` or `show <route>[/<tab>]`.
     pub fn encode(self) -> String {
         match self {
             Self::Show(None) => "show\n".to_owned(),
-            Self::Show(Some(route)) => format!("show {}\n", route_name(route)),
+            Self::Show(Some(destination)) => format!("show {}\n", destination.encode()),
         }
     }
 
@@ -57,7 +56,7 @@ impl Request {
     pub fn decode(line: &str) -> Option<Self> {
         let mut parts = line.split_whitespace();
         match parts.next()? {
-            "show" => Some(Self::Show(parts.next().and_then(route_from_name))),
+            "show" => Some(Self::Show(parts.next().and_then(Destination::parse))),
             _ => None,
         }
     }
@@ -677,12 +676,12 @@ pub fn subscription(ctx: &AppCtx) -> Subscription<Message> {
 
 pub fn update(message: Message, _ctx: &mut AppCtx) -> Task<crate::shell::Message> {
     match message {
-        Message::Request(Request::Show(route)) => {
+        Message::Request(Request::Show(destination)) => {
             let show = Task::done(crate::shell::Message::ShowMain);
-            match route {
-                Some(route) => Task::batch([
+            match destination {
+                Some(destination) => Task::batch([
                     show,
-                    Task::done(crate::shell::Message::NavigateFresh(route)),
+                    Task::done(crate::shell::Message::NavigateDestination(destination)),
                 ]),
                 None => show,
             }
@@ -699,6 +698,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::features::Route;
 
     #[test]
     fn the_user_key_comes_from_the_os_identity_not_the_environment() {
@@ -719,16 +719,31 @@ mod tests {
 
     #[test]
     fn second_instance_message_decodes_to_the_route() {
-        let line = Request::Show(Some(Route::Alerts)).encode();
+        let line = Request::Show(Some(Route::Alerts.into())).encode();
         assert_eq!(line, "show alerts\n");
         assert_eq!(
             Request::decode(&line),
-            Some(Request::Show(Some(Route::Alerts)))
+            Some(Request::Show(Some(Route::Alerts.into())))
         );
         assert_eq!(Request::decode("show\n"), Some(Request::Show(None)));
         assert_eq!(Request::decode("show bogus\n"), Some(Request::Show(None)));
         assert_eq!(Request::decode("quit\n"), None);
         assert_eq!(Request::decode(""), None);
+    }
+
+    #[test]
+    fn second_instance_message_carries_an_optional_tab() {
+        let destination = Destination::parse("events/types").expect("destination");
+        let line = Request::Show(Some(destination)).encode();
+        assert_eq!(line, "show events/types\n");
+        assert_eq!(
+            Request::decode(&line),
+            Some(Request::Show(Some(destination)))
+        );
+        assert_eq!(
+            Request::decode("show events/nope\n"),
+            Some(Request::Show(Some(Route::Events.into())))
+        );
     }
 
     fn unique_name(tag: &str) -> io::Result<Name<'static>> {
@@ -766,7 +781,7 @@ mod tests {
             claim_name(name).await.expect("second claim"),
             Role::Second
         ));
-        let request = Request::Show(Some(Route::Events));
+        let request = Request::Show(Destination::parse("events/types"));
         send_to(name().expect("name"), request)
             .await
             .expect("forward");

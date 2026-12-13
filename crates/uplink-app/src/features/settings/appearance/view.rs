@@ -473,21 +473,31 @@ fn window_panel<'a>(state: &State, ctx: &ViewCtx, p: Palette) -> Element<'a, Mes
 
 const LINUX_CORNERS_NOTE: &str =
     "On Linux this needs a desktop compositor and applies after a restart";
+const WINDOWS_CORNERS_NOTE: &str =
+    "On Windows turning it on needs the GPU graphics mode and applies after a restart";
 
-/// The detail line of the rounded corners setting. Linux always adds what the setting needs
-/// there, plus why a rounded window is square for now.
+/// What the setting needs on this platform, appended to its detail line.
+fn corners_requirement() -> Option<&'static str> {
+    if cfg!(target_os = "linux") {
+        Some(LINUX_CORNERS_NOTE)
+    } else if cfg!(windows) {
+        Some(WINDOWS_CORNERS_NOTE)
+    } else {
+        None
+    }
+}
+
+/// The detail line of the rounded corners setting: what the setting needs on this platform,
+/// plus why a rounded window is square for now.
 fn corners_detail(
     support: CornerSupport,
     rounded: bool,
     note: Option<&'static str>,
-    linux: bool,
+    requirement: Option<&'static str>,
 ) -> Cow<'static, str> {
     let base = match support {
-        CornerSupport::Live if linux => {
-            "Rounds the corners of the app window; maximised windows stay square"
-        }
         CornerSupport::Live => {
-            "Rounds the corners of the app window. Applies immediately; maximised and snapped windows stay square."
+            "Rounds the corners of the app window; maximised windows stay square"
         }
         CornerSupport::AfterRestart if rounded => "Applies after a restart",
         CornerSupport::AfterRestart => {
@@ -495,10 +505,10 @@ fn corners_detail(
         }
         CornerSupport::Unavailable(reason) => reason,
     };
-    if !linux {
+    let Some(requirement) = requirement else {
         return Cow::Borrowed(base);
-    }
-    let sentences: Vec<&str> = [Some(base), note, Some(LINUX_CORNERS_NOTE)]
+    };
+    let sentences: Vec<&str> = [Some(base), note, Some(requirement)]
         .into_iter()
         .flatten()
         .map(|s| s.trim_end_matches('.'))
@@ -517,7 +527,7 @@ fn corners_row<'a>(ctx: &ViewCtx, p: Palette) -> Element<'a, Message> {
         support,
         config.rounded_corners,
         RoundedSurface::note(config),
-        cfg!(target_os = "linux"),
+        corners_requirement(),
     );
     if let CornerSupport::Unavailable(_) = support {
         return setting_row(TITLE, detail, toggle.into(), p);
@@ -875,15 +885,15 @@ mod tests {
     #[test]
     fn corner_details_elsewhere_are_the_plain_sentences() {
         assert_eq!(
-            corners_detail(CornerSupport::Live, true, None, false),
-            "Rounds the corners of the app window. Applies immediately; maximised and snapped windows stay square."
+            corners_detail(CornerSupport::Live, true, None, None),
+            "Rounds the corners of the app window; maximised windows stay square"
         );
         assert_eq!(
             corners_detail(
                 CornerSupport::Unavailable(SYSTEM_FRAME_REASON),
                 true,
                 None,
-                false
+                None
             ),
             SYSTEM_FRAME_REASON
         );
@@ -892,7 +902,7 @@ mod tests {
     #[test]
     fn corner_details_on_linux_always_say_what_the_setting_needs() {
         assert_eq!(
-            corners_detail(CornerSupport::Live, true, None, true),
+            corners_detail(CornerSupport::Live, true, None, Some(LINUX_CORNERS_NOTE)),
             "Rounds the corners of the app window; maximised windows stay square. On Linux this needs a desktop compositor and applies after a restart."
         );
         assert_eq!(
@@ -900,12 +910,12 @@ mod tests {
                 CornerSupport::Live,
                 true,
                 Some(rounded_surface::COMPOSITOR_OFF_NOTE),
-                true
+                Some(LINUX_CORNERS_NOTE)
             ),
             "Rounds the corners of the app window; maximised windows stay square. Square while the desktop compositor is off. On Linux this needs a desktop compositor and applies after a restart."
         );
         assert_eq!(
-            corners_detail(CornerSupport::AfterRestart, true, None, true),
+            corners_detail(CornerSupport::AfterRestart, true, None, Some(LINUX_CORNERS_NOTE)),
             "Applies after a restart. On Linux this needs a desktop compositor and applies after a restart."
         );
         assert_eq!(
@@ -913,7 +923,7 @@ mod tests {
                 CornerSupport::Unavailable(rounded_surface::GPU_REASON),
                 false,
                 None,
-                true
+                Some(LINUX_CORNERS_NOTE)
             ),
             "Rounded corners need the GPU graphics mode. On Linux this needs a desktop compositor and applies after a restart."
         );

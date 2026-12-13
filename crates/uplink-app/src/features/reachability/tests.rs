@@ -1,8 +1,9 @@
 use std::net::Ipv4Addr;
 
 use tokio::runtime::Runtime;
-use uplink_proto::reachability::{ReachabilityEvent, Target, TargetState};
+use uplink_proto::reachability::{ReachabilityEvent, ReachabilityEventKind, Target, TargetState};
 
+use super::model::incident_list::visible_incidents;
 use super::model::runs_history::test_support::{hop, run};
 use super::*;
 fn state() -> (Runtime, AppCtx, State) {
@@ -104,15 +105,8 @@ fn a_lossy_path_holds_app_frames_only_while_its_layout_eases() {
     }
 }
 
-#[test]
-fn a_blamed_hop_from_the_incident_context_is_highlighted() {
-    let (_rt, mut ctx, mut state) = state();
-    let seeded = run_for("a", 1, vec![hop(1, ip(1), 0.0, Some(2.0))]);
-    let _ = state.update(
-        Message::TargetsLoaded(Ok(vec![status("a", Some(seeded))])),
-        &mut ctx,
-    );
-    let record = ReachabilityEventRecord {
+fn hop_failure_record(ts: i64) -> ReachabilityEventRecord {
+    ReachabilityEventRecord {
         event: ReachabilityEvent::HopFailure {
             target_id: "a".into(),
             hop: uplink_proto::reachability::HopRef {
@@ -121,17 +115,92 @@ fn a_blamed_hop_from_the_incident_context_is_highlighted() {
                 enrichment: None,
             },
             consecutive_failures: 3,
-            ts_unix_ms: 5,
+            ts_unix_ms: ts,
         },
         summary: "hop 1 failing".into(),
-    };
+    }
+}
+
+fn down_state(state_of: TargetState) -> Vec<TargetStatus> {
+    let seeded = run_for("a", 1, vec![hop(1, ip(1), 0.0, Some(2.0))]);
+    vec![TargetStatus {
+        state: state_of,
+        ..status("a", Some(seeded))
+    }]
+}
+
+#[test]
+fn a_blamed_hop_from_the_incident_context_is_highlighted_while_the_target_is_down() {
+    let (_rt, mut ctx, mut state) = state();
     let _ = state.update(
-        Message::ContextLoaded("a".into(), Ok(vec![record])),
+        Message::TargetsLoaded(Ok(down_state(TargetState::Down))),
+        &mut ctx,
+    );
+    let _ = state.update(
+        Message::ContextLoaded("a".into(), Ok(vec![hop_failure_record(5)])),
         &mut ctx,
     );
     assert!(state.hop_rows[0].blamed);
+    assert!(state.path_graph.layout().nodes.iter().any(|n| n.blamed));
 }
 
+#[test]
+fn a_blame_is_not_shown_for_a_target_that_is_up() {
+    let (_rt, mut ctx, mut state) = state();
+    let _ = state.update(
+        Message::TargetsLoaded(Ok(down_state(TargetState::Up))),
+        &mut ctx,
+    );
+    let _ = state.update(
+        Message::ContextLoaded("a".into(), Ok(vec![hop_failure_record(5)])),
+        &mut ctx,
+    );
+    assert!(!state.hop_rows[0].blamed);
+}
+
+#[test]
+fn a_live_recovery_clears_the_blame_from_the_table_and_the_graph() {
+    let (_rt, mut ctx, mut state) = state();
+    let _ = state.update(
+        Message::TargetsLoaded(Ok(down_state(TargetState::Down))),
+        &mut ctx,
+    );
+    let _ = state.update(
+        Message::ContextLoaded("a".into(), Ok(vec![hop_failure_record(5)])),
+        &mut ctx,
+    );
+    assert!(state.hop_rows[0].blamed);
+    let recovered = ReachabilityEventRecord {
+        event: ReachabilityEvent::EndpointRecovered {
+            target_id: "a".into(),
+            down_for_ms: 10,
+            ts_unix_ms: 9,
+        },
+        summary: "recovered".into(),
+    };
+    let _ = state.on_incident(&recovered, &mut ctx);
+    assert!(!state.hop_rows[0].blamed);
+    assert!(!state.path_graph.layout().nodes.iter().any(|n| n.blamed));
+}
+
+#[test]
+fn reloading_the_target_as_up_clears_the_blame() {
+    let (_rt, mut ctx, mut state) = state();
+    let _ = state.update(
+        Message::TargetsLoaded(Ok(down_state(TargetState::Down))),
+        &mut ctx,
+    );
+    let _ = state.update(
+        Message::ContextLoaded("a".into(), Ok(vec![hop_failure_record(5)])),
+        &mut ctx,
+    );
+    assert!(state.hop_rows[0].blamed);
+    let _ = state.update(
+        Message::TargetsLoaded(Ok(down_state(TargetState::Up))),
+        &mut ctx,
+    );
+    assert!(!state.hop_rows[0].blamed);
+}
 #[test]
 fn a_new_target_editor_saves_and_closes() {
     let (_rt, mut ctx, mut state) = state();
@@ -378,4 +447,380 @@ fn escape_and_switching_target_close_the_route_history() {
     let _ = state.update(Message::OpenPathHistory, &mut ctx);
     let _ = state.update(Message::Select("b".into()), &mut ctx);
     assert!(!state.path_history.is_open());
+}
+
+fn endpoint_down_record(target: &str, ts: i64) -> ReachabilityEventRecord {
+    ReachabilityEventRecord {
+        event: ReachabilityEvent::EndpointDown {
+            target_id: target.into(),
+            consecutive_failures: 3,
+            blamed_hop: None,
+            ts_unix_ms: ts,
+        },
+        summary: "went down".into(),
+    }
+}
+
+#[test]
+fn an_incident_in_the_loaded_feed_opens_without_a_fetch() {
+    let (_rt, mut ctx, mut state) = state();
+    state
+        .incidents
+        .set_history(vec![endpoint_down_record("a", 5)]);
+    let key = EventKey::of(&endpoint_down_record("a", 5));
+    let _ = state.update(Message::OpenIncident(key), &mut ctx);
+    assert_eq!(state.tabs.selected(), INCIDENTS_TAB);
+    let detail = state.incident_detail.as_ref().expect("dialog open");
+    assert!(detail.found_record().is_some());
+    assert!(
+        detail.analysis().is_loading(),
+        "evidence is requested for an outage"
+    );
+}
+
+#[test]
+fn an_incident_missing_from_the_feed_is_fetched_and_a_stale_reply_dropped() {
+    let (_rt, mut ctx, mut state) = state();
+    let key = EventKey::of(&endpoint_down_record("a", 5));
+    let _ = state.update(Message::OpenIncident(key.clone()), &mut ctx);
+    assert_eq!(state.tabs.selected(), INCIDENTS_TAB);
+    assert!(state
+        .incident_detail
+        .as_ref()
+        .unwrap()
+        .record()
+        .is_loading());
+
+    let other = EventKey::of(&endpoint_down_record("a", 9));
+    let _ = state.update(
+        Message::IncidentLoaded(other, Ok(vec![endpoint_down_record("a", 9)])),
+        &mut ctx,
+    );
+    assert!(state
+        .incident_detail
+        .as_ref()
+        .unwrap()
+        .record()
+        .is_loading());
+
+    let _ = state.update(
+        Message::IncidentLoaded(key, Ok(vec![endpoint_down_record("a", 5)])),
+        &mut ctx,
+    );
+    assert!(state
+        .incident_detail
+        .as_ref()
+        .unwrap()
+        .found_record()
+        .is_some());
+}
+
+#[test]
+fn an_incident_the_agent_no_longer_stores_says_so_instead_of_staying_empty() {
+    let (_rt, mut ctx, mut state) = state();
+    let key = EventKey::of(&endpoint_down_record("a", 5));
+    let _ = state.update(Message::OpenIncident(key.clone()), &mut ctx);
+    let _ = state.update(Message::IncidentLoaded(key, Ok(Vec::new())), &mut ctx);
+    let detail = state.incident_detail.as_ref().unwrap();
+    assert_eq!(detail.record(), &Loadable::Ready(None));
+    let _ = state.update(Message::ShowIncidentList, &mut ctx);
+    assert!(state.incident_detail.is_none());
+}
+
+#[test]
+fn escape_closes_the_incident_and_hop_dialogs() {
+    let (_rt, mut ctx, mut state) = state();
+    let _ = state.update(
+        Message::TargetsLoaded(Ok(vec![status("a", None)])),
+        &mut ctx,
+    );
+    let key = EventKey::of(&endpoint_down_record("a", 5));
+    let _ = state.update(Message::OpenIncident(key), &mut ctx);
+    let _ = state.update(Message::Escape, &mut ctx);
+    assert!(state.incident_detail.is_none());
+
+    let _ = state.update(Message::OpenHop(1, ip(1)), &mut ctx);
+    assert!(state.hop_detail.is_some());
+    let _ = state.update(Message::Escape, &mut ctx);
+    assert!(state.hop_detail.is_none());
+}
+
+#[test]
+fn the_hop_dialog_opens_for_the_selected_target_and_drops_stale_replies() {
+    let (_rt, mut ctx, mut state) = state();
+    let seeded = run_for("a", 1, vec![hop(1, ip(1), 0.0, Some(2.0))]);
+    let _ = state.update(
+        Message::TargetsLoaded(Ok(vec![status("a", Some(seeded)), status("b", None)])),
+        &mut ctx,
+    );
+    let _ = state.update(Message::OpenHop(1, ip(1)), &mut ctx);
+    let detail = state.hop_detail.as_ref().expect("dialog open");
+    assert!(detail.stats().is_some());
+    assert!(detail.history().is_loading());
+
+    let stale = model::hop_detail::HopKey {
+        target_id: "b".into(),
+        ttl: 1,
+        address: ip(1),
+    };
+    let _ = state.update(Message::HopHistoryLoaded(stale, Ok(Vec::new())), &mut ctx);
+    assert!(state.hop_detail.as_ref().unwrap().history().is_loading());
+    let own = state.hop_detail.as_ref().unwrap().key().clone();
+    let _ = state.update(
+        Message::HopHistoryLoaded(own, Err(Failure::Denied)),
+        &mut ctx,
+    );
+    assert!(
+        state
+            .hop_detail
+            .as_ref()
+            .unwrap()
+            .history()
+            .problem()
+            .is_some(),
+        "a refused read is shown, not hidden"
+    );
+}
+
+#[test]
+fn switching_target_closes_the_hop_dialog() {
+    let (_rt, mut ctx, mut state) = state();
+    let _ = state.update(
+        Message::TargetsLoaded(Ok(vec![status("a", None), status("b", None)])),
+        &mut ctx,
+    );
+    let _ = state.update(Message::OpenHop(1, ip(1)), &mut ctx);
+    assert!(state.hop_detail.is_some());
+    let _ = state.update(Message::Select("b".into()), &mut ctx);
+    assert!(state.hop_detail.is_none());
+}
+
+#[test]
+fn opening_an_incident_from_the_hop_history_replaces_the_hop_dialog() {
+    let (_rt, mut ctx, mut state) = state();
+    let _ = state.update(
+        Message::TargetsLoaded(Ok(vec![status("a", None)])),
+        &mut ctx,
+    );
+    let _ = state.update(Message::OpenHop(1, ip(1)), &mut ctx);
+    let key = EventKey::of(&endpoint_down_record("a", 5));
+    let _ = state.update(Message::OpenIncident(key), &mut ctx);
+    assert!(state.hop_detail.is_none());
+    assert!(state.incident_detail.is_some());
+}
+
+#[test]
+fn a_hop_dialog_opened_before_the_incident_records_arrive_adopts_the_incident() {
+    let (_rt, mut ctx, mut state) = state();
+    let _ = state.update(
+        Message::TargetsLoaded(Ok(down_state(TargetState::Down))),
+        &mut ctx,
+    );
+    let _ = state.update(Message::OpenHop(1, ip(1)), &mut ctx);
+    assert!(state.hop_detail.as_ref().unwrap().incident().is_none());
+    let _ = state.update(
+        Message::ContextLoaded("a".into(), Ok(vec![hop_failure_record(10)])),
+        &mut ctx,
+    );
+    let detail = state.hop_detail.as_ref().unwrap();
+    assert!(detail.incident().is_some());
+    assert!(detail.analysis().is_loading());
+}
+
+fn two_hop_state() -> (Runtime, AppCtx, State) {
+    let (rt, mut ctx, mut state) = state();
+    let seeded = run_for(
+        "a",
+        1,
+        vec![hop(2, ip(2), 0.0, Some(4.0)), hop(1, ip(1), 0.0, Some(2.0))],
+    );
+    let _ = state.update(
+        Message::TargetsLoaded(Ok(vec![status("a", Some(seeded))])),
+        &mut ctx,
+    );
+    (rt, ctx, state)
+}
+
+#[test]
+fn activating_a_hop_row_opens_the_hop_dialog() {
+    let (_rt, mut ctx, mut state) = two_hop_state();
+    let _ = state.update(Message::HopTable(TableMessage::Activate(1)), &mut ctx);
+    let detail = state.hop_detail.as_ref().expect("dialog open");
+    assert_eq!(detail.key().ttl, 2);
+    assert_eq!(detail.key().address, ip(2));
+    assert_eq!(state.selected_hop_ttl(), Some(2));
+}
+
+#[test]
+fn enter_on_the_selected_row_opens_the_hop_dialog_and_arrows_only_select() {
+    let (_rt, mut ctx, mut state) = two_hop_state();
+    let _ = state.update(Message::HopTableKey(TableKey::Down), &mut ctx);
+    assert_eq!(state.selected_hop_ttl(), Some(1));
+    assert!(state.hop_detail.is_none());
+    let _ = state.update(Message::HopTableKey(TableKey::Enter), &mut ctx);
+    assert_eq!(state.hop_detail.as_ref().unwrap().key().ttl, 1);
+}
+
+#[test]
+fn a_graph_click_selects_the_matching_table_row() {
+    let (_rt, mut ctx, mut state) = two_hop_state();
+    let _ = state.update(Message::OpenHop(2, ip(2)), &mut ctx);
+    assert_eq!(state.selected_hop_ttl(), Some(2));
+    assert_eq!(state.hop_table.selected(), Some(1));
+}
+
+#[test]
+fn a_graph_menu_request_selects_the_hop_and_queues_an_entity_menu() {
+    let (_rt, mut ctx, mut state) = two_hop_state();
+    let _ = state.update(
+        Message::HopMenu(2, ip(2), iced::Point::new(10.0, 20.0)),
+        &mut ctx,
+    );
+    assert_eq!(state.selected_hop_ttl(), Some(2));
+    let request = ctx.take_entity_menu_request().expect("menu requested");
+    assert!(matches!(
+        request.entity,
+        crate::shell::entity_menu::EntityRef::Hop { ttl: 2, .. }
+    ));
+}
+
+#[test]
+fn a_table_context_request_queues_the_menu_of_that_row() {
+    let (_rt, mut ctx, mut state) = two_hop_state();
+    let trigger = crate::kit::context_area::ContextTrigger::Pointer(iced::Point::new(1.0, 2.0));
+    let _ = state.update(
+        Message::HopTable(TableMessage::Context { row: 0, trigger }),
+        &mut ctx,
+    );
+    let request = ctx.take_entity_menu_request().expect("menu requested");
+    assert!(matches!(
+        request.entity,
+        crate::shell::entity_menu::EntityRef::Hop { ttl: 1, .. }
+    ));
+    assert_eq!(state.selected_hop_ttl(), Some(1));
+}
+
+#[test]
+fn the_hop_history_shortcut_narrows_the_history_charts_to_that_hop() {
+    let (_rt, mut ctx, mut state) = two_hop_state();
+    let _ = state.update(Message::ShowHopHistory(2, ip(2)), &mut ctx);
+    assert_eq!(state.tabs.selected(), HISTORY_TAB);
+    assert_eq!(
+        state.history_hop,
+        Some(HopChoice {
+            ttl: 2,
+            address: ip(2)
+        })
+    );
+}
+
+#[test]
+fn the_hop_table_takes_keys_only_on_the_path_tab_without_a_dialog() {
+    let (_rt, mut ctx, mut state) = two_hop_state();
+    assert!(!state.hop_table_has_keyboard());
+    let _ = state.update(Message::Tab(PATH_TAB), &mut ctx);
+    assert!(state.hop_table_has_keyboard());
+    let _ = state.update(Message::OpenHop(1, ip(1)), &mut ctx);
+    assert!(!state.hop_table_has_keyboard());
+}
+
+fn incident_records() -> Vec<ReachabilityEventRecord> {
+    vec![
+        ReachabilityEventRecord {
+            event: ReachabilityEvent::EndpointRecovered {
+                target_id: "a".into(),
+                down_for_ms: 60_000,
+                ts_unix_ms: 9_000,
+            },
+            summary: "a recovered".into(),
+        },
+        endpoint_down_record("a", 5_000),
+    ]
+}
+
+#[test]
+fn the_incident_filters_narrow_the_list_and_a_target_change_reloads_the_feed() {
+    let (_rt, mut ctx, mut state) = state();
+    let range = state.incidents_range;
+    let _ = state.update(
+        Message::IncidentsLoaded(range, Ok(incident_records())),
+        &mut ctx,
+    );
+    let shown =
+        |state: &State| visible_incidents(state.incidents.records(), &state.incident_filter).len();
+    assert_eq!(shown(&state), 1, "recoveries start hidden");
+    let _ = state.update(
+        Message::IncidentScopeChanged(IncidentScope::WithRecoveries),
+        &mut ctx,
+    );
+    assert_eq!(shown(&state), 2);
+    let _ = state.update(
+        Message::ToggleIncidentKind(ReachabilityEventKind::EndpointRecovered),
+        &mut ctx,
+    );
+    assert_eq!(shown(&state), 1);
+
+    let _ = state.update(Message::IncidentTarget(Some("a".into())), &mut ctx);
+    assert_eq!(state.incidents.target(), Some("a"));
+    assert!(
+        state.incidents.records().is_empty(),
+        "a new query starts empty"
+    );
+    let _ = state.update(Message::Tab(STATUS_TAB), &mut ctx);
+    assert_eq!(state.incident_target, None);
+    assert_eq!(state.incident_filter, IncidentFilter::default());
+}
+
+#[test]
+fn a_failed_report_save_offers_a_retry_in_the_same_format() {
+    let (_rt, mut ctx, mut state) = state();
+    let key = EventKey::of(&endpoint_down_record("a", 5));
+    state.report_busy = Some((key.clone(), ReportFormat::Pdf));
+    let _ = state.update(
+        Message::ReportSaved(key.clone(), Ok(ExportOutcome::Failed("disk full".into()))),
+        &mut ctx,
+    );
+    assert_eq!(state.report_retry.get(&key), Some(&ReportFormat::Pdf));
+    assert!(state.report_errors.contains_key(&key));
+
+    state.report_busy = Some((key.clone(), ReportFormat::Pdf));
+    let _ = state.update(
+        Message::ReportSaved(key.clone(), Ok(ExportOutcome::Saved("/tmp/r.pdf".into()))),
+        &mut ctx,
+    );
+    assert!(state.report_retry.is_empty());
+    assert!(state.saved_reports.contains_key(&key));
+}
+
+#[test]
+fn an_incident_menu_request_carries_the_summary_and_target_name() {
+    let (_rt, mut ctx, mut state) = state();
+    let range = state.incidents_range;
+    let _ = state.update(
+        Message::IncidentsLoaded(range, Ok(incident_records())),
+        &mut ctx,
+    );
+    let key = EventKey::of(&endpoint_down_record("a", 5_000));
+    let trigger = crate::kit::context_area::ContextTrigger::Pointer(iced::Point::new(1.0, 2.0));
+    let _ = state.update(Message::IncidentMenu(key.clone(), trigger), &mut ctx);
+    let request = ctx.take_entity_menu_request().expect("menu requested");
+    match request.entity {
+        crate::shell::entity_menu::EntityRef::Incident { link, summary, .. } => {
+            assert_eq!(link, key);
+            assert!(!summary.is_empty());
+        }
+        other => panic!("unexpected entity {other:?}"),
+    }
+}
+
+#[test]
+fn showing_a_target_path_selects_it_and_opens_the_path_tab() {
+    let (_rt, mut ctx, mut state) = state();
+    let _ = state.update(
+        Message::TargetsLoaded(Ok(vec![status("a", None), status("b", None)])),
+        &mut ctx,
+    );
+    let _ = state.update(Message::ShowTargetPath("b".into()), &mut ctx);
+    assert_eq!(state.selected.as_deref(), Some("b"));
+    assert_eq!(state.tabs.selected(), PATH_TAB);
 }

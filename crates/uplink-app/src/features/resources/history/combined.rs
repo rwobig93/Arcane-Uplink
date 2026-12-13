@@ -9,7 +9,7 @@ use uplink_proto::resources::{ResourceMetric, SeriesDescriptor, SeriesHistory, S
 use super::groups::is_network_rate_metric;
 use crate::config::NetworkRateUnit;
 use crate::features::resources::live::client::Failure;
-use crate::features::resources::live::labels::{metric_label, series_label};
+use crate::features::resources::live::labels::{metric_label, series_label, series_label_for};
 use crate::format::units::{format_resource_history_value, metric_panel_title, scale_metric_unit};
 use crate::kit::chart::{
     ChartData, ChartKind, ChartState, Series, TooltipOrder, ValueFormat, YAxis,
@@ -74,6 +74,8 @@ pub struct ChartGroup {
     chart: ChartState,
     /// Lowercase text the filter looks through: titles and every member's labels.
     search: String,
+    /// Search text of the per-app chart beside this one, so the filter keeps the pair together.
+    companion_search: String,
 }
 
 impl ChartGroup {
@@ -124,9 +126,35 @@ impl ChartGroup {
                     format_resource_history_value(f64::from(v))
                 })),
             search: String::new(),
+            companion_search: String::new(),
         };
         group.refresh_search();
         group
+    }
+
+    /// Names a single waiting series as an estimate (Windows) or not.
+    pub fn set_estimate(&mut self, estimate: bool) {
+        if self.members.len() != 1 {
+            return;
+        }
+        let title = series_label_for(&self.members[0].key, estimate);
+        if self.title != title {
+            self.members[0].label.clone_from(&title);
+            self.title = title;
+            self.refresh_search();
+        }
+    }
+
+    pub fn metric(&self) -> ResourceMetric {
+        self.metric
+    }
+
+    /// Lets the filter match this chart by the per-app chart beside it.
+    pub fn set_companion_search(&mut self, text: &str) {
+        if self.companion_search != text {
+            self.companion_search = text.to_owned();
+            self.refresh_search();
+        }
     }
 
     pub fn member_count(&self) -> usize {
@@ -276,6 +304,8 @@ impl ChartGroup {
                 text.push_str(&series_label(&m.key));
             }
         }
+        text.push(' ');
+        text.push_str(&self.companion_search);
         self.search = text.to_lowercase();
     }
 }
@@ -660,5 +690,14 @@ mod tests {
         assert_eq!(group.status(), Status::Ready);
         assert!(group.search_text().contains("core 1"));
         assert!(group.search_text().contains("cpu cores"));
+    }
+
+    #[test]
+    fn a_waiting_chart_is_renamed_as_an_estimate_and_back() {
+        let mut group = single(ResourceMetric::PressureCpuSomeAvg10, "%");
+        group.set_estimate(true);
+        assert!(group.search_text().contains("cpu waiting (estimate)"));
+        group.set_estimate(false);
+        assert!(group.search_text().contains("cpu waiting (10 s average)"));
     }
 }

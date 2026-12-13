@@ -8,6 +8,7 @@ use iced::widget::scrollable::{AbsoluteOffset, Viewport};
 use iced::widget::{operation, Id};
 use iced::Task;
 
+use super::super::context_area::ContextTrigger;
 use super::column::{Column, ColumnWidth, SortDirection};
 
 const MIN_COLUMN_WIDTH: f32 = 40.0;
@@ -53,6 +54,12 @@ pub enum TableMessage {
     ResizeBegin(&'static str),
     ResizeMove(f32),
     ResizeEnd,
+    /// A right press or Shift+F10 / Menu key on a row; selects the row first when it is not
+    /// the selected one. Only produced when [`TableState::set_row_context`] is on.
+    Context {
+        row: usize,
+        trigger: ContextTrigger,
+    },
 }
 
 /// What the owner should react to after [`TableState::update`] or [`TableState::navigate`].
@@ -110,6 +117,7 @@ pub struct TableState {
     scroll_id: Id,
     pending_scroll: Option<f32>,
     resize: Option<ResizeDrag>,
+    row_context: bool,
 }
 
 impl Default for TableState {
@@ -131,7 +139,17 @@ impl TableState {
             scroll_id: Id::unique(),
             pending_scroll: None,
             resize: None,
+            row_context: false,
         }
+    }
+
+    /// Whether rows publish [`TableMessage::Context`]; off until the owner opts in.
+    pub fn set_row_context(&mut self, enabled: bool) {
+        self.row_context = enabled;
+    }
+
+    pub fn row_context(&self) -> bool {
+        self.row_context
     }
 
     pub fn metrics(&self) -> RowMetrics {
@@ -273,6 +291,14 @@ impl TableState {
                 Outcome::Activated(row)
             }
             TableMessage::Toggle(row) => Outcome::Toggled(row),
+            TableMessage::Context { row, .. } => {
+                if self.selected == Some(row) {
+                    Outcome::None
+                } else {
+                    self.selected = Some(row);
+                    Outcome::Selected(row)
+                }
+            }
             TableMessage::ResizeBegin(id) => {
                 self.resize = columns
                     .iter()
@@ -541,6 +567,27 @@ mod tests {
             Outcome::None
         );
         assert_eq!(state.sort(), None);
+    }
+
+    #[test]
+    fn a_row_context_request_selects_an_unselected_row_only() {
+        let rows = vec![(1, 0), (2, 1)];
+        let cols = columns();
+        let mut state = TableState::default();
+        state.apply(&rows, &cols);
+        assert!(!state.row_context());
+        state.set_row_context(true);
+        let trigger = ContextTrigger::Pointer(iced::Point::new(5.0, 6.0));
+        assert_eq!(
+            state.update(TableMessage::Context { row: 1, trigger }, &rows, &cols),
+            Outcome::Selected(1)
+        );
+        assert_eq!(state.selected(), Some(1));
+        assert_eq!(
+            state.update(TableMessage::Context { row: 1, trigger }, &rows, &cols),
+            Outcome::None
+        );
+        assert_eq!(state.selected(), Some(1));
     }
 
     #[test]

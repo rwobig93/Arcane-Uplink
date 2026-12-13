@@ -1,15 +1,15 @@
-//! Rounded corners of the main window on Linux, where no window manager rounds an undecorated
-//! window: the window is created transparent and the app paints a rounded background with fully
-//! transparent corners.
+//! Rounded corners of the main window on Linux and Windows: the window is created transparent
+//! and the app paints a rounded background with fully transparent corners.
 //!
-//! - Transparency is fixed when the window is created, so the launch decides it: Linux, the
-//!   setting on with the themed frame, the GPU renderer (tiny-skia presents without alpha) and a
-//!   compositor running. A surface that turns out to composite opaquely blocks it after opening.
-//! - A transparent window can always paint opaque and square, so it follows an X11 compositor
-//!   stopping and starting live. A window created opaque can never become see-through; a
-//!   compositor appearing after such a launch asks for a restart instead.
-//! - Windows shapes its window natively (`platform::window_shape`); there this type only answers
-//!   [`RoundedSurface::support`] with the native support and never paints.
+//! - Transparency is fixed when the window is created, so the launch decides it: the setting on
+//!   with the themed frame, the GPU renderer (tiny-skia presents without alpha) and, on Linux, a
+//!   compositor running (Windows always composes). A Windows window that a glass theme already
+//!   created transparent counts too, so turning the setting on there needs no restart. A surface
+//!   that turns out to composite opaquely blocks it after opening.
+//! - A transparent window can always paint opaque and square, so turning the setting off is live
+//!   and the window follows an X11 compositor stopping and starting live. A window created opaque
+//!   can never become see-through; turning the setting on, or a compositor appearing after such
+//!   a launch, asks for a restart instead.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -83,10 +83,30 @@ pub enum Transition {
 
 static PUBLISHED: AtomicU8 = AtomicU8::new(0);
 
+/// The platforms that can paint rounded corners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Os {
+    Linux,
+    Windows,
+    Other,
+}
+
+impl Os {
+    pub fn current() -> Self {
+        if cfg!(target_os = "linux") {
+            Self::Linux
+        } else if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Other
+        }
+    }
+}
+
 /// The main window's transparency decision and how it is painted now.
 #[derive(Debug, Clone)]
 pub struct RoundedSurface {
-    linux: bool,
+    os: Os,
     wgpu: bool,
     created_transparent: bool,
     blocked: bool,
@@ -99,12 +119,17 @@ pub struct RoundedSurface {
 
 impl RoundedSurface {
     /// Decides before the main window is created and publishes the state for the settings page.
-    pub fn launch(config: &UiConfig, renderer: &RendererInfo, compositing: Compositing) -> Self {
+    pub fn launch(
+        config: &UiConfig,
+        renderer: &RendererInfo,
+        compositing: Compositing,
+        glass_transparent: bool,
+    ) -> Self {
         let wgpu = matches!(renderer.backend, Backend::Wgpu { .. });
-        let linux = cfg!(target_os = "linux");
-        let wayland = uplink_host::widgets::desktop_linux::wayland_session();
-        let surface = Self::decide(linux, config, wgpu, compositing, linux && !wayland);
-        if linux {
+        let os = Os::current();
+        let x11 = os == Os::Linux && !uplink_host::widgets::desktop_linux::wayland_session();
+        let surface = Self::decide(os, config, wgpu, compositing, x11, glass_transparent);
+        if os != Os::Other {
             HostLog::record(format_args!(
                 "rounded corners: compositing={compositing:?} wgpu={wgpu} transparent={}",
                 surface.created_transparent
@@ -114,10 +139,15 @@ impl RoundedSurface {
         surface
     }
 
-    /// Asks the session whether a compositor runs; only Linux with the GPU renderer can use it.
+    /// Asks the session whether a compositor runs: Linux asks the session, Windows always
+    /// composes, and both need the GPU renderer.
     pub fn detect_compositing(renderer: &RendererInfo) -> Compositing {
-        if cfg!(target_os = "linux") && matches!(renderer.backend, Backend::Wgpu { .. }) {
+        if !matches!(renderer.backend, Backend::Wgpu { .. }) {
+            Compositing::Unknown
+        } else if cfg!(target_os = "linux") {
             Compositing::detect()
+        } else if cfg!(windows) {
+            Compositing::Composited
         } else {
             Compositing::Unknown
         }
@@ -125,17 +155,24 @@ impl RoundedSurface {
 
     /// [`RoundedSurface::launch`] without the session probes or publishing.
     pub(in crate::shell) fn decide(
-        linux: bool,
+        os: Os,
         config: &UiConfig,
         wgpu: bool,
         compositing: Compositing,
         x11: bool,
+        glass_transparent: bool,
     ) -> Self {
         let wanted = wants_rounded(config);
+        let composited = compositing == Compositing::Composited;
+        let transparent = match os {
+            Os::Linux => wanted && composited,
+            Os::Windows => (wanted || glass_transparent) && composited,
+            Os::Other => false,
+        };
         Self {
-            linux,
+            os,
             wgpu,
-            created_transparent: linux && wanted && wgpu && compositing == Compositing::Composited,
+            created_transparent: transparent && wgpu,
             blocked: false,
             compositing_now: compositing,
             watch: x11 && wgpu,
@@ -176,7 +213,7 @@ impl RoundedSurface {
             return Transition::None;
         }
         let before = std::mem::replace(&mut self.compositing_now, now);
-        if self.linux {
+        if self.os == Os::Linux {
             HostLog::record(format_args!("rounded corners: compositing is now {now:?}"));
         }
         self.publish();
@@ -187,7 +224,7 @@ impl RoundedSurface {
             Compositing::Composited
                 if !self.created_transparent
                     && before == Compositing::NotComposited
-                    && self.linux
+                    && self.os == Os::Linux
                     && self.wgpu
                     && wants_rounded(config) =>
             {
@@ -202,7 +239,7 @@ impl RoundedSurface {
     pub fn on_config(&mut self, config: &UiConfig) -> Option<&'static str> {
         let wanted = wants_rounded(config);
         let was = std::mem::replace(&mut self.wanted, wanted);
-        (self.linux && wanted && !was && self.state() == SurfaceState::AfterRestart)
+        (self.os != Os::Other && wanted && !was && self.state() == SurfaceState::AfterRestart)
             .then_some(RESTART_REASON)
     }
 
@@ -244,7 +281,7 @@ impl RoundedSurface {
     }
 
     fn publish(&self) {
-        if self.linux {
+        if self.os != Os::Other {
             PUBLISHED.store(self.state().encode(), Ordering::Relaxed);
         }
     }
@@ -252,7 +289,7 @@ impl RoundedSurface {
     /// Whether and when the rounded corners setting takes effect in this session.
     pub fn support(config: &UiConfig) -> CornerSupport {
         Self::support_for(
-            cfg!(target_os = "linux"),
+            Os::current(),
             SurfaceState::decode(PUBLISHED.load(Ordering::Relaxed)),
             config,
         )
@@ -261,11 +298,11 @@ impl RoundedSurface {
     /// Extra line for the setting while the rounded window is temporarily square.
     pub fn note(config: &UiConfig) -> Option<&'static str> {
         let state = SurfaceState::decode(PUBLISHED.load(Ordering::Relaxed));
-        Self::note_for(cfg!(target_os = "linux"), state, config)
+        Self::note_for(Os::current(), state, config)
     }
 
-    fn support_for(linux: bool, state: Option<SurfaceState>, config: &UiConfig) -> CornerSupport {
-        if !linux {
+    fn support_for(os: Os, state: Option<SurfaceState>, config: &UiConfig) -> CornerSupport {
+        if os == Os::Other {
             return CornerSupport::detect(config);
         }
         if config.title_bar == TitleBar::System {
@@ -281,12 +318,8 @@ impl RoundedSurface {
         }
     }
 
-    fn note_for(
-        linux: bool,
-        state: Option<SurfaceState>,
-        config: &UiConfig,
-    ) -> Option<&'static str> {
-        let off = linux
+    fn note_for(os: Os, state: Option<SurfaceState>, config: &UiConfig) -> Option<&'static str> {
+        let off = os == Os::Linux
             && config.title_bar == TitleBar::Themed
             && state == Some(SurfaceState::CompositorOff);
         off.then_some(COMPOSITOR_OFF_NOTE)
@@ -338,7 +371,26 @@ mod tests {
     }
 
     fn surface(linux: bool, config: &UiConfig, wgpu: bool, c: Compositing) -> RoundedSurface {
-        RoundedSurface::decide(linux, config, wgpu, c, linux)
+        let os = if linux { Os::Linux } else { Os::Other };
+        RoundedSurface::decide(os, config, wgpu, c, linux, false)
+    }
+
+    /// A Windows launch: DWM always composes, so only the GPU renderer and the setting matter.
+    fn windows_surface(config: &UiConfig, wgpu: bool, glass: bool) -> RoundedSurface {
+        RoundedSurface::decide(
+            Os::Windows,
+            config,
+            wgpu,
+            Compositing::Composited,
+            false,
+            glass,
+        )
+    }
+
+    fn windows_live() -> RoundedSurface {
+        let mut s = windows_surface(&themed(), true, false);
+        s.on_main_opened(SurfaceAlpha::Composited);
+        s
     }
 
     /// A Linux window created transparent and opened on a compositing surface.
@@ -406,9 +458,18 @@ mod tests {
     #[test]
     fn the_watch_runs_only_on_x11_with_wgpu() {
         let cfg = themed();
-        assert!(RoundedSurface::decide(true, &cfg, true, Compositing::Composited, true).watch);
-        assert!(!RoundedSurface::decide(true, &cfg, true, Compositing::Composited, false).watch);
-        assert!(!RoundedSurface::decide(true, &cfg, false, Compositing::Composited, true).watch);
+        assert!(
+            RoundedSurface::decide(Os::Linux, &cfg, true, Compositing::Composited, true, false)
+                .watch
+        );
+        assert!(
+            !RoundedSurface::decide(Os::Linux, &cfg, true, Compositing::Composited, false, false)
+                .watch
+        );
+        assert!(
+            !RoundedSurface::decide(Os::Linux, &cfg, false, Compositing::Composited, true, false)
+                .watch
+        );
     }
 
     #[test]
@@ -444,6 +505,95 @@ mod tests {
         assert!(!s.paints_opaque());
         let other = surface(false, &themed(), true, Compositing::Composited);
         assert_eq!(other.radius(&themed(), false), 0.0);
+    }
+
+    #[test]
+    fn windows_is_transparent_for_the_option_or_a_glass_window_with_wgpu() {
+        for title_bar in [TitleBar::Themed, TitleBar::System] {
+            for rounded in [false, true] {
+                for wgpu in [false, true] {
+                    for glass in [false, true] {
+                        let cfg = config(title_bar, rounded);
+                        let s = windows_surface(&cfg, wgpu, glass);
+                        let wanted = title_bar == TitleBar::Themed && rounded;
+                        assert_eq!(
+                            s.created_transparent(),
+                            wgpu && (wanted || glass),
+                            "{title_bar:?} {rounded} {wgpu} {glass}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(!windows_surface(&themed(), true, false).watch);
+    }
+
+    #[test]
+    fn windows_paints_rounded_and_square_when_off_or_maximised() {
+        let s = windows_live();
+        assert_eq!(s.state(), SurfaceState::Live);
+        assert_eq!(s.radius(&themed(), false), 12.0);
+        assert_eq!(s.radius(&themed(), true), 0.0);
+        assert_eq!(s.radius(&config(TitleBar::Themed, false), false), 0.0);
+        assert!(!s.paints_opaque());
+        assert_eq!(
+            RoundedSurface::support_for(Os::Windows, Some(s.state()), &themed()),
+            CornerSupport::Live
+        );
+    }
+
+    #[test]
+    fn windows_turning_the_option_on_after_an_opaque_launch_asks_for_a_restart() {
+        let off = config(TitleBar::Themed, false);
+        let mut s = windows_surface(&off, true, false);
+        assert_eq!(s.state(), SurfaceState::AfterRestart);
+        assert_eq!(s.radius(&themed(), false), 0.0);
+        assert_eq!(
+            RoundedSurface::support_for(Os::Windows, Some(s.state()), &off),
+            CornerSupport::AfterRestart
+        );
+        assert_eq!(s.on_config(&themed()), Some(RESTART_REASON));
+        assert_eq!(s.on_config(&off), None, "turning off never asks");
+    }
+
+    #[test]
+    fn windows_turning_the_option_on_in_a_glass_window_is_live() {
+        let off = config(TitleBar::Themed, false);
+        let mut s = windows_surface(&off, true, true);
+        s.on_main_opened(SurfaceAlpha::Composited);
+        assert_eq!(s.state(), SurfaceState::Live);
+        assert_eq!(s.radius(&off, false), 0.0);
+        assert_eq!(s.on_config(&themed()), None);
+        assert_eq!(s.radius(&themed(), false), 12.0);
+    }
+
+    #[test]
+    fn windows_turning_the_option_off_squares_the_window_without_a_restart() {
+        let mut s = windows_live();
+        let off = config(TitleBar::Themed, false);
+        assert_eq!(s.on_config(&off), None);
+        assert_eq!(s.radius(&off, false), 0.0);
+        assert_eq!(s.state(), SurfaceState::Live);
+        assert_eq!(s.on_config(&themed()), None);
+        assert_eq!(s.radius(&themed(), false), 12.0);
+    }
+
+    #[test]
+    fn windows_without_the_gpu_or_with_an_opaque_surface_is_unavailable() {
+        let software = windows_surface(&themed(), false, false);
+        assert_eq!(software.state(), SurfaceState::NeedsGpu);
+        assert_eq!(
+            RoundedSurface::support_for(Os::Windows, Some(software.state()), &themed()),
+            CornerSupport::Unavailable(GPU_REASON)
+        );
+        let mut blocked = windows_surface(&themed(), true, false);
+        blocked.on_main_opened(SurfaceAlpha::Opaque);
+        assert_eq!(blocked.state(), SurfaceState::Blocked);
+        assert_eq!(blocked.radius(&themed(), false), 0.0);
+        assert_eq!(
+            RoundedSurface::support_for(Os::Windows, Some(blocked.state()), &themed()),
+            CornerSupport::Unavailable(DRIVER_REASON)
+        );
     }
 
     #[test]
@@ -628,7 +778,7 @@ mod tests {
     #[test]
     fn support_on_linux_follows_the_state() {
         let cfg = themed();
-        let support = |state| RoundedSurface::support_for(true, Some(state), &cfg);
+        let support = |state| RoundedSurface::support_for(Os::Linux, Some(state), &cfg);
         assert_eq!(
             support(SurfaceState::NeedsGpu),
             CornerSupport::Unavailable(GPU_REASON)
@@ -649,7 +799,7 @@ mod tests {
         );
         assert_eq!(
             RoundedSurface::support_for(
-                true,
+                Os::Linux,
                 Some(SurfaceState::Live),
                 &config(TitleBar::System, true)
             ),
@@ -662,8 +812,14 @@ mod tests {
         let cfg = themed();
         for state in SurfaceState::ALL {
             let expected = (state == SurfaceState::CompositorOff).then_some(COMPOSITOR_OFF_NOTE);
-            assert_eq!(RoundedSurface::note_for(true, Some(state), &cfg), expected);
-            assert_eq!(RoundedSurface::note_for(false, Some(state), &cfg), None);
+            assert_eq!(
+                RoundedSurface::note_for(Os::Linux, Some(state), &cfg),
+                expected
+            );
+            assert_eq!(
+                RoundedSurface::note_for(Os::Windows, Some(state), &cfg),
+                None
+            );
         }
     }
 
@@ -671,7 +827,7 @@ mod tests {
     fn other_platforms_report_the_native_support() {
         let cfg = themed();
         assert_eq!(
-            RoundedSurface::support_for(false, Some(SurfaceState::NeedsGpu), &cfg),
+            RoundedSurface::support_for(Os::Other, Some(SurfaceState::NeedsGpu), &cfg),
             CornerSupport::detect(&cfg)
         );
     }

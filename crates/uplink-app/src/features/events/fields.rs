@@ -1,7 +1,8 @@
 //! Labels and display values for the structured facts on an event, and the plain-text copy.
 
 use time::UtcOffset;
-use uplink_proto::events::{field, EventRecord};
+use uplink_core::DisplayPath;
+use uplink_proto::events::{field, EventKind, EventRecord};
 
 use crate::copy::{event_kind_label, CriticalityLabels};
 use crate::format::time::{format_absolute_at, format_absolute_local};
@@ -10,6 +11,8 @@ use crate::format::units::format_size;
 /// One label and value line of the detail table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldRow {
+    /// The field key the row was built from.
+    pub key: String,
     pub label: String,
     pub value: String,
 }
@@ -22,10 +25,17 @@ const HIDDEN_KEYS: [&str; 4] = [
     field::TARGET,
 ];
 
+/// An entity action's target is a process, service or file name, not an identifier.
+fn is_hidden(record: &EventRecord, key: &str) -> bool {
+    HIDDEN_KEYS.contains(&key) && !(key == field::TARGET && record.kind == EventKind::EntityAction)
+}
+
 /// The label for a field key; unknown keys are humanised.
 pub fn label(key: &str) -> String {
     let known = match key {
         field::APP_NAME => "Application",
+        field::PACKAGE_NAME => "Package",
+        field::DEVICE_NAME => "Device",
         field::EXE_PATH => "Executable",
         field::PID => "Process ID",
         field::PARENT => "Parent process",
@@ -68,6 +78,14 @@ pub fn label(key: &str) -> String {
         field::VERSION => "New version",
         field::CURRENT_VERSION => "Installed version",
         field::NOTES => "Release notes",
+        field::ACTION => "Action",
+        field::OUTCOME => "Outcome",
+        field::ACCOUNT => "Account",
+        field::TARGET => "Target",
+        field::ITEMS => "Items",
+        field::BYTES => "Data",
+        field::APPROVAL => "Approved through",
+        field::REQUESTED_BY => "Requested by (as stated by the app)",
         _ => "",
     };
     if !known.is_empty() {
@@ -98,7 +116,7 @@ fn capitalise(value: &str) -> String {
 pub fn display_value(key: &str, value: &str) -> String {
     let value = value.trim();
     match key {
-        field::SIZE_BYTES => value
+        field::SIZE_BYTES | field::BYTES => value
             .parse::<u64>()
             .map_or_else(|_| value.to_owned(), |bytes| format_size(Some(bytes))),
         field::THRESHOLD_MBPS | field::OBSERVED_MBPS if !value.is_empty() => {
@@ -119,7 +137,19 @@ pub fn display_value(key: &str, value: &str) -> String {
             "ReverseDns" => "Reverse DNS lookup".to_owned(),
             _ => String::new(),
         },
-        field::CHANGE | field::DEVICE_CLASS => capitalise(&value.replace('_', " ")),
+        field::CHANGE | field::DEVICE_CLASS | field::ACTION | field::OUTCOME => {
+            capitalise(&value.replace('_', " "))
+        }
+        field::APPROVAL => match value {
+            "uac_prompt" => "Windows administrator prompt".to_owned(),
+            "elevated_app" => "App running as administrator".to_owned(),
+            "polkit" => "System authentication prompt".to_owned(),
+            "system" => "System account".to_owned(),
+            other => other.to_owned(),
+        },
+        field::EXE_PATH | field::FILE_PATH | field::INSTALL_LOCATION => {
+            DisplayPath::normalise(value).into_owned()
+        }
         _ => value.to_owned(),
     }
 }
@@ -129,10 +159,11 @@ pub fn rows(record: &EventRecord) -> Vec<FieldRow> {
     record
         .fields
         .iter()
-        .filter(|entry| !HIDDEN_KEYS.contains(&entry.key.as_str()))
+        .filter(|entry| !is_hidden(record, &entry.key))
         .filter_map(|entry| {
             let value = display_value(&entry.key, &entry.value);
             (!value.is_empty()).then(|| FieldRow {
+                key: entry.key.clone(),
                 label: label(&entry.key),
                 value,
             })
@@ -171,7 +202,7 @@ pub fn copy_all(record: &EventRecord) -> String {
         lines.push(format!("{}: {}", row.label, row.value));
     }
     if let Some(path) = &record.path {
-        lines.push(format!("Path: {path}"));
+        lines.push(format!("Path: {}", DisplayPath::normalise(path)));
     }
     lines.join("\n")
 }
@@ -230,6 +261,37 @@ mod tests {
     }
 
     #[test]
+    fn entity_action_rows_show_the_target_and_plain_values() {
+        let mut action = record(&[
+            (field::ACTION, "end_process"),
+            (field::OUTCOME, "succeeded"),
+            (field::TARGET, "app.exe"),
+            (field::BYTES, "2048"),
+            (field::APPROVAL, "uac_prompt"),
+        ]);
+        action.kind = EventKind::EntityAction;
+        let shown: Vec<(String, String)> = rows(&action)
+            .into_iter()
+            .map(|row| (row.label, row.value))
+            .collect();
+        let expected = [
+            ("Action", "End process"),
+            ("Outcome", "Succeeded"),
+            ("Target", "app.exe"),
+            ("Data", "2.0 KiB"),
+            ("Approved through", "Windows administrator prompt"),
+        ];
+        assert_eq!(
+            shown,
+            expected.map(|(label, value)| (label.to_owned(), value.to_owned()))
+        );
+        assert_eq!(
+            label(field::REQUESTED_BY),
+            "Requested by (as stated by the app)"
+        );
+    }
+
+    #[test]
     fn rows_hide_identifiers_and_empty_values() {
         let rows = rows(&record(&[
             (field::APP_ID, "abc123"),
@@ -243,10 +305,12 @@ mod tests {
             rows,
             [
                 FieldRow {
+                    key: field::PUBLISHER.into(),
                     label: "Publisher".into(),
                     value: "Acme".into()
                 },
                 FieldRow {
+                    key: field::SIZE_BYTES.into(),
                     label: "Size".into(),
                     value: "1.0 KiB".into()
                 },
@@ -270,6 +334,20 @@ mod tests {
              Publisher: Acme\n\
              Path: C:\\Tools\\Tool"
         );
+    }
+
+    #[test]
+    fn verbatim_paths_display_and_copy_without_the_prefix() {
+        let mut event = record(&[(field::EXE_PATH, r"\\?\C:\x\a.exe")]);
+        event.path = Some(r"\\?\C:\x".into());
+        assert_eq!(rows(&event)[0].value, r"C:\x\a.exe");
+        let text = copy_all(&event);
+        assert!(text.contains("Executable: C:\\x\\a.exe\n"));
+        assert!(text.ends_with("Path: C:\\x"));
+        event.path = Some(r"\\?\UNC\srv\share\f".into());
+        assert!(copy_all(&event).ends_with("Path: \\\\srv\\share\\f"));
+        event.path = Some("/usr/bin".into());
+        assert!(copy_all(&event).ends_with("Path: /usr/bin"));
     }
 
     #[test]

@@ -3,6 +3,8 @@
 
 pub mod buffer;
 pub mod client;
+mod cpu_sensor_details;
+mod cpu_sensor_repair;
 mod heatmap;
 mod hud;
 pub mod labels;
@@ -10,14 +12,12 @@ pub mod metrics;
 mod pressure;
 mod temperatures;
 
-use std::time::Instant;
-
 use iced::widget::{column, Row};
 use iced::{Element, Task};
 use uplink_proto::query::TimeRange;
 use uplink_proto::resources::{
-    Command, CpuTempCause, Event, ReadCommand, ResourceCapabilities, ResourceSnapshot, Response,
-    SeriesHistory, SeriesKey, PILLAR,
+    Command, CpuSensorStatus, Event, ReadCommand, ResourceCapabilities, ResourceSnapshot,
+    Response, SeriesHistory, SeriesKey, PILLAR,
 };
 
 use self::client::{Failure, ResourcesClient, StreamMessage};
@@ -56,16 +56,12 @@ pub enum Message {
     },
     ToggleCores(UiStateToggle),
     CheckAgain,
-    EnableCpuTemperature(temperatures::EnableMessage),
-    StartPawnIo(temperatures::StartMessage),
+    Repair(cpu_sensor_repair::RepairMessage),
+    Details(cpu_sensor_details::DetailsMessage),
     HowTo(temperatures::HowToMessage),
-    Rechecked(Result<Box<ResourceSnapshot>, Failure>),
+    Rechecked(Result<Box<CpuSensorStatus>, Failure>),
+    SnapshotRechecked(Result<Box<ResourceSnapshot>, Failure>),
     Pressure(pressure::Message),
-}
-
-/// The cause the agent gives for a missing CPU package sensor, if it gives one.
-fn cpu_temp_cause(capabilities: &ResourceCapabilities) -> Option<CpuTempCause> {
-    CpuTempCause::parse(capabilities.cpu_temps_requires.as_deref()?).map(|(cause, _)| cause)
 }
 
 /// One-off snapshot read; its capabilities say whether the agent can read temperatures now.
@@ -86,8 +82,9 @@ pub struct State {
     rings: Vec<Ring>,
     heat: HeatGridState,
     pressure: pressure::State,
-    enable_cpu_temperature: temperatures::EnableCpuTemperature,
-    start_pawnio: temperatures::StartPawnIo,
+    repair: cpu_sensor_repair::CpuSensorRepair,
+    check: cpu_sensor_repair::CheckPhase,
+    details: cpu_sensor_details::CpuSensorDetails,
     how_to_enable: temperatures::HowToEnable,
 }
 
@@ -102,8 +99,9 @@ impl State {
             rings: RingKind::ALL.into_iter().map(Ring::new).collect(),
             heat: HeatGridState::new(),
             pressure: pressure::State::new(),
-            enable_cpu_temperature: Default::default(),
-            start_pawnio: Default::default(),
+            repair: Default::default(),
+            check: Default::default(),
+            details: Default::default(),
             how_to_enable: Default::default(),
         }
     }
@@ -122,10 +120,6 @@ impl State {
 
     pub fn capabilities(&self) -> Option<&ResourceCapabilities> {
         self.snapshot().map(|s| &s.capabilities)
-    }
-
-    pub fn pressure_available(&self) -> bool {
-        self.capabilities().is_some_and(|c| c.pressure_available)
     }
 
     /// Opens or closes the snapshot subscription; the feed is only live while the screen is
@@ -171,20 +165,41 @@ impl State {
                 UiStateToggle::apply(ctx, &toggle, CORES_DEFAULT_OPEN);
                 Task::none()
             }
-            Message::CheckAgain => {
-                Task::perform(read_snapshot(self.client.clone()), Message::Rechecked)
+            Message::CheckAgain => self.check_again(),
+            Message::Repair(message) => {
+                if let cpu_sensor_repair::RepairMessage::Probed {
+                    result: Ok(status), ..
+                } = &message
+                {
+                    self.store_cpu_sensor((**status).clone());
+                }
+                let status = self
+                    .snapshot
+                    .as_deref()
+                    .and_then(|snapshot| snapshot.capabilities.cpu_sensor.as_ref());
+                self.repair
+                    .update(message, status, &self.client)
+                    .map(Message::Repair)
             }
-            Message::EnableCpuTemperature(m) => self
-                .enable_cpu_temperature
-                .update(m)
-                .map(Message::EnableCpuTemperature),
-            Message::StartPawnIo(m) => self
-                .start_pawnio
-                .update(m, Instant::now())
-                .map(Message::StartPawnIo),
-            Message::HowTo(m) => self.how_to_enable.update(m, ctx).map(Message::HowTo),
+            Message::Details(message) => self.details.update(message, ctx).map(Message::Details),
+            Message::HowTo(message) => {
+                let remedy = self.offered_remedy();
+                self.how_to_enable
+                    .update(message, remedy.as_ref(), ctx)
+                    .map(Message::HowTo)
+            }
+            Message::Rechecked(result) => {
+                self.check = cpu_sensor_repair::CheckPhase::of_result(&result);
+                match result {
+                    Ok(status) => self.store_cpu_sensor(*status),
+                    Err(failure) => {
+                        ctx.toast_failure("Could not check the CPU sensor", &failure);
+                    }
+                }
+                Task::none()
+            }
             // A failed re-read keeps what the live feed last showed.
-            Message::Rechecked(result) => match result {
+            Message::SnapshotRechecked(result) => match result {
                 Ok(snapshot) => self.ingest(snapshot, ctx),
                 Err(_) => Task::none(),
             },
@@ -231,15 +246,51 @@ impl State {
         }
         self.heat
             .set(&heatmap::loads(&snapshot.cpu.per_core_pct), &clock);
+        self.pressure.set_availability(
+            snapshot.capabilities.pressure_available,
+            snapshot.capabilities.pressure_requires.as_deref(),
+        );
         self.pressure.observe(snapshot.pressure.as_ref(), &clock);
         self.received_ms = Some(now_ms());
         self.feed = Feed::Live;
-        self.start_pawnio.on_report(
-            cpu_temp_cause(&snapshot.capabilities).as_ref(),
-            Instant::now(),
-        );
+        let cpu_sensor = snapshot.capabilities.cpu_sensor.as_ref();
+        self.repair.observe(cpu_sensor);
+        self.details.sync(cpu_sensor);
         self.snapshot = Some(snapshot);
         self.seed_requests()
+    }
+
+    /// `Check again`: makes the agent probe the CPU package sensor now. An agent without the
+    /// sensor status (Linux, or an older service) gets the plain snapshot read instead.
+    fn check_again(&mut self) -> Task<Message> {
+        if self.check.checking() {
+            return Task::none();
+        }
+        let has_status = self
+            .snapshot()
+            .is_some_and(|snapshot| snapshot.capabilities.cpu_sensor.is_some());
+        if !has_status {
+            return Task::perform(read_snapshot(self.client.clone()), Message::SnapshotRechecked);
+        }
+        self.check = cpu_sensor_repair::CheckPhase::Checking;
+        Task::perform(self.client.clone().probe_cpu_sensor(), |result| {
+            Message::Rechecked(result.map(Box::new))
+        })
+    }
+
+    /// Replaces the held snapshot's sensor status, so the panel updates before the next push.
+    fn store_cpu_sensor(&mut self, status: CpuSensorStatus) {
+        self.repair.observe(Some(&status));
+        self.details.sync(Some(&status));
+        if let Some(snapshot) = self.snapshot.as_mut() {
+            snapshot.capabilities.cpu_sensor = Some(status);
+        }
+    }
+
+    /// The remedy the Temperatures tab offers right now.
+    fn offered_remedy(&self) -> Option<uplink_proto::resources::CpuSensorRemedy> {
+        let status = self.snapshot().and_then(|s| s.capabilities.cpu_sensor.as_ref())?;
+        self.repair.remedy_for(status)
     }
 
     /// History requests for rings whose series has not been fetched yet.
@@ -342,23 +393,24 @@ impl State {
                     &snapshot.capabilities,
                     Message::CheckAgain,
                     Some(temperatures::CpuControls {
-                        enable: &self.enable_cpu_temperature,
-                        on_enable: Message::EnableCpuTemperature,
-                        start: &self.start_pawnio,
-                        on_start: Message::StartPawnIo,
+                        repair: &self.repair,
+                        on_repair: Message::Repair,
+                        check: &self.check,
+                        details: &self.details,
+                        on_details: Message::Details,
                         open_how_to: Message::HowTo(temperatures::HowToMessage::Open),
                     }),
                     p,
                 );
-                self.how_to_enable.view(
-                    panels,
-                    cpu_temp_cause(&snapshot.capabilities).as_ref(),
-                    Message::HowTo,
-                    p,
-                )
+                self.how_to_enable.view(panels, Message::HowTo, p)
             }
             None => self.feed_empty_state("Loading sensor data...", "Sensor data unavailable", p),
         }
+    }
+
+    /// Whether the agent's waiting values are estimates rather than kernel pressure.
+    pub fn pressure_is_estimate(&self) -> bool {
+        self.pressure.is_estimate()
     }
 
     pub fn pressure<'a>(&'a self, p: Palette, clock: &MotionClock) -> Element<'a, Message> {
@@ -468,23 +520,75 @@ mod tests {
     }
 
     #[test]
-    fn check_again_issues_one_snapshot_read() {
+    fn check_again_without_a_sensor_status_issues_one_snapshot_read() {
         let (_rt, mut ctx) = ctx();
         let mut state = State::new(&ctx);
         assert_eq!(state.update(Message::CheckAgain, &mut ctx).units(), 1);
+        assert!(!state.check.checking());
     }
 
     #[test]
-    fn a_recheck_replaces_the_capabilities() {
+    fn check_again_probes_once_and_disables_itself_while_in_flight() {
+        let (_rt, mut ctx) = ctx();
+        let mut state = State::new(&ctx);
+        let mut held = snapshot();
+        held.capabilities.cpu_sensor = Some(CpuSensorStatus::default());
+        let _ = state.ingest(Box::new(held), &ctx);
+        assert_eq!(state.update(Message::CheckAgain, &mut ctx).units(), 1);
+        assert!(state.check.checking());
+        assert_eq!(state.update(Message::CheckAgain, &mut ctx).units(), 0);
+    }
+
+    #[test]
+    fn a_probe_reply_replaces_the_held_sensor_status() {
+        let (_rt, mut ctx) = ctx();
+        let mut state = State::new(&ctx);
+        let _ = state.ingest(Box::new(snapshot()), &ctx);
+        assert_eq!(state.capabilities().unwrap().cpu_sensor, None);
+        let status = CpuSensorStatus {
+            detail: "PawnIO's device is missing.".into(),
+            checked_unix_ms: 5,
+            ..CpuSensorStatus::default()
+        };
+        let _ = state.update(Message::Rechecked(Ok(Box::new(status.clone()))), &mut ctx);
+        assert_eq!(state.capabilities().unwrap().cpu_sensor, Some(status));
+        assert!(matches!(
+            state.check,
+            cpu_sensor_repair::CheckPhase::Checked { at_unix_ms: 5, .. }
+        ));
+    }
+
+    #[test]
+    fn a_failed_probe_is_shown_and_toasted_not_dropped() {
+        let (_rt, mut ctx) = ctx();
+        let mut state = State::new(&ctx);
+        let _ = state.ingest(Box::new(snapshot()), &ctx);
+        let _ = state.update(
+            Message::Rechecked(Err(Failure::NotConnected)),
+            &mut ctx,
+        );
+        assert_eq!(
+            state.check,
+            cpu_sensor_repair::CheckPhase::Failed(Failure::NotConnected.message())
+        );
+        assert!(!state.check.checking());
+        assert_eq!(state.capabilities().unwrap().cpu_sensor, None);
+    }
+
+    #[test]
+    fn a_snapshot_recheck_replaces_the_snapshot_and_a_failed_one_keeps_it() {
         let (_rt, mut ctx) = ctx();
         let mut state = State::new(&ctx);
         let _ = state.ingest(Box::new(snapshot()), &ctx);
         assert!(!state.capabilities().unwrap().temperatures_available);
         let mut fresh = snapshot();
         fresh.capabilities.temperatures_available = true;
-        let _ = state.update(Message::Rechecked(Ok(Box::new(fresh))), &mut ctx);
+        let _ = state.update(Message::SnapshotRechecked(Ok(Box::new(fresh))), &mut ctx);
         assert!(state.capabilities().unwrap().temperatures_available);
-        let _ = state.update(Message::Rechecked(Err(Failure::NotConnected)), &mut ctx);
+        let _ = state.update(
+            Message::SnapshotRechecked(Err(Failure::NotConnected)),
+            &mut ctx,
+        );
         assert!(state.capabilities().unwrap().temperatures_available);
     }
 

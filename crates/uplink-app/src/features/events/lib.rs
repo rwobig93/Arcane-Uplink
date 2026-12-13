@@ -3,12 +3,20 @@
 use std::collections::BTreeSet;
 
 use uplink_proto::events::{
-    Criticality, EventKind, EventListQuery, EventRecord, HardwareClass, SourceRef,
+    field, Criticality, EventKind, EventListQuery, EventRecord, HardwareClass, SourceRef,
 };
+use uplink_proto::host_changes::DeviceClass;
 use uplink_proto::query::TimeRange;
+use uplink_proto::reachability::ReachabilityEventKind;
 
+use crate::features::network::HistoryScope;
+use crate::features::reachability::IncidentLink;
 use crate::features::Route;
 use crate::kit::icon::Icon;
+use crate::shell::ctx::AppCtx;
+use crate::shell::destination::Destination;
+use crate::shell::routing;
+use crate::shell::scope::RouteScope;
 
 /// Rows requested per page.
 pub const PAGE_SIZE: u32 = 200;
@@ -57,7 +65,8 @@ impl KindGroup {
             | EventKind::InstallFailed => KindGroup::Installs,
             EventKind::AgentUpdateAvailable
             | EventKind::AgentVersionChanged
-            | EventKind::AgentServiceChanged => KindGroup::Updates,
+            | EventKind::AgentServiceChanged
+            | EventKind::EntityAction => KindGroup::Updates,
             EventKind::SystemFileChanged => KindGroup::SystemFiles,
             EventKind::DeviceAdded | EventKind::DeviceRemoved | EventKind::HardwareChanged(_) => {
                 KindGroup::Devices
@@ -86,7 +95,7 @@ pub fn kind_icon(kind: &EventKind) -> Icon {
         | EventKind::InstallRemoved
         | EventKind::InstallFailed => Icon::Package,
         EventKind::AgentUpdateAvailable | EventKind::AgentVersionChanged => Icon::CloudDownload,
-        EventKind::AgentServiceChanged => Icon::Info,
+        EventKind::AgentServiceChanged | EventKind::EntityAction => Icon::Info,
         EventKind::SystemFileChanged => Icon::FileText,
         EventKind::DeviceAdded | EventKind::DeviceRemoved => Icon::Usb,
         EventKind::HardwareChanged(HardwareClass::Gpu) => Icon::MonitorCog,
@@ -96,14 +105,191 @@ pub fn kind_icon(kind: &EventKind) -> Icon {
     }
 }
 
-/// Where "Go to ..." leads; devices have no screen of their own.
-pub fn route_for(source: &SourceRef) -> Option<Route> {
-    match source {
-        SourceRef::InstallPackage { .. } => Some(Route::Installs),
-        SourceRef::NetworkApp { .. } => Some(Route::Network),
-        SourceRef::ReachabilityTarget { .. } => Some(Route::Reachability),
-        SourceRef::Alert { .. } => Some(Route::Alerts),
-        SourceRef::Device { .. } => None,
+/// Where "Go to ..." leads: the screen of the event's own entity, narrowed to it where the
+/// screen supports a scope.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GoToTarget {
+    /// Software timeline narrowed to one package around the event time.
+    Software {
+        key: String,
+        at_unix_ms: i64,
+        name: String,
+    },
+    /// Network history narrowed to one app or service.
+    NetworkHistory(HistoryScope),
+    /// The reachability incident dialog.
+    Incident(IncidentLink),
+    /// A screen, optionally on one of its tabs.
+    Page(Destination),
+}
+
+/// Titles that put the entity name after a fixed prefix.
+const INSTALL_TITLE_PREFIXES: [&str; 4] = [
+    "Installed: ",
+    "Updated: ",
+    "Removed: ",
+    "Install failed: ",
+];
+const NETWORK_TITLE_PREFIXES: [&str; 2] = ["New network app: ", "New network service: "];
+
+/// Where each hardware class leads; `None` has no screen. A tab the build does not offer (for
+/// example Storage before it ships) resolves to its screen without a tab.
+const HARDWARE_DESTINATIONS: [(HardwareClass, Option<(Route, &str)>); 5] = [
+    (HardwareClass::Disk, Some((Route::Resources, "storage"))),
+    (HardwareClass::Gpu, Some((Route::Resources, "overview"))),
+    (HardwareClass::Ram, Some((Route::Resources, "overview"))),
+    (HardwareClass::Nic, Some((Route::Network, "live"))),
+    (HardwareClass::Monitor, None),
+];
+
+impl GoToTarget {
+    /// The target of `record`; `None` when the event has no screen of its own. Every kind is
+    /// listed, so a new kind has to decide.
+    pub fn for_record(record: &EventRecord) -> Option<Self> {
+        if matches!(record.source_ref, Some(SourceRef::Alert { .. })) {
+            return Some(Self::Page(Destination::route(Route::Alerts)));
+        }
+        match &record.kind {
+            EventKind::NetworkFirstSeen
+            | EventKind::NetworkServiceFirstSeen
+            | EventKind::NetworkThroughput => Self::network(record),
+            EventKind::InstallAdded
+            | EventKind::InstallUpdated
+            | EventKind::InstallRemoved
+            | EventKind::InstallFailed => Self::software(record),
+            EventKind::ReachabilityIncident => Self::incident(record),
+            EventKind::AgentUpdateAvailable => Some(Self::Page(Destination::with_tab(
+                Route::Settings,
+                "updates",
+            ))),
+            EventKind::AgentServiceChanged => Some(Self::Page(Destination::with_tab(
+                Route::Settings,
+                "service",
+            ))),
+            EventKind::AgentVersionChanged => Some(Self::Page(Destination::route(Route::About))),
+            EventKind::DeviceAdded | EventKind::DeviceRemoved => {
+                Self::device_class(record).and_then(Self::hardware)
+            }
+            EventKind::HardwareChanged(class) => Self::hardware(*class),
+            EventKind::SystemFileChanged | EventKind::EntityAction | EventKind::Other(_) => None,
+        }
+    }
+
+    /// The button text; it names the destination.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Software { .. } => "Go to Software timeline".to_owned(),
+            Self::NetworkHistory(_) => "Go to Network history".to_owned(),
+            Self::Incident(_) => "Go to incident".to_owned(),
+            Self::Page(destination) => match (destination.route, destination.tab) {
+                (Route::Resources, Some("storage")) => "Go to Storage".to_owned(),
+                (Route::Settings, Some("updates")) => "Go to Updates".to_owned(),
+                (Route::Settings, Some("service")) => "Go to Service settings".to_owned(),
+                (route, _) => format!("Go to {}", routing::label(route)),
+            },
+        }
+    }
+
+    /// Asks the shell to open the destination.
+    pub fn go(self, ctx: &mut AppCtx) {
+        match self {
+            Self::Software {
+                key, at_unix_ms, ..
+            } => ctx.navigate_scoped(
+                Route::Installs,
+                RouteScope::InstallsPackage {
+                    key,
+                    at_unix_ms: Some(at_unix_ms),
+                },
+            ),
+            Self::NetworkHistory(scope) => {
+                ctx.navigate_scoped(Route::Network, RouteScope::NetworkHistory(scope));
+            }
+            Self::Incident(link) => {
+                ctx.navigate_scoped(Route::Reachability, RouteScope::ReachabilityIncident(link));
+            }
+            Self::Page(destination) => ctx.navigate_destination(destination),
+        }
+    }
+
+    /// The first non-empty value of the field `key`.
+    fn value<'a>(record: &'a EventRecord, key: &str) -> Option<&'a str> {
+        record
+            .fields
+            .iter()
+            .find(|entry| entry.key == key && !entry.value.trim().is_empty())
+            .map(|entry| entry.value.trim())
+    }
+
+    /// The part of the title after one of `prefixes`; events stored before they carried a
+    /// name field only have the title.
+    fn title_name<'a>(record: &'a EventRecord, prefixes: &[&str]) -> Option<&'a str> {
+        prefixes
+            .iter()
+            .find_map(|prefix| record.title.strip_prefix(prefix))
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    }
+
+    fn software(record: &EventRecord) -> Option<Self> {
+        let Some(SourceRef::InstallPackage { key }) = &record.source_ref else {
+            return None;
+        };
+        let name = Self::value(record, field::PACKAGE_NAME)
+            .or_else(|| Self::title_name(record, &INSTALL_TITLE_PREFIXES))
+            .unwrap_or(key);
+        Some(Self::Software {
+            key: key.clone(),
+            at_unix_ms: record.ts_unix_ms,
+            name: name.to_owned(),
+        })
+    }
+
+    fn network(record: &EventRecord) -> Option<Self> {
+        let id = match &record.source_ref {
+            Some(SourceRef::NetworkApp { app_identity_id }) => Some(app_identity_id.as_str()),
+            _ => Self::value(record, field::APP_ID),
+        }?;
+        let exe_name = || {
+            Self::value(record, field::EXE_PATH)
+                .and_then(|path| path.rsplit(['\\', '/']).next())
+                .filter(|name| !name.is_empty())
+        };
+        let name = Self::value(record, field::APP_NAME)
+            .or_else(|| Self::title_name(record, &NETWORK_TITLE_PREFIXES))
+            .or_else(exe_name)
+            .unwrap_or(id);
+        Some(Self::NetworkHistory(HistoryScope {
+            app_identity_id: id.to_owned(),
+            display_name: name.to_owned(),
+        }))
+    }
+
+    /// An incident opens by its start: the stored time is the down event's own time, and
+    /// repeats for the same target inside the dedup window are dropped.
+    fn incident(record: &EventRecord) -> Option<Self> {
+        let target_id = match &record.source_ref {
+            Some(SourceRef::ReachabilityTarget { target_id }) => target_id.as_str(),
+            _ => Self::value(record, field::TARGET)?,
+        };
+        Some(Self::Incident(IncidentLink {
+            kind: ReachabilityEventKind::EndpointDown,
+            target_id: target_id.to_owned(),
+            ts_unix_ms: record.ts_unix_ms,
+        }))
+    }
+
+    /// The hardware class a device event stored; plug-in devices have none.
+    fn device_class(record: &EventRecord) -> Option<HardwareClass> {
+        DeviceClass::from_id(Self::value(record, field::DEVICE_CLASS)?)?.hardware()
+    }
+
+    fn hardware(class: HardwareClass) -> Option<Self> {
+        let (_, target) = HARDWARE_DESTINATIONS
+            .iter()
+            .find(|(known, _)| *known == class)?;
+        let (route, tab) = (*target)?;
+        Some(Self::Page(Destination::with_tab(route, tab)))
     }
 }
 
@@ -584,33 +770,242 @@ mod tests {
         assert_eq!(log.oldest_id(), Some(0));
     }
 
+    fn go_record(kind: EventKind, source_ref: Option<SourceRef>, title: &str) -> EventRecord {
+        let mut record = record(7, kind, Criticality::Event, false);
+        record.title = title.into();
+        record.source_ref = source_ref;
+        record
+    }
+
+    fn with_fields(mut record: EventRecord, fields: &[(&str, &str)]) -> EventRecord {
+        record.fields = fields
+            .iter()
+            .map(|(key, value)| uplink_proto::events::EventField::new(*key, *value))
+            .collect();
+        record
+    }
+
+    fn target(record: &EventRecord) -> Option<GoToTarget> {
+        GoToTarget::for_record(record)
+    }
+
     #[test]
-    fn source_refs_map_to_routes() {
-        assert_eq!(
-            route_for(&SourceRef::InstallPackage { key: "k".into() }),
-            Some(Route::Installs)
+    fn installs_go_to_the_package_timeline_at_the_event_time() {
+        let package = Some(SourceRef::InstallPackage { key: "k".into() });
+        let named = with_fields(
+            go_record(EventKind::InstallAdded, package.clone(), "Installed: Old"),
+            &[(field::PACKAGE_NAME, "Foo")],
         );
-        assert_eq!(
-            route_for(&SourceRef::NetworkApp {
-                app_identity_id: "a".into()
+        let expected = GoToTarget::Software {
+            key: "k".into(),
+            at_unix_ms: named.ts_unix_ms,
+            name: "Foo".into(),
+        };
+        assert_eq!(target(&named), Some(expected));
+        assert_eq!(target(&named).unwrap().label(), "Go to Software timeline");
+        // Events stored before the name field only have the title.
+        let old = go_record(EventKind::InstallFailed, package.clone(), "Install failed: Bar 2");
+        assert!(matches!(
+            target(&old),
+            Some(GoToTarget::Software { name, .. }) if name == "Bar 2"
+        ));
+        let bare = go_record(EventKind::InstallRemoved, package, "Gone");
+        assert!(matches!(
+            target(&bare),
+            Some(GoToTarget::Software { name, .. }) if name == "k"
+        ));
+        let unscoped = go_record(EventKind::InstallAdded, None, "Installed: X");
+        assert_eq!(target(&unscoped), None);
+    }
+
+    #[test]
+    fn network_events_go_to_the_history_of_their_app_with_a_name() {
+        let app = Some(SourceRef::NetworkApp {
+            app_identity_id: "a1".into(),
+        });
+        let scope = |name: &str| {
+            Some(GoToTarget::NetworkHistory(HistoryScope {
+                app_identity_id: "a1".into(),
+                display_name: name.into(),
+            }))
+        };
+        let throughput = || {
+            go_record(
+                EventKind::NetworkThroughput,
+                app.clone(),
+                "High network throughput",
+            )
+        };
+        let named = with_fields(throughput(), &[(field::APP_NAME, "Curl")]);
+        assert_eq!(target(&named), scope("Curl"));
+        assert_eq!(target(&named).unwrap().label(), "Go to Network history");
+        for (kind, title, name) in [
+            (EventKind::NetworkFirstSeen, "New network app: Wget", "Wget"),
+            (
+                EventKind::NetworkServiceFirstSeen,
+                "New network service: Dnscache",
+                "Dnscache",
+            ),
+        ] {
+            assert_eq!(target(&go_record(kind, app.clone(), title)), scope(name));
+        }
+        let exe = with_fields(throughput(), &[(field::EXE_PATH, r"C:\tools\curl.exe")]);
+        assert_eq!(target(&exe), scope("curl.exe"));
+        assert_eq!(target(&throughput()), scope("a1"));
+        let no_app = go_record(EventKind::NetworkFirstSeen, None, "New network app: X");
+        assert_eq!(target(&no_app), None);
+    }
+
+    #[test]
+    fn a_reachability_event_opens_its_incident_at_the_stored_time() {
+        let record = go_record(
+            EventKind::ReachabilityIncident,
+            Some(SourceRef::ReachabilityTarget {
+                target_id: "gw".into(),
             }),
-            Some(Route::Network)
+            "Target down: gw",
         );
         assert_eq!(
-            route_for(&SourceRef::ReachabilityTarget {
-                target_id: "t".into()
-            }),
-            Some(Route::Reachability)
+            target(&record),
+            Some(GoToTarget::Incident(IncidentLink {
+                kind: ReachabilityEventKind::EndpointDown,
+                target_id: "gw".into(),
+                ts_unix_ms: record.ts_unix_ms,
+            }))
+        );
+        assert_eq!(target(&record).unwrap().label(), "Go to incident");
+    }
+
+    #[test]
+    fn update_service_and_version_events_go_where_they_are_shown() {
+        let page = |kind: EventKind| match target(&go_record(kind, None, "t")) {
+            Some(GoToTarget::Page(destination)) => Some(destination),
+            _ => None,
+        };
+        let updates = page(EventKind::AgentUpdateAvailable).unwrap();
+        assert_eq!((updates.route, updates.tab), (Route::Settings, Some("updates")));
+        let service = page(EventKind::AgentServiceChanged).unwrap();
+        assert_eq!((service.route, service.tab), (Route::Settings, Some("service")));
+        assert_eq!(
+            page(EventKind::AgentVersionChanged),
+            Some(Destination::route(Route::About))
+        );
+    }
+
+    #[test]
+    fn hardware_events_go_to_the_matching_tab_and_slugs_exist() {
+        let go = |class| target(&go_record(EventKind::HardwareChanged(class), None, "t"));
+        let page = |class| match go(class) {
+            Some(GoToTarget::Page(destination)) => destination,
+            other => panic!("{class:?}: {other:?}"),
+        };
+        for class in [HardwareClass::Gpu, HardwareClass::Ram] {
+            let destination = page(class);
+            assert_eq!(
+                (destination.route, destination.tab),
+                (Route::Resources, Some("overview"))
+            );
+        }
+        let nic = page(HardwareClass::Nic);
+        assert_eq!((nic.route, nic.tab), (Route::Network, Some("live")));
+        assert_eq!(go(HardwareClass::Monitor), None);
+        // Storage is used once the Resources screen publishes it; until then the screen opens.
+        let disk = page(HardwareClass::Disk);
+        assert_eq!(disk.route, Route::Resources);
+        let offered = crate::shell::destination::tab_slugs(Route::Resources).contains(&"storage");
+        assert_eq!(disk.tab, offered.then_some("storage"));
+        for (_, entry) in HARDWARE_DESTINATIONS {
+            if let Some((route, tab)) = entry.filter(|(_, tab)| *tab != "storage") {
+                assert_eq!(
+                    Destination::with_tab(route, tab).tab,
+                    Some(tab),
+                    "{route:?}/{tab}"
+                );
+            }
+        }
+        assert_eq!(go(HardwareClass::Gpu).unwrap().label(), "Go to Resources");
+        assert_eq!(go(HardwareClass::Nic).unwrap().label(), "Go to Network");
+    }
+
+    #[test]
+    fn device_events_use_their_stored_class() {
+        let device = |class: &str| {
+            with_fields(
+                go_record(EventKind::DeviceAdded, None, "Device added: x"),
+                &[(field::DEVICE_CLASS, class)],
+            )
+        };
+        assert!(matches!(target(&device("gpu")), Some(GoToTarget::Page(_))));
+        for none in ["monitor", "usb", "other", "unknown"] {
+            assert_eq!(target(&device(none)), None, "{none}");
+        }
+        let classless = go_record(EventKind::DeviceRemoved, None, "Device removed: x");
+        assert_eq!(target(&classless), None);
+    }
+
+    #[test]
+    fn events_without_a_screen_have_no_go_to() {
+        for kind in [
+            EventKind::SystemFileChanged,
+            EventKind::EntityAction,
+            EventKind::Other("future".into()),
+        ] {
+            assert_eq!(target(&go_record(kind, None, "t")), None);
+        }
+        let alert = go_record(
+            EventKind::Other("future".into()),
+            Some(SourceRef::Alert { alert_id: 1 }),
+            "t",
         );
         assert_eq!(
-            route_for(&SourceRef::Alert { alert_id: 1 }),
-            Some(Route::Alerts)
+            target(&alert),
+            Some(GoToTarget::Page(Destination::route(Route::Alerts)))
         );
+    }
+
+    #[test]
+    fn going_requests_the_scoped_navigation() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        GoToTarget::Software {
+            key: "k".into(),
+            at_unix_ms: 5,
+            name: "Foo".into(),
+        }
+        .go(&mut ctx);
+        assert_eq!(ctx.take_route_request(), Some(Route::Installs));
         assert_eq!(
-            route_for(&SourceRef::Device {
-                device_id: "d".into()
-            }),
-            None
+            ctx.take_scope_request(),
+            Some(RouteScope::InstallsPackage {
+                key: "k".into(),
+                at_unix_ms: Some(5)
+            })
         );
+        let scope = HistoryScope {
+            app_identity_id: "a".into(),
+            display_name: "Alpha".into(),
+        };
+        GoToTarget::NetworkHistory(scope.clone()).go(&mut ctx);
+        assert_eq!(ctx.take_route_request(), Some(Route::Network));
+        assert_eq!(
+            ctx.take_scope_request(),
+            Some(RouteScope::NetworkHistory(scope))
+        );
+        let link = IncidentLink {
+            kind: ReachabilityEventKind::EndpointDown,
+            target_id: "t".into(),
+            ts_unix_ms: 9,
+        };
+        GoToTarget::Incident(link.clone()).go(&mut ctx);
+        assert_eq!(ctx.take_route_request(), Some(Route::Reachability));
+        assert_eq!(
+            ctx.take_scope_request(),
+            Some(RouteScope::ReachabilityIncident(link))
+        );
+        let live = Destination::with_tab(Route::Network, "live");
+        GoToTarget::Page(live).go(&mut ctx);
+        assert_eq!(ctx.take_route_request(), Some(Route::Network));
+        assert_eq!(ctx.take_scope_request(), None);
+        assert_eq!(ctx.take_tab_request(), Some(live));
     }
 }

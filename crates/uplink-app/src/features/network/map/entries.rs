@@ -3,6 +3,7 @@
 //! disagree.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use iced::widget::{column, row, text};
 use iced::{Alignment, Element, Length};
@@ -14,6 +15,7 @@ use super::Message;
 use crate::config::NetworkRateUnit;
 use crate::features::network::grid::Grid;
 use crate::features::network::lib::degraded_labels::NetworkDataAvailability;
+use crate::features::network::lib::targets::{AppTarget, HostTarget};
 use crate::features::network::rows::{
     cell, compare_opt, compare_text, enrichment_cell, host_cell, total_bytes, EndpointRow,
 };
@@ -46,6 +48,9 @@ pub struct MapEntryRow {
     /// The map marker the row belongs to; every row of one endpoint shares it.
     pub marker_id: String,
     pub clustered: bool,
+    /// What a context menu acts on; `None` for cluster rows, which stand for many apps.
+    pub app_target: Option<Arc<AppTarget>>,
+    pub host_target: Option<Arc<HostTarget>>,
     key: String,
     total: String,
     total_sort: Option<u64>,
@@ -72,6 +77,8 @@ impl MapEntryRow {
             app: flow.app.display_name.clone(),
             marker_id: marker_id.to_owned(),
             clustered: false,
+            app_target: Some(Arc::new(AppTarget::from_app_ref(&flow.app))),
+            host_target: Some(Arc::new(HostTarget::from_remote(&flow.remote))),
             total: size_or_unknown(total),
             total_sort: total,
             sent_sort: sent,
@@ -217,6 +224,8 @@ fn cluster_row(
         app,
         marker_id: marker.id.clone(),
         clustered: true,
+        app_target: None,
+        host_target: None,
         key: marker.id.clone(),
         total: size_or_unknown(total),
         total_sort: total,
@@ -557,6 +566,23 @@ mod tests {
         let mut entries = MapEntries::default();
         entries.rebuild(flows, false, inputs());
         entries
+    }
+
+    #[test]
+    fn flow_rows_carry_targets_and_cluster_rows_do_not() {
+        let flows = vec![app_flow(located("1.1.1.1", 443), "curl", 10, 20)];
+        let set = EntrySet::build(&flows, &MapModel::build(&flows, None), &inputs());
+        let row = &set.rows[0];
+        assert_eq!(row.app_target.as_ref().unwrap().app_identity_id, "curl");
+        assert_eq!(row.host_target.as_ref().unwrap().port, Some(443));
+
+        let many: Vec<FlowStat> = (0..MAP_ENDPOINT_CAP + 5)
+            .map(|n| app_flow(located(&format!("20.0.{}.{}", n / 250, n % 250 + 1), 443), "a", 1, 1))
+            .collect();
+        let set = EntrySet::build(&many, &MapModel::build(&many, None), &inputs());
+        for row in set.rows.iter().filter(|r| r.clustered) {
+            assert!(row.app_target.is_none() && row.host_target.is_none());
+        }
     }
 
     #[test]

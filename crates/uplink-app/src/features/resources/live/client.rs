@@ -5,7 +5,8 @@ use std::sync::Arc;
 use uplink_host::ipc::HostHandle;
 use uplink_proto::query::{HistoryQuery, TimeRange};
 use uplink_proto::resources::{
-    Command, Event, ReadCommand, Response, SeriesHistory, SeriesKey, Topic, PILLAR,
+    Command, CpuSensorStatus, Event, ProcessHistory, ProcessHistoryQuery, ReadCommand, Response,
+    SeriesHistory, SeriesKey, Topic, PILLAR,
 };
 
 pub use crate::client::Failure;
@@ -46,6 +47,31 @@ impl ResourcesClient {
         });
         match self.call(command).await? {
             Response::History(history) => Ok(history),
+            other => Err(Failure::unexpected(PILLAR, &other)),
+        }
+    }
+
+    /// Top apps of one metric over `query.range`, bucketed for a chart.
+    pub async fn process_history(
+        self,
+        query: ProcessHistoryQuery,
+    ) -> Result<ProcessHistory, Failure> {
+        match self
+            .call(Command::Read(ReadCommand::ProcessHistory(query)))
+            .await?
+        {
+            Response::ProcessHistory(history) => Ok(history),
+            other => Err(Failure::unexpected(PILLAR, &other)),
+        }
+    }
+
+    /// Makes the agent probe the CPU package sensor now and report its status.
+    pub async fn probe_cpu_sensor(self) -> Result<CpuSensorStatus, Failure> {
+        match self
+            .call(Command::Read(ReadCommand::ProbeCpuSensor))
+            .await?
+        {
+            Response::CpuSensor(status) => Ok(status),
             other => Err(Failure::unexpected(PILLAR, &other)),
         }
     }

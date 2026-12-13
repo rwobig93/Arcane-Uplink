@@ -9,7 +9,7 @@
 use iced::alignment::Vertical;
 use iced::keyboard::key::Named;
 use iced::keyboard::Key;
-use iced::widget::{button, column, container, mouse_area, row, space, text, Column};
+use iced::widget::{button, column, container, mouse_area, row, scrollable, space, text, Column};
 use iced::{Background, Border, Color, Element, Length, Shadow, Size, Theme};
 
 use super::icon::Icon;
@@ -32,6 +32,12 @@ const ICON_COLUMN: f32 = 16.0;
 const LABEL_SIZE: f32 = 13.0;
 const SMALL_SIZE: f32 = 11.0;
 const RADIUS: f32 = 8.0;
+/// Widest a menu grows to fit its labels.
+pub const MAX_FIT_WIDTH: f32 = 420.0;
+/// Conservative per-character widths used to size a menu without measuring text.
+const LABEL_GLYPH: f32 = 7.2;
+const SMALL_GLYPH: f32 = 6.2;
+const HEADER_GLYPH: f32 = 6.8;
 
 /// One selectable row.
 #[derive(Debug, Clone)]
@@ -162,6 +168,7 @@ pub enum MenuFrame {
 pub struct ContextMenu<A> {
     entries: Vec<MenuEntry<A>>,
     width: f32,
+    max_height: Option<f32>,
 }
 
 impl<A> Default for ContextMenu<A> {
@@ -175,12 +182,56 @@ impl<A> ContextMenu<A> {
         Self {
             entries: Vec::new(),
             width: DEFAULT_WIDTH,
+            max_height: None,
         }
     }
 
     pub fn width(mut self, width: f32) -> Self {
         self.width = width;
         self
+    }
+
+    /// Caps the height; a taller menu scrolls inside the frame.
+    pub fn max_height(mut self, max_height: f32) -> Self {
+        self.max_height = Some(max_height.max(ITEM_HEIGHT + 2.0 * PADDING));
+        self
+    }
+
+    /// Widens the menu to hold its longest label or header line, between the default width and
+    /// [`MAX_FIT_WIDTH`]. Text is not measured: a per-character estimate errs on the wide side.
+    pub fn fit_width(mut self) -> Self {
+        self.width = self.wanted_width().clamp(DEFAULT_WIDTH, MAX_FIT_WIDTH);
+        self
+    }
+
+    fn wanted_width(&self) -> f32 {
+        let columns = self.columns();
+        let lead = (if columns.check {
+            CHECK_COLUMN + 8.0
+        } else {
+            0.0
+        }) + (if columns.icon { ICON_COLUMN + 8.0 } else { 0.0 });
+        let chars = |text: &str| text.chars().count() as f32;
+        self.entries
+            .iter()
+            .map(|entry| match entry {
+                MenuEntry::Item(item) => {
+                    let label = chars(&item.label) * LABEL_GLYPH;
+                    let hint = item.hint.as_deref().map_or(0.0, |h| chars(h) * SMALL_GLYPH);
+                    let shortcut = item
+                        .shortcut_hint
+                        .as_deref()
+                        .map_or(0.0, |s| chars(s) * SMALL_GLYPH + 8.0);
+                    lead + label.max(hint) + shortcut + 16.0 + 2.0 * PADDING
+                }
+                MenuEntry::Header(header) => {
+                    header.lines().map(chars).fold(0.0, f32::max) * HEADER_GLYPH
+                        + 20.0
+                        + 2.0 * PADDING
+                }
+                MenuEntry::Separator => 0.0,
+            })
+            .fold(0.0, f32::max)
     }
 
     pub fn item(mut self, item: MenuItem<A>) -> Self {
@@ -212,8 +263,15 @@ impl<A> ContextMenu<A> {
 
     /// Logical size of the rendered menu: the fixed width and the summed entry heights.
     pub fn size(&self) -> Size {
-        let content: f32 = self.entries.iter().map(MenuEntry::height).sum();
-        Size::new(self.width, content + 2.0 * PADDING)
+        let height = self.content_height() + 2.0 * PADDING;
+        Size::new(
+            self.width,
+            self.max_height.map_or(height, |max| height.min(max)),
+        )
+    }
+
+    fn content_height(&self) -> f32 {
+        self.entries.iter().map(MenuEntry::height).sum()
     }
 
     /// The action of entry `index` when it is an enabled item.
@@ -240,6 +298,20 @@ impl<A> ContextMenu<A> {
                 })
                 .collect(),
             width: self.width,
+            max_height: self.max_height,
+        }
+    }
+
+    fn columns(&self) -> Columns {
+        Columns {
+            check: self
+                .entries
+                .iter()
+                .any(|e| matches!(e, MenuEntry::Item(i) if i.checked.is_some())),
+            icon: self
+                .entries
+                .iter()
+                .any(|e| matches!(e, MenuEntry::Item(i) if i.icon.is_some())),
         }
     }
 
@@ -254,16 +326,7 @@ impl<A> ContextMenu<A> {
         hovered: Option<usize>,
         frame: MenuFrame,
     ) -> Element<'_, MenuMessage> {
-        let columns = Columns {
-            check: self
-                .entries
-                .iter()
-                .any(|e| matches!(e, MenuEntry::Item(i) if i.checked.is_some())),
-            icon: self
-                .entries
-                .iter()
-                .any(|e| matches!(e, MenuEntry::Item(i) if i.icon.is_some())),
-        };
+        let columns = self.columns();
         let rows = self
             .entries
             .iter()
@@ -278,12 +341,23 @@ impl<A> ContextMenu<A> {
                 })
             });
         let size = self.size();
+        let scrolls = self
+            .max_height
+            .is_some_and(|max| self.content_height() + 2.0 * PADDING > max);
+        let body: Element<'_, MenuMessage> = if scrolls {
+            scrollable(rows)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            rows.into()
+        };
         let (radius, shadow) = match frame {
             MenuFrame::Inline => (RADIUS, glow_shadow(p.glow, 0.25, 18.0)),
             MenuFrame::Window => (0.0, Shadow::default()),
         };
         let card = p.card();
-        container(rows)
+        container(body)
             .padding(PADDING)
             .width(Length::Fixed(size.width))
             .height(Length::Fixed(size.height))
@@ -516,6 +590,33 @@ impl MenuNav {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fit_width_grows_for_long_labels_and_stays_in_range() {
+        let short = ContextMenu::new()
+            .item(MenuItem::new("Show", "x"))
+            .fit_width();
+        assert_eq!(short.size().width, DEFAULT_WIDTH);
+        let long = ContextMenu::new()
+            .item(MenuItem::new(
+                "Look up 203.0.113.7 on the web in a long tail",
+                "x",
+            ))
+            .fit_width();
+        assert!(long.size().width > DEFAULT_WIDTH);
+        let huge = ContextMenu::new()
+            .item(MenuItem::new("x".repeat(500), "x"))
+            .fit_width();
+        assert_eq!(huge.size().width, MAX_FIT_WIDTH);
+    }
+
+    #[test]
+    fn max_height_caps_the_size() {
+        let menu = sample();
+        let full = menu.size().height;
+        assert_eq!(menu.clone().max_height(full + 100.0).size().height, full);
+        assert_eq!(menu.max_height(100.0).size().height, 100.0);
+    }
 
     fn sample() -> ContextMenu<&'static str> {
         ContextMenu::new()

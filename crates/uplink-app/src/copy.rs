@@ -4,7 +4,7 @@
 //! features need it, so the same concept always reads the same way. See
 //! `docs/development/ui-text-style.md`.
 
-use uplink_proto::events::{Criticality, EventKind, HardwareClass};
+use uplink_proto::events::{Criticality, EventKind, ExclusionSubject, HardwareClass};
 use uplink_proto::reachability::ReachabilityEventKind;
 
 /// Shown for a connection-dependent screen when the service is unreachable.
@@ -101,6 +101,106 @@ pub fn reachability_event_label(kind: ReachabilityEventKind) -> &'static str {
     }
 }
 
+/// Why an incident blames the hop it names.
+pub fn cause_basis_text(basis: uplink_proto::reachability::CauseBasis) -> &'static str {
+    use uplink_proto::reachability::CauseBasis;
+    match basis {
+        CauseBasis::NoHopAnswered => {
+            "No hop answered in the failing checks, so the route is blamed from its first hop."
+        }
+        CauseBasis::LastAnsweringHop => {
+            "The blamed hop is the first one after the last hop that still answered."
+        }
+        CauseBasis::LossOnset => {
+            "Packet loss starts at the blamed hop and continues all the way to the target."
+        }
+        CauseBasis::DestinationOnlyLoss => {
+            "Only the target itself lost packets, so the problem is most likely at the target."
+        }
+    }
+}
+
+/// Short name of the part a hop plays in an incident.
+pub fn hop_role_label(role: uplink_proto::reachability::HopRole) -> &'static str {
+    use uplink_proto::reachability::HopRole;
+    match role {
+        HopRole::Upstream => "Before the cause",
+        HopRole::Cause => "Likely cause",
+        HopRole::Downstream => "After the cause",
+        HopRole::Destination => "Target",
+    }
+}
+
+/// A reason an incident's blamed hop may be wrong or incomplete.
+pub fn analysis_caveat_text(caveat: &uplink_proto::reachability::AnalysisCaveat) -> String {
+    use uplink_proto::reachability::AnalysisCaveat;
+    match caveat {
+        AnalysisCaveat::RateLimitedHopsSkipped { ttls } => {
+            let hops: Vec<String> = ttls.iter().map(u8::to_string).collect();
+            format!(
+                "Loss at hop {} was ignored because routers often rate limit the replies these checks rely on.",
+                hops.join(", ")
+            )
+        }
+        AnalysisCaveat::CauseDidNotReply => {
+            "The blamed hop never replied, so its own numbers are unknown.".to_owned()
+        }
+        AnalysisCaveat::LossOnlyAtDestination => {
+            "Loss was seen only at the target; hops on the route were clean.".to_owned()
+        }
+        AnalysisCaveat::NoTraceData => {
+            "No route data was available when this incident fired.".to_owned()
+        }
+        AnalysisCaveat::SingleRunEvidence => {
+            "Only one failed check backs this verdict.".to_owned()
+        }
+        AnalysisCaveat::EnrichmentUnavailable => {
+            "Host name and network details could not be looked up for the hops.".to_owned()
+        }
+    }
+}
+
+/// One line of reasoning about a hop, from measured data.
+pub fn hop_finding_text(
+    finding: &crate::features::reachability::model::hop_detail::Finding,
+) -> String {
+    use crate::features::reachability::model::hop_detail::Finding;
+    match finding {
+        Finding::NoData => "No checks have measured this hop yet.".to_owned(),
+        Finding::IsCause => "This hop is the likely cause of the current incident.".to_owned(),
+        Finding::NotCause => {
+            "This hop is not the likely cause of the current incident.".to_owned()
+        }
+        Finding::NoActiveIncident => "The target has no incident right now.".to_owned(),
+        Finding::SilentLaterHopsAnswer => {
+            "This hop does not reply but later hops do, which is typical of a router that ignores trace probes, not of a fault."
+                .to_owned()
+        }
+        Finding::SilentNothingAnswers => {
+            "This hop does not reply and neither does anything after it.".to_owned()
+        }
+        Finding::LossNotAtTarget { here_pct, target_pct } => format!(
+            "{here_pct:.0}% loss here but only {target_pct:.0}% at the target, probably the router rate limiting its replies, not real loss."
+        ),
+        Finding::LossReachesTarget { here_pct, target_pct } => format!(
+            "{here_pct:.0}% loss here continues to the target ({target_pct:.0}%), so traffic is really being lost from this hop on."
+        ),
+        Finding::LossAtTarget { loss_pct } => {
+            format!("This is the target and it lost {loss_pct:.0}% of its probes.")
+        }
+        Finding::RttJump { previous_ttl, delta_ms } => format!(
+            "Round-trip time rises by {delta_ms:.0} ms compared with hop {previous_ttl}."
+        ),
+        Finding::RttAboveHealthy { now_ms, healthy_ms } => format!(
+            "Round-trip time is {now_ms:.0} ms against {healthy_ms:.0} ms when this hop was healthy."
+        ),
+        Finding::SkippedAsRateLimited => {
+            "The incident analysis skipped this hop as probable rate limiting.".to_owned()
+        }
+        Finding::Healthy => "No loss or delay is measured at this hop.".to_owned(),
+    }
+}
+
 /// Readable name of an event kind, used by the log, filters and detail view.
 pub fn event_kind_label(kind: &EventKind) -> String {
     match kind {
@@ -121,7 +221,48 @@ pub fn event_kind_label(kind: &EventKind) -> String {
         }
         EventKind::ReachabilityIncident => "Target unreachable".into(),
         EventKind::AgentServiceChanged => "Arcane Uplink Service Change".into(),
+        EventKind::EntityAction => "Arcane Uplink action".into(),
         EventKind::Other(id) => id.clone(),
+    }
+}
+
+/// User-facing wording of an exclusion list for one kind of excluded entity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExclusionCopy(pub ExclusionSubject);
+
+impl ExclusionCopy {
+    /// Plural of the subject noun; every noun in use is regular.
+    pub fn plural(self) -> String {
+        format!("{}s", self.0.noun())
+    }
+
+    /// "Excluded apps"
+    pub fn title(self) -> String {
+        format!("Excluded {}", self.plural())
+    }
+
+    /// "No apps are excluded"
+    pub fn empty(self) -> String {
+        format!("No {} are excluded", self.plural())
+    }
+
+    /// Explains the list for events of `kind`.
+    pub fn description(self, kind: &EventKind) -> String {
+        let plural = self.plural();
+        let mut chars = plural.chars();
+        let first = chars.next().map(|c| c.to_ascii_uppercase());
+        format!(
+            "{}{} listed here never raise {} events. Add one from an event's details, or remove \
+             it here.",
+            first.unwrap_or_default(),
+            chars.as_str(),
+            event_kind_label(kind)
+        )
+    }
+
+    /// Whether the entity key is meaningful to a person and worth showing as a subtitle.
+    pub fn shows_key(self) -> bool {
+        self.0 == ExclusionSubject::App
     }
 }
 
@@ -177,6 +318,27 @@ mod tests {
         ReachabilityEventKind::HopsSilentDestinationReachable,
     ];
 
+    #[test]
+    fn exclusion_copy_names_every_subject() {
+        use ExclusionSubject::*;
+        for (subject, plural) in [
+            (App, "apps"),
+            (Service, "services"),
+            (Package, "packages"),
+            (Device, "devices"),
+            (Target, "targets"),
+            (Component, "components"),
+        ] {
+            let copy = ExclusionCopy(subject);
+            assert_eq!(copy.plural(), plural);
+            assert_eq!(copy.title(), format!("Excluded {plural}"));
+            assert_eq!(copy.empty(), format!("No {plural} are excluded"));
+            let description = copy.description(&EventKind::InstallAdded);
+            assert!(description.contains("Program installed"), "{description}");
+            assert!(description.starts_with(&plural[..1].to_uppercase()), "{description}");
+        }
+    }
+
     fn event_kinds() -> Vec<EventKind> {
         vec![
             EventKind::NetworkFirstSeen,
@@ -194,6 +356,7 @@ mod tests {
             EventKind::HardwareChanged(HardwareClass::Gpu),
             EventKind::ReachabilityIncident,
             EventKind::AgentServiceChanged,
+            EventKind::EntityAction,
         ]
     }
 

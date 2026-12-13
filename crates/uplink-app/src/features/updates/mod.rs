@@ -14,12 +14,15 @@ use std::time::Duration;
 
 use iced::futures::{stream, Stream, StreamExt};
 use iced::{Element, Subscription, Task};
+use uplink_core::SafeUrl;
+use uplink_host::shell_actions::{ShellActionError, ShellActions};
 use uplink_proto::client::ConnectionStatus;
 use uplink_proto::updates::{Event, UpdateSettings, UpdateStatus};
 
 use self::client::{Failure, StreamMessage, UpdatesClient};
 pub use self::footer::FooterState;
 use crate::format::quiet_hours::{minutes_to_time_input, time_input_to_minutes};
+use crate::kit::toast::ToastOptions;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
 
@@ -170,8 +173,12 @@ impl State {
                 Task::none()
             }
             Message::OpenReleasePage(url) => {
-                if let Err(error) = open::that_detached(&url) {
+                let opened = SafeUrl::parse(&url, false)
+                    .map_err(|error| ShellActionError::Launch(error.to_string()))
+                    .and_then(|url| ShellActions::open_url(&url));
+                if let Err(error) = opened {
                     tracing::warn!(%error, "could not open the release page");
+                    ctx.toast(ToastOptions::error(error.to_string()).title("Could not open the page"));
                 }
                 Task::none()
             }

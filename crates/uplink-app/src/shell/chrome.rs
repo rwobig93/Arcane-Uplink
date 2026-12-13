@@ -134,7 +134,7 @@ pub fn wrap_main_view<'a>(
     .view();
     let framed = iced::widget::column![bar, content];
     let edges = ResizeEdges::new(|d| Message::Chrome(ChromeMessage::Resize(d)))
-        .corner_radius(radius.max(CornerShape::for_config(ctx.config).radius()))
+        .corner_radius(radius)
         .enabled(!maximized)
         .view();
     let window = stack![framed, edges];
@@ -185,8 +185,15 @@ pub fn on_main_opened(ctx: &mut AppCtx, main: window::Id, track_maximized: bool)
     }
 }
 
+/// Reads whether the main window must paint square. Windows also counts a snapped window, which
+/// fills the work area without being maximised.
 fn read_maximized(main: window::Id) -> Task<Message> {
-    window::is_maximized(main).map(|m| Message::Chrome(ChromeMessage::Maximized(m)))
+    let state = if cfg!(windows) {
+        window::run(main, |w| WindowShape::fills_work_area(w))
+    } else {
+        window::is_maximized(main)
+    };
+    state.map(|m| Message::Chrome(ChromeMessage::Maximized(m)))
 }
 
 /// Window geometry events that can change the main window's corner shape.
@@ -205,7 +212,7 @@ fn reshape(main: window::Id, config: &UiConfig) -> Task<Message> {
     let shape = CornerShape::for_config(config);
     window::run(main, move |w| {
         if let Err(error) = WindowShape::apply(w, shape) {
-            tracing::debug!(%error, ?shape, "window corner shape not applied");
+            tracing::warn!(%error, ?shape, "window corner shape not applied");
         }
     })
     .discard()

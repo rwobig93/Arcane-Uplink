@@ -8,12 +8,12 @@ use std::sync::Arc;
 use uplink_host::ipc::HostHandle;
 use uplink_proto::query::{EventQuery, HistoryQuery, SeriesPoint, TimeRange, MAX_EVENTS_LIMIT};
 use uplink_proto::reachability::{
-    Command, ConfigureCommand, Event, HopStat, IncidentReportDoc, ProbeRun,
-    ReachabilityCapabilities, ReachabilityEvent, ReachabilityEventRecord, ReadCommand,
-    ReportFormat, Response, Target, TargetStatus, Topic, PILLAR,
+    Command, ConfigureCommand, Event, HopBlameRecord, HopStat, IncidentAnalysis, IncidentReportDoc,
+    ProbeRun, ReachabilityCapabilities, ReachabilityEvent, ReachabilityEventRecord, ReadCommand,
+    ReportFormat, ReportTheme, Response, Target, TargetStatus, Topic, PILLAR,
 };
 
-use super::model::incident_events::EventKey;
+use super::model::incident_events::{EventKey, HopIdentity};
 use super::model::incident_report::{report_command, ReportFile};
 pub use crate::client::Failure;
 use crate::client::PillarClient;
@@ -34,6 +34,26 @@ pub fn report_from_response(
 ) -> Result<IncidentReportDoc, Failure> {
     match response? {
         Response::IncidentReport(doc) => Ok(doc),
+        other => Err(Failure::unexpected(PILLAR, &other)),
+    }
+}
+
+/// The recorded analysis of one incident; anything but that reply is an error.
+pub fn analysis_from_response(
+    response: Result<Response, Failure>,
+) -> Result<Option<IncidentAnalysis>, Failure> {
+    match response? {
+        Response::IncidentAnalysis(analysis) => Ok(analysis),
+        other => Err(Failure::unexpected(PILLAR, &other)),
+    }
+}
+
+/// The blame history of one hop; anything but that reply is an error.
+pub fn blame_history_from_response(
+    response: Result<Response, Failure>,
+) -> Result<Vec<HopBlameRecord>, Failure> {
+    match response? {
+        Response::HopBlameHistory(records) => Ok(records),
         other => Err(Failure::unexpected(PILLAR, &other)),
     }
 }
@@ -152,12 +172,37 @@ impl ReachabilityClient {
         }
     }
 
+    /// Why one incident blames its hop, `None` for an incident recorded without evidence.
+    pub async fn analysis(self, key: EventKey) -> Result<Option<IncidentAnalysis>, Failure> {
+        let command = ReadCommand::IncidentAnalysis {
+            target_id: key.target_id,
+            kind: key.kind,
+            ts_unix_ms: key.ts_unix_ms,
+        };
+        analysis_from_response(self.read(command).await)
+    }
+
+    /// Past incidents in `range` that blamed `hop`, newest first.
+    pub async fn blame_history(
+        self,
+        hop: HopIdentity,
+        range: TimeRange,
+    ) -> Result<Vec<HopBlameRecord>, Failure> {
+        let query = EventQuery::new(range, EVENTS_LIMIT);
+        blame_history_from_response(self.read(hop.blame_history_command(query)).await)
+    }
+
     pub async fn incident_report(
         self,
         key: EventKey,
         format: ReportFormat,
+        theme: ReportTheme,
     ) -> Result<IncidentReportDoc, Failure> {
-        report_from_response(self.pillar.request(report_command(&key, format)).await)
+        report_from_response(
+            self.pillar
+                .request(report_command(&key, format, theme))
+                .await,
+        )
     }
 
     pub async fn upsert_target(self, target: Target) -> Result<(), Failure> {
@@ -183,13 +228,14 @@ impl ReachabilityClient {
         self.pillar.unsubscribe(id);
     }
 }
-/// Fetches a report and saves it where the user chooses.
+/// Fetches a report in `theme` and saves it where the user chooses.
 pub async fn fetch_and_save_report(
     client: ReachabilityClient,
     key: EventKey,
     format: ReportFormat,
+    theme: ReportTheme,
 ) -> Result<ExportOutcome, Failure> {
-    let doc = client.incident_report(key, format).await?;
+    let doc = client.incident_report(key, format, theme).await?;
     Ok(save_report(ReportFile::from(doc)).await)
 }
 
@@ -234,6 +280,82 @@ mod tests {
 
     fn decode(reply: Result<PillarReply, PillarError>) -> Result<Response, Failure> {
         decode_reply(PILLAR, reply)
+    }
+
+    fn analysis() -> IncidentAnalysis {
+        IncidentAnalysis {
+            basis: uplink_proto::reachability::CauseBasis::LossOnset,
+            cause: uplink_proto::reachability::HopRef {
+                ttl: 3,
+                address: None,
+                enrichment: None,
+            },
+            failed_runs: 1,
+            streak_started_unix_ms: None,
+            destination_loss_pct: Some(30.0),
+            persistence_ratio: Some(1.0),
+            hops: Vec::new(),
+            caveats: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_analysis_reply_is_returned_and_none_means_no_evidence_was_recorded() {
+        assert_eq!(
+            analysis_from_response(Ok(Response::IncidentAnalysis(Some(analysis())))),
+            Ok(Some(analysis()))
+        );
+        assert_eq!(
+            analysis_from_response(Ok(Response::IncidentAnalysis(None))),
+            Ok(None)
+        );
+        assert!(analysis_from_response(Ok(Response::Ack)).is_err());
+        assert_eq!(
+            analysis_from_response(Err(Failure::Denied)),
+            Err(Failure::Denied)
+        );
+    }
+
+    #[test]
+    fn a_blame_history_reply_is_never_mistaken_for_another_response() {
+        assert_eq!(
+            blame_history_from_response(Ok(Response::HopBlameHistory(Vec::new()))),
+            Ok(Vec::new())
+        );
+        assert!(blame_history_from_response(Ok(Response::Events(Vec::new()))).is_err());
+    }
+
+    #[test]
+    fn a_hop_is_asked_about_by_address_or_else_by_target_and_ttl() {
+        let range = TimeRange::new(0, 1);
+        let query = EventQuery::new(range, 10);
+        let answering = uplink_proto::reachability::HopRef {
+            ttl: 4,
+            address: Some("10.0.0.4".parse().unwrap()),
+            enrichment: None,
+        };
+        let silent = uplink_proto::reachability::HopRef {
+            address: None,
+            ..answering.clone()
+        };
+        assert_eq!(
+            HopIdentity::of("t1", &answering).blame_history_command(query),
+            ReadCommand::HopBlameHistory {
+                target_id: None,
+                address: Some("10.0.0.4".parse().unwrap()),
+                ttl: None,
+                query,
+            }
+        );
+        assert_eq!(
+            HopIdentity::of("t1", &silent).blame_history_command(query),
+            ReadCommand::HopBlameHistory {
+                target_id: Some("t1".into()),
+                address: None,
+                ttl: Some(4),
+                query,
+            }
+        );
     }
 
     #[test]
@@ -296,6 +418,17 @@ mod tests {
         }));
         let failure = report_from_response(decoded).unwrap_err();
         assert_eq!(failure.message(), "no such incident");
+    }
+
+    #[test]
+    fn a_rejected_theme_surfaces_the_agent_reason() {
+        let decoded = decode(Err(PillarError::Rejected {
+            code: "BadRequest".into(),
+            message: "invalid report theme: theme colour `danger` must be `#rrggbb`".into(),
+        }));
+        let failure = report_from_response(decoded).unwrap_err();
+        assert!(failure.message().contains("invalid report theme"));
+        assert!(failure.message().contains("danger"));
     }
 
     #[test]

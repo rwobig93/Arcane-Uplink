@@ -83,6 +83,8 @@ pub struct HistoryEntries {
     hovered: Option<(UnixMs, Arc<Table>)>,
     /// The bucket the pointer is over, whether or not its table has arrived.
     wanted: Option<UnixMs>,
+    /// The wanted bucket whose query failed; the range table stays on screen.
+    hover_failed: Option<UnixMs>,
     hover_generation: u64,
     cache: VecDeque<CachedBucket>,
 }
@@ -118,6 +120,7 @@ impl Default for HistoryEntries {
             range_generation: 0,
             hovered: None,
             wanted: None,
+            hover_failed: None,
             hover_generation: 0,
             cache: VecDeque::new(),
         }
@@ -137,6 +140,11 @@ fn settle_after_delay(generation: u64, slot: Slot) -> Task<Message> {
 }
 
 impl HistoryEntries {
+    #[cfg(test)]
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+
     pub fn set_filter(&mut self, filter: String) {
         self.filter = filter;
         self.apply_filter();
@@ -167,6 +175,7 @@ impl HistoryEntries {
         self.hover_generation += 1;
         self.load = Load::Loading;
         self.wanted = None;
+        self.hover_failed = None;
         self.cache.clear();
         if self.hovered.take().is_some() {
             self.rebuild();
@@ -178,6 +187,7 @@ impl HistoryEntries {
     /// range table without a query.
     pub fn on_hover(&mut self, ts: Option<UnixMs>, app: Option<&str>) -> Task<Message> {
         self.hover_generation += 1;
+        self.hover_failed = None;
         let Some(ts) = ts else {
             self.wanted = None;
             if self.hovered.take().is_some() {
@@ -265,8 +275,13 @@ impl HistoryEntries {
                 if generation != self.hover_generation {
                     return;
                 }
-                // A failed bucket keeps the range table on screen.
-                let Ok(table) = result else { return };
+                // A failed bucket keeps the range table on screen and says so.
+                let Ok(table) = result else {
+                    if self.wanted == Some(bucket) {
+                        self.hover_failed = Some(bucket);
+                    }
+                    return;
+                };
                 let table = Arc::new(Table::from(table));
                 if self.cache.len() == HOVER_CACHE {
                     self.cache.pop_front();
@@ -351,6 +366,9 @@ impl HistoryEntries {
         }
         if self.load == Load::Loading {
             line.push_str(" - updating...");
+        }
+        if self.hover_failed.is_some() && self.hover_failed == self.wanted {
+            line.push_str(" - Could not load this minute");
         }
         line
     }
@@ -552,6 +570,25 @@ mod tests {
         assert!(!entries.is_hovering());
         assert_eq!(entries.rows.len(), 2);
         assert!(entries.title().starts_with("Entries - "));
+    }
+
+    #[test]
+    fn a_failed_hover_is_noted_until_the_pointer_moves() {
+        let mut entries = entries();
+        load_range(&mut entries, vec![flow("a", "1.1.1.1")]);
+        let _ = entries.on_hover(Some(60_000), None);
+        let generation = entries.hover_generation;
+        entries.on_loaded(
+            generation,
+            Slot::Hover(60_000),
+            Err(Failure::Failed("boom".into())),
+            None,
+        );
+        assert!(!entries.is_hovering());
+        assert_eq!(entries.rows.len(), 1);
+        assert!(entries.summary().contains("Could not load this minute"));
+        let _ = entries.on_hover(Some(120_000), None);
+        assert!(!entries.summary().contains("Could not load this minute"));
     }
 
     #[test]

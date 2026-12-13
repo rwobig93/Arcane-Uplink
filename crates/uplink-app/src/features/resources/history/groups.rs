@@ -68,7 +68,9 @@ impl GroupId {
             ResourceMetric::GpuUtilPct | ResourceMetric::GpuMemoryUsedBytes => Self::Gpu,
             ResourceMetric::PressureCpuSomeAvg10
             | ResourceMetric::PressureMemorySomeAvg10
-            | ResourceMetric::PressureIoSomeAvg10 => Self::Pressure,
+            | ResourceMetric::PressureIoSomeAvg10
+            | ResourceMetric::PressureMemoryFullAvg10
+            | ResourceMetric::PressureIoFullAvg10 => Self::Pressure,
             ResourceMetric::TemperatureCelsius => Self::Sensors,
         }
     }

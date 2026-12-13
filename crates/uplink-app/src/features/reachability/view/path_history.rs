@@ -79,6 +79,22 @@ fn entry<'a>(change: &PathChange, open: bool, p: Palette) -> Element<'a, Message
     }
     let at = format_absolute(u64::try_from(change.ts_unix_ms).unwrap_or(0));
 
+    let header = row![text(at).size(14).color(p.text), muted_text(p, note)]
+        .spacing(12)
+        .align_y(Alignment::Center);
+    let ts = change.ts_unix_ms;
+    // The open state is transient and per dialog, so the emitted toggle only carries the click.
+    Collapsible::new(
+        ts.to_string(),
+        open,
+        header,
+        pair_table(change, p).padding(8),
+    )
+    .view(p, move |_| Message::TogglePathChange(ts))
+}
+
+/// The previous and new path of `change`, hop by hop.
+pub(super) fn pair_table<'a>(change: &PathChange, p: Palette) -> iced::widget::Column<'a, Message> {
     let heading = row![
         space().width(TTL_WIDTH),
         text("Before")
@@ -93,18 +109,7 @@ fn entry<'a>(change: &PathChange, open: bool, p: Palette) -> Element<'a, Message
     ]
     .spacing(12);
     let hops = column(change.pairs().into_iter().map(|pair| hop_row(pair, p))).spacing(8);
-    let header = row![text(at).size(14).color(p.text), muted_text(p, note)]
-        .spacing(12)
-        .align_y(Alignment::Center);
-    let ts = change.ts_unix_ms;
-    // The open state is transient and per dialog, so the emitted toggle only carries the click.
-    Collapsible::new(
-        ts.to_string(),
-        open,
-        header,
-        column![heading, hops].spacing(8).padding(8),
-    )
-    .view(p, move |_| Message::TogglePathChange(ts))
+    column![heading, hops].spacing(8)
 }
 
 fn hop_row<'a>(pair: HopPair, p: Palette) -> Element<'a, Message> {

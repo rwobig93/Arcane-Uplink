@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::format::time::ClockStyle;
+use uplink_core::{LookupKind, LookupProviders};
 
 pub const CONFIG_VERSION: u32 = 1;
 
@@ -182,6 +183,8 @@ pub struct UiConfig {
     #[serde(deserialize_with = "corner_radius_from_any")]
     pub corner_radius: u8,
     /// Feature-owned UI state such as expanded sections, keyed by dotted names in `config::keys`.
+    /// Sites opened by IP lookups, host lookups and web searches.
+    pub lookup_providers: LookupProviders,
     pub ui_state: BTreeMap<String, serde_json::Value>,
 }
 
@@ -212,6 +215,7 @@ impl Default for UiConfig {
             time_format: ClockStyle::default(),
             rounded_corners: false,
             corner_radius: UiConfig::DEFAULT_CORNER_RADIUS,
+            lookup_providers: LookupProviders::default(),
             ui_state: BTreeMap::new(),
         }
     }
@@ -303,5 +307,58 @@ mod tests {
         };
         let json = serde_json::to_string(&rounded).unwrap();
         assert_eq!(serde_json::from_str::<UiConfig>(&json).unwrap(), rounded);
+    }
+}
+
+impl UiConfig {
+    /// Logs a custom lookup template that no longer validates. It is kept as written so the
+    /// user can fix it in Settings; lookups refuse it until then.
+    pub fn log_invalid_lookup_templates(&self) {
+        for kind in [LookupKind::Ip, LookupKind::Host, LookupKind::Search] {
+            if let Err(error) = self.lookup_providers.choice(kind).template(kind) {
+                tracing::warn!(?kind, %error, "custom lookup address is not valid");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use uplink_core::ProviderChoice;
+
+    use super::*;
+
+    #[test]
+    fn lookup_providers_default_and_survive_a_round_trip() {
+        let mut config = UiConfig::default();
+        assert_eq!(config.lookup_providers, LookupProviders::default());
+        config.lookup_providers.search = ProviderChoice::Custom {
+            template: "https://s.example/?q={query}".into(),
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        assert_eq!(serde_json::from_str::<UiConfig>(&json).unwrap(), config);
+    }
+
+    #[test]
+    fn a_file_without_the_field_loads_the_defaults() {
+        let old: UiConfig = serde_json::from_str(r#"{"theme_id":"x"}"#).unwrap();
+        assert_eq!(old.lookup_providers, LookupProviders::default());
+    }
+
+    #[test]
+    fn an_invalid_custom_template_survives_load() {
+        let json = r#"{"lookup_providers":{"ip":{"kind":"custom","template":"http://nope/{query}"}}}"#;
+        let config: UiConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            config.lookup_providers.ip,
+            ProviderChoice::Custom {
+                template: "http://nope/{query}".into()
+            }
+        );
+        assert!(config
+            .lookup_providers
+            .ip
+            .template(LookupKind::Ip)
+            .is_err());
     }
 }

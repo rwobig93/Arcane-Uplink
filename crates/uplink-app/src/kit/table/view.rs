@@ -2,6 +2,7 @@ use iced::alignment::Vertical;
 use iced::widget::{column, container, mouse_area, row, space, text};
 use iced::{mouse, Element, Length, Padding};
 
+use super::super::context_row::ContextRow;
 use super::super::focus_button::focus_button;
 use super::super::scroll::{gutter_padding, ScrollPage};
 use super::column::{Column, ColumnWidth, SortDirection};
@@ -230,10 +231,18 @@ where
             }
         });
 
-    mouse_area(line)
+    let row = mouse_area(line)
         .on_press(wrap(TableMessage::Select(source)))
-        .on_double_click(wrap(TableMessage::Activate(source)))
-        .into()
+        .on_double_click(wrap(TableMessage::Activate(source)));
+    if !state.row_context() {
+        return row.into();
+    }
+    ContextRow::wrap(row, selected, move |trigger| {
+        wrap(TableMessage::Context {
+            row: source,
+            trigger,
+        })
+    })
 }
 
 #[cfg(test)]

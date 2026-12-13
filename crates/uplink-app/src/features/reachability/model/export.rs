@@ -6,10 +6,12 @@ use std::collections::BTreeMap;
 use time::OffsetDateTime;
 use uplink_proto::query::{SeriesPoint, UnixMs};
 use uplink_proto::reachability::{
-    AddressFamily, CheckKind, ProbeProtocol, ReachabilityEventRecord, ServiceCheck, TargetStatus,
+    AddressFamily, CheckKind, HopRef, ProbeProtocol, ReachabilityEvent, ServiceCheck, TargetStatus,
 };
 
-use super::incident_events::event_kind_of;
+use super::incident_detail::IncidentOutcome;
+use super::incident_events::{blamed_hop_of, event_kind_of};
+use super::incident_list::IncidentRow;
 use crate::format::{ExportCell, ExportTable};
 
 fn protocol_of(protocol: ProbeProtocol) -> String {
@@ -91,21 +93,70 @@ pub fn targets_table(statuses: &[TargetStatus]) -> ExportTable {
 }
 
 /// Incident log. The text is the agent-built `summary` verbatim, so an exported log and the
-/// alerts centre always read the same.
-pub fn incidents_table(records: &[ReachabilityEventRecord]) -> ExportTable {
+/// alerts centre always read the same. The cause columns come from the event itself and are
+/// empty when it names no hop or the hop has no recorded operator.
+pub fn incidents_table(rows: &[IncidentRow<'_>]) -> ExportTable {
     ExportTable::from_rows(
-        ["kind", "ts_unix_ms", "timestamp", "summary"],
-        records,
-        |record| {
+        [
+            "kind",
+            "ts_unix_ms",
+            "timestamp",
+            "summary",
+            "likely_cause_hop",
+            "likely_cause_operator",
+            "outcome",
+            "duration_ms",
+        ],
+        rows,
+        |row| {
+            let record = row.record;
             let ts = record.event.ts_unix_ms();
+            let cause = blamed_hop_of(&record.event);
             vec![
                 event_kind_of(&record.event).into(),
                 ts.into(),
                 iso_timestamp(ts).into(),
                 record.summary.as_str().into(),
+                cause.map(cause_hop_label).into(),
+                cause.and_then(cause_operator).into(),
+                outcome_label(row.outcome).into(),
+                outcome_duration_ms(row).into(),
             ]
         },
     )
+}
+
+fn cause_hop_label(hop: &HopRef) -> String {
+    match hop.address {
+        Some(address) => format!("{} ({address})", hop.ttl),
+        None => hop.ttl.to_string(),
+    }
+}
+
+fn cause_operator(hop: &HopRef) -> Option<String> {
+    let enrichment = hop.enrichment.as_ref()?;
+    match (&enrichment.as_name, enrichment.asn) {
+        (Some(name), _) => Some(name.clone()),
+        (None, Some(asn)) => Some(format!("AS{asn}")),
+        (None, None) => None,
+    }
+}
+
+fn outcome_label(outcome: IncidentOutcome) -> Option<&'static str> {
+    match outcome {
+        IncidentOutcome::Ongoing => Some("Open"),
+        IncidentOutcome::Resolved { .. } => Some("Resolved"),
+        IncidentOutcome::NotAnOutage => None,
+    }
+}
+
+/// How long the target was down, from the recovery that ended the outage or the recovery itself.
+fn outcome_duration_ms(row: &IncidentRow<'_>) -> Option<u64> {
+    match (row.outcome, &row.record.event) {
+        (IncidentOutcome::Resolved { down_for_ms, .. }, _) => Some(down_for_ms),
+        (_, ReachabilityEvent::EndpointRecovered { down_for_ms, .. }) => Some(*down_for_ms),
+        _ => None,
+    }
 }
 
 /// One named series of a time-series export.
@@ -140,8 +191,11 @@ pub fn time_series_table(series: &[NamedSeries<'_>]) -> ExportTable {
 #[cfg(test)]
 mod tests {
     use serde_json::Value;
-    use uplink_proto::reachability::{HttpMethod, ReachabilityEvent, TargetState};
+    use uplink_proto::reachability::{
+        HopEnrichment, HttpMethod, ReachabilityEventRecord, TargetState,
+    };
 
+    use super::super::incident_list::{visible_incidents, IncidentFilter, IncidentScope};
     use super::super::target_form::TargetFormValues;
     use super::*;
 
@@ -180,7 +234,19 @@ mod tests {
                 ReachabilityEvent::EndpointDown {
                     target_id: "t-1".into(),
                     consecutive_failures: 3,
-                    blamed_hop: None,
+                    blamed_hop: Some(HopRef {
+                        ttl: 3,
+                        address: Some("203.0.113.3".parse().unwrap()),
+                        enrichment: Some(HopEnrichment {
+                            rdns: None,
+                            asn: Some(64500),
+                            as_name: Some("Example Transit".into()),
+                            country: None,
+                            lat: None,
+                            lon: None,
+                            city: None,
+                        }),
+                    }),
                     ts_unix_ms: 1_700_000_000_000,
                 },
                 "loss begins at hop 3 (AS64500, Example)",
@@ -194,14 +260,37 @@ mod tests {
                 "recovered, summary with, a comma",
             ),
         ];
-        let table = incidents_table(&records);
+        let mut filter = IncidentFilter::default();
+        filter.set_scope(IncidentScope::WithRecoveries);
+        let rows = visible_incidents(&records, &filter);
+        let table = incidents_table(&rows);
 
         let parsed = ExportTable::parse_csv(&table.to_csv());
         assert_eq!(parsed.len(), records.len() + 1);
-        assert_eq!(parsed[0], ["kind", "ts_unix_ms", "timestamp", "summary"]);
+        assert_eq!(
+            parsed[0],
+            [
+                "kind",
+                "ts_unix_ms",
+                "timestamp",
+                "summary",
+                "likely_cause_hop",
+                "likely_cause_operator",
+                "outcome",
+                "duration_ms"
+            ]
+        );
         assert_eq!(parsed[1][0], "Target went down");
         assert_eq!(parsed[1][3], records[0].summary);
+        assert_eq!(parsed[1][4], "3 (203.0.113.3)");
+        assert_eq!(parsed[1][5], "Example Transit");
+        assert_eq!(parsed[1][6], "Resolved");
+        assert_eq!(parsed[1][7], "60000");
+        assert_eq!(parsed[2][0], "Target recovered");
         assert_eq!(parsed[2][3], records[1].summary);
+        assert_eq!(parsed[2][4], "", "a recovery names no cause");
+        assert_eq!(parsed[2][6], "", "a recovery is not an outage");
+        assert_eq!(parsed[2][7], "60000");
 
         let rows = json(&table);
         assert_eq!(rows.len(), records.len());

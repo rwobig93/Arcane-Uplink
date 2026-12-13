@@ -4,6 +4,7 @@
 
 mod arcs;
 mod basemap;
+mod edge_fade;
 mod embedded;
 mod endpoints;
 mod entries;

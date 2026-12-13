@@ -1,7 +1,7 @@
 //! Pure model of the event type settings: grouped rows and the editable draft.
 
 use uplink_proto::events::{
-    AppExclusion, Criticality, DirectionWatch, EventKind, EventSettings, EventSettingsError,
+    EntityExclusion, Criticality, DirectionWatch, EventKind, EventSettings, EventSettingsError,
     ExclusionList, KindSetting, NetworkFirstSeenOptions, PathProblem, PathStyle,
     ThroughputDirection, ThroughputWatch, WatchGuard, WatchList, MAX_EXCLUSIONS,
     MAX_THROUGHPUT_MBPS, MAX_WATCH_PATHS, MIN_THROUGHPUT_MBPS,
@@ -115,7 +115,8 @@ impl TypeGroup {
             | EventKind::InstallFailed => TypeGroup::Installs,
             EventKind::AgentUpdateAvailable
             | EventKind::AgentVersionChanged
-            | EventKind::AgentServiceChanged => TypeGroup::Updates,
+            | EventKind::AgentServiceChanged
+            | EventKind::EntityAction => TypeGroup::Updates,
             EventKind::DeviceAdded | EventKind::DeviceRemoved | EventKind::HardwareChanged(_) => {
                 TypeGroup::Devices
             }
@@ -156,6 +157,9 @@ pub fn kind_description(kind: &EventKind) -> &'static str {
         EventKind::AgentServiceChanged => {
             "The Arcane Uplink service starts, stops, loses its connection or degrades"
         }
+        EventKind::EntityAction => {
+            "Arcane Uplink ended a process, controlled a service, deleted or inspected files"
+        }
         EventKind::Other(_) => "Reported by a newer version of the Arcane Uplink service",
     }
 }
@@ -171,6 +175,8 @@ pub struct Row {
     /// default and it excludes no apps; "Reset to default" restores both with
     /// the setting.
     pub options_default: bool,
+    /// Labels of the entities excluded from this kind, in list order.
+    pub excluded: Vec<String>,
 }
 
 impl Row {
@@ -178,13 +184,15 @@ impl Row {
         self.setting == self.default && self.options_default
     }
 
-    /// Whether every term of the query appears in the label, description or group name.
+    /// Whether every term of the query appears in the label, description, group name or the
+    /// label of an excluded entity.
     pub fn matches(&self, query: &str) -> bool {
         let haystack = format!(
-            "{} {} {}",
+            "{} {} {} {}",
             event_kind_label(&self.kind),
             kind_description(&self.kind),
-            self.group.label()
+            self.group.label(),
+            self.excluded.join(" ")
         );
         search_field::matches(query, &haystack)
     }
@@ -204,6 +212,11 @@ pub fn effective_rows(settings: &EventSettings) -> Vec<Row> {
                     options_default: settings.network_first_seen.ignores_system(&kind)
                         == default_options.ignores_system(&kind)
                         && settings.exclusions_for(&kind).is_empty(),
+                    excluded: settings
+                        .exclusions_for(&kind)
+                        .iter()
+                        .map(|entry| entry.label.clone())
+                        .collect(),
                     kind,
                 });
             }
@@ -313,7 +326,7 @@ impl Draft {
     }
 
     /// Excludes `entry` from `kind`; unchanged when it is already excluded.
-    pub fn add_exclusion(&mut self, kind: &EventKind, entry: AppExclusion) {
+    pub fn add_exclusion(&mut self, kind: &EventKind, entry: EntityExclusion) {
         self.settings = self.settings.with_exclusion(kind, entry);
     }
 
@@ -321,7 +334,7 @@ impl Draft {
     /// the end changes nothing.
     pub fn remove_exclusion(&mut self, kind: &EventKind, index: usize) {
         if let Some(entry) = self.exclusions(kind).get(index) {
-            let app = entry.app_identity_id.clone();
+            let app = entry.key.clone();
             self.settings = self.settings.without_exclusion(kind, &app);
         }
     }
@@ -953,7 +966,7 @@ mod tests {
         ids.iter().fold(EventSettings::default(), |settings, id| {
             settings.with_exclusion(
                 &EventKind::NetworkThroughput,
-                uplink_proto::events::AppExclusion::new(*id, format!("{id}.exe"), None),
+                uplink_proto::events::EntityExclusion::new(*id, format!("{id}.exe"), None),
             )
         })
     }
@@ -962,7 +975,7 @@ mod tests {
         draft
             .exclusions(&EventKind::NetworkThroughput)
             .iter()
-            .map(|entry| entry.app_identity_id.clone())
+            .map(|entry| entry.key.clone())
             .collect()
     }
 
@@ -1036,7 +1049,24 @@ mod tests {
     #[test]
     fn only_kinds_with_exclusions_or_other_options_have_options() {
         assert!(kind_has_options(&EventKind::NetworkThroughput));
-        assert!(!kind_has_options(&EventKind::InstallAdded));
+        assert!(kind_has_options(&EventKind::InstallAdded));
+        assert!(kind_has_options(&EventKind::ReachabilityIncident));
+        assert!(!kind_has_options(&EventKind::AgentUpdateAvailable));
+        assert!(!kind_has_options(&EventKind::AgentVersionChanged));
+    }
+
+    #[test]
+    fn search_finds_a_kind_by_an_excluded_entity_label() {
+        let settings = EventSettings::default().with_exclusion(
+            &EventKind::InstallAdded,
+            uplink_proto::events::EntityExclusion::new("k", "Zebra Tool", None),
+        );
+        let rows = effective_rows(&settings);
+        let added = rows.iter().find(|r| r.kind == EventKind::InstallAdded).unwrap();
+        let updated = rows.iter().find(|r| r.kind == EventKind::InstallUpdated).unwrap();
+        assert_eq!(added.excluded, ["Zebra Tool"]);
+        assert!(added.matches("zebra"));
+        assert!(!updated.matches("zebra"));
     }
 
     #[test]
