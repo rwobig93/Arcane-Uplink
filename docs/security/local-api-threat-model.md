@@ -1,11 +1,15 @@
 # Local REST API - threat model
 
-Scope: the optional local read-only REST API added by item 5-2
-(`crates/uplink-agent/src/local_api/`). It is **disabled by default** and must
-stay disabled in every packaged default profile (items 4-1/4-2).
+Audience: maintainers changing the local API, and anyone deciding whether to enable it.
+
+Scope: the optional local read-only REST API (`crates/uplink-agent/src/local_api/`). It is **disabled by default** and must
+stay disabled in every packaged default profile.
+
+The API serves `GET /v1/health` and `GET /v1/<resource>` for the Read-tier resources `ReadSource::resources` lists
+(`crates/uplink-agent/src/runtime/read_source.rs`); every other path is `404`. The `alerts` pillar and the `actions` pillar are deliberately not exposed.
 
 Companion document to `docs/security/privilege-boundary-review.md`, which
-covers the IPC surface and the outbound service checks
+covers the IPC surface and the outbound service checks.
 
 ## What is being protected
 
@@ -37,7 +41,7 @@ anything
 | T1 | A remote host reaches the API | Bind is hardcoded to `127.0.0.1`; the bind address is not configurable, which is how such surfaces end up on `0.0.0.0`. Connections whose peer is not loopback are dropped before parsing |
 | T2 | A local unprivileged process reads privileged data | A bearer token of at least 32 characters is required on every request; `LocalApi::new` refuses to start with a shorter one. The token is stored with the same protection as notifier secrets (OS keyring; `0600` file under the agent root on headless Linux - see `crates/uplink-agent/src/alerts/secrets.rs`) |
 | T3 | A web page in the user's browser calls the API (CSRF / DNS rebinding) | Any request carrying an `Origin` header is refused with `403`. No `Access-Control-Allow-*` header is ever emitted, so a browser cannot read a reply even if one were produced. Requests are `GET`-only, so there is nothing for a form post to trigger |
-| T4 | The API is used to change system state | There are no mutating routes, and every method other than `GET`/`HEAD` is refused with `405`. The `ReadSource` trait exposes only `get`, so no implementation can add actuation. Monitoring and alerting is the entire scope (decision 2026-09-13); actuation belongs to a future Act-tier IPC surface with real peer authorisation |
+| T4 | The API is used to change system state | There are no mutating routes, and every method other than `GET`/`HEAD` is refused with `405`. The `ReadSource` trait exposes only `get`, so no implementation can add actuation. Monitoring and alerting is the entire scope (decision 2026-09-13); actuation belongs to the Act-tier `actions` pillar over IPC, which has real peer authorisation and is not reachable from this API |
 | T5 | Denial of service against the privileged process | Fixed-window rate limit of 20 requests per second; requests are capped at 8 KiB and the connection is dropped past that; every response sets `Connection: close`. Each connection is served on its own task (at most 16 at once) and a peer that stalls for 5 seconds between reads is dropped, so an idle connection cannot block other clients or hold the listener |
 | T6 | Token leaks through logs or responses | The token is never included in a response body or an error message, and error bodies are fixed strings rather than echoes of the request |
 | T7 | Response contents are misinterpreted by a browser | `Content-Type: application/json`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` on every response |

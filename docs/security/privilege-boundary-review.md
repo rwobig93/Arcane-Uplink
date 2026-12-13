@@ -1,21 +1,26 @@
-# Privilege boundary security review (item 4-3)
+# Privilege boundary security review
 
 Static review of `uplink-agent` as a local privilege-escalation and abuse target, plus the IPC
 surface, privileged operations, data paths, untrusted input handling and supply chain around it.
-Date: 2026-09-15. Method: source review plus targeted `cargo test` and greps. No elevated
+Initial review 2026-09-15, extended with each boundary added since (latest 2026-12-13). Method: source review plus targeted `cargo test` and greps. No elevated
 operation was performed (no service install, no driver load, no live polkit prompt).
 
-Audience: agents and maintainers. Every finding carries a severity, whether it is reachable by an
-unelevated local user or only by a local administrator, a `file:line` pointer, and a recommended
-fix. This review reports fixes as recommendations; it does not implement them. The only code added
-is a boundary test (`crates/uplink-agent/tests/act_tier_surface.rs`).
+Audience: maintainers and contributors who change code across a privilege boundary. Every finding
+carries a severity, whether it is reachable by an unelevated local user or only by a local
+administrator, a pointer into the source and the fix or the reason it is accepted. Pointers use
+paths and symbol names; line numbers drift, so treat a `:line` suffix as a hint and search for the
+symbol. Dated sections record when a decision was made.
 
-Status note (2026-12-01): the desktop UI is now the iced app (`crates/uplink-app` over
-`crates/uplink-host`); the Tauri host it replaced (`ui/src-tauri`, the React frontend, its
-capability files and `command_acl.rs`) no longer exists. Pointers into `ui/` in the dated
-sections below are kept as the record of what was reviewed at the time and resolve only in git
-history. Where the boundary itself changed, the relevant section carries a status line. The
-agent-side findings are unaffected.
+The desktop UI is the iced app (`crates/uplink-app` over `crates/uplink-host`). An earlier webview
+host (`ui/src-tauri` and a React frontend) no longer exists; the findings that mention it (F5, F6
+and M4) describe what was reviewed at the time. Where a boundary changed,
+the section carries a status line.
+
+Reading order: [Trust boundaries](#trust-boundaries) is the index (B1 to B20), [Findings](#findings)
+holds the numbered findings with their status, [Known limitations](#known-limitations) lists what
+is open and why, and the per-feature sections after "Verified clean" cover boundaries added later
+(updates, GeoIP, PawnIO, journal access, entity actions, the Linux root helper and the two Windows
+elevated helpers). To report a vulnerability, see [README.md](README.md).
 
 ## Trust boundaries
 
@@ -23,17 +28,17 @@ agent-side findings are unaffected.
 |---|---|---|---|---|
 | B1 | UI process -> agent (Windows named pipe `\\.\pipe\arcane-uplink`) | any interactive local user | pipe DACL + `PIPE_REJECT_REMOTE_CLIENTS` + token impersonation (`crates/uplink-proto/src/transport/windows.rs:175`, `crates/uplink-proto/src/transport/policy.rs:47`) | holds |
 | B2 | UI process -> agent (Unix socket `/run/arcane-uplink/agent.sock`) | members of group `arcane-uplink` | socket mode 0660 + `SO_PEERCRED` + start-time pinning (`crates/uplink-proto/src/transport/unix.rs:85`, `:131`) | holds |
-| B3 | Request tier -> privileged operation | any admitted client | authorisation middleware before dispatch (`crates/uplink-agent/src/dispatch.rs:241`) | holds; on Windows every `Configure` command also passes a three-class consent gate - `Privileged` needs elevation, `Egress` an interactive user (item 20-13) - see F4 |
-| B4 | Agent -> outside world (notifier HTTP, SMTP, probes) | any `Configure`-tier caller; on Windows any interactive local user with no elevation since item 20-13 | shared egress guard (`crates/uplink-core/src/net_guard/`), probe volume bounds (`reachability/common/limits.rs`), and a consent gate refusing non-interactive and unidentified callers (`reachability/consent.rs`) | F2, F3 fixed; F4 decided (item 20-13 residual accepted) |
+| B3 | Request tier -> privileged operation | any admitted client | authorisation middleware before dispatch (`crates/uplink-agent/src/dispatch.rs:241`) | holds; on Windows every `Configure` command also passes a three-class consent gate - `Privileged` needs elevation, `Egress` an interactive user - see F4 |
+| B4 | Agent -> outside world (notifier HTTP, SMTP, probes) | any `Configure`-tier caller; on Windows any interactive local user with no elevation | shared egress guard (`crates/uplink-core/src/net_guard/`), probe volume bounds (`reachability/common/limits.rs`), and a consent gate refusing non-interactive and unidentified callers (`reachability/consent.rs`) | F2, F3 fixed; F4 decided (residual accepted) |
 | B5 | Agent secrets -> any reader | any `Read`-tier caller, any local user with DB read access | keyring / 0600 file + write-only IPC contract (`crates/uplink-proto/src/alerts.rs:10`) | holds; error strings are URL- and token-free, see F1 |
 | B6 | Agent data dir / logs -> other local users | any local user (Windows), group members (Linux) | directory ACL/mode (`crates/uplink-agent/src/secure_dir.rs:32`) | restricted to SYSTEM/Administrators (Windows) and `0700` (Unix); packaging lags, see M1 |
 | B7 | Agent binary/bytecode integrity | local administrator / service manager | embedded eBPF object, quoted service ImagePath | holds except the eBPF env override, see M2 |
 | B8 | UI decisions -> agent | the UI process, unprivileged unless the user relaunched it elevated on Windows | agent re-derives tier and re-authorises every request | holds, see "Verified clean"; an elevated UI passes the `Privileged` class, see "Elevated desktop app" |
 | B9 | Agent -> release host (manifest + package download) | the release server and the network path; no IPC caller chooses the destination | compile-time `MANIFEST_URL`, HTTPS only, asset URL must equal `<RELEASE_BASE_URL>v<V>/downloads/<asset>` (`crates/uplink-agent/src/updates/checker.rs`) | added 2026-09-21, see "In-app updates" |
 | B10 | Release package -> code the agent runs as SYSTEM / root | whoever can publish a release | sha256 + minisign against the embedded key `packaging/updater/updater.pub` (`updates/verify.rs`), signed file name must name the expected asset | added 2026-09-21, see "In-app updates" |
-| B11 | Windows: verified package -> SYSTEM-launched NSIS installer -> relaunched UI per session | any interactive user (may request the install, item 12-7) | SYSTEM/Administrators-only staging dir, locked handle + re-hash before launch, UI relaunch only as the recorded session's own user (`updates/install_windows.rs`, `updates/relaunch_windows.rs`) | added 2026-09-21, see "In-app updates" |
+| B11 | Windows: verified package -> SYSTEM-launched NSIS installer -> relaunched UI per session | any interactive user (may request the install) | SYSTEM/Administrators-only staging dir, locked handle + re-hash before launch, UI relaunch only as the recorded session's own user (`updates/install_windows.rs`, `updates/relaunch_windows.rs`) | added 2026-09-21, see "In-app updates" |
 | B12 | Linux: agent account -> root update helper | the `arcane-uplink` service account | polkit rule scoped to start of one unit, helper re-verifies everything it installs (`updates/install_linux.rs`, `dist/linux/50-arcane-uplink.rules`) | added 2026-09-21; fails closed on Ubuntu 22.04, see "In-app updates" |
-| B13 | Windows: unelevated app -> elevated consent helper (`uplink-agent elevated-consent`) | any process running as the interactive user | a fixed allow-list, the sha256 of the approved request pinned on the elevated child's command line, a 120 s freshness window, an elevation self-check and a name-shape check on the `--request` argument, all inside the elevated process (`crates/uplink-agent/src/consent/`) | added 2026-09-26, item 19-8; inert since 2026-09-28 (item 20-13: empty allow-list, performs nothing), removal planned; see "In-the-moment elevation consent" |
+| B13 (removed) | Windows: unelevated app -> elevated consent helper (`uplink-agent elevated-consent`) | any process running as the interactive user | a fixed allow-list, the sha256 of the approved request pinned on the elevated child's command line, a 120 s freshness window, an elevation self-check and a name-shape check on the `--request` argument, all inside the elevated process (the deleted `crates/uplink-agent/src/consent/`) | added 2026-09-26, removed 2026-12-02; historical, see "Removed: elevated consent helper" |
 | B14 | Agent -> GeoIP host (DB-IP Lite database download) | the DB-IP server and the network path; an IPC caller chooses only whether and when, never the destination | compile-time `https://download.db-ip.com/free/` URL, HTTPS only, 256 MiB download cap, mmdb open + test lookup before install (`crates/uplink-enrich/src/updater.rs`, `crates/uplink-agent/src/runtime/geoip_provisioner.rs`) | added 2026-12-03; no checksum, see M3 and "GeoIP database downloads" |
 | B15 | Windows: agent (SYSTEM) -> PawnIO kernel driver; unelevated app -> elevated PawnIO installer | the agent's own sampler thread only (no IPC command reaches it); the interactive user for the installer, through a UAC prompt | device ACL `D:P(A;;GA;;;SY)(A;;GA;;;BA)` from PawnIO's INF, `Privileged`-mode-only construction, module blobs pinned by SHA-256 before load, refusal under test signing or kernel debugging (`crates/uplink-collectors/src/resources/windows/cpu_die_temp.rs`); installer in the administrator-only install directory, launched with `runas` (`crates/uplink-app/src/platform/elevation.rs` `Elevation::run_elevated`) | added 2026-12-08, see "CPU package temperature through PawnIO" |
 | B16 | Linux: system journal -> agent account (group `systemd-journal`) | any unit, process or user that writes to the journal; the agent only reads | `SupplementaryGroups=systemd-journal` in the unit, `journalctl` read-only with fixed match terms, only the fields of the five Reliability record kinds kept (`crates/uplink-collectors/src/installs/linux/reliability/`) | added 2026-12-08, see "System journal read access (Linux, 2026-12-08)" |
@@ -43,6 +48,25 @@ agent-side findings are unaffected.
 | B20 | Windows: unelevated app -> elevated MFT scan helper (`uplink-agent elevated-scan`) | any process running as the interactive user can write a scan request and raise the prompt; only an approved prompt starts the helper, which then reads one internal NTFS volume raw | the B19 request checks with `kind` `volume_scan`, exact pipe name, volume GUID path and app pid shapes before any pipe or volume is opened, eligibility re-checked inside the elevated process, output-only pipe created first by the app (first instance, local clients only, DACL for the user and Administrators), both pid checks, identification-level SQOS on the helper side, untrusted-input frame reader in the app, 10 minute lifetime (`crates/uplink-agent/src/elevated/scan.rs`, `crates/uplink-osops/src/scan/ntfs/frame.rs`, `crates/uplink-app/src/features/resources/storage/fast_scan.rs`) | added 2026-12-13, see "Elevated MFT scan helper (Windows)" |
 
 ## Findings
+
+| Finding | Severity | Status |
+|---|---|---|
+| F1 notifier errors leak secrets | high | resolved |
+| F2 SSRF from the agent | high | resolved (shared `net_guard`) |
+| F3 unbounded probe volume | high | resolved |
+| F4 Windows `Configure` consent | high | decided; residual accepted |
+| F5 service check URLs readable | high | resolved |
+| F6 alert channel fields readable | high | resolved, encrypted at rest |
+| M1 database and logs readable | medium | resolved |
+| M2 eBPF object override | medium | resolved |
+| M3 GeoIP download integrity | medium | accepted, see B14 |
+| M4 webview CSP | medium | closed by removal of the webview |
+| M5 secret store path | medium | open, see Known limitations |
+| L1 IPC connection cap on Linux | low | open, see Known limitations |
+| L2 `--log-dir` unchecked on Linux | low | open, see Known limitations |
+| L3 unknown data coerced to 0 | low | open, see Known limitations |
+| L4 DLL search order | low | resolved |
+| L5 data-dir env in privileged mode | low | resolved |
 
 Severity: critical / high / medium / low. "Unelevated" means a standard interactive user on
 Windows or a member of `arcane-uplink` on Linux; "admin" means the operation already requires
@@ -73,7 +97,7 @@ a query parameter. Redact `NotifierError::RemoteRejected { body }` to a length-c
 excerpt (`webhook.rs:70`). Add a regression test asserting the secret never appears in
 `actions_log` or in an `ActionsLog` response.
 
-Status: **resolved 2026-09-15** (item 4-5). `NotifierError::http` maps transport failures through
+Status: **resolved 2026-09-15**. `NotifierError::http` maps transport failures through
 `reqwest::Error::without_url()`, so only the fixed kind string survives; `RemoteRejected` now
 carries the status code alone and the remote body is never read; the Gotify application token
 moved from the query string to the `X-Gotify-Key` header
@@ -100,7 +124,7 @@ Recommendation: validate notifier destinations - require `https` (allow `http` o
 opted-in hosts), resolve and reject loopback/link-local/private/bogon addresses unless the user
 opts in per channel, cap redirects, and cap the echoed response body.
 
-Status: **resolved 2026-09-15** (item 4-5). New `crates/uplink-agent/src/alerts/url_guard.rs`
+Status: **resolved 2026-09-15**. New `crates/uplink-agent/src/alerts/url_guard.rs`
 holds the policy: `https` only, and every destination - IP literal or resolved DNS answer - is
 classified against unspecified/loopback/private/link-local/CGNAT/unique-local/benchmarking/
 documentation/multicast/broadcast/reserved ranges (IPv4-mapped and NAT64 addresses are unwrapped
@@ -111,7 +135,7 @@ sets 5 s connect / 15 s total timeouts, and never reads the remote body - `Remot
 the status only, removing the oracle. SMTP channels are validated by host/port through the same
 guard. Tests: table-driven `url_guard` cases per rejected range, plus
 `alerts::service::tests::channels_pointing_at_internal_destinations_are_refused_on_save`.
-Residual: the connection is not pinned to the checked address, and item 5-2 has a parallel
+Residual: the connection is not pinned to the checked address, and service checks had a parallel
 validator for service checks - consolidating both into a shared crate is a follow-up.
 
 **Consolidation (2026-09-15).** Both residuals above are closed. The two independently written
@@ -138,7 +162,7 @@ per-target LAN and plaintext opt-ins. Unspecified, multicast, broadcast, documen
 benchmarking and reserved space is refused for every caller, opted in or not. Merged test suite:
 `crates/uplink-core/tests/net_guard.rs`.
 
-**Who can reach this path (2026-09-28, item 20-13).** `UpsertChannel` (remote kinds),
+**Who can reach this path (2026-09-28).** `UpsertChannel` (remote kinds),
 `SetChannelSecret` and `TestChannel` no longer require an elevated token on Windows; any interactive
 user may run them (see F4). The guard above is therefore the bound on where a standard user can make
 the agent send, and it applies to that caller unchanged:
@@ -167,7 +191,7 @@ range, minimum `ping_interval_secs` (e.g. 5 s), a maximum target count (e.g. 64)
 probe-rate budget. Reject out-of-range values with `BadRequest` rather than silently clamping, so
 the UI can surface it. Add regression tests asserting each cap.
 
-Status: **resolved 2026-09-15** (item 4-5, finishing what item 5-2 started). `ProbeLimits`
+Status: **resolved 2026-09-15** (finishing the service-check bounds). `ProbeLimits`
 (`crates/uplink-collectors/src/reachability/common/limits.rs`) bounds every probe-volume field of
 *every* target, not only the ones carrying a service check: at most 64 targets, `ping_count`
 1..=60, `max_hops` 1..=64, `ping_interval_secs` and `trace_interval_secs` 5..=86400 s, `timeout_ms`
@@ -180,7 +204,7 @@ not restated in `ProbeLimits`, so the two cannot disagree. An out-of-range value
 with `BadRequest` naming the field, never clamped (`ReachabilityEngine::upsert_target`), and
 `PingOptions::for_target`/`TraceOptions::for_target` re-check at the probe path, so a target that
 arrived another way - persisted by an older build, or written straight into the settings store -
-cannot send either. What item 5-2 already covered: `ping_interval_secs`, `timeout_ms` and the
+cannot send either. What service checks already covered: `ping_interval_secs`, `timeout_ms` and the
 condition count, but only when `target.check.is_some()`; target count, `ping_count`, `max_hops`
 and `trace_interval_secs` were unbounded for every target. Tests (table-driven, just inside
 accepted and just outside refused): `probe_volume_bounds_are_refused_not_clamped`,
@@ -194,7 +218,7 @@ the class and the platform rule defined once in
 `crates/uplink-collectors/src/reachability/consent.rs` and `uplink_agent::authz` re-exporting
 `ConsentClass` and delegating `ConsentGate::check` to it.
 
-**Who can reach this path (2026-09-28, item 20-13).** `UpsertTarget` and `RunNow` no longer require
+**Who can reach this path (2026-09-28).** `UpsertTarget` and `RunNow` no longer require
 an elevated token on Windows; any interactive user may run them (see F4). `ProbeLimits` is therefore
 the bound on what a standard user can make the agent send, and it applies to that caller unchanged:
 `probe_limits_still_bound_an_admitted_interactive_caller`
@@ -215,7 +239,7 @@ So on Windows any standard user (or any code running in their session) can recon
 LocalSystem agent with no prompt: write channel secrets, trigger outbound requests (F2), create
 probe targets (F3), change alert rules and quiet hours, force an installs rescan, and change the
 agent's log level (`crates/uplink-agent/src/agent_pillar.rs:102`). Combined with F1 they can also
-read back previously configured webhook secrets. This is a deliberate tier mapping from item 1-1,
+read back previously configured webhook secrets. This is a deliberate tier mapping,
 but the two platforms enforce materially different trust levels for identical operations.
 
 Recommendation: decide the intended Windows policy explicitly. Either require an elevated admin
@@ -224,7 +248,7 @@ the egress-capable subset (`SetChannelSecret`, `TestChannel`, `UpsertChannel`, r
 `UpsertTarget`/`RunNow`) behind an elevation/consent check. Document whichever is chosen in the
 threat model, because the current asymmetry is easy to mistake for parity.
 
-Status: **decided 2026-09-28** (item 20-13, superseding the 2026-09-15 resolution from item 4-5).
+Status: **decided 2026-09-28** (superseding the 2026-09-15 resolution).
 The history matters for reading the code, so it is kept below the current model.
 
 **Current model: three consent classes.** `Configure` still admits an interactive token on Windows
@@ -277,7 +301,7 @@ agent's actions. Tests: `authz::tests::polkit_action_follows_the_consent_class_o
 `dispatch::tests::configure_commands_carry_their_consent_class_to_the_authorizer`, and
 `packaging/linux/tests/polkit-rules.test.mjs` (policy defaults and action ids match the agent).
 
-**User decision (2026-09-28, item 20-13, "narrow" scope).** The user asked that adding a
+**User decision (2026-09-28, "narrow" scope).** The user asked that adding a
 reachability target, running it now, adding a remote alert channel, setting its secret and
 test-sending it work for any interactive user with no elevation and no elevation messaging: the
 agent runs as SYSTEM and acts on behalf of the signed-in user. Of the two scopes offered, the user
@@ -314,21 +338,21 @@ encryption. A user can also see and remove another user's targets and channels, 
 tests against synthetic peer credentials; a run against the installed service and
 `cargo xtask agent --privileged` confirming no prompt or elevation message appears is pending.
 
-**History.** On 2026-09-15 (item 4-5) the user chose the second option above: `Configure` kept
+**History.** On 2026-09-15 the user chose the second option above: `Configure` kept
 admitting an interactive token, but the whole egress-capable subset - including `SetLocalApi` and
 `RotateLocalApiToken` - required an elevated administrator (or SYSTEM) token, and anything
-unclassified defaulted to `Egress`. On 2026-09-26 (item 19-8) that elevation became obtainable in the
-moment through a short-lived elevated helper (see "In-the-moment elevation consent"), for
-reachability `UpsertTarget` only. On 2026-09-28 (item 20-12) `TestChannel` was refined by the stored
+unclassified defaulted to `Egress`. On 2026-09-26 that elevation became obtainable in the
+moment through a short-lived elevated helper (see "Removed: elevated consent helper"), for
+reachability `UpsertTarget` only. On 2026-09-28 `TestChannel` was refined by the stored
 channel's kind, because it carries only a channel id: `AlertsService::handle` looks up the *stored*
 channel before the consent check and reuses `ConsentPolicy::channel_class`, so a desktop-toast
 test-send is a `LocalSetting`; an id with no stored channel is never passed to `channel_class` and
-stays `Egress` (fail closed). That refinement is kept. Item 20-13 then made the 19-8 helper's only
-row unnecessary; the helper's allow-list is now empty and it performs nothing.
+stays `Egress` (fail closed). That refinement is kept. The helper's only use, `UpsertTarget`, moved to the `Egress` class that any
+interactive user may run, which left its allow-list empty; the helper was later deleted.
 
 ### F5 (high, unelevated) Service check URLs are returned in full to any `Read`-tier caller
 
-Found 2026-09-15 (item 5-4), tracked as item 4-6. `ReadCommand::Targets` and `ReadCommand::Target`
+Found 2026-09-15, and fixed afterwards. `ReadCommand::Targets` and `ReadCommand::Target`
 returned each `TargetStatus` with the stored `Target` cloned verbatim
 (`crates/uplink-collectors/src/reachability/service.rs:287`, `:595` at `0a5168b`), so
 `ServiceCheck.kind` `CheckKind::Http { url }` (`crates/uplink-proto/src/reachability.rs:217`) left
@@ -340,7 +364,7 @@ settings store was returned with its credentials too. Same class as F1: a secret
 through a `Read`-tier response. The incident report model already excluded `ServiceCheck` for this
 reason (`crates/uplink-agent/src/runtime/reports.rs`); the read commands did not.
 
-Status: **resolved 2026-09-16** (item 4-6). Decision: the check URL is treated like a channel
+Status: **resolved 2026-09-16**. Decision: the check URL is treated like a channel
 secret, because the edit form does not need the full URL to be usable - it needs to identify the
 target and to not lose the URL on re-save. Read-tier responses carry `SafeUrl::redacted` (scheme,
 host, port, path) plus a new additive `ServiceCheck::url_set` flag
@@ -359,7 +383,7 @@ host, port, path) plus a new additive `ServiceCheck::url_set` flag
   is not stored is `BadRequest`. The flag never persists. Clearing is explicit - changing the
   check kind or removing the check.
 
-The UI form (`ui/src/features/reachability/lib/checkForm.ts`, `components/CheckFields.tsx`) shows
+The check form shows
 the redacted form with "Replace URL", mirroring the channel secret form, and never echoes the
 display form back. Regression tests: `crates/uplink-agent/tests/read_tier_url_redaction.rs`
 (IPC `Targets`/`Target` and the live local REST API body carry no userinfo or query; edit-and-resave
@@ -377,7 +401,7 @@ resolved as F6.
 
 ### F6 (high, unelevated) Alert channel fields that grant access are returned to any `Read`-tier caller
 
-Found 2026-09-16 by the F5 neighbour audit, tracked as item 4-11. `ReadCommand::Channels` built each
+Found 2026-09-16 by the F5 neighbour audit, and fixed afterwards. `ReadCommand::Channels` built each
 `ChannelView` from the stored `ChannelConfig` cloned verbatim (`crates/uplink-agent/src/alerts/service.rs:199`
 at `0a5168b`), so every admitted IPC client received the ntfy `topic`, the full ntfy and Gotify
 `server_url` and the SMTP `username`. On a public ntfy server the topic name is the only access
@@ -388,7 +412,7 @@ secrets themselves (webhook/Discord/Slack URL, ntfy/Gotify token, SMTP password)
 write-only. The `alerts` pillar is not a local REST API resource
 (`crates/uplink-agent/src/runtime/read_source.rs`), so exposure was IPC `Read` tier only.
 
-Status: **resolved 2026-09-16** (item 4-11). Classification, conservative where a field could grant
+Status: **resolved 2026-09-16**. Classification, conservative where a field could grant
 access:
 
 | Kind | Field | `Read` tier | Reason |
@@ -418,8 +442,7 @@ channel; they are redacted at `Read` tier with additive `#[serde(default)]` `*_s
   value the channel does not have (other kind, none or empty) is `BadRequest`. The flags never
   persist. Clearing is explicit - replacing with an empty value, or for the username, no value.
 
-The UI form (`ui/src/features/alerts/components/{ChannelForm,WriteOnlyField}.tsx`,
-`lib/channelKinds.ts`) shows the origin or "set" with a Replace action, mirroring the channel
+The channel form shows the origin or "set" with a Replace action, mirroring the channel
 secret, starts from `channelForEdit` so the redacted text is never an input value and never sent
 back. Regression tests: `crates/uplink-agent/tests/alert_channel_redaction.rs` (the wired agent's
 IPC `Channels` response as a `Read`-tier caller carries no topic, path, userinfo, query or username;
@@ -440,8 +463,8 @@ summary). Residual, not changed: Gotify skips the save-time destination check wh
 (`build_notifier` requires the token before `check_url`, `crates/uplink-agent/src/alerts/notify/mod.rs:225`),
 so an unacceptable Gotify URL can be stored - it is still refused on send and when the token is set,
 and its `Read` form fails closed. The withheld values remain readable to anyone who can read the
-settings table directly (M1). Both residuals are now closed: the Gotify save-time check by item 4-14,
-and the settings-table exposure by item 4-15, which encrypts these fields at rest (see M1).
+settings table directly (M1). Both residuals are now closed: the Gotify save-time check,
+and the settings-table exposure by encrypting these fields at rest (see M1).
 
 ### M1 (medium, unelevated) Monitoring database and logs are readable by every local user
 
@@ -462,19 +485,20 @@ Recommendation: drop the `BU` ACE from the data root (keep it only for a logs su
 user-readable logs are wanted) and use `0700`/`UMask=0077` for `/var/lib/arcane-uplink`, so that
 reads go through the IPC tier check instead of the filesystem.
 
-Status: **partially resolved 2026-09-15** (item 4-5). `SECURE_DIRECTORY_SDDL` is now
+Status: **resolved 2026-09-15**, packaging completed later. `SECURE_DIRECTORY_SDDL` is now
 `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` - SYSTEM and Administrators only, no `BU` ACE
 (`crates/uplink-agent/src/secure_dir.rs`), asserted by
 `secure_dir::tests::creates_protected_directory_and_quarantines_untrusted_owner`. On Unix,
 `StoreConfig::ensure_data_directory` creates the data root `0700` and tightens an existing looser
 directory, called from `StoreConfig::resolve` (`crates/uplink-store/src/config.rs`).
-**Still open**, both outside item 4-5's ownership: the Windows installer re-applies the old DACL
-including `(A;OICI;0x1200a9;;;BU)` (`packaging/windows/scripts/common.ps1:28`), and the packaged
-unit still sets `UMask=0007` with `StateDirectoryMode=0750`/`LogsDirectoryMode=0750`
-(`crates/uplink-agent/dist/linux/arcane-uplink-agent.service:29`), which must become `0077`/`0700`
-for the mode fix to survive a package install.
+The two packaging gaps are closed: the packaged unit sets `UMask=0077` with
+`StateDirectoryMode=0700` and `LogsDirectoryMode=0700`
+(`crates/uplink-agent/dist/linux/arcane-uplink-agent.service`), and the Windows installer applies the
+protected SYSTEM and Administrators DACL to the data directory (`packaging/windows/scripts/common.ps1`;
+its install-directory SDDL grants Users read and execute only, which is the program files, not the data).
+Status: resolved.
 
-**Alert channel fields encrypted at rest (2026-09-17, item 4-15).** The fields F6 withholds at
+**Alert channel fields encrypted at rest (2026-09-17).** The fields F6 withholds at
 `Read` tier - ntfy topic, ntfy and Gotify server URL, SMTP username - are no longer stored in
 plaintext in the `settings` table (`alerts.channels`).
 `ChannelFieldCipher` (`crates/uplink-agent/src/alerts/channel_cipher.rs`) encrypts them at the
@@ -511,7 +535,7 @@ settings-store boundary only (`AlertsHub::save_channels` and `AlertsHub::load_wi
   asks for a reseal, a missing key fails closed and is not regenerated over ciphertext, a wrong or
   corrupt key fails closed and is never replaced).
   `alerts::service::tests::a_lost_field_key_leaves_encrypted_channels_unusable_and_degraded`, and
-  the 4-11 hub tests now assert that the raw stored bytes carry no sensitive value and deliver after
+  the alerts hub tests now assert that the raw stored bytes carry no sensitive value and deliver after
   a reload from ciphertext. `crates/uplink-agent/tests/alert_channel_encryption.rs` runs the wired
   agent over a legacy plaintext channel list and asserts on the raw SQLite `settings` row. Each
   test was revert-checked.
@@ -530,7 +554,7 @@ the test failed as expected (`left: 488, right: 448`), the file was restored byt
 falling back to the build-time embedded bytes and then `/usr/lib/arcane-uplink/uplink-ebpf.bpf.o`
 (`crates/uplink-collectors/src/network/linux/ebpf/object.rs:64`, embed at `:21`). The bytes are
 handed straight to `EbpfLoader::load`
-(`crates/uplink-collectors/src/network/linux/ebpf/mod.rs:231`). Item 4-3's invariant is that the
+(`crates/uplink-collectors/src/network/linux/ebpf/mod.rs:231`). The invariant of this review is that the
 agent only ever loads code embedded at build time, never a runtime-suppliable path. Exploitation
 requires control of the agent's environment (root, the unit file, or a packaging bug), and the
 agent holds `CAP_BPF`/`CAP_PERFMON`, so a planted object runs with kernel-level tracing reach.
@@ -562,13 +586,13 @@ checksum is added. See "GeoIP database downloads".
 
 ### M4 (medium, defence in depth) Webview CSP is disabled
 
-`"csp": null` (`ui/src-tauri/tauri.conf.json:26`). The UI renders agent-sourced strings that
+The earlier webview host shipped with `"csp": null`. The UI rendered agent-sourced strings that
 originate from untrusted sources - process names and paths, package metadata, rDNS names, AS names,
 alert summaries, and error `message`/`reason` strings. No `dangerouslySetInnerHTML` or `innerHTML`
-sink exists today (verified by grep across `ui/src`), and React escapes by default, so there is no
-XSS today; but with no CSP, a single future raw-HTML or markdown sink turns an attacker-chosen
-process name or DNS record into script execution inside the Tauri webview, which holds IPC
-capabilities (`ui/src-tauri/capabilities/default.json`).
+sink existed (verified by grep across the frontend), and React escaped by default, so there was no
+XSS; but with no CSP, a single future raw-HTML or markdown sink turns an attacker-chosen
+process name or DNS record into script execution inside the webview, which held IPC
+capabilities.
 
 Status (2026-12-01): closed by removal. The iced app has no webview, no script engine and no
 markup sink; agent-sourced strings are drawn as text only.
@@ -636,18 +660,21 @@ directory is `%ProgramFiles%` under a perMachine NSIS install
 users (`packaging/windows/scripts/postinstall.ps1:35`). So the classic planting paths need
 administrator rights already. Recommendation: call
 `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | ..._DEFAULT_DIRS)` early in the agent's
-`main` and add the check to the 4-1 install test script.
+`main` and add the check to the install test script.
 
-### L5 (low, admin) `ARCANE_UPLINK_DATA_DIR` is honoured in privileged mode
+### L5 (low, admin) `ARCANE_UPLINK_DATA_DIR` is honoured in privileged mode (resolved)
 
-`RuntimeConfig::resolve_with_override` accepts the env var for privileged hosts
+Resolved: `RuntimeConfig::resolve_with_override` now ignores the env var for privileged agents;
+only an explicit `--data-dir` applies. The original analysis follows.
+
+`RuntimeConfig::resolve_with_override` accepted the env var for privileged hosts
 (`crates/uplink-agent/src/runtime/config.rs:69`). On Windows the custom directory is secured with
 `secure_dir::ensure_secure_directory` first (`config.rs:115`) and only administrators can set the
 machine environment of a LocalSystem service; on Linux the privileged path refuses the override
 outright (`config.rs:127`, `RuntimeConfigError::UnsecurableOnLinux`). Recorded as an accepted,
 correctly-reasoned design point rather than a defect.
 
-## In-app updates (items 12-1 to 12-7, 2026-09-21)
+## In-app updates
 
 The agent checks a fixed release manifest, downloads the platform installer, verifies it and runs
 it with its own privileges (SYSTEM on Windows, a root helper on Linux). This section records the
@@ -667,10 +694,10 @@ There is no `Act` namespace in `updates` or any other pillar, so the "`Act` tier
 result under "Verified clean" still holds and `tests/act_tier_surface.rs` covers `updates` like
 every other pillar.
 
-### Decision: `Install` is `Configure`-tier (item 12-7)
+### Decision: `Install` is `Configure`-tier
 
-Item 12-1 shipped `Install` as the only `Act` command (Windows: SYSTEM or elevated admin), which
-refused the normal unelevated UI and so broke the one-click "Update to vX.Y.Z" entry. 12-7 moved
+The first version shipped `Install` as the only `Act` command (Windows: SYSTEM or elevated admin), which
+refused the normal unelevated UI and so broke the one-click "Update to vX.Y.Z" entry. a later change moved
 it to `ConfigureCommand::Install` because the caller supplies nothing that decides *what* runs:
 
 - the request is a version string only - no URL, path, package, signature or arguments;
@@ -683,7 +710,7 @@ it to `ConfigureCommand::Install` because the caller supplies nothing that decid
 So the caller chooses only *when* an already-authentic upgrade happens. Mechanism: `Install` moved
 into the `Configure` command enum rather than keeping an `Act` variant whose `tier()` maps to
 `Configure`. That keeps the invariant that the tier is derived from the namespace
-(`docs/architecture/contracts.md`), and the dispatcher's opt-in for `Act` pillars (12-1's
+(`docs/architecture/contracts.md`), and the dispatcher's opt-in for `Act` pillars (the first version's
 `PillarService::ACT_ENABLED`) was removed, so every `Act` request is again refused for every
 pillar with no per-pillar exception to audit (`crates/uplink-agent/src/dispatch.rs`). The pillar
 re-checks the Windows token at the call (`TierGate::check(peer, Configure)` in
@@ -749,7 +776,7 @@ there is no runtime key override in production. `verify_file` hashes and verifie
 (prehashed minisign only), rejects a different key id, and requires the trusted comment's `file:`
 to equal the expected asset name. `VerifiedPackage` can only be built after verification. Rotating
 the key needs a release signed with the old key that embeds the new one; a leaked private key is
-game over for this boundary until such a release ships (release signing is items 11-6/11-7).
+game over for this boundary until such a release ships (release signing is covered in packaging/updater/README.md).
 
 CI key custody: `TAURI_SIGNING_PRIVATE_KEY`/`_PASSWORD` are Protected and scoped to the
 `release-signing` environment, which only the release child pipeline's `release:sign` job declares
@@ -818,295 +845,7 @@ caller refused; non-interactive token refused by the pillar; non-latest, not-new
 URL/path-shaped versions refused; `Act`-labelled install refused for every caller; auto-update
 enabled by an unelevated caller), `tests/act_tier_surface.rs` (no `Act` namespace anywhere, `updates` included),
 `authz::tests` (classification table, `TierGate`), `crates/uplink-host/src/widgets/scope.rs` tests and
-`uplink-host` router tests (widget windows), plus the per-item suites from items 12-1 to 12-7.
-
-## In-the-moment elevation consent (item 19-8, 2026-09-26)
-
-F4's Windows gate made consent *required*. It did not make it *obtainable* without restarting the
-whole application elevated, which is what the user reported. This section records the path added so
-a user can approve one egress-capable action at the moment they take it, and the reasoning behind
-every part of it. Code: `crates/uplink-agent/src/consent/`, `ui/src-tauri/src/elevation/`,
-`ui/src/app/ipc/{elevation.ts,useInlineElevation.ts}`.
-
-**Status: the app side was deleted with the Tauri host (2026-12-01).** Nothing launches the helper
-any more; the agent half remains inert and is planned for removal. The `ui/src-tauri` and
-`ui/src/app` pointers in this section describe the code as it was reviewed.
-
-**Status: inert since 2026-09-28 (item 20-13).** The helper's only use was reachability
-`UpsertTarget`, which item 20-13 moved to the `Egress` class that any interactive user may run
-without elevation (see F4). So `consent::request::ALLOWED_COMMANDS` and the app's
-`HOST_ALLOWED_COMMANDS` are both **empty**, and the helper's class check (step 5 below) now admits
-only `Privileged` commands - none of which its decoder can produce - so it performs nothing even if
-a row were re-added. The app refuses every `elevated_pillar_request` without raising a prompt. The
-frontend half is gone: `useInlineElevation.ts` is deleted, `elevation.ts` keeps only
-`elevationGuidance()` (the relaunch-as-administrator copy still shown for a `Privileged` refusal),
-and the reachability form no longer offers "Approve with Windows and save". The helper, the app-side
-command and this section's mechanism are kept rather than deleted inside a security-boundary change;
-removing them is planned. The rest of this section describes the mechanism as
-built and is historical where it names the one-row allow-list.
-
-### What did not change
-
-`ConsentGate` is untouched. No command was reclassified, no "trusted caller" bypass exists, and
-nothing is cached or reused: one UAC prompt performs one action and the helper process exits.
-`ConsentPolicy::TABLE` and `ConsentClass::of_reachability` are byte-identical to before this item.
-Consent became obtainable, not optional.
-
-### Why an elevated child process is the only mechanism
-
-`ConsentGate::check` reads the *connecting client's* impersonated token
-(`query_pipe_client`, `crates/uplink-proto/src/transport/windows.rs`). That token belongs to
-whichever process opened the pipe, so elevating the agent, or installing it as a SYSTEM service,
-cannot satisfy it - both change the agent's token, not the caller's - and an existing connection
-cannot be elevated after the fact. The only way to present an elevated token is for an elevated
-process to make the call. So the unelevated app asks Windows to start
-`uplink-agent elevated-consent` elevated; the UAC prompt is the consent, and the elevated helper
-makes one call with its own token.
-
-### B13: unelevated app -> elevated consent helper
-
-| Who is on the low side | Enforced by | State |
-|---|---|---|
-| the unelevated app, and any other process running as the same user | the helper's own allow-list, the sha256 the approved launch fixed on its command line, a freshness window, an elevation self-check, and a name-shape check on the `--request` argument before any filesystem operation - all inside the elevated process (`consent/request.rs`, `consent/helper.rs`) | added 2026-09-26 |
-
-### The allow-list, and where it is enforced
-
-`consent::request::ALLOWED_COMMANDS` is the entire security surface of the helper. It held exactly
-one row - `("reachability", "UpsertTarget")` - the case the user asked for, and is empty since item
-20-13. It is enforced in
-`ElevatedRequest::approve_with`, **inside the elevated process**, against the command name derived
-from the *decoded* payload via `ConsentClassified::command_name`, which is the same function the
-consent gate itself uses, so the two cannot name a command differently.
-
-Order of checks, all fail-closed:
-
-1. envelope version must be exactly `REQUEST_VERSION`;
-2. the request must be less than 120 s old (and not more than 5 s in the future);
-3. the payload must decode into the named pillar's typed `Configure` command - an unknown pillar, a
-   `Read` command or an undecodable body is refused. The helper then sends the **typed** value, so
-   any field this build does not understand is dropped at decode and never reaches the agent;
-4. `(pillar, command)` must be on the allow-list;
-5. the command's `ConsentClass` must be `Privileged` (it was `Egress` until item 20-13, when
-   `Egress` stopped needing elevation). A command the gate would have allowed unelevated is refused
-   even if it were allow-listed: a UAC prompt is only ever the price of an action that needs one.
-
-`ui/src-tauri/src/elevation/mod.rs::HOST_ALLOWED_COMMANDS` mirrors the list in the unelevated app,
-but only so a command that could never succeed does not cost the user a prompt first. It is
-explicitly **not** a security boundary and the helper trusts nothing it decided.
-
-### The request-passing mechanism and why it is not tamperable
-
-The app writes the request as JSON into a single-use, randomly named file in its own per-user temp
-directory (`create_new`, so a pre-created path is never written through; the name comes from the OS
-CSPRNG) and puts **the sha256 of those exact bytes** on the elevated child's command line. The
-kernel copies that command line into the new process when the AppInfo service creates it, after the
-user approves; a medium integrity process cannot subsequently open a high integrity one for
-`PROCESS_VM_READ` or `PROCESS_VM_WRITE`. So the digest is fixed at the moment of approval and
-cannot be changed afterwards.
-
-That is what closes the time-of-check-to-time-of-use hole. A per-user directory alone would not: a
-same-user process may write there freely, so it could overwrite the file in the window between the
-prompt and the helper's read. It still can - and it gains nothing, because the helper performs the
-request only if the bytes still hash to the approved digest. Substitution, truncation and corruption
-all land on the same refusal. The file is deleted as soon as it has been read (and again by the app
-on every exit path), and the freshness window makes a file left behind by a crash inert.
-
-Confidentiality follows from the same choice. Only the digest travels on a command line, so a
-service check URL in the payload - which finding F5 treats as a secret - is never captured by
-process-creation telemetry or a command-line audit policy. The payload itself is readable by
-processes running as the same user, which is not a boundary Windows defends (such a process can
-already read the app's memory), and by administrators, who can already read the agent's settings
-store.
-
-Rejected alternatives: passing the payload itself on the command line (equally untamperable, but it
-would put an F5-class secret into every process-creation event, and nothing about it is testable);
-a file protected only by directory permissions and an unguessable name (defeated by a same-user
-process enumerating the directory); an AEAD-sealed file keyed from the command line (strictly
-stronger only in confidentiality against a same-user reader, at the cost of duplicating a cipher
-across two crates that deliberately do not share a dependency).
-
-### Launching
-
-`ShellExecuteExW` with the `runas` verb, called from the Tauri host
-(`ui/src-tauri/src/elevation/launch_windows.rs`), with `SEE_MASK_NOCLOSEPROCESS` so the exit code
-can be read, `SEE_MASK_NOASYNC`, `SEE_MASK_FLAG_NO_UI` and `SW_HIDE` (the agent is a console
-subsystem binary, so an approved action must not flash a console window). Deliberately **not**
-`Start-Process -Verb RunAs` through PowerShell: item 18-2 uses that in `xtask`, but that is
-developer tooling, and shipping it would add a scripting host dependency plus a command line a
-script has to re-parse. This is the API `Start-Process -Verb RunAs` itself calls.
-
-The helper is resolved as `uplink-agent.exe` next to the running executable, never from `PATH` and
-never from anything the frontend supplies.
-
-### Result channel
-
-The helper's exit code is its only result channel, so nothing written after the fact can change the
-outcome the user is shown: `0` performed, `10` not actually elevated, `11` request refused, `12`
-agent unreachable, `13` agent refused the command, `14` helper failed, `15` unsupported platform,
-`16` the request expired before it was approved. `16` is separate from `11` deliberately: the app
-waits up to 180 s for the child but an approval is only performable for 120 s
-(`MAX_REQUEST_AGE_MS`), so a user who leaves the UAC dialog up for two minutes and then approves
-used to be told the helper had refused them on security grounds. The freshness window is the
-security-relevant knob and was left at 120 s; the honest answer for a slow human is "try again", and
-the UI keeps the affordance on screen for it (`ElevationOutcome::Expired`). A
-cancelled or denied prompt never creates the process at all - the app sees `ERROR_CANCELLED` from
-`ShellExecuteExW` and reports it as cancelled, leaving the form untouched. Only `0` is reported as
-success.
-
-### Audit
-
-The helper appends one line per attempt - refusals included - to
-`<agent log dir>\uplink-elevated-consent.log`, which on Windows is under `%ProgramData%\ArcaneUplink`
-and is SYSTEM/Administrators-only (`SECURE_DIRECTORY_SDDL`, finding M1).
-
-That ownership is **checked before every write, not assumed from the directory existing** (fixed
-2026-09-26; as first shipped the only test was `is_dir()`). `%ProgramData%` grants `Users`
-create-folder with `CREATOR OWNER` inherit, so on a machine where the agent has never installed, a
-standard user can pre-create `ArcaneUplink\logs` - or plant a directory junction, which needs no
-privilege at all - and steer the elevated `create(true).append(true)` anywhere the administrator
-token can write, with partly-controlled content. `ensure_directory` now calls
-`secure_dir::is_trusted_directory`, which rejects a reparse point outright (`GetNamedSecurityInfoW`
-follows a junction, so an owner check alone would report the *target's* owner) and requires SYSTEM
-or Administrators ownership otherwise.
-
-The helper never *creates* that directory: `create_dir_all` would leave it unprotected, and routing
-through `secure_dir` would quarantine an existing user-owned data directory by renaming it aside,
-which writing an audit line has no business causing. A missing directory drops the line, and an
-untrusted one now gets the same answer - which costs nothing, because a machine where the agent has
-never run has no agent for the helper to reach either. Dropping a line never changes an outcome: the
-exit code is decided independently and no audit failure is ever propagated.
-
-Every variable field is emitted as a quoted, escaped `key="value"` pair (logfmt), so a target id
-containing a space, an `=` or a quote cannot forge a second field - unquoted, a target id of
-`x outcome=performed` put a second `outcome=` into the row ahead of the real one, in the only record
-of what an elevated process was asked to do. Values are also stripped of anything that terminates a
-line for a reader, which means U+2028 and U+2029 as well as `Cc` controls: `char::is_control` covers
-only the latter, while several JavaScript-based log viewers break lines on the former. The detail
-names the target id and host only - never a service check URL (F5).
-
-### Platform scope
-
-Windows only. The `elevated-consent` subcommand refuses to run anywhere else, and the UI affordance
-is gated on `supportsInlineElevation`, which is `windows` alone. On Linux the `Configure` tier
-already costs a polkit `auth_admin` check evaluated per request and `ConsentGate::check` allows a
-Unix peer unconditionally for exactly that reason; a second, Windows-shaped prompt there would
-re-introduce the asymmetry F4 closed, in the other direction.
-
-### Reach of the new path
-
-An unelevated user could already raise this prompt by other means: `uplink-agent.exe` is on disk and
-any local process may ask Windows to elevate it. What this item adds is a *reason* for the user to
-approve one. The residual that follows is the general one for any elevated helper: malware in the
-user's session can raise the same prompt at a moment of its choosing and hope the user approves it.
-
-The helper therefore has **two** input surfaces, and both bound that reach:
-
-- Its *payload* - the request file. Bounded by the allow-list (one command), by the agent's own
-  `ProbeLimits` (target count, probe volume, intervals - finding F3) and by `net_guard` (destination
-  classification - finding F2), all of which still apply to an elevated caller. It cannot become a
-  general run-as-admin oracle, which is the property the allow-list exists to hold.
-- Its *arguments* - `--request <path> --digest <sha256>`, which arrive on the command line of a
-  process the attacker chose to have elevated and are not covered by anything above. This section
-  previously claimed the payload bound alone, which was **not true as first shipped**: `--request`
-  was used unvalidated for a `remove_file` that ran with the administrator token before the loaded
-  request was even inspected, so approving the prompt deleted whatever file the attacker named
-  (`--digest 0` was enough). Fixed 2026-09-26. `consent::request::validate_request_path` now runs
-  **before any filesystem operation** and accepts only the `<32 hex>.json` leaf the app's own
-  `RequestFile::create` mints, and the single-use delete happens only once `load_request` has
-  returned `Ok` - so a file must both carry that name shape and hash to the digest fixed at approval
-  before the helper touches it. Regression test:
-  `consent::helper::tests::a_path_outside_the_single_use_name_shape_is_refused_and_never_deleted`,
-  which asserts the file *still exists* afterwards, not merely that the exit code reads as a
-  refusal (it always did - `BadDigest` - while the file was being deleted anyway).
-
-  The parent directory is deliberately **not** compared against `std::env::temp_dir()`: the elevated
-  child need not share the app's `%TEMP%` (over-the-shoulder elevation runs it as another account
-  entirely), so that check would refuse legitimate requests while adding nothing against an attacker
-  in the user's own session, who can write to the app's request directory regardless. The name shape
-  plus the digest-before-delete ordering is what carries the property.
-
-**Open, and worth fixing before release:** `uplink-agent.exe` carries no version resource and is not
-Authenticode-signed (`scripts/ci/release-publish.sh` says so explicitly). The consent dialog
-therefore reads "Do you want to allow this app from an unknown publisher to make changes to your
-device?" with the program shown as the file name and path and the publisher as "Unknown". That is
-the weakest part of this flow: it is exactly the dialog users are trained to click through, and a
-file description plus a code-signing certificate would let a user tell this prompt from an
-impostor's. Recorded as a follow-up; it is a packaging change, not a change to the mechanism here.
-
-### Tests
-
-**Since item 20-13** the load-bearing tests are
-`consent::request::tests::the_helper_performs_nothing` (every reachability command, `UpsertTarget`
-included, is refused by the empty allow-list itself), `widening_the_allow_list_alone_still_performs_nothing`
-(re-adding the rows moves the refusal to the `Privileged` class check - `NotPrivileged`, formerly
-`NotEgress` - and never yields a performable action),
-`consent::helper::tests::a_genuine_request_is_consumed_and_refused_and_nothing_is_performed` (a
-correctly digested request never reaches the dispatcher) and
-`elevation::tests::only_mirrored_allow_list_commands_reach_a_prompt` in `ui/src-tauri` (nothing
-reaches a prompt). `agent_outcomes_map_to_distinct_exit_codes` now tests
-`DispatchOutcome::exit_code_and_audit_text` directly and `unknown_command_fields_never_reach_the_agent`
-tests the decoder directly, since nothing is performable end to end. The names below are the item
-19-8 suite as it stood; `an_allow_listed_command_is_the_only_thing_the_helper_will_perform`,
-`widening_the_allow_list_is_what_changes_the_answer`, `a_local_setting_command_is_refused_even_when_allow_listed`
-and `an_approved_request_is_performed_once_and_the_file_is_consumed` were replaced by the tests above,
-and the frontend hook and modal suites for the inline flow were removed with it.
-
-`consent::request::tests::an_allow_listed_command_is_the_only_thing_the_helper_will_perform` was the
-load-bearing one: `RunNow` is a real, `Egress`-classified, consent-gated reachability command that
-the same code path could otherwise perform, so it is refused by the allow-list alone rather than by
-a decode failure or the class check. Revert-checked on 2026-09-26 by deleting the allow-list check
-in `approve_with`: four tests failed - that one,
-`widening_the_allow_list_is_what_changes_the_answer`,
-`consent::helper::tests::a_command_outside_the_allow_list_never_reaches_the_dispatcher` (by the test
-dispatcher panicking on being reached at all) and
-`the_json_the_app_writes_is_the_contract_the_helper_parses`, which pins the cross-crate envelope
-using a `RunNow` payload and so asserts `Err(NotAllowed { .. })` too (`request.rs:526`) - and all
-passed again once it was restored.
-
-Alongside it: `a_local_setting_command_is_refused_even_when_allow_listed`,
-`malformed_and_unknown_field_payloads_are_refused`, `unknown_command_fields_never_reach_the_agent`,
-`a_stale_or_future_request_is_refused`,
-`consent::helper::tests::a_request_substituted_after_approval_is_refused_and_nothing_is_performed`
-(the anti-substitution property), `a_truncated_file_is_refused_and_an_approval_cannot_be_replayed`,
-`an_unelevated_helper_performs_nothing`, `agent_outcomes_map_to_distinct_exit_codes`,
-`a_path_outside_the_single_use_name_shape_is_refused_and_never_deleted` and
-`a_digest_mismatch_leaves_the_file_where_it_was` (both assert the file is *still there*, which is
-the argument-surface property above), `an_expired_request_reports_expiry_not_a_security_refusal`,
-`request::tests::only_the_apps_own_request_file_name_shape_is_accepted`, the
-`consent::audit` tests (including `an_untrusted_existing_directory_drops_the_line`,
-`a_field_value_cannot_forge_another_field` and
-`line_breaking_characters_cannot_forge_an_extra_row`),
-`secure_dir::tests::a_user_owned_directory_is_not_a_trusted_directory`, `cli::tests::parses_elevated_consent_and_requires_both_arguments`,
-`ui/src-tauri/tests/command_acl.rs::only_the_main_window_can_raise_an_elevation_prompt` (a widget
-window can never raise a prompt: the resolved ACL and `scope::require_main` are both asserted), the
-`elevation` unit tests in `ui/src-tauri` (only exit code 0 reads as success; the digest covers every
-byte; the request file is removed on drop; the launch never routes through a shell;
-`a_payload_the_helper_always_rejects_never_costs_a_prompt` and
-`an_expired_request_is_reported_as_expiry_not_as_a_refusal`), and the Vitest
-suites for the modal, the hook and the guidance copy.
-
-The envelope is a cross-crate contract that cannot be shared as a type (`uplink-ui` deliberately
-does not depend on `uplink-agent`), so the same literal JSON is pinned from both sides:
-`the_request_shape_matches_the_helpers_contract` (`ui/src-tauri`) and
-`the_json_the_app_writes_is_the_contract_the_helper_parses` (`uplink-agent`). Drift fails closed -
-the helper would refuse every request - but it would only show up on a real elevated run, which is
-why both tests exist.
-
-Their limit is worth stating: they pin **one** literal from both sides, so they catch a rename, a
-reorder or a removal, but they would **not** catch an *optional, serde-defaulted* field added on the
-agent side. The literal still parses (the field defaults), the app still produces the literal, and
-both tests stay green while the UI never sends the field at all - which for an envelope read by an
-elevated process means a new input that nothing exercises. Adding a field to `ElevatedRequest`
-therefore needs the literal on both sides updated in the same change, not just a green suite.
-
-### Not verifiable without a real elevated run
-
-The UAC prompt itself cannot be unit-tested, and nothing below was exercised: the consent dialog
-appearing and its exact wording; `ShellExecuteExW` returning `ERROR_CANCELLED` when it is dismissed;
-the elevated child's token satisfying both `WindowsAuthorizer::granted_tier` (it must still carry
-the INTERACTIVE SID when AppInfo creates it in the user's session) and `ConsentGate::check`; the
-helper reaching the agent's pipe and the target actually appearing; `SW_HIDE` suppressing the
-console window; and the helper's ability to write the audit file under `%ProgramData%\ArcaneUplink`.
+`uplink-host` router tests (widget windows), plus the per-feature suites of the updates pillar.
 
 ## Verified clean
 
@@ -1127,7 +866,7 @@ Each item below was reviewed and holds as designed.
 - **Client-side agent authentication.** Both transports verify the server's identity before use, and
   release builds of the UI use `ServerTrust::Privileged` (`transport/policy.rs:79`,
   `transport/windows.rs:596`, `transport/unix.rs:216`, `crates/uplink-host/src/ipc/client.rs` `server_trust`).
-- **Elevated console agent (item 18-1, added 2026-09-25).** `console --privileged` lets a developer
+- **Elevated console agent (added 2026-09-25).** `console --privileged` lets a developer
   run a non-service agent with `PrivilegeMode::Privileged`, but only after refusing to start unless
   the process token is genuinely elevated (`crates/uplink-agent/src/elevation.rs`). The resulting
   process gets `BUILTIN\Administrators` as its default pipe owner, which
@@ -1139,8 +878,8 @@ Each item below was reviewed and holds as designed.
   elevated-Administrator-owned pipe by a release-mode UI build; it is asserted only by an inline
   comment in `privileged_trust_refuses_a_user_owned_pipe_server`
   (`crates/uplink-proto/src/transport/windows.rs:751`), which skips its own assertion when the test
-  process happens to run as SYSTEM rather than exercising the BA case directly. Recorded as a
-  deferred item below.
+  process happens to run as SYSTEM rather than exercising the BA case directly. Recorded under
+  "Known limitations".
 - **Unix socket creation.** Mode 0660 plus group ownership, refuses to replace a non-socket or a
   live socket, removes only stale sockets (`transport/unix.rs:35`, `:85`).
 - **Peer credentials and polkit.** `SO_PEERCRED` captured at accept together with
@@ -1153,17 +892,16 @@ Each item below was reviewed and holds as designed.
   the declared tier must equal the tier derived from the decoded body, so a `Configure` command
   cannot be smuggled under a `Read` label; unknown pillars and undecodable bodies are rejected
   (`crates/uplink-agent/src/dispatch.rs:241`, `:281`).
-- **`Act` tier exposes nothing.** No pillar command enum has an `Act` namespace, no command derives
-  `PermissionTier::Act`, and every `Act`-labelled request or subscription is refused for every
-  pillar name and every caller tier - `Unimplemented` for a caller the authorizer would grant
-  `Act`, `PermissionDenied` otherwise. Regression tests:
+- **`Act` is confined to the `actions` pillar.** `dispatch::ACT_PILLARS` lists only `actions` (B17). For
+  every other pillar no command enum has an `Act` namespace, and every `Act`-labelled request or
+  subscription is refused for every caller tier - `Unimplemented` for a caller the authorizer would
+  grant `Act`, `PermissionDenied` otherwise. Regression tests:
   `crates/uplink-agent/tests/act_tier_surface.rs` (added by this review),
   `crates/uplink-agent/tests/ipc_transport.rs:272` and `:288` (live transport, real platform
   authorizer), `crates/uplink-agent/src/dispatch.rs:415`.
-- **No enforcement surface exists.** No kill/priority/block/throttle command exists in the proto,
-  agent or collectors; only design notes (`crates/uplink-core/src/action.rs:1`) and disabled UI
-  catalogue entries (`ui/src/features/alerts/lib/actionsRegistry.ts:14`). Item 3-1's scope removal
-  holds - no scope drift to report.
+- **Alert rules cannot enforce.** No alert rule action kills, blocks, throttles or deletes; alert actions
+  only notify (`crates/uplink-core/src/action.rs`). Process and service control exists only as
+  entity actions (B17), which no rule can reach.
 - **Handshake.** Pre-authorisation frames are capped at 4 KiB (`crates/uplink-proto/src/codec.rs:19`),
   magic and version are checked, peer identity is resolved and admitted before the accept reply, and
   the agent closes after a rejection (`crates/uplink-proto/src/handshake.rs:111`,
@@ -1183,11 +921,10 @@ Each item below was reviewed and holds as designed.
   has no secret-carrying field, and the single secret-adjacent log site logs the channel id and the
   error, not the value (`alerts/service.rs:304`). The only leak path is F1's error strings. (Later
   superseded: `ChannelConfig` did carry access-granting fields, see F6.)
-- **Kernel-driver surface removed.** The agent no longer integrates a kernel driver. Windows CPU
-  temperature comes from the firmware ACPI thermal zones through the
-  `\Thermal Zone Information(*)\Temperature` PDH counter
-  (`crates/uplink-collectors/src/resources/windows/thermal_zone.rs`), which needs no elevation and
-  exposes no IOCTL or driver-module path.
+- **No bundled kernel driver.** The agent never bundles or loads WinRing0 or any driver of its own. The
+  ACPI thermal-zone CPU temperature (`crates/uplink-collectors/src/resources/windows/thermal_zone.rs`,
+  PDH counter, no elevation) needs no driver. The one optional driver path is PawnIO (B15), which is
+  user-installed, opt-in and described in "CPU package temperature through PawnIO".
 - **Windows service registration.** `install`/`uninstall` require an elevated token
   (`crates/uplink-agent/src/service_windows.rs:237`, `:254`), the service is LocalSystem
   `OWN_PROCESS` auto-start, and the ImagePath is escaped and quoted by `windows-service` 0.8.1
@@ -1200,14 +937,14 @@ Each item below was reviewed and holds as designed.
   than trusted - so the service refuses to start rather than writing into an attacker-prepared
   directory (`crates/uplink-agent/src/secure_dir.rs:67`). This closes the classic
   symlink/junction TOCTOU on the logs and custom data directories; no other agent-side path is
-  derived from client input (there is no export/report path surface yet - item 5-2 is unimplemented).
+  derived from client input (there is no export/report path surface yet).
 - **systemd hardening.** Ambient capability set limited to `CAP_BPF CAP_PERFMON CAP_NET_RAW
   CAP_NET_ADMIN` with a matching bounding set, `NoNewPrivileges=yes`,
   `MemoryDenyWriteExecute=yes`, `ProtectSystem=strict`, `RestrictAddressFamilies`,
   `SystemCallFilter=@system-service bpf perf_event_open`, `PrivateDevices`, `DeviceAllow=`
   (`crates/uplink-agent/dist/linux/arcane-uplink-agent.service`). The polkit rule grants the agent
-  account only `org.freedesktop.policykit.check` (`dist/linux/50-arcane-uplink.rules`). Since item
-  12-4 it also lets that account start `arcane-uplink-update.service` and nothing else - see "In-app
+  account only `org.freedesktop.policykit.check` (`dist/linux/50-arcane-uplink.rules`). Since
+  the updater was added it also lets that account start `arcane-uplink-update.service` and nothing else - see "In-app
   updates", B12.
 - **Supply chain.** `deny.toml` denies unknown registries/git sources, yanked crates and
   copyleft licences, with each exception annotated; `uplink-ebpf`'s dual MIT/GPL-2.0 is isolated
@@ -1219,32 +956,27 @@ Each item below was reviewed and holds as designed.
   (`transport/windows.rs:65`, `:317`, `:366`). No `unsafe` appears in any code path that parses
   untrusted IPC input.
 
-## Deferred
+## Known limitations
 
-| Item | Why | Owner |
-|---|---|---|
-| `cargo-fuzz` targets + committed corpus for the `uplink-proto` decoder (plan step 3) | Needs `cargo-fuzz` and a nightly toolchain, which are not part of this repo's toolchain pin (`rust-toolchain.toml`); out of budget for a static review pass. Decoder robustness is argued above (length-before-alloc, no `unsafe`, decode errors mapped to `BadRequest`) but not fuzz-proven. | new follow-up item (suggest 4-3a), or fold into 4-4 |
-| Tauri updater signature verification test (plan step 9) | Superseded 2026-09-21: updates are installed by the agent, not the Tauri updater plugin (still not configured). Signature verification is tested in `crates/uplink-agent/src/updates/verify.rs` and the installer suites - see "In-app updates". A live end-to-end upgrade needs two releases signed with the production key. | 12-8 (manual VM checks) |
-| Live verification of the Windows service install (writable-directory check on the resolved `ImagePath`, live DACL under LocalSystem, service start) | Requires elevation and a real install; this review performed no elevated operations. Static checks (quoting, install-dir ACL, ProgramData SDDL) are done. | 4-1 install test script |
-| Live polkit prompt / group-membership behaviour on a real desktop | Needs a live Linux desktop session; not available here. | 4-2 / user |
-| Per-app firewall (item 5-3) authorisation boundaries | Design notes only, not scheduled - no `Act` surface exists to review. The pattern any future `Act` item must follow is recorded above (independent authorisation at the point of the privileged call, never trusting IPC connectivity or a UI confirmation dialog). | 5-3 |
-| Live test proving a release-mode UI accepts an elevated `console --privileged` agent's BA-owned pipe | Needs a real elevated process and a release UI build; currently only argued statically (see "Elevated console agent" above) and asserted by an inline comment in `privileged_trust_refuses_a_user_owned_pipe_server`. | 18-3 follow-up |
+Each row is open, accepted and not fixable inside this repository's checks.
 
-## Verification performed
+| Limitation | Why it stays open |
+|---|---|
+| No `cargo-fuzz` targets for the `uplink-proto` decoder | Fuzzing needs `cargo-fuzz` and a nightly toolchain, which `rust-toolchain.toml` does not pin. Decoder robustness is argued under "Verified clean" (length before allocation, no `unsafe`, decode errors become `BadRequest`) and covered by the golden-frame and protocol tests, but is not fuzz-proven |
+| No live end-to-end upgrade test | Needs two releases signed with the production key. Signature and installer behaviour are tested in `crates/uplink-agent/src/updates/verify.rs` and the installer suites, see "In-app updates" |
+| Windows service install is verified statically | Quoting, install-directory ACL and the ProgramData DACL are checked; a live DACL check under LocalSystem and service start need elevation and a real install, run from the VM install checks in `packaging/windows/README.md` |
+| Live polkit prompts and group membership | Need a real Linux desktop session; covered by the polkit rule tests (`packaging/linux/tests/polkit-rules.test.mjs`) and the install suites only |
+| No live test of a release-mode UI accepting an elevated `console --privileged` agent's administrator-owned pipe | Needs a real elevated process and a release UI build; argued statically under "Elevated console agent" and asserted by an inline comment in `privileged_trust_refuses_a_user_owned_pipe_server` |
+| Secret store path (M5), IPC connection cap on Linux (L1), unchecked `--log-dir` (L2), unknown data coerced to 0 (L3) | Low severity and reachable only by an administrator or by malformed local package data; none crosses a privilege boundary. The fix for each is in its finding |
+| No code signing on Windows | Decision recorded in `packaging/windows/README.md`; UAC prompts for the helpers (B19, B20) and the PawnIO installer show "Unknown publisher" |
+| UAC prompts, driver loading, polkit authentication and the helpers were not exercised live | Each section states what was verified by tests and what was not |
 
-- `crates/uplink-agent/tests/act_tier_surface.rs` added; `cargo test -p uplink-agent --test
-  act_tier_surface`: 3 passed, 0 failed.
-- `cargo test -p uplink-agent` (full crate): 87 passed, 1 failed -
-  `runtime::persistence::installs::tests::reliability_records_round_trip_newest_first_without_duplicates`
-  fails with `UNIQUE constraint failed: reliability_events.provider,
-  reliability_events.source_record_id` (`crates/uplink-agent/src/runtime/persistence/installs.rs:407`).
-  Pre-existing and unrelated to this review: it reproduces when run alone (`--exact`, 0 passed /
-  1 failed) and single-threaded, it is a unit test inside the crate in code owned by item 2-13, and
-  this review added only a separate integration-test binary.
-- Static review with `file:line` citations as listed above; no elevated operation, no behaviour
-  change, no fix implemented.
+## Verification
 
-## Status update: M2 and L4
+- `cargo test -p uplink-agent --test act_tier_surface` is the boundary test added by the initial review: it fails when any pillar other than `actions` gains an `Act` namespace.
+- Every later section lists the unit and integration tests that cover its boundary and what could not be verified without a real elevated run.
+
+## Resolution of M2 and L4
 
 - M2 (eBPF object override): `UPLINK_EBPF_OBJECT` at runtime is honoured only in debug builds
   (`ObjectSource::select` in `crates/uplink-collectors/src/network/linux/ebpf/object.rs`); release
@@ -1290,9 +1022,14 @@ The agent downloads the DB-IP Lite City and ASN databases itself, as LocalSystem
 
 Residual risk, accepted on 2026-12-03 with the classes: on a shared or multi-user host one unelevated interactive user can turn unattended downloads off for everyone, leaving country, city and ASN data to age or stay missing, or turn them back on; another user can reverse either. Any interactive user can make the agent contact the DB-IP host now rather than at its next check. Tests: `authz::tests::geoip_downloads_are_a_local_setting_on_both_platforms`, `every_configure_command_is_classified`, `privileged_rows_are_exactly_the_standing_machine_wide_changes` (unchanged), `runtime::geoip_provisioner::tests::a_manual_refresh_keeps_databases_installed_minutes_ago` and `the_download_setting_is_persisted_and_survives_a_restart`
 
-## Removal of the elevated consent helper (2026-12-02)
+## Removed: elevated consent helper
 
-The "In-the-moment elevation consent" section and boundary B13 above are historical. The per-action UAC helper (B19, "Per-action UAC helper (Windows)") reuses its reviewed shape for entity actions. The inert `uplink-agent elevated-consent` subcommand, `crates/uplink-agent/src/consent/` (allow-list, request parsing, helper and its audit log) were deleted: nothing launched the helper since the Tauri host was removed, its allow-list was empty, and a future edit re-adding a row would have re-opened B13. `uplink-agent elevated-consent` now fails as an unknown command (`cli::tests::elevated_consent_is_an_unknown_command`). `ConsentGate` and `ConsentPolicy` in `authz.rs` are unrelated and unchanged.
+Boundary B13 was a Windows helper, `uplink-agent elevated-consent`, that let an unelevated app run one egress-capable reachability command with a single UAC prompt. It is deleted (2026-12-02) and kept in this review only so the reasoning is not lost.
+
+- **Why it existed.** `ConsentGate::check` reads the connecting client's impersonated token (`query_pipe_client` in `crates/uplink-proto/src/transport/windows.rs`). Elevating the agent, or running it as a SYSTEM service, cannot satisfy that check, and an existing connection cannot be elevated afterwards. The only way to present an elevated token is for an elevated process to make the call, so the app asked Windows to start the helper elevated and the UAC prompt was the consent
+- **Why it was removed.** Its only allow-list row, reachability `UpsertTarget`, moved to the `Egress` class that any interactive user may run, so the allow-list was empty and the helper performed nothing. The app side left with the webview host. A later edit re-adding a row would have re-opened B13, so the subcommand and `crates/uplink-agent/src/consent/` (allow-list, request parsing, helper and its audit log) were deleted. `uplink-agent elevated-consent` now fails as an unknown command (`cli::tests::elevated_consent_is_an_unknown_command`)
+- **What replaced it.** The per-action UAC helper (B19, "Per-action UAC helper (Windows)") reuses the reviewed request-passing shape for entity actions. `ConsentGate` and `ConsentPolicy` in `authz.rs` are unrelated to the helper and unchanged
+- **Lesson kept.** Adding a field to an envelope that an elevated process reads needs the literal on both sides (app and helper) updated in the same change, because a default on the agent side keeps both suites green while nothing exercises the new input
 
 ## Elevated desktop app (Windows, 2026-12-04)
 

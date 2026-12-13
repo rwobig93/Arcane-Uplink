@@ -1,6 +1,6 @@
 # Pillar contracts and file ownership
 
-Audience: agents implementing phase 1-2 items in parallel. The contracts below are frozen. Implement against them without editing shared files, except where an append-only rule says so.
+Audience: contributors adding or changing a pillar, wire type or shared module, including several people working in parallel. The contracts below are frozen. Implement against them without editing shared files, except where an append-only rule says so. For the bigger picture see [overview.md](overview.md).
 
 ## Layers
 
@@ -25,27 +25,27 @@ Audience: agents implementing phase 1-2 items in parallel. The contracts below a
 | alerts | `alerts.rs` (`AlertInput`, `Rule`, `ChannelConfig`, `Secret`, `AlertRecord`, `ToastNotification`) | engine lives in `crates/uplink-agent/src/alerts/` | `uplink-store` alerts repo |
 | updates | `updates.rs` (`UpdateStatus`, `ReleaseInfo`, `ReleaseAsset`, `InstallState`, `UpdateSettings`), `schedule.rs` (`QuietHours`, shared with alerts) | agent-only, no collectors: `crates/uplink-agent/src/updates/` (`UpdatesHub`, `ReleaseChecker`, `UpdateVerifier`, `PackageDownloader`, `PlatformInstaller`) | `SettingsStore` keys `updates.settings`, `updates.auto_update_attempt` |
 
-`AlertInput` is the single alert engine input. Pillars emit it through `ctx.alerts.emit(..)`, which never blocks and counts drops. Emit raw signals only. Rule logic belongs to 1-3.
+`AlertInput` is the single alert engine input. Pillars emit it through `ctx.alerts.emit(..)`, which never blocks and counts drops. Emit raw signals only. Rule logic belongs to the alerts engine.
 
 ## File ownership
 
-| Item | Owns (exclusive) |
+| Area | Owns (exclusive) |
 |---|---|
-| 1-3 alerts and notifiers | `crates/uplink-agent/src/alerts/**`, notifier code, `actions_log` store addition. `crates/uplink-proto/src/alerts.rs` is append-only |
-| 1-5 UI shell | `crates/uplink-app/src/shell/**`, `crates/uplink-app/src/features/mod.rs` (routes append-only), `crates/uplink-host` tray/settings (see "iced app file ownership") |
-| 2-1 resources | `crates/uplink-collectors/src/resources/{windows,linux}/**`, `resources/service.rs`, `tests/fixtures/resources/**` |
-| 2-2 installs Windows | `crates/uplink-collectors/src/installs/windows/**`, `tests/fixtures/installs/windows/**` |
-| 2-3 installs Linux | `crates/uplink-collectors/src/installs/linux/**`, `tests/fixtures/installs/linux/**`, `scripts/test-installs-linux-containers.sh` |
-| 2-4 network Windows | `crates/uplink-collectors/src/network/windows/**`, `tests/fixtures/network/windows/**`, `scripts/test-network-windows.ps1` |
-| 2-5 network Linux | `crates/uplink-collectors/src/network/linux/**`, `crates/uplink-ebpf/**`, `tests/fixtures/network/linux/**`, `scripts/test-network-linux.sh` |
-| 2-6 reachability | `crates/uplink-collectors/src/reachability/common/analysis.rs` (new), `reachability/{windows,linux}/**`, `reachability/service.rs`, `tests/fixtures/reachability/**`, additive `probe_runs`/`hops` migration |
+| alerts and notifiers | `crates/uplink-agent/src/alerts/**`, notifier code, `actions_log` store addition. `crates/uplink-proto/src/alerts.rs` is append-only |
+| UI shell | `crates/uplink-app/src/shell/**`, `crates/uplink-app/src/features/mod.rs` (routes append-only), `crates/uplink-host` tray/settings (see "iced app file ownership") |
+| resources | `crates/uplink-collectors/src/resources/{windows,linux}/**`, `resources/service.rs`, `tests/fixtures/resources/**` |
+| installs Windows | `crates/uplink-collectors/src/installs/windows/**`, `tests/fixtures/installs/windows/**` |
+| installs Linux | `crates/uplink-collectors/src/installs/linux/**`, `tests/fixtures/installs/linux/**`, `scripts/test-installs-linux-containers.sh` |
+| network Windows | `crates/uplink-collectors/src/network/windows/**`, `tests/fixtures/network/windows/**`, `scripts/test-network-windows.ps1` |
+| network Linux | `crates/uplink-collectors/src/network/linux/**`, `crates/uplink-ebpf/**`, `tests/fixtures/network/linux/**`, `scripts/test-network-linux.sh` |
+| reachability | `crates/uplink-collectors/src/reachability/common/analysis.rs` (new), `reachability/{windows,linux}/**`, `reachability/service.rs`, `tests/fixtures/reachability/**`, additive `probe_runs`/`hops` migration |
 | Integration step (later) | `crates/uplink-agent/src/run.rs`, `host.rs` wiring, the `PillarBackend -> PillarService` adapter, store/enrich/settings trait impls |
 
-Frozen after this step (no item edits them): `<pillar>/common/**` (except 2-6 adding `analysis.rs`), `crates/uplink-collectors/src/{service.rs,error.rs,lib.rs}`, `<pillar>/mod.rs`, `installs/service.rs`, `network/service.rs`, `crates/uplink-proto/src/query.rs`.
+Frozen after this step (no other area edits them): `<pillar>/common/**` (except reachability adding `analysis.rs`), `crates/uplink-collectors/src/{service.rs,error.rs,lib.rs}`, `<pillar>/mod.rs`, `installs/service.rs`, `network/service.rs`, `crates/uplink-proto/src/query.rs`.
 
-### Sign-off: `reachability/common/scheduler.rs` (2-8)
+### Sign-off: `reachability/common/scheduler.rs`
 
-2-6 added `reachability/common/scheduler.rs` to the frozen `common` directory, but only `analysis.rs` was allowed. The integration step signs off this addition, and the file is now frozen like the rest of `common`:
+Reachability added `reachability/common/scheduler.rs` to the frozen `common` directory, but only `analysis.rs` was allowed. The addition was signed off and the file is now frozen like the rest of `common`:
 
 - Public surface: `Jitter`, `SchedulerConfig`, `DueRun`, `ProbeScheduler` (`upsert`, `remove`, `request_now`, `take_due`, `complete`, `next_wakeup`), `EchoOutcome` and `TtlSweep`.
 - Consumers: `reachability/service.rs` and the Windows and Linux ICMP and trippy probe modules.
@@ -75,37 +75,38 @@ Frozen after this step (no item edits them): `<pillar>/common/**` (except 2-6 ad
 - `ProcessHistory` is `Read` tier. Limits are refused with `BadRequest`, never clamped: `max_buckets` 1-1000, `top` 1-20, and a non-empty range no longer than the largest hourly retention (1825 days).
 - The resources service records a tick every `PROCESS_USAGE_TICK` independent of subscribers while `process_history_enabled` is on. A sampler returning `None` ends the cadence without affecting health; a failed read or write degrades collector health ("per-app usage not persisted: ...") until a later tick succeeds.
 
-### Amendment: CPU sensor status (26-1)
+### Amendment: CPU sensor status
 
 - Wire, all appended with `#[serde(default)]`: `ResourceCapabilities::cpu_sensor: Option<CpuSensorStatus>`, `ReadCommand::ProbeCpuSensor`, `Response::CpuSensor(CpuSensorStatus)`. `CpuSensorStatus` carries `state` (`CpuSensorState`: `Reading`, `Waiting`, `Off`), `cause` and `remedy` as tag strings, a one-sentence `detail`, `CpuSensorFacts`, `checked_unix_ms` and `next_check_unix_ms`. No `PROTOCOL_VERSION` bump.
 - `cause` holds `CpuTempCause::tag()` and `remedy` holds `CpuSensorRemedy::tag()` as text, the same choice as `cpu_temps_requires`: an unknown enum variant fails the whole message, an unknown tag only drops to showing `detail`. `CpuTempCause` gains `DeviceMissing`, `DeviceDisabled`, `DeviceProblem`, `DriverBlocked`, `RestartPending`, `AccessDenied`, `DriverOutdated`; `DeviceError` gains `code` (tag `device_error=<step>:<code>`, the legacy `device_error=<step>` still parses). `cpu_temps_requires` keeps carrying `cause.reason()`.
 - `ProbeCpuSensor` is `Read` tier: it re-reads OS state and reopens a device handle the agent already uses, and changes no configuration or system state.
 - Trait amendment: `ResourceSampler::probe_cpu_sensor(&mut self) -> Option<CpuSensorStatus>` is a defaulted method returning `None`; the Windows sampler overrides it. The service runs it on `spawn_blocking`, coalesces probes within 2 s of the previous forced probe into that probe's status, clears the cached snapshot after a real probe, and answers `Unimplemented` ("The CPU package sensor check exists on Windows only") when the sampler returns `None`.
 
-### Amendment: pressure contract (26-5)
+### Amendment: pressure contract
 
 - Wire, appended: `PressureStats::detail: Option<PressureDetail>` (`source: PressureSource`, per-resource `PressureResource { some, full: Option<PressureWindows { avg10, avg60, avg300 }>, some_total_us, full_total_us }`, `windows: Option<WindowsPressureFacts>`), `ResourceCapabilities::pressure_requires`, `ResourceMetric::PressureMemoryFullAvg10` and `PressureIoFullAvg10`. `PressureStats` is no longer `Copy`. The three `*_some_avg10` fields keep their meaning on every OS and stay the stored series.
 - `metric_samples` (frozen file) additionally emits `pressure.memory_full_avg10` and `pressure.io_full_avg10` when `detail` carries a memory or I/O `full` reading.
 - Linux reads system PSI, else the agent's own cgroup v2 PSI, else reports `pressure_requires`. System-wide CPU `full` is dropped (undefined, reported as zero by the kernel since 5.13).
 - `resources/linux/cgroup.rs` was removed; per-unit pressure is not read.
 
-## Shared pillars with two OS items (installs, network)
+## Shared pillars with two OS implementations (installs, network)
 
 - `installs/service.rs` and `network/service.rs` are cfg-dispatch files written by the contracts step. They call `platform::build(ctx, store)`, where `platform` is `windows` or `linux`.
-- Each OS item implements `pub fn build(ctx: &PillarBuildContext, store: Arc<dyn InstallsPersistence | FlowPersistence>) -> Result<PillarParts<Command, Topic>, BuildError>` in its own `<os>/mod.rs`, replacing the placeholder body. Do not change the signature.
-- Each OS item implements the full `PillarBackend` for its OS inside its own directory. Reuse `common` logic, do not fork it. If OS-agnostic logic is missing from `common`, write it privately in your OS directory and report it for later hoisting. Do not edit `common`.
+- Each OS implementation provides `pub fn build(ctx: &PillarBuildContext, store: Arc<dyn InstallsPersistence | FlowPersistence>) -> Result<PillarParts<Command, Topic>, BuildError>` in its own `<os>/mod.rs`, replacing the placeholder body. Do not change the signature.
+- Each OS implementation provides the full `PillarBackend` for its OS inside its own directory. Reuse `common` logic, do not fork it. If OS-agnostic logic is missing from `common`, write it privately in your OS directory and report it for later hoisting. Do not edit `common`.
 
 ## Append-only rules
 
+- Which app and service versions connect, and when an append needs a protocol version bump or a `compat.rs` filter: [protocol-versions.md](protocol-versions.md).
 - `crates/uplink-proto/src/lib.rs` - add one `pub mod <name>;` line only. `cargo fmt` sorts these lines, so do not hand-order them.
-- `crates/uplink-proto/src/{installs,network}.rs` (the Installs page is shown as "Software"; its `installs` route alias, pillar id and proto module stay) - shared by two OS items. Prefer `PackageRecord::extra` (installs) and optional fields that already exist. When a new field is unavoidable, append it at the end of its struct with `#[serde(default)]`, or append a new enum variant at the end. Never reorder, rename or remove anything.
+- `crates/uplink-proto/src/{installs,network}.rs` (the Installs page is shown as "Software"; its `installs` route alias, pillar id and proto module stay) - shared by two OS implementations. Prefer `PackageRecord::extra` (installs) and optional fields that already exist. When a new field is unavoidable, append it at the end of its struct with `#[serde(default)]`, or append a new enum variant at the end. Never reorder, rename or remove anything.
 - `ReliabilityEvent::details` (`BTreeMap<String, String>`, `#[serde(default)]`) and the `ReliabilityKind` variants `SystemCrash`, `UnexpectedShutdown`, `ServiceFailure`, `UpdateFailure`, `OutOfMemory`, `HardwareError`, `DiskError` are appended in `installs.rs`. Troubleshooting facts go in `details`; no store migration is needed because they live in `reliability_events.details_json`.
-- Other proto pillar files - the owning item may append in the same way. Existing names are a contract for UI items (phase 3).
+- Other proto pillar files - the owning area may append in the same way. Existing names are a contract for UI items.
 - `crates/uplink-proto/src/resources.rs` hardware facts - `CpuStats::physical_cores` and `MemoryStats::speed_mts` are appended `#[serde(default)] Option<u32>` fields (`None` = unknown, never `Some(0)`), so payloads from an older agent decode.
 - `crates/uplink-proto/src/resources.rs` `TemperatureReading::kind` is an appended `#[serde(default)] TemperatureKind` (`Cpu`, `Board`, `Gpu`, `Storage`, `Battery`, `Other`; `Other` is the default). Every variant exists from the start because an older app cannot decode a variant it does not know. Readings from an older agent decode as `Other`.
-- `crates/uplink-collectors/src/reachability/common/mod.rs` - 2-6 appends `pub mod analysis;` and a re-export line only.
+- `crates/uplink-collectors/src/reachability/common/mod.rs` - reachability appends `pub mod analysis;` and a re-export line only.
 - `crates/uplink-app/src/features/mod.rs` - the `Route` and `FeatureMessage` enums; one entry per feature.
-- Crate `Cargo.toml` files - OS items add dependencies only under `[target.'cfg(windows)'.dependencies]` or `[target.'cfg(target_os = "linux")'.dependencies]` in `crates/uplink-collectors/Cargo.toml`, appending lines only. Never edit the root `Cargo.toml`.
+- Crate `Cargo.toml` files - OS implementations add dependencies only under `[target.'cfg(windows)'.dependencies]` or `[target.'cfg(target_os = "linux")'.dependencies]` in `crates/uplink-collectors/Cargo.toml`, appending lines only. Never edit the root `Cargo.toml`.
 
 ## Conventions every implementer must follow
 
@@ -116,9 +117,9 @@ Frozen after this step (no item edits them): `<pillar>/common/**` (except 2-6 ad
 - Enrichment is batched per flush or trace via `ctx.enricher.enrich(&ips)`, never on an event hot path.
 - Tests for common logic run on both OSes. OS code is cfg-gated by its parent `mod.rs`, so check the other target with `cargo check --target x86_64-unknown-linux-gnu -p uplink-collectors`.
 
-## Sign-off: `updates` pillar (12-7)
+## Sign-off: `updates` pillar
 
-Items 12-1 to 12-6 added `crates/uplink-proto/src/updates.rs` and `schedule.rs`. Item 12-7 froze their shape:
+The updates work added `crates/uplink-proto/src/updates.rs` and `schedule.rs`. Its shape is now frozen:
 
 - `Command { Read(ReadCommand), Configure(ConfigureCommand) }` like every other pillar, with no `Act` namespace. `ReadCommand { Status, Settings }`, `ConfigureCommand { CheckNow, SetSettings(UpdateSettings), Install { version } }`, `Topic::Status` -> `Event::Status(UpdateStatus)`.
 - `Install` is `Configure`-tier by decision (see `docs/security/privilege-boundary-review.md`, "In-app updates"). Its only input is a version. Never add a URL, path or package field to it.
@@ -127,14 +128,14 @@ Items 12-1 to 12-6 added `crates/uplink-proto/src/updates.rs` and `schedule.rs`.
 
 The desktop UI is `crates/uplink-app` (iced) over `crates/uplink-host` (framework-agnostic host logic emitting `HostEvent` through the `HostEvents` trait).
 
-- One directory per feature under `crates/uplink-app/src/features/<name>/`. A feature item owns its directory and nothing else; the exposed contract is `State`, `Message`, `State::new(&AppCtx)`, `update(&mut self, Message, &mut AppCtx) -> Task<Message>`, `view(&self, &ViewCtx) -> Element<Message>` and `subscription(&self, &AppCtx) -> Subscription<Message>`.
-- `features/mod.rs` (`Route`, `FeatureMessage`, module declarations) is append-only; the feature set is fixed, so feature items do not edit it.
-- Each `kit/*.rs`, `platform/*`, `effects/scenes/*` stub belongs to the item named in the migration plan; `kit/mod.rs` and `platform/mod.rs` already declare every module and are not edited.
+- One directory per feature under `crates/uplink-app/src/features/<name>/`. A feature owns its directory and nothing else; the exposed contract is `State`, `Message`, `State::new(&AppCtx)`, `update(&mut self, Message, &mut AppCtx) -> Task<Message>`, `view(&self, &ViewCtx) -> Element<Message>` and `subscription(&self, &AppCtx) -> Subscription<Message>`.
+- `features/mod.rs` (`Route`, `FeatureMessage`, module declarations) is append-only; the feature set is fixed, so adding a feature is a deliberate, reviewed change.
+- Each `kit/*.rs`, `platform/*`, `effects/scenes/*` stub belongs to the feature that fills it; `kit/mod.rs` and `platform/mod.rs` already declare every module and are not edited.
 - `shell/app.rs` is owned by the shell item; lifecycle and chrome behaviour plug in through `shell/startup.rs` and `shell/chrome.rs`.
 - `Cargo.toml` of both crates: dependency tables are created up front; later additions append one line at the end of the relevant table. Never edit the root `[workspace.dependencies]`.
 - `uplink-host` modules (`ipc`, `hostlog`, `tray_settings`, `update_exit`, `startup`, `widgets`, `geolocation`, `paths`) are owned by the host extraction items; `events.rs` is shared and append-only (new `HostEvent` variants go last).
 
-## Sign-off: `host_changes` pillar (26-1)
+## Sign-off: `host_changes` pillar
 
 `crates/uplink-collectors/src/host_changes/` is a collectors module added after the original freeze. It owns `mod.rs`, `common/{mod,baseline,debounce,diff,source}.rs` and `service.rs`; these are frozen like the other `common` and `service` files. Wire types are `crates/uplink-proto/src/host_changes.rs` (append-only).
 

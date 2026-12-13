@@ -1,11 +1,14 @@
 # Contributing
 
+Audience: contributors who change Arcane Uplink's code, scripts or documentation.
+
+Start with the [development docs](docs/development/README.md) to build and run the project and the [architecture overview](docs/architecture/overview.md) for how the parts fit. Report security problems privately, as [SECURITY.md](SECURITY.md) describes.
+
 ## Parallel work rules
 
-Arcane Uplink's plan (`temp/todo/00-overview.md`) is executed as a set of
-mostly-parallel work items, each owning its own crate/module/directory so
-independent agents/contributors don't collide on the same files. To keep
-that promise:
+Work is split so that several contributors can change the code at once, each
+owning a crate, module or directory so changes don't collide on the same
+files. To keep that working:
 
 - **Never edit the root `Cargo.toml`.** Shared dependency versions live once
   in `[workspace.dependencies]` (tokio, serde, serde_json, thiserror, anyhow,
@@ -119,11 +122,11 @@ for rustls' `aws-lc-sys`), so local dev works without one. Build or test with
 it on via `cargo build -p uplink-agent --features https-checks` / `cargo
 xtask test --all-features` (the latter needs that toolchain). Release builds
 (`cargo xtask build --release`, the GitLab `build:*` jobs in `.gitlab/ci/build.yml`)
-always enable it explicitly - see 2026-09-15 decision, item 5-4 step 1.
+always enable it explicitly.
 
 ## Checks
 
-`cargo xtask verify` (wrappers `scripts/verify.{ps1,sh}`) runs every repository
+[Testing](docs/development/testing.md) explains when to run which check. `cargo xtask verify` (wrappers `scripts/verify.{ps1,sh}`) runs every repository
 check in a fixed order and ends with one PASS / FAIL / SKIPPED table.
 
 | Mode | Steps |
@@ -194,9 +197,9 @@ More one-command-per-repeatable-process entries:
 | `cargo xtask agent [--privileged]` | Builds the agent and runs it in console mode from `target/dev-agent/`; `--privileged` runs it elevated (Windows UAC prompt) for the privileged collectors. |
 | `cargo xtask docker-cargo[-ui] <cargo args>` | Runs cargo in a Linux container (`-ui`: the image with the iced app's system dev packages and packaging tools, e.g. `clippy -p uplink-app --all-targets -- -D warnings`). |
 | `cargo xtask smoke` | Builds and starts the agent in console mode against a scratch `target/smoke-<pid>` data directory (removed afterwards), queries `agent` status over real IPC and asserts every pillar is listed, then stops the agent. |
-| `cargo xtask test-network-linux [mode]` | Item 2-5's Linux network collector tests in Docker (`docker/ebpf-build/run.sh`; default mode `fixtures`). |
-| `cargo xtask test-installs-linux [distro...]` | Item 2-3's Linux install-tracker live tests in Docker (`scripts/test-installs-linux.sh`). |
-| `cargo xtask test-reachability-netns [scenario...]` | Item 2-6's network-namespace drop-localisation lab in Docker (`scripts/test-reachability-netns.sh`). |
+| `cargo xtask test-network-linux [mode]` | The Linux network collector tests in Docker (`docker/ebpf-build/run.sh`; default mode `fixtures`). |
+| `cargo xtask test-installs-linux [distro...]` | The Linux install-tracker live tests in Docker (`scripts/test-installs-linux.sh`). |
+| `cargo xtask test-reachability-netns [scenario...]` | The network-namespace drop-localisation lab in Docker (`scripts/test-reachability-netns.sh`). |
 | `cargo xtask build-ebpf` | Builds `crates/uplink-ebpf` (nightly + `bpf-linker`) in Docker. |
 
 `uplink-agent console`/`service` accept `--data-dir <dir>` (or the
