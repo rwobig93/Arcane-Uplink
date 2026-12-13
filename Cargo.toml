@@ -22,7 +22,7 @@ members = [
 exclude = ["spikes/*", "crates/uplink-ebpf"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 repository = "https://gitlab.wobig.tech/applications/arcane-uplink"
