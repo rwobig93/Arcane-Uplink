@@ -7,7 +7,10 @@ use iced::window;
 use uplink_app::features::Route;
 use uplink_app::shell::startup::{CloseDecision, LaunchArgs, StartupPlan};
 
-const APP_RS: &str = include_str!("../src/shell/app.rs");
+const APP_RS: &str = concat!(
+    include_str!("../src/shell/app.rs"),
+    include_str!("../src/shell/app/windows.rs")
+);
 
 fn args(list: &[&str]) -> LaunchArgs {
     LaunchArgs::parse(list.iter().copied())

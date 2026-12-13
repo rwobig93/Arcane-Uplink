@@ -846,6 +846,7 @@ mod tests {
         assert_eq!(unreadable.nodes, [NodeRef::Dir(ids["Locked"])]);
     }
 
+    #[cfg(windows)]
     #[test]
     fn services_outside_windows_own_their_folder() {
         let (tree, ids) = windows_tree();
@@ -865,6 +866,35 @@ mod tests {
             Some("AppSvc")
         );
         assert!(attribution.for_dir(ids["Windows"]).service.is_none());
+    }
+
+    #[test]
+    fn services_under_opt_own_their_folder() {
+        let mut builder = ScanTreeBuilder::new(BuildLimits {
+            notable_file_min: 1,
+            ..BuildLimits::default()
+        });
+        let root = builder.add_root(Path::new("/"), "root");
+        let opt = builder.add_dir(root, &units_from_str("opt"), DirFlags::empty());
+        let app = builder.add_dir(opt, &units_from_str("app"), DirFlags::empty());
+        let bin = builder.add_dir(app, &units_from_str("bin"), DirFlags::empty());
+        let usr = builder.add_dir(root, &units_from_str("usr"), DirFlags::empty());
+        let tree = builder.finish();
+        let services = [ServiceLocation {
+            name: "app.service".into(),
+            display_name: "App Service".into(),
+            binary: Some("/opt/app/bin/app".into()),
+            data_dirs: Vec::new(),
+            kind: ServiceKind::Service,
+        }];
+        let attributor = Attributor::with(PathStyle::Unix, None, None, Some("/home/me".into()));
+        let known = KnownLocations::for_env(&PathEnv::new(PathStyle::Unix, [("HOME", "/home/me")]));
+        let attribution = attributor.build(&tree, &[], &services, &known, &HashMap::new());
+        assert_eq!(
+            attribution.for_dir(bin).service.map(|s| s.name.as_str()),
+            Some("app.service")
+        );
+        assert!(attribution.for_dir(usr).service.is_none());
     }
 
     fn linux_tree() -> (ScanTree, HashMap<&'static str, DirId>) {

@@ -821,7 +821,11 @@ mod tests {
 
     fn file_subject() -> Subject {
         Subject::File {
-            path: PathFacts::known(r"C:\data\big.iso"),
+            path: PathFacts::known(if cfg!(windows) {
+                r"C:\data\big.iso"
+            } else {
+                "/data/big.iso"
+            }),
             known: None,
         }
     }

@@ -1245,6 +1245,7 @@ mod tests {
     fn cancel_while_running_asks_the_route_once() {
         let mut h = harness(OsFlavor::Linux, AdminAccess::Unsupported);
         open_delete(&mut h);
+        allow(&mut h);
         let _ = send(&mut h, FlowMessage::Ack(AckKind::Irreversible, true));
         let _ = send(&mut h, FlowMessage::Confirm);
         assert_eq!(h.flow.stage(), Stage::Running);

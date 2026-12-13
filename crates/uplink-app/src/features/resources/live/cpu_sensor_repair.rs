@@ -587,6 +587,7 @@ mod tests {
                 .join("System32")
                 .join("pnputil.exe")
         );
+        #[cfg(windows)]
         assert!(enable.launch().program().is_absolute());
         assert_eq!(enable.launch().parameters(), format!("/enable-device {ID}"));
         assert!(!enable.launch().visible());
