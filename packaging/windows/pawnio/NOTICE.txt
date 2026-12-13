@@ -15,7 +15,7 @@ directory:
                      https://github.com/namazso/PawnIO.Modules/releases/tag/0.2.12
 
 PawnIO is only installed when you tick "Show CPU temperature" in the
-Arcane Uplink installer, pass /PAWNIO=1 to a passive or silent install, or
+Arcane Uplink installer, pass /CPUTEMP=1 to a passive or silent install, or
 select "Enable CPU temperature" in the app and approve the Windows prompt.
 Removing Arcane Uplink does not remove PawnIO because other tools may use
 it; remove it from Windows Settings > Apps > Installed apps > PawnIO.

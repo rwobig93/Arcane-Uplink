@@ -27,11 +27,11 @@ allow = [
   # Apache-2.0 (adds a patent/relicensing exception), so allowed alongside it.
   "Apache-2.0 WITH LLVM-exception",
   # OSI-approved public-domain-equivalent permissive licence (quoted_printable,
-  # via `lettre`'s `builder` feature - item 1-3's SMTP notifier).
+  # via `lettre`'s `builder` feature - SMTP notifier).
   "0BSD",
   # Permissive data-only licence covering Mozilla's bundled Mozilla/IdenTrust
-  # CA root list (webpki-roots, via `lettre`'s `rustls-tls` feature - item
-  # 1-3's SMTP notifier); not software code, no copyleft/attribution beyond
+  # CA root list (webpki-roots, via `lettre`'s `rustls-tls` feature - SMTP
+  # notifier); not software code, no copyleft/attribution beyond
   # the licence text itself.
   "CDLA-Permissive-2.0",
   # Boost Software Licence, permissive (clipboard-win, error-code via iced clipboard).
@@ -83,11 +83,10 @@ ignore = [
   { id = "RUSTSEC-2026-0206", reason = "unmaintained - rustybuzz via iced 0.14 resvg/usvg; bundled fonts only; remove when iced replaces rustybuzz" },
   { id = "RUSTSEC-2026-0192", reason = "unmaintained - ttf-parser via iced 0.14 cosmic-text/fontdb; bundled fonts only; remove when iced replaces ttf-parser" },
 
-  # zvariant, zbus_names and zvariant_derive from zbus 5.19 via ksni 0.3.8 (tray-icon 0.27),
-  # mundy 0.2.3 (iced_winit), secret-service 5.2 (keyring 4.2 store) and our own zbus use; the
-  # parents are on their latest release. The fix is the zbus 6 line (zvariant merged into
-  # zbus), a major bump. Remove when ksni, mundy, secret-service and our direct zbus
-  # dependency move to zbus 6.
+  # zvariant, zbus_names and zvariant_derive from zbus 5.19 via ksni 0.3.9 (tray-icon 0.28),
+  # mundy 0.2.3 (iced_winit) and secret-service 5.2 (keyring 4.2 store); the parents are on
+  # their latest release. Our own zbus use is on zbus 6, which has no advisory. Remove when
+  # ksni, mundy and secret-service move to zbus 6.
   { id = "RUSTSEC-2026-0370", reason = "unmaintained - zvariant via zbus 5 (iced_winit, tray-icon, keyring); remove on zbus 6" },
   { id = "RUSTSEC-2026-0371", reason = "unmaintained - zbus_names via zbus 5 (iced_winit, tray-icon, keyring); remove on zbus 6" },
   { id = "RUSTSEC-2026-0372", reason = "unmaintained - zvariant_derive via zbus 5 (iced_winit, tray-icon, keyring); remove on zbus 6" },
