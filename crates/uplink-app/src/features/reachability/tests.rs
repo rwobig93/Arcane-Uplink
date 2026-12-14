@@ -546,6 +546,24 @@ fn escape_closes_the_incident_and_hop_dialogs() {
 }
 
 #[test]
+fn escape_is_listened_for_while_any_dialog_is_open() {
+    let (_rt, mut ctx, mut state) = state();
+    let _ = state.update(
+        Message::TargetsLoaded(Ok(vec![status("a", None)])),
+        &mut ctx,
+    );
+    assert!(!state.listens_for_escape());
+    let _ = state.update(Message::OpenHop(1, ip(1)), &mut ctx);
+    assert!(state.listens_for_escape());
+    let _ = state.update(Message::Escape, &mut ctx);
+    let key = EventKey::of(&endpoint_down_record("a", 5));
+    let _ = state.update(Message::OpenIncident(key), &mut ctx);
+    assert!(state.listens_for_escape());
+    let _ = state.update(Message::Escape, &mut ctx);
+    assert!(!state.listens_for_escape());
+}
+
+#[test]
 fn the_hop_dialog_opens_for_the_selected_target_and_drops_stale_replies() {
     let (_rt, mut ctx, mut state) = state();
     let seeded = run_for("a", 1, vec![hop(1, ip(1), 0.0, Some(2.0))]);

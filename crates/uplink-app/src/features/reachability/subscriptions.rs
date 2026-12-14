@@ -20,7 +20,7 @@ impl State {
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
         let connected = matches!(ctx.connection, ConnectionStatus::Connected { .. });
         let visible = ctx.route == Route::Reachability;
-        let escape = if self.editor.is_some() || self.pending_delete.is_some() {
+        let escape = if self.listens_for_escape() {
             iced::event::listen_with(escape_pressed)
         } else {
             Subscription::none()
@@ -35,6 +35,15 @@ impl State {
             escape,
             hop_keys,
         ])
+    }
+
+    /// Whether a dialog is open that Escape dismisses.
+    pub(super) fn listens_for_escape(&self) -> bool {
+        self.editor.is_some()
+            || self.pending_delete.is_some()
+            || self.hop_detail.is_some()
+            || self.incident_detail.is_some()
+            || self.path_history.is_open()
     }
 
     /// Whether the shown screen moves.
