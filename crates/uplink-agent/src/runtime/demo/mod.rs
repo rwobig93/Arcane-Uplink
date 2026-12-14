@@ -8,6 +8,9 @@
 //! real ones: alert rules, alert history, event settings and the event log
 //! are seeded into the scratch store.
 //!
+//! `ARCANE_UPLINK_DEMO_VARIANT=no-cpu-sensor` serves a machine without a CPU
+//! temperature source (see [`DemoVariant`]).
+//!
 //! Not covered: the Storage tab scans a folder from the app side and has no
 //! agent data, and the updates pillar stays idle (checks are off), so no
 //! release feed is contacted or shown.
@@ -62,6 +65,42 @@ impl DemoClock {
     }
 }
 
+/// Which fictional machine the demo agent describes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DemoVariant {
+    #[default]
+    Standard,
+    /// PawnIO is not installed, so the CPU package and board temperatures are
+    /// missing and the sensor reports how to enable them.
+    NoCpuSensor,
+}
+
+impl DemoVariant {
+    /// Environment variable that picks the variant for `console --demo`.
+    pub const ENV: &'static str = "ARCANE_UPLINK_DEMO_VARIANT";
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim() {
+            "" | "standard" => Some(Self::Standard),
+            "no-cpu-sensor" => Some(Self::NoCpuSensor),
+            _ => None,
+        }
+    }
+
+    /// The variant named by [`Self::ENV`]; unset means [`Self::Standard`].
+    pub fn from_env() -> anyhow::Result<Self> {
+        match std::env::var(Self::ENV) {
+            Ok(name) => Self::parse(&name).with_context(|| {
+                format!(
+                    "{} must be 'standard' or 'no-cpu-sensor', got '{name}'",
+                    Self::ENV
+                )
+            }),
+            Err(_) => Ok(Self::Standard),
+        }
+    }
+}
+
 pub struct DemoMode;
 
 impl DemoMode {
@@ -93,9 +132,16 @@ impl DemoMode {
 
     /// Demo backends for the four collector pillars; no collector is started.
     pub fn factories(clock: DemoClock) -> PillarFactories {
+        Self::factories_for(clock, DemoVariant::Standard)
+    }
+
+    /// [`Self::factories`] for the machine `variant` describes.
+    pub fn factories_for(clock: DemoClock, variant: DemoVariant) -> PillarFactories {
         PillarFactories {
             resources: Box::new(move |_, _| {
-                Ok(PillarParts::new(resources::DemoResources::new(clock)))
+                Ok(PillarParts::new(resources::DemoResources::new(
+                    clock, variant,
+                )))
             }),
             installs: Box::new(move |_, _| {
                 Ok(PillarParts::new(installs::DemoInstalls::new(clock)))
@@ -127,5 +173,21 @@ impl DemoMode {
             asn_present: true,
         })
         .1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn variants_parse_by_name() {
+        assert_eq!(DemoVariant::parse(""), Some(DemoVariant::Standard));
+        assert_eq!(DemoVariant::parse("standard"), Some(DemoVariant::Standard));
+        assert_eq!(
+            DemoVariant::parse(" no-cpu-sensor "),
+            Some(DemoVariant::NoCpuSensor)
+        );
+        assert_eq!(DemoVariant::parse("other"), None);
     }
 }

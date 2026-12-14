@@ -125,7 +125,7 @@ fn pillar_setup(
     options: &RunOptions,
     config: RuntimeConfig,
 ) -> anyhow::Result<(RuntimeConfig, PillarFactories)> {
-    use crate::runtime::demo::{DemoClock, DemoMode};
+    use crate::runtime::demo::{DemoClock, DemoMode, DemoVariant};
     if !options.demo {
         return Ok((config, PillarFactories::platform()));
     }
@@ -134,7 +134,11 @@ fn pillar_setup(
         .as_deref()
         .context("--demo requires --data-dir")?;
     DemoMode::claim_data_dir(dir)?;
-    Ok((config.with_demo(), DemoMode::factories(DemoClock::system())))
+    let variant = DemoVariant::from_env()?;
+    Ok((
+        config.with_demo(),
+        DemoMode::factories_for(DemoClock::system(), variant),
+    ))
 }
 
 #[cfg(not(feature = "demo-data"))]
@@ -162,7 +166,7 @@ pub(crate) async fn wait_for_stop(stop: &ShutdownSignal) -> anyhow::Result<StopR
 
 #[cfg(unix)]
 pub(crate) async fn wait_for_termination() -> anyhow::Result<()> {
-    use tokio::signal::unix::{signal, SignalKind};
+    use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = signal(SignalKind::terminate())?;
     tokio::select! {
         result = tokio::signal::ctrl_c() => result?,
@@ -203,7 +207,9 @@ pub fn install(start: bool) -> anyhow::Result<()> {
     #[cfg(not(windows))]
     {
         let _ = start;
-        anyhow::bail!("`install` is Windows-only; on Linux install the packaged systemd unit (see crates/uplink-agent/dist/linux)")
+        anyhow::bail!(
+            "`install` is Windows-only; on Linux install the packaged systemd unit (see crates/uplink-agent/dist/linux)"
+        )
     }
 }
 

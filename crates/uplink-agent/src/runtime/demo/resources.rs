@@ -10,20 +10,20 @@ use uplink_collectors::service::{BackendContext, PillarBackend};
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::query::SeriesPoint;
 use uplink_proto::resources::{
-    Command, ConfigureCommand, CpuSensorFacts, CpuSensorState, CpuSensorStatus, CpuStats,
-    DiskStats, EffectiveLinkSpeed, Event, GpuStats, InterfaceStats, LoadAverage, MemoryStats,
-    PressureDetail, PressureResource, PressureSource, PressureStats, PressureWindows,
-    ProcessHistory, ProcessHistoryApp, ProcessHistoryQuery, ProcessIoScope, ProcessSort,
-    ProcessStats, ReadCommand, ResourceCapabilities, ResourceSettings, ResourceSnapshot, Response,
-    SeriesDescriptor, SeriesHistory, SeriesKey, SmartHealth, SystemStats, TemperatureKind,
-    TemperatureReading, Topic, UsageMetric, WindowsPressureFacts,
+    Command, ConfigureCommand, CpuSensorFacts, CpuSensorRemedy, CpuSensorState, CpuSensorStatus,
+    CpuStats, CpuTempCause, DiskStats, EffectiveLinkSpeed, Event, GpuStats, InterfaceStats,
+    LoadAverage, MemoryStats, PressureDetail, PressureResource, PressureSource, PressureStats,
+    PressureWindows, ProcessHistory, ProcessHistoryApp, ProcessHistoryQuery, ProcessIoScope,
+    ProcessSort, ProcessStats, ReadCommand, ResourceCapabilities, ResourceSettings,
+    ResourceSnapshot, Response, SeriesDescriptor, SeriesHistory, SeriesKey, SmartHealth,
+    SystemStats, TemperatureKind, TemperatureReading, Topic, UsageMetric, WindowsPressureFacts,
 };
 
 use super::catalog::{DemoApp, APPS};
 use super::network::total_rates;
 use super::signal::Signal;
 use super::stream::periodic;
-use super::DemoClock;
+use super::{DemoClock, DemoVariant};
 
 const GIB: u64 = 1_073_741_824;
 const LOGICAL_CPUS: usize = 16;
@@ -44,13 +44,15 @@ const PRESSURE: Signal = Signal::new(340, 6.0, 5.0, 89.0);
 
 pub struct DemoResources {
     clock: DemoClock,
+    variant: DemoVariant,
     settings: Mutex<ResourceSettings>,
 }
 
 impl DemoResources {
-    pub fn new(clock: DemoClock) -> Self {
+    pub fn new(clock: DemoClock, variant: DemoVariant) -> Self {
         Self {
             clock,
+            variant,
             settings: Mutex::new(ResourceSettings::default()),
         }
     }
@@ -100,7 +102,19 @@ fn processes_at(ts: i64, sort: ProcessSort, limit: usize) -> Vec<ProcessStats> {
     rows
 }
 
-fn sensor_status(ts: i64) -> CpuSensorStatus {
+/// The status the Windows agent reports while PawnIO is not installed.
+fn sensor_status(ts: i64, variant: DemoVariant) -> CpuSensorStatus {
+    if variant == DemoVariant::NoCpuSensor {
+        let cause = CpuTempCause::PawnioMissing;
+        return CpuSensorStatus {
+            state: CpuSensorState::Off,
+            cause: Some(cause.tag()),
+            remedy: Some(CpuSensorRemedy::InstallPawnIo.tag()),
+            detail: cause.describe(),
+            checked_unix_ms: ts,
+            ..CpuSensorStatus::default()
+        };
+    }
     CpuSensorStatus {
         state: CpuSensorState::Reading,
         cause: None,
@@ -158,7 +172,7 @@ fn pressure_at(ts: i64) -> PressureStats {
     }
 }
 
-pub fn snapshot_at(ts: i64, include_processes: bool) -> ResourceSnapshot {
+pub fn snapshot_at(ts: i64, include_processes: bool, variant: DemoVariant) -> ResourceSnapshot {
     let total = cpu_machine_pct(ts);
     let per_core_pct = (0..LOGICAL_CPUS)
         .map(|core| {
@@ -175,7 +189,30 @@ pub fn snapshot_at(ts: i64, include_processes: bool) -> ResourceSnapshot {
         .map(|gpu| gpu.at(ts))
         .sum::<f64>()
         .min(100.0);
-    let status = sensor_status(ts);
+    let status = sensor_status(ts, variant);
+    let no_cpu_sensor = variant == DemoVariant::NoCpuSensor;
+    let mut temperatures = vec![
+        TemperatureReading {
+            label: "CPU Package".to_owned(),
+            celsius: CPU_PACKAGE_C.at(ts),
+            kind: TemperatureKind::Cpu,
+        },
+        TemperatureReading {
+            label: "Motherboard".to_owned(),
+            celsius: BOARD_C.at(ts),
+            kind: TemperatureKind::Board,
+        },
+        TemperatureReading {
+            label: "Fabrikam NVMe 1 TB".to_owned(),
+            celsius: STORAGE_C.at(ts),
+            kind: TemperatureKind::Storage,
+        },
+    ];
+    if no_cpu_sensor {
+        temperatures.retain(|reading| {
+            !matches!(reading.kind, TemperatureKind::Cpu | TemperatureKind::Board)
+        });
+    }
     ResourceSnapshot {
         ts_unix_ms: ts,
         cpu: CpuStats {
@@ -261,23 +298,7 @@ pub fn snapshot_at(ts: i64, include_processes: bool) -> ResourceSnapshot {
             }),
         },
         pressure: Some(pressure_at(ts)),
-        temperatures: vec![
-            TemperatureReading {
-                label: "CPU Package".to_owned(),
-                celsius: CPU_PACKAGE_C.at(ts),
-                kind: TemperatureKind::Cpu,
-            },
-            TemperatureReading {
-                label: "Motherboard".to_owned(),
-                celsius: BOARD_C.at(ts),
-                kind: TemperatureKind::Board,
-            },
-            TemperatureReading {
-                label: "Fabrikam NVMe 1 TB".to_owned(),
-                celsius: STORAGE_C.at(ts),
-                kind: TemperatureKind::Storage,
-            },
-        ],
+        temperatures,
         capabilities: ResourceCapabilities {
             cpu_frequency_available: true,
             disk_io_available: true,
@@ -287,7 +308,7 @@ pub fn snapshot_at(ts: i64, include_processes: bool) -> ResourceSnapshot {
             load_average_available: false,
             temperatures_available: true,
             smart_available: true,
-            cpu_temps_requires: None,
+            cpu_temps_requires: no_cpu_sensor.then(|| CpuTempCause::PawnioMissing.reason()),
             cpu_temps_action_url: None,
             process_io: ProcessIoScope::AllIo,
             cpu_sensor: Some(status),
@@ -377,7 +398,7 @@ impl DemoResources {
         let mut out = Vec::new();
         let mut ts = range.start_unix_ms;
         while ts < range.end_unix_ms {
-            if let Some(sample) = metric_samples(&snapshot_at(ts, false))
+            if let Some(sample) = metric_samples(&snapshot_at(ts, false, self.variant))
                 .into_iter()
                 .find(|sample| &sample.key == series)
             {
@@ -407,11 +428,13 @@ impl PillarBackend for DemoResources {
     ) -> Result<Response, RemoteError> {
         let now = self.clock.now_ms();
         match command {
-            Command::Read(ReadCommand::Snapshot) => {
-                Ok(Response::Snapshot(Box::new(snapshot_at(now, true))))
-            }
+            Command::Read(ReadCommand::Snapshot) => Ok(Response::Snapshot(Box::new(snapshot_at(
+                now,
+                true,
+                self.variant,
+            )))),
             Command::Read(ReadCommand::ListSeries) => Ok(Response::Series(
-                metric_samples(&snapshot_at(now, false))
+                metric_samples(&snapshot_at(now, false, self.variant))
                     .into_iter()
                     .map(|sample| SeriesDescriptor {
                         unit: sample.key.metric.unit().to_owned(),
@@ -429,7 +452,7 @@ impl PillarBackend for DemoResources {
                 Ok(Response::Settings(self.settings.lock().clone()))
             }
             Command::Read(ReadCommand::ProbeCpuSensor) => {
-                Ok(Response::CpuSensor(sensor_status(now)))
+                Ok(Response::CpuSensor(sensor_status(now, self.variant)))
             }
             Command::Read(ReadCommand::ProcessHistory(query)) => {
                 query
@@ -456,9 +479,55 @@ impl PillarBackend for DemoResources {
             interval_ms,
             include_processes,
         } = topic;
-        let clock = self.clock;
+        let (clock, variant) = (self.clock, self.variant);
         Ok(periodic(interval_ms, move || {
-            Event::Snapshot(Box::new(snapshot_at(clock.now_ms(), include_processes)))
+            Event::Snapshot(Box::new(snapshot_at(
+                clock.now_ms(),
+                include_processes,
+                variant,
+            )))
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TS: i64 = 1_800_000_000_000;
+
+    #[test]
+    fn the_standard_machine_reads_the_cpu_temperature() {
+        let snapshot = snapshot_at(TS, false, DemoVariant::Standard);
+        assert!(snapshot
+            .temperatures
+            .iter()
+            .any(|reading| reading.kind == TemperatureKind::Cpu));
+        assert_eq!(snapshot.capabilities.cpu_temps_requires, None);
+        let sensor = snapshot.capabilities.cpu_sensor.unwrap();
+        assert_eq!(sensor.state, CpuSensorState::Reading);
+    }
+
+    #[test]
+    fn the_no_cpu_sensor_machine_reports_pawnio_missing_like_the_windows_agent() {
+        let snapshot = snapshot_at(TS, false, DemoVariant::NoCpuSensor);
+        assert!(snapshot
+            .temperatures
+            .iter()
+            .all(|reading| !matches!(reading.kind, TemperatureKind::Cpu | TemperatureKind::Board)));
+        assert!(snapshot.capabilities.temperatures_available);
+        let reason = snapshot.capabilities.cpu_temps_requires.unwrap();
+        assert_eq!(
+            CpuTempCause::parse(&reason).map(|(cause, _)| cause),
+            Some(CpuTempCause::PawnioMissing)
+        );
+        let sensor = snapshot.capabilities.cpu_sensor.unwrap();
+        assert_eq!(sensor.state, CpuSensorState::Off);
+        assert_eq!(sensor.cause.as_deref(), Some("pawnio_missing"));
+        assert_eq!(
+            sensor.remedy.as_deref().and_then(CpuSensorRemedy::parse),
+            Some(CpuSensorRemedy::InstallPawnIo)
+        );
+        assert_eq!(sensor, sensor_status(TS, DemoVariant::NoCpuSensor));
     }
 }
