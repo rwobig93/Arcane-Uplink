@@ -61,3 +61,85 @@ impl fmt::Display for RemoteError {
 }
 
 impl std::error::Error for RemoteError {}
+
+/// Why the Linux agent's polkit gate refused a request, as it travels in the message of a
+/// [`ErrorCode::PermissionDenied`] reply. The text is a short, stable reason that carries no
+/// system error detail, so clients may show their own wording for each case. It is an ordinary
+/// string on the wire, so protocol version 2 peers that do not know it still show a denial.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolkitDenial {
+    /// polkit answered "no" for this action id.
+    Refused { action: String },
+    /// polkit could not be asked or did not answer.
+    CheckFailed,
+    /// The calling process has no usable process id or start time to give polkit.
+    UnidentifiedCaller,
+}
+
+impl PolkitDenial {
+    const REFUSED_PREFIX: &'static str = "polkit refused ";
+    const CHECK_FAILED: &'static str = "polkit check failed";
+    const UNIDENTIFIED_CALLER: &'static str = "could not identify the calling process";
+    const ACTION_PREFIX: &'static str = "dev.arcaneuplink.";
+
+    /// The reason text sent to the client.
+    pub fn reason(&self) -> String {
+        match self {
+            PolkitDenial::Refused { action } => format!("{}{action}", Self::REFUSED_PREFIX),
+            PolkitDenial::CheckFailed => Self::CHECK_FAILED.to_owned(),
+            PolkitDenial::UnidentifiedCaller => Self::UNIDENTIFIED_CALLER.to_owned(),
+        }
+    }
+
+    /// Recognises a reason produced by [`PolkitDenial::reason`]. An action id outside this
+    /// product's namespace or with unexpected characters is not accepted.
+    pub fn parse(reason: &str) -> Option<Self> {
+        if reason == Self::CHECK_FAILED {
+            return Some(PolkitDenial::CheckFailed);
+        }
+        if reason == Self::UNIDENTIFIED_CALLER {
+            return Some(PolkitDenial::UnidentifiedCaller);
+        }
+        let action = reason.strip_prefix(Self::REFUSED_PREFIX)?;
+        let valid = action.starts_with(Self::ACTION_PREFIX)
+            && action.len() <= 64
+            && action
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-');
+        valid.then(|| PolkitDenial::Refused {
+            action: action.to_owned(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polkit_denials_round_trip_through_their_reason() {
+        for denial in [
+            PolkitDenial::Refused {
+                action: "dev.arcaneuplink.configure-egress".into(),
+            },
+            PolkitDenial::CheckFailed,
+            PolkitDenial::UnidentifiedCaller,
+        ] {
+            assert_eq!(PolkitDenial::parse(&denial.reason()), Some(denial));
+        }
+    }
+
+    #[test]
+    fn foreign_or_malformed_reasons_are_not_polkit_denials() {
+        for reason in [
+            "polkit refused org.freedesktop.login1.reboot",
+            "polkit refused dev.arcaneuplink.x /home/other/secret",
+            "polkit refused dev.arcaneuplink.Config",
+            "polkit refused ",
+            "polkit check failed: org.freedesktop.DBus.Error.NoReply",
+            "insufficient tier",
+        ] {
+            assert_eq!(PolkitDenial::parse(reason), None, "{reason}");
+        }
+    }
+}

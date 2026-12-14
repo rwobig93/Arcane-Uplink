@@ -33,6 +33,35 @@ pub fn permission_denied() -> &'static str {
     }
 }
 
+/// Where the user is pointed when the Linux authorization service is the cause of a refusal.
+const LINUX_PERMISSION_HELP: &str =
+    "See \"Permission errors on Linux\" in the troubleshooting guide.";
+
+/// Message when the Linux authorization service (polkit) refused a change to an action the
+/// account is expected to be allowed.
+pub fn authorization_refused(action: &str) -> String {
+    format!(
+        "The system's authorization service refused this change ({action}). \
+         {LINUX_PERMISSION_HELP}"
+    )
+}
+
+/// Message when the Linux authorization service could not be reached or did not answer.
+pub fn authorization_unavailable() -> String {
+    format!(
+        "The system's authorization service could not be reached, so this change was not \
+         allowed. {LINUX_PERMISSION_HELP}"
+    )
+}
+
+/// Message when the service could not tell which program asked for the change.
+pub fn caller_unidentified() -> String {
+    format!(
+        "The service could not identify the program that asked for this change. Restart Arcane \
+         Uplink and try again. {LINUX_PERMISSION_HELP}"
+    )
+}
+
 /// Title for an empty or error state on a screen that needs the service.
 pub fn service_needed(feature: &str) -> String {
     format!("{feature} need the Arcane Uplink service")

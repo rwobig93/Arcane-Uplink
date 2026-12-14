@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 use uplink_core::tier::PermissionTier;
 use uplink_proto::codec::FrameCodec;
 use uplink_proto::envelope::{Request, Response, Subscribe};
-use uplink_proto::error::{ErrorCode, RemoteError};
+use uplink_proto::error::{ErrorCode, PolkitDenial, RemoteError};
 use uplink_proto::pillar::{PillarCommand, PillarTopic, NO_TOPIC_PILLAR};
 use uplink_proto::transport::PeerCredentials;
 
@@ -296,7 +296,7 @@ impl Dispatcher {
                 AuthzDecision::Allow => Ok(pillar),
                 AuthzDecision::Deny { reason } => {
                     tracing::warn!(peer = %ctx.peer, pillar = pillar_name, ?class, %reason, "Act-tier request denied");
-                    Err(RemoteError::new(ErrorCode::PermissionDenied, reason))
+                    Err(Self::denied(&reason))
                 }
             };
         }
@@ -315,7 +315,7 @@ impl Dispatcher {
             AuthzDecision::Allow => Ok(pillar),
             AuthzDecision::Deny { reason } => {
                 tracing::warn!(peer = %ctx.peer, pillar = pillar_name, tier = ?derived, ?class, %reason, "request denied");
-                Err(RemoteError::new(ErrorCode::PermissionDenied, reason))
+                Err(Self::denied(&reason))
             }
         }
     }
@@ -328,7 +328,7 @@ impl Dispatcher {
         {
             AuthzDecision::Deny { reason } => {
                 tracing::warn!(peer = %ctx.peer, pillar = pillar_name, %reason, "Act-tier request denied");
-                RemoteError::new(ErrorCode::PermissionDenied, reason)
+                Self::denied(&reason)
             }
             AuthzDecision::Allow => {
                 tracing::info!(peer = %ctx.peer, pillar = pillar_name, "Act-tier request refused: not implemented");
@@ -338,6 +338,31 @@ impl Dispatcher {
                 )
             }
         }
+    }
+
+    /// The `PermissionDenied` reply for an authorizer's denial. The Linux authorizer's polkit
+    /// denials carry the system error text; only the stable [`PolkitDenial`] reason leaves the
+    /// agent, and the full text stays in the log.
+    fn denied(reason: &str) -> RemoteError {
+        let sent = match Self::polkit_denial(reason) {
+            Some(denial) => denial.reason(),
+            None => reason.to_owned(),
+        };
+        RemoteError::new(ErrorCode::PermissionDenied, sent)
+    }
+
+    /// Recognises the polkit denial texts of the Linux authorizer.
+    fn polkit_denial(reason: &str) -> Option<PolkitDenial> {
+        if let Some(action) = reason.strip_prefix("polkit denied ") {
+            return Some(PolkitDenial::Refused {
+                action: action.to_owned(),
+            });
+        }
+        if reason.starts_with("polkit check for ") {
+            return Some(PolkitDenial::CheckFailed);
+        }
+        (reason == "peer process cannot be identified for polkit")
+            .then_some(PolkitDenial::UnidentifiedCaller)
     }
 }
 
@@ -523,6 +548,61 @@ mod tests {
         assert_eq!(
             error_code(d.handle_request(&configure_request(), &ctx()).await),
             Some(ErrorCode::PermissionDenied)
+        );
+    }
+
+    /// Denies every non-read request with a fixed authorizer reason.
+    struct DenyWith(&'static str);
+
+    #[async_trait]
+    impl Authorizer for DenyWith {
+        async fn admit(&self, _peer: &PeerCredentials) -> AuthzDecision {
+            AuthzDecision::Allow
+        }
+        async fn authorize(
+            &self,
+            _peer: &PeerCredentials,
+            required: PermissionTier,
+        ) -> AuthzDecision {
+            if required == PermissionTier::Read {
+                AuthzDecision::Allow
+            } else {
+                AuthzDecision::deny(self.0)
+            }
+        }
+    }
+
+    async fn denial_message(raw: &'static str) -> String {
+        let mut d = Dispatcher::new(Arc::new(DenyWith(raw)));
+        d.register(EchoAgent).unwrap();
+        match d.handle_request(&configure_request(), &ctx()).await {
+            Response::Error(err) => {
+                assert_eq!(err.code, ErrorCode::PermissionDenied);
+                err.message
+            }
+            other => panic!("expected a denial, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn polkit_denials_reach_the_client_as_stable_reasons() {
+        assert_eq!(
+            denial_message("polkit denied dev.arcaneuplink.configure-egress").await,
+            "polkit refused dev.arcaneuplink.configure-egress"
+        );
+        let failed = denial_message(
+            "polkit check for dev.arcaneuplink.configure-egress failed: \
+             org.freedesktop.DBus.Error.ServiceUnknown: /run/user/1001/bus",
+        )
+        .await;
+        assert_eq!(failed, "polkit check failed");
+        assert_eq!(
+            denial_message("peer process cannot be identified for polkit").await,
+            "could not identify the calling process"
+        );
+        assert_eq!(
+            denial_message("insufficient tier").await,
+            "insufficient tier"
         );
     }
 

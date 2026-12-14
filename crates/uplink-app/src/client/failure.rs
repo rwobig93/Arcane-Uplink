@@ -3,6 +3,7 @@
 use std::fmt::Debug;
 
 use uplink_host::ipc::{IpcCommandError, PillarError};
+use uplink_proto::error::PolkitDenial;
 use uplink_proto::events::NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES;
 
 use crate::copy;
@@ -33,6 +34,8 @@ pub enum Failure {
     Denied,
     /// Like [`Failure::Denied`], with a reason the service gave that is safe to show.
     DeniedBecause(String),
+    /// Linux only: the system's authorization service refused or could not decide the call.
+    DeniedByAuthorization(PolkitDenial),
     /// The service refused the call. `message` is the service's own text, written for the user
     /// (for example a validation message).
     Rejected { code: String, message: String },
@@ -52,6 +55,11 @@ impl Failure {
             Failure::DeniedBecause(reason) => {
                 format!("{}. {}", sentence_case(reason), copy::permission_denied())
             }
+            Failure::DeniedByAuthorization(denial) => match denial {
+                PolkitDenial::Refused { action } => copy::authorization_refused(action),
+                PolkitDenial::CheckFailed => copy::authorization_unavailable(),
+                PolkitDenial::UnidentifiedCaller => copy::caller_unidentified(),
+            },
             Failure::Rejected { message, .. } if !message.trim().is_empty() => message.clone(),
             Failure::Rejected { .. } | Failure::Failed(_) => FAILED.to_owned(),
             Failure::UnexpectedReply => UNEXPECTED_REPLY.to_owned(),
@@ -71,7 +79,10 @@ impl Failure {
 
     /// The service refused the call for lack of permission, with or without a reason.
     pub fn is_denied(&self) -> bool {
-        matches!(self, Failure::Denied | Failure::DeniedBecause(_))
+        matches!(
+            self,
+            Failure::Denied | Failure::DeniedBecause(_) | Failure::DeniedByAuthorization(_)
+        )
     }
 
     /// Classifies a refusal by its error code. Only allow-listed denial reasons are kept, since
@@ -80,7 +91,9 @@ impl Failure {
         let code = code.into();
         if code == PERMISSION_DENIED_CODE {
             let message = message.into();
-            if USER_GRADE_DENIALS.contains(&message.as_str()) {
+            if let Some(denial) = PolkitDenial::parse(&message) {
+                Failure::DeniedByAuthorization(denial)
+            } else if USER_GRADE_DENIALS.contains(&message.as_str()) {
                 Failure::DeniedBecause(message)
             } else {
                 Failure::Denied
@@ -182,6 +195,11 @@ mod tests {
             Failure::unsupported("something-new"),
             Failure::Denied,
             Failure::DeniedBecause(NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES.into()),
+            Failure::DeniedByAuthorization(PolkitDenial::Refused {
+                action: "dev.arcaneuplink.configure-egress".into(),
+            }),
+            Failure::DeniedByAuthorization(PolkitDenial::CheckFailed),
+            Failure::DeniedByAuthorization(PolkitDenial::UnidentifiedCaller),
             Failure::rejected("BadRequest", "Port must be 1024-65535."),
             Failure::rejected("Internal", ""),
             Failure::Failed("serde: missing field `x` at line 1".into()),
@@ -304,6 +322,53 @@ mod tests {
         let failure = Failure::rejected("PermissionDenied", "polkit denied configure");
         assert_eq!(failure, Failure::Denied);
         assert_eq!(failure.message(), copy::permission_denied());
+    }
+
+    #[test]
+    fn polkit_denials_get_their_own_wording() {
+        let refused = Failure::rejected(
+            "PermissionDenied",
+            "polkit refused dev.arcaneuplink.configure-egress",
+        );
+        assert_eq!(
+            refused,
+            Failure::DeniedByAuthorization(PolkitDenial::Refused {
+                action: "dev.arcaneuplink.configure-egress".into()
+            })
+        );
+        assert!(refused.is_denied());
+        let refused = refused.message();
+        assert!(
+            refused.contains("authorization service refused"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("dev.arcaneuplink.configure-egress"),
+            "{refused}"
+        );
+        assert!(refused.contains("Permission errors on Linux"), "{refused}");
+        assert!(!refused.contains("arcane-uplink group"), "{refused}");
+
+        let failed = Failure::rejected("PermissionDenied", "polkit check failed").message();
+        assert!(failed.contains("could not be reached"), "{failed}");
+        assert!(!failed.contains("arcane-uplink group"), "{failed}");
+
+        let unidentified =
+            Failure::rejected("PermissionDenied", "could not identify the calling process")
+                .message();
+        assert!(
+            unidentified.contains("could not identify"),
+            "{unidentified}"
+        );
+    }
+
+    #[test]
+    fn a_polkit_reason_with_unexpected_text_stays_generic() {
+        let failure = Failure::rejected(
+            "PermissionDenied",
+            "polkit check for dev.arcaneuplink.configure failed: /run/user/1001/bus",
+        );
+        assert_eq!(failure, Failure::Denied);
     }
 
     #[test]
