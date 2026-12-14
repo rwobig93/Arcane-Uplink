@@ -808,12 +808,16 @@ impl EntityActionFlow {
                 )
             }
         };
-        let dialog = Modal::new(space(), modal::body(p, body), FlowMessage::Cancel)
-            .title(title)
-            .footer(footer)
-            .dismissible(dismissible)
-            .size(size)
-            .window_size(ctx.window_size);
+        let dialog = Modal::new(
+            space().width(Length::Fill).height(Length::Fill),
+            modal::body(p, body),
+            FlowMessage::Cancel,
+        )
+        .title(title)
+        .footer(footer)
+        .dismissible(dismissible)
+        .size(size)
+        .window_size(ctx.window_size);
         Some(dialog.view(p))
     }
 
@@ -1420,5 +1424,16 @@ mod tests {
             let view = h.flow.view(&ctx);
             assert!(view.is_some(), "{stage:?}");
         }
+    }
+
+    #[test]
+    fn the_dialog_fills_the_area_it_is_stacked_on() {
+        let mut h = harness(OsFlavor::Windows, AdminAccess::Administrator);
+        open_delete(&mut h);
+        let ctx = ViewCtx::new(&h.ctx);
+        let view = h.flow.view(&ctx).expect("confirm dialog");
+        let size = view.as_widget().size();
+        assert_eq!(size.width, Length::Fill);
+        assert_eq!(size.height, Length::Fill);
     }
 }
