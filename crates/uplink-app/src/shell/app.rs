@@ -25,8 +25,9 @@ use super::pillar::PillarEvent;
 use super::popup::{PopupEnv, PopupHost, PopupMessage};
 use super::rounded_surface::{self, RoundedSurface, Transition};
 use super::scope::scope_message;
+use super::selection::{Pending as PendingSelection, Progress, Selection};
 use super::sidebar::{self, SidebarState};
-use super::startup::{self, CloseDecision, LaunchArgs};
+use super::startup::{self, CloseDecision, HideStrategy, LaunchArgs};
 use super::theming::ThemeSource;
 use crate::config::{
     keys, Anchor, ConfigChanged, ConfigHandle, WindowGeometry, WindowPlacement, WindowSample,
@@ -78,6 +79,8 @@ pub enum Message {
     NavigateFresh(Route),
     /// Shows a route on the tab a deep link names, or on its first tab when it names none.
     NavigateDestination(Destination),
+    /// The route and tab of a deep link are showing, so its selection may be applied.
+    SelectionArmed,
     ShowMain,
     HideMain,
     Feature(Box<FeatureMessage>),
@@ -241,6 +244,11 @@ pub struct App {
     relaunching: Relaunching,
     held_start: HeldStart,
     geometry_generation: u64,
+    /// What a deep link asked to open, until its screen has the data to do it.
+    pending_selection: Option<PendingSelection>,
+    /// A replacement main window was opened after the previous one was closed to hide it;
+    /// it is revealed once it reports open.
+    main_reopening: bool,
 }
 
 /// Start-up work held back while a relaunch as administrator at start hands over, so the
@@ -440,6 +448,8 @@ impl App {
             relaunching: Relaunching::Idle,
             held_start: HeldStart::default(),
             geometry_generation: 0,
+            pending_selection: None,
+            main_reopening: false,
         };
         // Unit tests share a detached `ui.json` and must never reach a real UAC prompt.
         let elevating = if cfg!(test) {
@@ -458,6 +468,7 @@ impl App {
             .startup
             .args()
             .route
+            .clone()
             .map_or_else(Task::none, |destination| {
                 Task::done(Message::NavigateDestination(destination))
             });
@@ -594,6 +605,7 @@ impl App {
         // Animation ticks change no tray or window-material input.
         let animation_only = is_animation_tick(&message);
         let mut task = self.handle(message);
+        task = Task::batch([task, self.retry_selection()]);
         crate::motion::set_main_shown(self.ctx.main_visible);
         crate::motion::set_effects_off(self.ctx.ui.effects_tier == crate::config::EffectsTier::Off);
         crate::motion::set_smooth_chart_scroll(self.ctx.ui.smooth_chart_scroll);
@@ -633,6 +645,12 @@ impl App {
                     .map_or_else(Task::none, |m| Task::done(Message::Feature(Box::new(m))))
             }
             Message::NavigateDestination(destination) => self.destination_task(destination),
+            Message::SelectionArmed => {
+                if let Some(pending) = self.pending_selection.as_mut() {
+                    pending.armed = true;
+                }
+                Task::none()
+            }
             Message::ShowMain => self.show_main(),
             Message::HideMain => self.hide_main(),
             Message::Feature(message) => self.features.update(*message, &mut self.ctx),
@@ -754,15 +772,68 @@ impl App {
     fn navigate(&mut self, route: Route) {
         self.ctx.route = route;
         self.sidebar.set_route(route, &self.ctx.clock);
+        if self
+            .pending_selection
+            .as_ref()
+            .is_some_and(|pending| pending.route != route)
+        {
+            self.pending_selection = None;
+        }
     }
 
-    /// Shows the destination's route on its tab, or on the first tab when it names none.
+    /// Shows the destination's route on its tab, or on the first tab when it names none, then
+    /// opens what its selection names once the screen has the data.
     fn destination_task(&mut self, destination: Destination) -> Task<Message> {
         self.navigate(destination.route);
-        destination
+        self.pending_selection = None;
+        let tab = destination
             .tab_message()
             .or_else(|| primary_tab_message(destination.route))
-            .map_or_else(Task::none, |m| Task::done(Message::Feature(Box::new(m))))
+            .map_or_else(Task::none, |m| Task::done(Message::Feature(Box::new(m))));
+        if destination.selection.is_empty() {
+            return tab;
+        }
+        self.pending_selection = Some(PendingSelection::new(
+            destination.route,
+            destination.selection,
+        ));
+        tab.chain(Task::done(Message::SelectionArmed))
+    }
+
+    /// Offers the pending selection to its screen; called after every message, since the data it
+    /// waits for arrives as ordinary messages.
+    fn retry_selection(&mut self) -> Task<Message> {
+        let Some(pending) = self.pending_selection.as_ref().filter(|p| p.armed) else {
+            return Task::none();
+        };
+        if pending.expired() {
+            tracing::info!(route = ?pending.route, "a deep link selection found nothing to open");
+            self.pending_selection = None;
+            return Task::none();
+        }
+        let (route, selection) = (pending.route, pending.selection.clone());
+        let progress = if route == Route::Overview {
+            self.select_overview(&selection)
+        } else {
+            self.features.select(route, &selection, &mut self.ctx)
+        };
+        if progress.done {
+            self.pending_selection = None;
+        }
+        progress.task
+    }
+
+    /// The Overview screen's own selector: `fix=open` shows the "How to fix this" dialog once the
+    /// banner that offers it is up.
+    fn select_overview(&mut self, selection: &Selection) -> Progress<Message> {
+        if selection.get("fix").is_none() {
+            return Progress::done(Task::none());
+        }
+        if !self.ctx.degraded().degraded {
+            return Progress::waiting();
+        }
+        self.guidance_open = true;
+        Progress::done(Task::none())
     }
 
     /// Applies a toast message and returns what an action pressed on a toast asks for.

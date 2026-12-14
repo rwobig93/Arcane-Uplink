@@ -224,11 +224,115 @@ fn a_destination_selects_its_tab_and_one_without_a_tab_resets_to_the_first() {
 }
 
 #[test]
+fn a_selection_waits_until_the_tab_is_shown_and_ends_once_its_screen_applied_it() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut app = app(&runtime);
+    let _ = app.update(Message::NavigateDestination(
+        Destination::parse("overview?fix=open").unwrap(),
+    ));
+    assert!(app.pending_selection.is_some());
+    assert!(
+        !app.guidance_open,
+        "nothing applies before the route is armed"
+    );
+
+    let _ = app.update(Message::SelectionArmed);
+    assert!(
+        app.guidance_open,
+        "the detached context has no agent, so the banner is up"
+    );
+    assert!(app.pending_selection.is_none());
+}
+
+#[test]
+fn a_selection_whose_data_never_arrives_stays_pending_until_the_user_leaves_the_route() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut app = app(&runtime);
+    let _ = app.update(Message::NavigateDestination(
+        Destination::parse("alerts/rules?edit=CPU stays high").unwrap(),
+    ));
+    let _ = app.update(Message::SelectionArmed);
+    assert_eq!(app.ctx.route, Route::Alerts);
+    assert!(app.pending_selection.is_some(), "no rules have loaded");
+
+    let _ = app.update(Message::Navigate(Route::Alerts));
+    assert!(
+        app.pending_selection.is_some(),
+        "staying on the route keeps it"
+    );
+    let _ = app.update(Message::Navigate(Route::About));
+    assert!(app.pending_selection.is_none());
+}
+
+#[test]
+fn a_destination_without_a_selection_drops_one_still_pending() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut app = app(&runtime);
+    let _ = app.update(Message::NavigateDestination(
+        Destination::parse("alerts/rules?edit=x").unwrap(),
+    ));
+    assert!(app.pending_selection.is_some());
+    let _ = app.update(Message::NavigateDestination(
+        Destination::parse("alerts/rules").unwrap(),
+    ));
+    assert!(app.pending_selection.is_none());
+}
+
+#[test]
 fn the_main_window_is_registered_and_hidden_state_starts_false() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let app = app(&runtime);
     assert_eq!(app.windows.get(&app.main), Some(&WindowKind::Main));
     assert!(!app.ctx.main_visible);
+}
+
+#[test]
+fn hiding_by_closing_the_window_keeps_the_app_alive_and_showing_opens_a_new_main() {
+    use super::super::startup::HideStrategy;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut app = app(&runtime);
+    let first = app.main;
+    app.ctx.main_visible = true;
+
+    let _ = app.hide_main_with(HideStrategy::CloseWindow);
+    assert!(!app.ctx.main_visible);
+    assert!(
+        !app.windows.contains_key(&first),
+        "the closed window is forgotten"
+    );
+    // Its close event must not read as the user closing the app: no main is registered,
+    // so the handler finds nothing to shut down.
+    let _ = app.update(Message::WindowClosed(first));
+    assert!(!app.windows.values().any(|kind| *kind == WindowKind::Main));
+
+    let _ = app.update(Message::ShowMain);
+    assert_ne!(app.main, first, "a replacement window is opened");
+    assert_eq!(app.windows.get(&app.main), Some(&WindowKind::Main));
+    assert!(app.main_reopening);
+    assert!(
+        !app.ctx.main_visible,
+        "revealed only once the window reports open"
+    );
+
+    let _ = app.update(Message::WindowOpened(app.main));
+    assert!(!app.main_reopening);
+    assert!(app.ctx.main_visible);
+}
+
+#[test]
+fn hiding_with_the_hidden_mode_keeps_the_same_window() {
+    use super::super::startup::HideStrategy;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut app = app(&runtime);
+    let main = app.main;
+    app.ctx.main_visible = true;
+    let _ = app.hide_main_with(HideStrategy::SetHidden);
+    assert!(!app.ctx.main_visible);
+    assert_eq!(app.windows.get(&main), Some(&WindowKind::Main));
+    let _ = app.update(Message::ShowMain);
+    assert_eq!(app.main, main);
+    assert!(!app.main_reopening);
+    assert!(app.ctx.main_visible);
 }
 
 #[test]

@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 use iced::window;
 use uplink_host::hostlog::HostLog;
 use uplink_host::startup::{effective_close_to_tray, should_show_main_window_at_startup};
+use uplink_host::widgets::desktop_linux::SessionType;
 
 use super::ctx::AppCtx;
 use super::destination::Destination;
@@ -13,7 +14,8 @@ use crate::platform::elevation::AdminAccess;
 
 /// Argument the autostart entry launches the app with; such a launch stays in the tray.
 pub const AUTOSTART_ARG: &str = "--autostart";
-/// Argument naming where a launch wants to land: `--route <route>[/<tab>]` or the `=` form.
+/// Argument naming where a launch wants to land: `--route <route>[/<tab>][?<key>=<value>&...]`
+/// or the `=` form.
 pub const ROUTE_ARG: &str = "--route";
 /// Argument naming the pid of a running instance this launch takes over from.
 pub const REPLACE_PID_ARG: &str = "--replace-pid";
@@ -34,7 +36,7 @@ const ROUTES: [Route; 10] = [
 ];
 
 /// What the command line asked for.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchArgs {
     pub autostart: bool,
     pub route: Option<Destination>,
@@ -95,7 +97,7 @@ impl LaunchArgs {
         if self.autostart {
             args.push(AUTOSTART_ARG.to_owned());
         }
-        if let Some(route) = self.route {
+        if let Some(route) = &self.route {
             args.extend([ROUTE_ARG.to_owned(), route.encode()]);
         }
         if let Some(pid) = self.replace_pid {
@@ -163,7 +165,7 @@ pub fn route_from_name(name: &str) -> Option<Route> {
 /// administrator, who consents as themselves (an elevated process's denials are real refusals,
 /// and a standard user would start the app as another account), and never from a launch told
 /// not to elevate.
-pub fn can_request_elevation(admin: AdminAccess, args: LaunchArgs) -> bool {
+pub fn can_request_elevation(admin: AdminAccess, args: &LaunchArgs) -> bool {
     admin == AdminAccess::Administrator && !args.no_elevate
 }
 
@@ -202,8 +204,8 @@ impl StartupState {
         }
     }
 
-    pub fn args(&self) -> LaunchArgs {
-        self.args
+    pub fn args(&self) -> &LaunchArgs {
+        &self.args
     }
 
     /// Reports whether a tray icon exists. Must be set before the main window opens: hiding at
@@ -247,7 +249,7 @@ pub fn plan(ctx: &AppCtx) -> StartupPlan {
             .tray_settings
             .as_ref()
             .is_some_and(|store| store.take_hidden_at_update_exit());
-        let plan = StartupPlan::compute(ctx.startup.args, hidden, ctx.startup.tray_created);
+        let plan = StartupPlan::compute(ctx.startup.args.clone(), hidden, ctx.startup.tray_created);
         HostLog::record(format_args!(
             "startup: autostart={} hidden_at_update_exit={hidden} tray={} show_main={}",
             ctx.startup.args.autostart, ctx.startup.tray_created, plan.show_main
@@ -279,6 +281,33 @@ impl CloseDecision {
         } else {
             Self::Exit
         }
+    }
+}
+
+/// How the main window leaves the screen when it is hidden to the tray.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HideStrategy {
+    /// Keep the window and set its mode to hidden.
+    SetHidden,
+    /// Close the window and open a new one when it is shown again. Wayland compositors give a
+    /// client no way to unmap a toplevel, so a hidden-mode request leaves the window on screen.
+    CloseWindow,
+}
+
+impl HideStrategy {
+    pub fn for_session(os_is_linux: bool, wayland: bool) -> Self {
+        if os_is_linux && wayland {
+            Self::CloseWindow
+        } else {
+            Self::SetHidden
+        }
+    }
+
+    pub fn current() -> Self {
+        Self::for_session(
+            cfg!(target_os = "linux"),
+            SessionType::detect() == SessionType::Wayland,
+        )
     }
 }
 
@@ -358,38 +387,39 @@ mod tests {
     #[test]
     fn elevation_is_offered_only_to_an_unelevated_administrator() {
         let normal = LaunchArgs::default();
-        assert!(can_request_elevation(AdminAccess::Administrator, normal));
+        assert!(can_request_elevation(AdminAccess::Administrator, &normal));
         assert!(
-            !can_request_elevation(AdminAccess::Elevated, normal),
+            !can_request_elevation(AdminAccess::Elevated, &normal),
             "already elevated"
         );
         assert!(
-            !can_request_elevation(AdminAccess::Standard, normal),
+            !can_request_elevation(AdminAccess::Standard, &normal),
             "a standard user would elevate as another account"
         );
         assert!(
-            !can_request_elevation(AdminAccess::Unsupported, normal),
+            !can_request_elevation(AdminAccess::Unsupported, &normal),
             "off Windows"
         );
         let no_elevate = LaunchArgs::handover(None, 7);
         assert!(!can_request_elevation(
             AdminAccess::Administrator,
-            no_elevate
+            &no_elevate
         ));
     }
 
     #[test]
     fn the_run_elevated_setting_relaunches_only_an_unelevated_launch_allowed_to_elevate() {
-        let at_start =
-            |on, admin, args| elevate_at_start(on, admin, can_request_elevation(admin, args));
+        let at_start = |on, admin, args: LaunchArgs| {
+            elevate_at_start(on, admin, can_request_elevation(admin, &args))
+        };
         let normal = LaunchArgs::default();
-        assert!(at_start(true, AdminAccess::Administrator, normal));
+        assert!(at_start(true, AdminAccess::Administrator, normal.clone()));
         assert!(
-            !at_start(false, AdminAccess::Administrator, normal),
+            !at_start(false, AdminAccess::Administrator, normal.clone()),
             "setting off"
         );
         assert!(
-            !at_start(true, AdminAccess::Elevated, normal),
+            !at_start(true, AdminAccess::Elevated, normal.clone()),
             "already elevated"
         );
         assert!(
@@ -401,7 +431,7 @@ mod tests {
             "--no-elevate"
         );
         assert!(
-            !at_start(true, AdminAccess::Unsupported, normal),
+            !at_start(true, AdminAccess::Unsupported, normal.clone()),
             "off Windows"
         );
         for access in [AdminAccess::Standard, AdminAccess::Elevated] {
@@ -416,7 +446,7 @@ mod tests {
             route: Some(Route::Alerts.into()),
             ..LaunchArgs::default()
         };
-        let handover = launch.handing_over(99);
+        let handover = launch.clone().handing_over(99);
         assert_eq!(
             handover,
             LaunchArgs {
@@ -485,6 +515,28 @@ mod tests {
             CloseDecision::HideToTray
         );
         assert_eq!(CloseDecision::from_effective(false), CloseDecision::Exit);
+    }
+
+    #[test]
+    fn only_a_wayland_session_on_linux_closes_the_window_to_hide_it() {
+        assert_eq!(
+            HideStrategy::for_session(true, true),
+            HideStrategy::CloseWindow
+        );
+        assert_eq!(
+            HideStrategy::for_session(true, false),
+            HideStrategy::SetHidden,
+            "X11"
+        );
+        assert_eq!(
+            HideStrategy::for_session(false, true),
+            HideStrategy::SetHidden,
+            "not Linux"
+        );
+        assert_eq!(
+            HideStrategy::for_session(false, false),
+            HideStrategy::SetHidden
+        );
     }
 
     #[test]

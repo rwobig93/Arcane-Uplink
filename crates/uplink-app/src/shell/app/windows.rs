@@ -50,6 +50,9 @@ impl App {
     }
 
     pub(super) fn show_main(&mut self) -> Task<Message> {
+        if !self.windows.contains_key(&self.main) {
+            return self.reopen_main();
+        }
         self.ctx.main_visible = true;
         Task::batch([
             window::set_mode(self.main, window::Mode::Windowed),
@@ -59,13 +62,45 @@ impl App {
     }
 
     pub(super) fn hide_main(&mut self) -> Task<Message> {
+        self.hide_main_with(HideStrategy::current())
+    }
+
+    pub(super) fn hide_main_with(&mut self, strategy: HideStrategy) -> Task<Message> {
         self.ctx.main_visible = false;
-        window::set_mode(self.main, window::Mode::Hidden)
+        match strategy {
+            HideStrategy::SetHidden => window::set_mode(self.main, window::Mode::Hidden),
+            HideStrategy::CloseWindow => {
+                // Forgetting the window first keeps its close event from reading as the user
+                // closing the app.
+                if self.windows.remove(&self.main).is_some() {
+                    window::close(self.main)
+                } else {
+                    Task::none()
+                }
+            }
+        }
+    }
+
+    /// Opens a replacement for a main window that was closed to hide it, with the stored
+    /// geometry and the launch-time transparency and blur settings.
+    fn reopen_main(&mut self) -> Task<Message> {
+        let settings = main_window_settings(&self.ctx, &self.glass, &self.rounded);
+        let (main, open) = window::open(settings);
+        frame_probe::register_main(main);
+        self.main = main;
+        self.windows.insert(main, WindowKind::Main);
+        self.main_reopening = true;
+        open.map(Message::WindowOpened)
     }
 
     pub(super) fn on_window_opened(&mut self, id: window::Id) -> Task<Message> {
         if id != self.main {
             return Task::none();
+        }
+        if std::mem::take(&mut self.main_reopening) {
+            let shape =
+                chrome::on_main_opened(&mut self.ctx, id, self.rounded.created_transparent());
+            return Task::batch([shape, self.show_main()]);
         }
         if self.relaunching != Relaunching::Idle {
             self.held_start.main_opened = true;
