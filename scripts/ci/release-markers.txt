@@ -6,6 +6,8 @@ UPLINK_LIVE_INSTALL_TEST
 UPLINK_NET_LINUX_LIVE
 UPLINK_NET_LOAD_SECS
 UPLINK_TRAY_BADGE_DIR
+# Debug-build Storage scan source for documentation screenshots.
+ARCANE_UPLINK_STORAGE_ROOT
 # The demo-data cargo feature (`uplink-agent console --demo`) serves fictional
 # host data for documentation screenshots; it must never ship.
 arcane-uplink-demo-data.marker

@@ -25,6 +25,8 @@ pub mod keys {
     pub const STORAGE_FAST_SCAN: &str = "resources.storage.fast_scan";
     /// The explorer view open under a scan: `folders` (default), `files`, `types`, `apps`, `services` or `categories`.
     pub const STORAGE_VIEW: &str = "resources.storage.view";
+    /// Whether the Storage tab scans the open volume once the drives are listed; off unless stored as `true`.
+    pub const STORAGE_AUTOSCAN: &str = "resources.storage.autoscan";
 }
 
 impl UiConfig {

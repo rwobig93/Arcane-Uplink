@@ -9,6 +9,8 @@ pub mod attribution;
 pub mod cache;
 pub mod cleanup_hint;
 pub mod deleted_open;
+#[cfg(debug_assertions)]
+pub mod demo_source;
 pub mod explorer;
 pub mod fast_scan;
 pub mod menu;
@@ -160,6 +162,8 @@ pub struct State {
     model: StorageModel,
     bars: HashMap<String, BarState>,
     cache: Option<StorageCache>,
+    /// Scan the open volume once, when the first drive list arrives.
+    autoscan: bool,
     host: Arc<uplink_host::ipc::HostHandle>,
     visible: bool,
     generation: u64,
@@ -210,7 +214,12 @@ impl State {
         Self {
             model: StorageModel::new(env, size_mode, fast_scan, selected),
             bars: HashMap::new(),
-            cache: StorageCache::for_current_user(),
+            cache: if uses_demo_source() {
+                None
+            } else {
+                StorageCache::for_current_user()
+            },
+            autoscan: ctx.ui.ui_state_bool(keys::STORAGE_AUTOSCAN, false),
             host: ctx.host.clone(),
             visible: false,
             generation: 0,
@@ -567,6 +576,11 @@ impl State {
                 },
                 |()| Message::Noop,
             ));
+        }
+        if std::mem::take(&mut self.autoscan) {
+            if let Some(id) = self.model.selected.clone() {
+                tasks.push(self.request_scan(&id));
+            }
         }
         Task::batch(tasks)
     }
@@ -1009,13 +1023,33 @@ fn flow_escape(event: Event, _status: EventStatus, _window: iced::window::Id) ->
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+/// Whether the debug-only folder source replaces the machine's drives; its
+/// scans are not saved and the saved scans of real drives are left alone.
+#[cfg(debug_assertions)]
+fn uses_demo_source() -> bool {
+    demo_source::DemoSource::current().is_some()
+}
+
+#[cfg(not(debug_assertions))]
+fn uses_demo_source() -> bool {
+    false
+}
+
 fn list_volumes() -> Result<VolumeList, String> {
+    #[cfg(debug_assertions)]
+    if let Some(source) = demo_source::DemoSource::current() {
+        return Ok(source.list());
+    }
+    list_system_volumes()
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn list_system_volumes() -> Result<VolumeList, String> {
     Ok(uplink_osops::volumes::Volumes::shared().list(DEFAULT_PROBE_TIMEOUT))
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn list_volumes() -> Result<VolumeList, String> {
+fn list_system_volumes() -> Result<VolumeList, String> {
     let _ = DEFAULT_PROBE_TIMEOUT;
     Err("Drives are not listed on this system".into())
 }
@@ -1098,6 +1132,56 @@ mod tests {
         let _ = state.set_visible(false);
         assert!(!state.wants_subscription());
         assert!(!state.is_animating(&ctx.clock));
+    }
+
+    fn first_listing(autoscan: bool) -> (State, AppCtx, String) {
+        let runtime = Box::leak(Box::new(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        ));
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        ctx.ui
+            .set_ui_state_bool(keys::STORAGE_AUTOSCAN, autoscan, false);
+        let dir =
+            std::env::temp_dir().join(format!("uplink-storage-autoscan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let volume = serde_json::from_value(serde_json::json!({
+            "id": "test:autoscan", "label": null, "mount_paths": [path],
+            "fs_type": "ext4", "kind": "fixed", "total_bytes": 100, "free_bytes": 50,
+            "available_to_user_bytes": 50, "is_system": false, "read_only": false,
+            "state": {"state": "ready"}, "scan_roots": [path],
+        }))
+        .unwrap();
+        let mut state = State::new(&ctx);
+        state.cache = None;
+        state.generation = 1;
+        let list = VolumeList {
+            volumes: vec![volume],
+            hidden_volumes: 0,
+        };
+        let _ = state.on_listed(1, Ok(list), &mut ctx);
+        (state, ctx, "test:autoscan".into())
+    }
+
+    #[test]
+    fn the_autoscan_state_starts_the_open_volume_once_listed() {
+        let (state, _ctx, id) = first_listing(true);
+        assert!(state.model.get(&id).unwrap().slot.is_busy());
+        assert!(!state.autoscan);
+    }
+
+    #[test]
+    fn a_volume_is_not_scanned_unasked() {
+        let (state, _ctx, id) = first_listing(false);
+        assert!(!state.model.get(&id).unwrap().slot.is_busy());
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn a_release_build_ignores_the_folder_source() {
+        assert!(!uses_demo_source());
     }
 
     #[test]
