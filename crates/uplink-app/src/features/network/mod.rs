@@ -60,6 +60,7 @@ use crate::kit::tabs::{TabItem, TabsState};
 use crate::motion::Animate;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
+use crate::shell::selection::{Progress, Selection as DeepSelection};
 use uplink_core::time::now_unix_ms;
 
 pub(crate) const OWNER: &str = "network";
@@ -490,6 +491,33 @@ impl State {
                 self.request_menu(actions::Surface::NewApps, Some(app), host, trigger)
             }
         }
+    }
+
+    /// Opens the History tab on the app a deep link names (`scope=<app name>`) once the app list
+    /// has loaded.
+    pub fn apply_selection(
+        &mut self,
+        selection: &DeepSelection,
+        ctx: &mut AppCtx,
+    ) -> Progress<Message> {
+        let Some(name) = selection.get("scope") else {
+            return Progress::done(Task::none());
+        };
+        if !self.history.apps_listed() {
+            return Progress::waiting();
+        }
+        let Some(app) = self.history.app_named(name).cloned() else {
+            tracing::info!(
+                scope = name,
+                "a deep link names no app with traffic history"
+            );
+            return Progress::done(Task::none());
+        };
+        let scope = HistoryScope {
+            app_identity_id: app.id,
+            display_name: app.name,
+        };
+        Progress::done(self.update(Message::OpenHistory(scope), ctx))
     }
 
     pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
@@ -1104,5 +1132,40 @@ mod tests {
         let _ = state.update(Message::GeoipSettled(Err(unimplemented)), &mut ctx);
         let hint = state.geoip.hint(Some(&GeoIpStatus::Missing)).expect("hint");
         assert!(hint.controls.is_none());
+    }
+
+    #[test]
+    fn a_deep_link_waits_for_the_app_list_then_opens_the_history_on_that_app() {
+        use uplink_proto::network::AppRef;
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        let mut state = State::new(&ctx);
+        let selection = DeepSelection::parse("scope=woodgrove");
+        assert!(!state.apply_selection(&selection, &mut ctx).done);
+        assert_eq!(state.history.selected_app(), None);
+
+        let app = |id: &str, name: &str| AppRef {
+            app_identity_id: id.into(),
+            display_name: name.into(),
+            exe_path: None,
+            pid: None,
+            services: Vec::new(),
+            systemd_unit: None,
+            system_process: false,
+        };
+        let _ = state.update(
+            Message::HistoryApps {
+                generation: state.history.apps_generation(),
+                result: Ok(vec![
+                    app("a1", "curl.exe"),
+                    app("a2", "woodgrove-build.exe"),
+                ]),
+            },
+            &mut ctx,
+        );
+        assert!(state.apply_selection(&selection, &mut ctx).done);
+        assert_eq!(state.tabs.selected(), HISTORY_TAB);
+        assert_eq!(state.history.selected_app(), Some("a2"));
+        assert_eq!(state.history.selected_name(), "woodgrove-build.exe");
     }
 }

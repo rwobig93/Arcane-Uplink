@@ -38,14 +38,15 @@ const HANDOVER_LIMIT: Duration = Duration::from_secs(20);
 type Release = oneshot::Sender<oneshot::Sender<()>>;
 
 /// What a later launch asks the running instance to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     Show(Option<Destination>),
 }
 
 impl Request {
-    /// One line on the wire: `show` or `show <route>[/<tab>]`.
-    pub fn encode(self) -> String {
+    /// One line on the wire: `show` or `show <route>[/<tab>][?<key>=<value>&...]`, values
+    /// percent-encoded so the line has no whitespace inside it.
+    pub fn encode(&self) -> String {
         match self {
             Self::Show(None) => "show\n".to_owned(),
             Self::Show(Some(destination)) => format!("show {}\n", destination.encode()),
@@ -584,8 +585,8 @@ pub fn init(ctx: &mut AppCtx) -> Task<crate::shell::Message> {
             ctx.single_instance.release = Some(release);
         }
         Ok(Takeover::Defer) => {
-            let request = Request::Show(launch.route);
-            let sent = ctx.runtime.block_on(send(request));
+            let request = Request::Show(launch.route.clone());
+            let sent = ctx.runtime.block_on(send(request.clone()));
             HostLog::record(format_args!(
                 "exit: another instance is running - forwarded {request:?} ({})",
                 sent.map_or_else(|err| err.to_string(), |()| "ok".to_owned())
@@ -734,11 +735,11 @@ mod tests {
     #[test]
     fn second_instance_message_carries_an_optional_tab() {
         let destination = Destination::parse("events/types").expect("destination");
-        let line = Request::Show(Some(destination)).encode();
+        let line = Request::Show(Some(destination.clone())).encode();
         assert_eq!(line, "show events/types\n");
         assert_eq!(
             Request::decode(&line),
-            Some(Request::Show(Some(destination)))
+            Some(Request::Show(Some(destination.clone())))
         );
         assert_eq!(
             Request::decode("show events/nope\n"),
@@ -782,7 +783,7 @@ mod tests {
             Role::Second
         ));
         let request = Request::Show(Destination::parse("events/types"));
-        send_to(name().expect("name"), request)
+        send_to(name().expect("name"), request.clone())
             .await
             .expect("forward");
         let received = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;

@@ -20,6 +20,7 @@ use crate::kit::badge::Tone;
 use crate::kit::chart::{ChartData, ChartKind, ChartState, Series, Tone as ChartTone};
 use crate::kit::range_picker::TimeRangePreset;
 use crate::motion::MotionClock;
+use crate::shell::selection::name_matches;
 use crate::theme::Palette;
 
 /// Most rows the detail list renders; the chart brush or a shorter range narrows it.
@@ -224,6 +225,27 @@ impl TimelineState {
 
     pub fn reliability_at(&self, index: usize) -> Option<&ReliabilityEvent> {
         self.reliability.get(index)
+    }
+
+    /// Index of the install event the list shows first, or the first one of the package called
+    /// `package`.
+    pub fn listed_event(&self, package: Option<&str>) -> Option<usize> {
+        self.list.iter().find_map(|item| match item {
+            ListItem::Event(line)
+                if package.is_none_or(|name| name_matches(&line.package, name)) =>
+            {
+                Some(line.index)
+            }
+            _ => None,
+        })
+    }
+
+    /// Key of the package called `name` in the loaded events.
+    pub fn key_for_package(&self, name: &str) -> Option<String> {
+        self.events
+            .iter()
+            .find(|event| name_matches(&event.package.name, name))
+            .map(|event| event.package.key.0.clone())
     }
 
     pub fn event_count(&self) -> usize {

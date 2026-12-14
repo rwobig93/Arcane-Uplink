@@ -1,24 +1,32 @@
-//! Deep links: a route plus an optional tab, as `route` or `route/tab`.
+//! Deep links: a route plus an optional tab and selection, as `route`, `route/tab` or
+//! `route/tab?key=value&key=value`.
 //!
 //! The tab names are the stable slugs each screen publishes next to its tab definition, so a
 //! launch argument, a forwarded launch and an in-app link all resolve through the same table.
+//! The selection keys are listed in [`super::selection::known_keys`].
 
+use super::selection::Selection;
 use super::startup::{route_from_name, route_name};
 use crate::features::{
     alerts, events, installs, network, reachability, resources, settings, FeatureMessage, Route,
 };
 
-/// A screen and, when the link names one, the tab to open on it. The tab is always one of the
-/// route's published slugs, which keeps the type `Copy`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A screen and, when the link names them, the tab to open on it and what to open there. The
+/// tab is always one of the route's published slugs.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Destination {
     pub route: Route,
     pub tab: Option<&'static str>,
+    pub selection: Selection,
 }
 
 impl Destination {
     pub const fn route(route: Route) -> Self {
-        Self { route, tab: None }
+        Self {
+            route,
+            tab: None,
+            selection: Selection::none(),
+        }
     }
 
     /// The route opened on the tab named `tab`; a name the route does not publish is ignored.
@@ -28,35 +36,55 @@ impl Destination {
             tab: tab_slugs(route)
                 .into_iter()
                 .find(|slug| slug.eq_ignore_ascii_case(tab.trim())),
+            selection: Selection::none(),
         }
     }
 
-    /// Parses `route` or `route/tab`; `None` when the route is unknown.
+    /// This destination with `selection` to open on arrival.
+    pub fn with_selection(self, selection: Selection) -> Self {
+        Self { selection, ..self }
+    }
+
+    /// Parses `route`, `route/tab` or either followed by `?key=value&...`; `None` when the
+    /// route is unknown. Selector keys the route does not understand are dropped.
     pub fn parse(text: &str) -> Option<Self> {
-        let (route, tab) = match text.split_once('/') {
-            Some((route, tab)) => (route, Some(tab)),
+        let (path, query) = match text.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
             None => (text, None),
         };
+        let (route, tab) = match path.split_once('/') {
+            Some((route, tab)) => (route, Some(tab)),
+            None => (path, None),
+        };
         let route = route_from_name(route)?;
-        Some(tab.map_or(Self::route(route), |tab| Self::with_tab(route, tab)))
+        let destination = tab.map_or(Self::route(route), |tab| Self::with_tab(route, tab));
+        Some(match query {
+            Some(query) => destination.with_selection(Selection::parse_for(route, query)),
+            None => destination,
+        })
     }
 
     /// The text that [`Destination::parse`] reads back.
-    pub fn encode(self) -> String {
-        match self.tab {
+    pub fn encode(&self) -> String {
+        let mut text = match self.tab {
             Some(tab) => format!("{}/{tab}", route_name(self.route)),
             None => route_name(self.route).to_owned(),
+        };
+        if !self.selection.is_empty() {
+            text.push('?');
+            text.push_str(&self.selection.encode());
         }
+        text
     }
 
     /// Position of the tab on its screen.
-    pub fn tab_index(self) -> Option<usize> {
+    pub fn tab_index(&self) -> Option<usize> {
         let tab = self.tab?;
         tab_slugs(self.route).iter().position(|slug| *slug == tab)
     }
 
     /// The feature message that selects the tab, when the link names one.
-    pub fn tab_message(self) -> Option<FeatureMessage> {
+    pub fn tab_message(&self) -> Option<FeatureMessage> {
         let index = self.tab_index()?;
         match self.route {
             Route::Resources => Some(FeatureMessage::Resources(resources::Message::Tab(index))),
@@ -132,7 +160,10 @@ mod tests {
                 let destination = Destination::with_tab(route, slug);
                 assert_eq!(destination.tab, Some(slug), "{route:?}/{slug}");
                 assert_eq!(destination.tab_index(), Some(index), "{route:?}/{slug}");
-                assert_eq!(Destination::parse(&destination.encode()), Some(destination));
+                assert_eq!(
+                    Destination::parse(&destination.encode()),
+                    Some(destination.clone())
+                );
                 assert!(destination.tab_message().is_some(), "{route:?}/{slug}");
             }
         }
@@ -150,6 +181,40 @@ mod tests {
         }
         assert_eq!(tab_slugs(Route::Events).len(), 3);
         assert_eq!(tab_slugs(Route::Settings).len(), settings::Tab::ALL.len());
+    }
+
+    #[test]
+    fn a_selection_follows_the_tab_after_a_question_mark() {
+        let link = Destination::parse("alerts/rules?edit=CPU stays high").unwrap();
+        assert_eq!((link.route, link.tab), (Route::Alerts, Some("rules")));
+        assert_eq!(link.selection.get("edit"), Some("CPU stays high"));
+
+        let path =
+            Destination::parse("reachability/path?target=Branch%20office%20VPN&hop=3").unwrap();
+        assert_eq!(path.selection.get("target"), Some("Branch office VPN"));
+        assert_eq!(path.selection.get("hop"), Some("3"));
+
+        let no_tab = Destination::parse("overview?fix=open").unwrap();
+        assert_eq!((no_tab.route, no_tab.tab), (Route::Overview, None));
+        assert_eq!(no_tab.selection.get("fix"), Some("open"));
+    }
+
+    #[test]
+    fn unknown_selector_keys_are_ignored_and_the_route_still_parses() {
+        let link = Destination::parse("events/log?open=first&bogus=1").unwrap();
+        assert_eq!(link.selection.get("open"), Some("first"));
+        assert_eq!(link.selection.get("bogus"), None);
+        let settings = Destination::parse("settings/os?open=first").unwrap();
+        assert_eq!(settings, Destination::with_tab(Route::Settings, "os"));
+        assert_eq!(Destination::parse("nope?open=first"), None);
+    }
+
+    #[test]
+    fn a_selection_round_trips_through_encode() {
+        let link = Destination::parse("software/inventory?open=Northwind Editor").unwrap();
+        let line = link.encode();
+        assert!(!line.contains(char::is_whitespace), "{line}");
+        assert_eq!(Destination::parse(&line), Some(link));
     }
 
     #[test]

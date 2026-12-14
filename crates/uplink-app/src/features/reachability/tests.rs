@@ -824,3 +824,62 @@ fn showing_a_target_path_selects_it_and_opens_the_path_tab() {
     assert_eq!(state.selected.as_deref(), Some("b"));
     assert_eq!(state.tabs.selected(), PATH_TAB);
 }
+
+#[test]
+fn a_deep_link_waits_for_the_incidents_then_opens_the_first_one() {
+    use crate::shell::selection::Selection;
+    let (_rt, mut ctx, mut state) = state();
+    let _ = state.update(Message::Tab(INCIDENTS_TAB), &mut ctx);
+    let selection = Selection::parse("open=first");
+    assert!(!state.apply_selection(&selection, &mut ctx).done);
+    assert!(state.incident_detail.is_none());
+
+    let range = state.incidents_range;
+    let _ = state.update(
+        Message::IncidentsLoaded(range, Ok(incident_records())),
+        &mut ctx,
+    );
+    assert!(state.apply_selection(&selection, &mut ctx).done);
+    let detail = state.incident_detail.as_ref().expect("incident dialog");
+    assert_eq!(detail.key().target_id, "a");
+    assert_eq!(detail.key().ts_unix_ms, 5_000);
+}
+
+#[test]
+fn a_deep_link_picks_the_named_target_and_opens_its_hop_once_the_path_loaded() {
+    use crate::shell::selection::Selection;
+    let (_rt, mut ctx, mut state) = state();
+    let named = |id: &str, name: &str| {
+        let mut status = status(id, None);
+        status.target.name = name.into();
+        status
+    };
+    let _ = state.update(Message::Tab(PATH_TAB), &mut ctx);
+    let selection = Selection::parse("target=Branch office VPN&hop=2");
+    assert!(!state.apply_selection(&selection, &mut ctx).done);
+
+    let _ = state.update(
+        Message::TargetsLoaded(Ok(vec![
+            named("a", "Home"),
+            named("b", "Branch office VPN"),
+        ])),
+        &mut ctx,
+    );
+    let waiting = state.apply_selection(&selection, &mut ctx);
+    assert!(!waiting.done, "the hops of the target have not arrived");
+    assert_eq!(state.selected.as_deref(), Some("b"));
+    assert!(state.hop_detail.is_none());
+
+    let rolling = vec![
+        hop(1, ip(1), 0.0, Some(2.0)),
+        hop(2, ip(2), 60.0, Some(9.0)),
+    ];
+    let _ = state.update(
+        Message::RollingHopsLoaded("b".into(), Ok(rolling)),
+        &mut ctx,
+    );
+    assert!(state.apply_selection(&selection, &mut ctx).done);
+    let detail = state.hop_detail.as_ref().expect("hop dialog");
+    assert_eq!(detail.key().ttl, 2);
+    assert_eq!(detail.key().target_id, "b");
+}

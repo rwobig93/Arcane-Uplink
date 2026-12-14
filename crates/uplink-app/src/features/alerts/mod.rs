@@ -43,6 +43,7 @@ use crate::kit::tabs::{TabItem, TabsState};
 use crate::kit::toast::ToastOptions;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
+use crate::shell::selection::{name_matches, Progress, Selection as DeepSelection};
 use uplink_core::time::now_unix_ms;
 
 pub(crate) const OWNER: &str = "alerts";
@@ -615,6 +616,30 @@ impl State {
                 Task::none()
             }
         }
+    }
+
+    /// Opens the editor of the rule a deep link names (`edit=<rule name>`) once the rules loaded.
+    pub fn apply_selection(
+        &mut self,
+        selection: &DeepSelection,
+        ctx: &mut AppCtx,
+    ) -> Progress<Message> {
+        let Some(name) = selection.get("edit") else {
+            return Progress::done(Task::none());
+        };
+        if self.rules.is_empty() {
+            return Progress::waiting();
+        }
+        let Some(id) = self
+            .rules
+            .iter()
+            .find(|rule| name_matches(&rule.name, name))
+            .map(|rule| rule.id.clone())
+        else {
+            tracing::info!(rule = name, "a deep link names a rule that does not exist");
+            return Progress::done(Task::none());
+        };
+        Progress::done(self.update(Message::EditRule(id), ctx))
     }
 
     pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {

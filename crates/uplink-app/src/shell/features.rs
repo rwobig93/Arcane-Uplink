@@ -4,6 +4,7 @@ use iced::{Element, Subscription, Task};
 
 use super::ctx::{AppCtx, ViewCtx};
 use super::pillar::PillarEvent;
+use super::selection::{Progress, Selection};
 use super::Message;
 use crate::features::{
     about, alerts, events, installs, network, overview, reachability, resources, settings, updates,
@@ -146,6 +147,45 @@ impl Features {
                 .widgets
                 .update(m, ctx)
                 .map(|m| wrap(FeatureMessage::Widgets(m))),
+        }
+    }
+
+    /// Offers a deep link's selection to the screen of `route`; the screen opens what it names
+    /// once its data has loaded and reports whether it is finished.
+    pub fn select(
+        &mut self,
+        route: Route,
+        selection: &Selection,
+        ctx: &mut AppCtx,
+    ) -> Progress<Message> {
+        match route {
+            Route::Resources => self
+                .resources
+                .apply_selection(selection, ctx)
+                .map(|m| wrap(FeatureMessage::Resources(m))),
+            Route::Installs => self
+                .installs
+                .apply_selection(selection, ctx)
+                .map(|m| wrap(FeatureMessage::Installs(m))),
+            Route::Network => self
+                .network
+                .apply_selection(selection, ctx)
+                .map(|m| wrap(FeatureMessage::Network(m))),
+            Route::Reachability => self
+                .reachability
+                .apply_selection(selection, ctx)
+                .map(|m| wrap(FeatureMessage::Reachability(m))),
+            Route::Alerts => self
+                .alerts
+                .apply_selection(selection, ctx)
+                .map(|m| wrap(FeatureMessage::Alerts(m))),
+            Route::Events => self
+                .events
+                .apply_selection(selection, ctx)
+                .map(|m| wrap(FeatureMessage::Events(m))),
+            Route::Overview | Route::Widgets | Route::Settings | Route::About => {
+                Progress::done(Task::none())
+            }
         }
     }
 

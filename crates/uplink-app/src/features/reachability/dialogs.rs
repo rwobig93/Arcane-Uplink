@@ -11,10 +11,12 @@ use super::client::Failure;
 use super::model::hop_detail::{ActiveIncident, HopDetail, HopKey};
 use super::model::incident_detail::{IncidentDetail, IncidentLink};
 use super::model::incident_events::{blamed_hop_of, ActiveCause, EventKey};
-use super::{Message, State, INCIDENTS_TAB, PATH_HISTORY_RANGE};
+use super::model::incident_list::visible_incidents;
+use super::{Loadable, Message, State, INCIDENTS_TAB, PATH_HISTORY_RANGE, PATH_TAB};
 use crate::kit::context_area::ContextTrigger;
 use crate::shell::ctx::AppCtx;
 use crate::shell::entity_menu::{EntityMenuRequest, EntityRef};
+use crate::shell::selection::{position_of_name, Progress, Selection as DeepSelection};
 
 impl State {
     /// The configured name of a target, or its id once the target is removed.
@@ -48,6 +50,83 @@ impl State {
             .collect();
         self.incident_detail = Some(IncidentDetail::found(key, record, following));
         self.load_incident_analysis()
+    }
+
+    /// Applies a deep link's selection to the tab that is showing. Path & hops:
+    /// `target=<name>` picks the target and `hop=<ttl>` then opens that hop. Incidents:
+    /// `open=first` opens the first incident listed.
+    pub fn apply_selection(
+        &mut self,
+        selection: &DeepSelection,
+        ctx: &mut AppCtx,
+    ) -> Progress<Message> {
+        match self.tabs.selected() {
+            PATH_TAB => self.select_in_path(selection, ctx),
+            INCIDENTS_TAB => self.select_incident(selection, ctx),
+            _ => Progress::done(Task::none()),
+        }
+    }
+
+    fn select_in_path(&mut self, selection: &DeepSelection, ctx: &mut AppCtx) -> Progress<Message> {
+        let Some(name) = selection.get("target") else {
+            return Progress::done(Task::none());
+        };
+        if self.target_choices.is_empty() {
+            return Progress::waiting();
+        }
+        let Some(id) = position_of_name(self.target_choices.iter().map(|c| c.name.as_str()), name)
+            .map(|index| self.target_choices[index].id.clone())
+        else {
+            tracing::info!(target = name, "a deep link names no reachability target");
+            return Progress::done(Task::none());
+        };
+        let select = self.select(Some(id), ctx);
+        let Some(hop) = selection.get("hop") else {
+            return Progress::done(select);
+        };
+        let Ok(ttl) = hop.parse::<u8>() else {
+            tracing::info!(hop, "a deep link names a hop that is not a number");
+            return Progress::done(select);
+        };
+        if matches!(self.rolling_hops, Loadable::Idle | Loadable::Loading) {
+            return Progress::step(select);
+        }
+        let Some(address) = self
+            .displayed_hops()
+            .iter()
+            .find(|h| h.ttl == ttl)
+            .map(|h| h.address)
+        else {
+            tracing::info!(ttl, "a deep link names a hop the path does not have");
+            return Progress::done(select);
+        };
+        Progress::done(Task::batch([
+            select,
+            self.open_hop_from_graph(ttl, address),
+        ]))
+    }
+
+    fn select_incident(
+        &mut self,
+        selection: &DeepSelection,
+        ctx: &mut AppCtx,
+    ) -> Progress<Message> {
+        if !selection.wants_first("open") {
+            return Progress::done(Task::none());
+        }
+        if self.incidents_status.ready().is_none() {
+            return Progress::waiting();
+        }
+        let first = visible_incidents(self.incidents.records(), &self.incident_filter)
+            .first()
+            .map(|row| row.key.clone());
+        match first {
+            Some(key) => Progress::done(self.open_incident(key, ctx)),
+            None => {
+                tracing::info!("a deep link opens the first incident but none is listed");
+                Progress::done(Task::none())
+            }
+        }
     }
 
     /// Fetches one incident through a window of exactly its millisecond.

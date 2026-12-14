@@ -17,6 +17,7 @@ use crate::kit::chart::{
 use crate::kit::combobox::{ComboboxMessage, ComboboxState};
 use crate::kit::range_picker::TimeRangePreset;
 use crate::motion::MotionClock;
+use crate::shell::selection::position_of_name;
 
 /// Pixel width the point count is sized for; the chart fills the screen's content column.
 const ASSUMED_CHART_WIDTH_PX: f32 = 1000.0;
@@ -127,6 +128,23 @@ impl History {
         &self.picker
     }
 
+    /// The listed app called `name`, matched ignoring case, exact before prefix; `None` while
+    /// only the "All apps" entry is listed.
+    pub fn app_named(&self, name: &str) -> Option<&AppChoice> {
+        let apps: Vec<&AppChoice> = self
+            .picker
+            .options()
+            .iter()
+            .filter(|choice| choice.id != ALL_APPS_ID)
+            .collect();
+        position_of_name(apps.iter().map(|choice| choice.name.as_str()), name).map(|i| apps[i])
+    }
+
+    /// Whether the app list has been read, so a missing name is final.
+    pub fn apps_listed(&self) -> bool {
+        self.picker.options().len() > 1 || self.apps_error.is_some()
+    }
+
     pub fn apps_error(&self) -> Option<&str> {
         self.apps_error.as_deref()
     }
@@ -182,6 +200,11 @@ impl History {
     #[cfg(test)]
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    #[cfg(test)]
+    pub fn apps_generation(&self) -> u64 {
+        self.apps_generation
     }
 
     /// A chosen app has no traffic in the loaded range.

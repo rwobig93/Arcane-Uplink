@@ -39,6 +39,7 @@ use crate::motion::MotionClock;
 use crate::shell::app::Message as ShellMessage;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::entity_menu::EntityMenuRequest;
+use crate::shell::selection::{position_of_name, Progress, Selection as DeepSelection};
 use crate::theme::ButtonKind;
 
 /// Far slower than the 1 s live feed: a full process enumeration is the costliest sample.
@@ -221,6 +222,31 @@ impl State {
             }
         };
         Task::batch([task, self.table.scroll_task()])
+    }
+
+    /// Selects the row of the process a deep link names (`select=<process name>`) once the
+    /// listing has loaded. Only the selection changes; no menu or action opens.
+    pub fn apply_selection(
+        &mut self,
+        selection: &DeepSelection,
+        _ctx: &mut AppCtx,
+    ) -> Progress<Message> {
+        let Some(name) = selection.get("select") else {
+            return Progress::done(Task::none());
+        };
+        if self.status == Status::Loading || self.rows.is_empty() {
+            return Progress::waiting();
+        }
+        let Some(row) = position_of_name(self.rows.iter().map(|row| row.stats.name.as_str()), name)
+        else {
+            tracing::info!(select = name, "a deep link names no process in the listing");
+            return Progress::done(Task::none());
+        };
+        self.table.select(Some(row));
+        if let Some(position) = self.table.order().iter().position(|&index| index == row) {
+            self.table.scroll_to_position(position);
+        }
+        Progress::done(self.table.scroll_task())
     }
 
     pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
@@ -523,4 +549,61 @@ async fn fetch(
         None
     };
     Ok(Loaded { processes, io })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sort::tests::process;
+    use super::*;
+
+    fn state() -> (tokio::runtime::Runtime, AppCtx, State) {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let ctx = AppCtx::detached(runtime.handle().clone());
+        let state = State::new(&ctx);
+        (runtime, ctx, state)
+    }
+
+    #[test]
+    fn a_deep_link_selects_the_named_process_once_the_listing_loaded() {
+        let (_rt, mut ctx, mut state) = state();
+        let selection = DeepSelection::parse("select=Chrome");
+        assert!(!state.apply_selection(&selection, &mut ctx).done);
+        assert_eq!(state.table.selected(), None);
+
+        let named = |pid, name: &str| ProcessStats {
+            name: name.into(),
+            ..process(pid)
+        };
+        let _ = state.update(
+            Message::Loaded {
+                generation: state.generation,
+                result: Ok(Loaded {
+                    processes: vec![named(1, "init"), named(2, "chrome.exe"), named(3, "Chrome")],
+                    io: None,
+                }),
+            },
+            &mut ctx,
+        );
+        assert!(state.apply_selection(&selection, &mut ctx).done);
+        let row = state.table.selected().expect("a row is selected");
+        assert_eq!(state.rows[row].stats.name, "Chrome");
+    }
+
+    #[test]
+    fn a_deep_link_naming_no_process_finishes_with_nothing_selected() {
+        let (_rt, mut ctx, mut state) = state();
+        let _ = state.update(
+            Message::Loaded {
+                generation: state.generation,
+                result: Ok(Loaded {
+                    processes: vec![process(1)],
+                    io: None,
+                }),
+            },
+            &mut ctx,
+        );
+        let applied = state.apply_selection(&DeepSelection::parse("select=zzz"), &mut ctx);
+        assert!(applied.done);
+        assert_eq!(state.table.selected(), None);
+    }
 }

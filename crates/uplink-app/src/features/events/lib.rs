@@ -1009,7 +1009,7 @@ mod tests {
             Some(RouteScope::ReachabilityIncident(link))
         );
         let live = Destination::with_tab(Route::Network, "live");
-        GoToTarget::Page(live).go(&mut ctx);
+        GoToTarget::Page(live.clone()).go(&mut ctx);
         assert_eq!(ctx.take_route_request(), Some(Route::Network));
         assert_eq!(ctx.take_scope_request(), None);
         assert_eq!(ctx.take_tab_request(), Some(live));

@@ -17,6 +17,7 @@ use crate::format::ExportTable;
 use crate::kit::range_picker::TimeRangePreset;
 use crate::kit::search_field;
 use crate::kit::table::{Column, Outcome, SortDirection, TableKey, TableMessage, TableState};
+use crate::shell::selection::position_of_name;
 
 pub const DEFAULT_PRESET: TimeRangePreset = TimeRangePreset::ThirtyDays;
 
@@ -229,6 +230,14 @@ impl ReliabilityState {
     pub fn set_search(&mut self, search: String) {
         self.search = search;
         self.rebuild();
+    }
+
+    /// The table row of the first record of the application called `name`.
+    pub fn row_for_app(&self, name: &str) -> Option<usize> {
+        position_of_name(
+            self.shown.iter().map(|&i| self.events[i].app_name.as_str()),
+            name,
+        )
     }
 
     /// The record behind a table row index.

@@ -19,6 +19,7 @@ pub mod popup;
 pub mod rounded_surface;
 pub mod routing;
 pub mod scope;
+pub mod selection;
 pub mod sidebar;
 pub mod startup;
 pub mod theming;

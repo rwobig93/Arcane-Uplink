@@ -18,6 +18,7 @@ use crate::kit::last_updated::{now_ms, ticks, LastUpdated};
 use crate::kit::scroll::ScrollPage;
 use crate::kit::tabs::{TabItem, Tabs, TabsState};
 use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::shell::selection::{Progress, Selection as DeepSelection};
 use crate::theme::Palette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +140,21 @@ impl State {
             Message::Storage(message) => self.storage.update(message, ctx).map(Message::Storage),
             Message::StorageShown(_) => self.sync_visibility(ctx),
         }
+    }
+
+    /// Applies a deep link's selection: `select=<process name>` highlights that row on the
+    /// Processes tab.
+    pub fn apply_selection(
+        &mut self,
+        selection: &DeepSelection,
+        ctx: &mut AppCtx,
+    ) -> Progress<Message> {
+        if self.selected() != Tab::Processes {
+            return Progress::done(Task::none());
+        }
+        self.processes
+            .apply_selection(selection, ctx)
+            .map(Message::Processes)
     }
 
     pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {

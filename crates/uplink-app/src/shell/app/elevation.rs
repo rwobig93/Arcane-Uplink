@@ -29,7 +29,7 @@ impl App {
         HostLog::record(format_args!(
             "elevation: always run as administrator is on, relaunching"
         ));
-        let launch = self.ctx.startup.args();
+        let launch = self.ctx.startup.args().clone();
         self.relaunch_elevated(launch.handing_over(std::process::id()))
     }
 

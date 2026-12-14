@@ -899,3 +899,42 @@ fn a_failed_rule_save_keeps_the_editor_with_its_error() {
     assert_eq!(editor.error(), Some(&Failure::Denied));
     assert!(!editor.is_saving());
 }
+
+#[test]
+fn a_deep_link_waits_for_the_rules_then_opens_that_rules_editor() {
+    use crate::shell::selection::Selection;
+    use uplink_proto::alerts::{Comparison, Severity};
+
+    let (_runtime, mut ctx, mut state) = state();
+    let selection = Selection::parse("edit=cpu STAYS high");
+    let waiting = state.apply_selection(&selection, &mut ctx);
+    assert!(!waiting.done);
+    assert!(state.rule_editor.is_none());
+
+    let rule = Rule {
+        id: "r".into(),
+        name: "CPU stays high".into(),
+        enabled: true,
+        severity: Severity::Warning,
+        kind: uplink_proto::alerts::RuleKind::MetricThreshold {
+            series: "resources.cpu.total_pct".into(),
+            comparison: Comparison::Above,
+            threshold: 90.0,
+            hysteresis: 0.0,
+            for_ms: 0,
+        },
+        channels: vec![],
+        cooldown_secs: 0,
+    };
+    let _ = state.update(Message::RulesLoaded(Ok(vec![rule])), &mut ctx);
+    let applied = state.apply_selection(&selection, &mut ctx);
+    assert!(applied.done);
+    assert_eq!(state.tabs.selected(), RULES_TAB);
+    assert!(state.rule_editor.is_some());
+
+    let missing = state.apply_selection(&Selection::parse("edit=nope"), &mut ctx);
+    assert!(
+        missing.done,
+        "a name that matches no rule ends the selection"
+    );
+}

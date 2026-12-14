@@ -37,6 +37,7 @@ use crate::motion::{Animate, Animated, Easing, MotionDuration};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::entity_menu::EntityMenuRequest;
 use crate::shell::events_feed::FeedEvent;
+use crate::shell::selection::{name_matches, Progress, Selection as DeepSelection};
 
 const UNREAD_ONLY_DEFAULT: bool = false;
 const LOG_TAB: usize = 0;
@@ -418,6 +419,91 @@ impl State {
             self.detail.as_ref().map(|open| open.id),
         );
         task
+    }
+
+    /// Applies a deep link's selection to the tab that is showing: on the Log `search=<text>`
+    /// and `open=first|<text>`, on Event types `expand=<group or type name>`.
+    pub fn apply_selection(
+        &mut self,
+        selection: &DeepSelection,
+        ctx: &mut AppCtx,
+    ) -> Progress<Message> {
+        match self.tabs.selected() {
+            LOG_TAB => self.select_in_log(selection, ctx),
+            TYPES_TAB => self.select_type(selection, ctx),
+            _ => Progress::done(Task::none()),
+        }
+    }
+
+    fn select_in_log(&mut self, selection: &DeepSelection, ctx: &mut AppCtx) -> Progress<Message> {
+        let mut tasks = Vec::new();
+        if let Some(text) = selection.get("search") {
+            if self.filter.search != text {
+                tasks.push(self.update(Message::Search(text.to_owned()), ctx));
+            }
+        }
+        let Some(wanted) = selection.get("open") else {
+            return Progress::done(Task::batch(tasks));
+        };
+        if self.availability == Availability::Loading || self.log.is_empty() {
+            return Progress::step(Task::batch(tasks));
+        }
+        self.visible.refresh(
+            &self.log,
+            &self.filter,
+            self.detail.as_ref().map(|open| open.id),
+        );
+        let wanted = wanted.to_lowercase();
+        let first = selection.wants_first("open");
+        let id = self
+            .visible
+            .rows(&self.log)
+            .find(|record| {
+                first
+                    || record.title.to_lowercase().contains(&wanted)
+                    || record.summary.to_lowercase().contains(&wanted)
+            })
+            .map(|record| record.id);
+        match id {
+            Some(id) => tasks.push(self.update(Message::Open(id), ctx)),
+            None => tracing::info!(open = %wanted, "a deep link names no event in the log"),
+        }
+        Progress::done(Task::batch(tasks))
+    }
+
+    /// Opens the group section or the type options the name refers to, ignoring case.
+    fn select_type(&mut self, selection: &DeepSelection, ctx: &mut AppCtx) -> Progress<Message> {
+        let Some(name) = selection.get("expand") else {
+            return Progress::done(Task::none());
+        };
+        if !self.types.editable() {
+            return Progress::waiting();
+        }
+        let mut matched = false;
+        for row in self.types.draft.rows() {
+            let group_named = name_matches(row.group.label(), name);
+            let kind_named = name_matches(&event_kind_label(&row.kind), name)
+                || name_matches(&row.kind.id(), name);
+            if group_named || kind_named {
+                matched = true;
+                ctx.set_ui_state(
+                    row.group.section_key(),
+                    true,
+                    row.group.section_default_open(),
+                );
+            }
+            if kind_named {
+                ctx.set_ui_state(
+                    &types::TypeGroup::option_key(&row.kind),
+                    true,
+                    row.group.default_open(),
+                );
+            }
+        }
+        if !matched {
+            tracing::info!(expand = name, "a deep link names no event type or group");
+        }
+        Progress::done(Task::none())
     }
 
     pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
@@ -1521,5 +1607,67 @@ mod tests {
         );
         device.kind = EventKind::DeviceAdded;
         assert_eq!(GoToTarget::for_record(&device), None);
+    }
+
+    #[test]
+    fn a_deep_link_waits_for_the_log_then_opens_the_matching_event_once() {
+        let (_rt, mut ctx, mut state) = state_with(Vec::new());
+        let selection = DeepSelection::parse("search=Title&open=Title 2");
+        let waiting = state.apply_selection(&selection, &mut ctx);
+        assert!(!waiting.done);
+        assert!(state.detail.is_none());
+
+        state.availability = Availability::Ready;
+        state.log.replace(vec![
+            record(3, Criticality::Event, None),
+            record(2, Criticality::Event, None),
+        ]);
+        let applied = state.apply_selection(&selection, &mut ctx);
+        assert!(applied.done);
+        assert_eq!(state.detail.as_ref().map(|d| d.id), Some(2));
+        assert_eq!(state.filter.search, "Title");
+    }
+
+    #[test]
+    fn a_deep_link_to_the_first_event_opens_the_top_visible_row() {
+        let (_rt, mut ctx, mut state) = state_with(vec![
+            record(3, Criticality::Event, None),
+            record(2, Criticality::Event, None),
+        ]);
+        state.availability = Availability::Ready;
+        let applied = state.apply_selection(&DeepSelection::parse("open=first"), &mut ctx);
+        assert!(applied.done);
+        assert_eq!(state.detail.as_ref().map(|d| d.id), Some(3));
+    }
+
+    #[test]
+    fn a_deep_link_naming_no_event_finishes_without_a_dialog() {
+        let (_rt, mut ctx, mut state) = state_with(vec![record(1, Criticality::Event, None)]);
+        state.availability = Availability::Ready;
+        let applied =
+            state.apply_selection(&DeepSelection::parse("open=nothing like it"), &mut ctx);
+        assert!(applied.done);
+        assert!(state.detail.is_none());
+    }
+
+    #[test]
+    fn a_deep_link_expands_an_event_type_once_the_settings_loaded() {
+        let (_rt, mut ctx, mut state) = state_with(Vec::new());
+        let _ = state.update(Message::Tab(TYPES_TAB), &mut ctx);
+        let selection = DeepSelection::parse("expand=New app on the network");
+        assert!(!state.apply_selection(&selection, &mut ctx).done);
+
+        let _ = state.update(
+            Message::Types(types::Message::Loaded(Ok(EventSettings::default()))),
+            &mut ctx,
+        );
+        let option = types::TypeGroup::option_key(&EventKind::NetworkFirstSeen);
+        assert!(!ctx.ui.ui_state_bool(&option, false));
+        assert!(state.apply_selection(&selection, &mut ctx).done);
+        assert!(ctx.ui.ui_state_bool(&option, false));
+        assert!(ctx.ui.ui_state_bool(
+            types::TypeGroup::Network.section_key(),
+            types::TypeGroup::Network.section_default_open()
+        ));
     }
 }

@@ -18,6 +18,7 @@ use super::lib::source_labels::{source_key, source_label};
 use super::Message;
 use crate::format::{ExportTable, UNKNOWN};
 use crate::kit::table::{Column, Outcome, SortDirection, TableKey, TableMessage, TableState};
+use crate::shell::selection::position_of_name;
 use crate::theme::color::with_alpha;
 use crate::theme::style::alpha;
 
@@ -330,6 +331,14 @@ impl InventoryState {
     /// The package shown at table index `row`, which follows the display order of the rows.
     pub fn record_at_row(&self, row: usize) -> Option<&PackageRecord> {
         self.shown.get(row).and_then(|&i| self.records.get(i))
+    }
+
+    /// The table row of the package called `name`, matched ignoring case, exact before prefix.
+    pub fn row_named(&self, name: &str) -> Option<usize> {
+        position_of_name(
+            self.shown.iter().map(|&i| self.records[i].name.as_str()),
+            name,
+        )
     }
 
     /// Key of the package whose application identity is `app_identity_id`.

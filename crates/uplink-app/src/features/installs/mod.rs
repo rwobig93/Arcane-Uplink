@@ -44,6 +44,7 @@ use crate::platform::uninstall::{SystemEnv, UninstallEntry, UninstallError};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::entity_menu::{EntityMenuRequest, LookupLabels};
 use crate::shell::pillar::PillarEvent;
+use crate::shell::selection::{Progress, Selection as DeepSelection};
 use uplink_core::time::now_unix_ms;
 
 pub(crate) const OWNER: &str = "installs";
@@ -666,6 +667,110 @@ impl State {
                 },
                 Message::UninstallLaunched,
             ),
+        }
+    }
+
+    /// Applies a deep link's selection to the tab that is showing. Inventory: `open=<package
+    /// name>|first` opens the package dialog. Timeline: `open=<package name>|first` opens an
+    /// install event, `package=<name>` narrows the timeline to that package. Reliability:
+    /// `open=<application name>|first` opens a record.
+    pub fn apply_selection(
+        &mut self,
+        selection: &DeepSelection,
+        ctx: &mut AppCtx,
+    ) -> Progress<Message> {
+        match self.tabs.selected() {
+            INVENTORY_TAB => self.select_package(selection),
+            TIMELINE_TAB => self.select_in_timeline(selection, ctx),
+            RELIABILITY_TAB => self.select_reliability(selection),
+            _ => Progress::done(Task::none()),
+        }
+    }
+
+    /// The wanted name of an `open` selector; `None` for `first`.
+    fn open_name(selection: &DeepSelection) -> Option<Option<&str>> {
+        let open = selection.get("open")?;
+        Some((!selection.wants_first("open")).then_some(open))
+    }
+
+    fn select_package(&mut self, selection: &DeepSelection) -> Progress<Message> {
+        let Some(name) = Self::open_name(selection) else {
+            return Progress::done(Task::none());
+        };
+        if self.inventory_load == Load::Loading {
+            return Progress::waiting();
+        }
+        let row = match name {
+            Some(name) => self.inventory.row_named(name),
+            None => Some(0),
+        };
+        let record = row
+            .and_then(|row| self.inventory.record_at_row(row))
+            .cloned();
+        match record {
+            Some(record) => Progress::done(self.open_detail(Detail::Package(record))),
+            None => {
+                tracing::info!(?name, "a deep link names no package in the inventory");
+                Progress::done(Task::none())
+            }
+        }
+    }
+
+    fn select_in_timeline(
+        &mut self,
+        selection: &DeepSelection,
+        ctx: &mut AppCtx,
+    ) -> Progress<Message> {
+        if selection.get("package").is_none() && selection.get("open").is_none() {
+            return Progress::done(Task::none());
+        }
+        if self.timeline_load == Load::Loading {
+            return Progress::waiting();
+        }
+        if let Some(name) = selection.get("package") {
+            let Some(key) = self.timeline.key_for_package(name) else {
+                tracing::info!(
+                    package = name,
+                    "a deep link names no package in the timeline"
+                );
+                return Progress::done(Task::none());
+            };
+            let scope = Message::ShowScope {
+                key,
+                at_unix_ms: None,
+            };
+            return Progress::done(self.update(scope, ctx));
+        }
+        let name = Self::open_name(selection).flatten();
+        match self.timeline.listed_event(name) {
+            Some(index) => Progress::done(self.update(Message::OpenEvent(index), ctx)),
+            None => {
+                tracing::info!(?name, "a deep link names no event in the timeline");
+                Progress::done(Task::none())
+            }
+        }
+    }
+
+    fn select_reliability(&mut self, selection: &DeepSelection) -> Progress<Message> {
+        let Some(name) = Self::open_name(selection) else {
+            return Progress::done(Task::none());
+        };
+        if self.reliability_load == Load::Loading {
+            return Progress::waiting();
+        }
+        let row = match name {
+            Some(name) => self.reliability.row_for_app(name),
+            None => Some(0),
+        };
+        let event = row
+            .and_then(|row| self.reliability.event_at_row(row))
+            .cloned();
+        match event {
+            Some(event) => Progress::done(self.open_detail(Detail::Reliability(event))),
+            None => {
+                tracing::info!(?name, "a deep link names no reliability record");
+                Progress::done(Task::none())
+            }
         }
     }
 
@@ -1355,5 +1460,84 @@ mod tests {
         );
         assert_eq!(state.tabs.selected(), TIMELINE_TAB);
         assert!(state.timeline.scope().is_some());
+    }
+
+    #[test]
+    fn a_deep_link_waits_for_the_inventory_then_opens_the_named_package() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        let selection = DeepSelection::parse("open=beta");
+        assert!(!state.apply_selection(&selection, &mut ctx).done);
+        assert!(state.detail.is_none());
+
+        let _ = state.update(
+            Message::InventoryLoaded {
+                generation: state.inventory_generation,
+                result: Ok(vec![package("Alpha"), package("Beta")]),
+            },
+            &mut ctx,
+        );
+        assert!(state.apply_selection(&selection, &mut ctx).done);
+        match &state.detail {
+            Some(Detail::Package(record)) => assert_eq!(record.name, "Beta"),
+            other => panic!("expected the package dialog, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_deep_link_to_a_missing_package_finishes_without_a_dialog() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        let _ = state.update(
+            Message::InventoryLoaded {
+                generation: state.inventory_generation,
+                result: Ok(vec![package("Alpha")]),
+            },
+            &mut ctx,
+        );
+        assert!(
+            state
+                .apply_selection(&DeepSelection::parse("open=zzz"), &mut ctx)
+                .done
+        );
+        assert!(state.detail.is_none());
+    }
+
+    #[test]
+    fn a_deep_link_opens_the_first_reliability_record_once_the_tab_loaded() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        ready(&mut state, true);
+        let _ = state.update(Message::Tab(RELIABILITY_TAB), &mut ctx);
+        let selection = DeepSelection::parse("open=first");
+        assert!(!state.apply_selection(&selection, &mut ctx).done);
+
+        let _ = state.update(
+            Message::ReliabilityTabLoaded {
+                generation: state.reliability_generation,
+                result: Ok(vec![reliability(now())]),
+            },
+            &mut ctx,
+        );
+        assert!(state.apply_selection(&selection, &mut ctx).done);
+        assert!(matches!(state.detail, Some(Detail::Reliability(_))));
+    }
+
+    #[test]
+    fn a_deep_link_opens_a_timeline_event_or_scopes_the_timeline_to_a_package() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        let _ = state.update(Message::Tab(TIMELINE_TAB), &mut ctx);
+        assert!(
+            state
+                .apply_selection(&DeepSelection::parse("open=first"), &mut ctx)
+                .done
+        );
+        assert!(matches!(state.detail, Some(Detail::Install(_))));
+        let _ = state.update(Message::CloseDetail, &mut ctx);
+
+        assert!(
+            state
+                .apply_selection(&DeepSelection::parse("package=widget"), &mut ctx)
+                .done
+        );
+        assert!(state.timeline.scope().is_some());
+        assert!(state.detail.is_none());
     }
 }
