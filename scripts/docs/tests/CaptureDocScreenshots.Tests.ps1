@@ -166,3 +166,75 @@ Describe "ShotPlan.ApplyUiState" {
 		$ui.PSObject.Properties["ui_state"] | Should BeNullOrEmpty
 	}
 }
+
+Describe "ShotPlan route selectors" {
+	It "accepts route/tab?key=value pairs with encoded spaces" {
+		$entry = New-Entry '{ "name": "a", "route": "reachability/path?target=Branch%20office%20VPN&hop=3" }'
+		@([ShotPlan]::Lint(@($entry))).Count | Should Be 0
+	}
+
+	It "accepts a selector on a route without a tab and an empty value" {
+		$fix = New-Entry '{ "name": "a", "route": "overview?fix=open" }'
+		$clear = New-Entry '{ "name": "b", "route": "events/log?search=" }'
+		@([ShotPlan]::Lint(@($fix, $clear))).Count | Should Be 0
+	}
+
+	It "flags a raw space or a pair without a key=value shape" {
+		$space = New-Entry '{ "name": "a", "route": "alerts/rules?edit=CPU stays high" }'
+		$bare = New-Entry '{ "name": "b", "route": "alerts/rules?edit" }'
+		@([ShotPlan]::Lint(@($space, $bare))).Count | Should Be 2
+	}
+
+	It "still rejects an unknown route that carries a selector" {
+		$entry = New-Entry '{ "name": "a", "route": "nowhere/tab?key=value" }'
+		@([ShotPlan]::Lint(@($entry))).Count | Should Be 1
+	}
+}
+
+Describe "ShotPlan env, holder and widgets" {
+	It "separates entries with different env" {
+		$plain = New-Entry '{ "name": "a" }'
+		$variant = New-Entry '{ "name": "b", "env": { "ARCANE_UPLINK_DEMO_VARIANT": "no-cpu-sensor" } }'
+		[ShotPlan]::GroupKey($plain, "glass") | Should Not Be ([ShotPlan]::GroupKey($variant, "glass"))
+	}
+
+	It "gives entries with the same env the same key" {
+		$a = New-Entry '{ "name": "a", "env": { "K": "v" } }'
+		$b = New-Entry '{ "name": "b", "env": { "K": "v" } }'
+		[ShotPlan]::GroupKey($a, "glass") | Should Be ([ShotPlan]::GroupKey($b, "glass"))
+	}
+
+	It "separates a holder entry and a widget entry from plain ones" {
+		$plain = New-Entry '{ "name": "a" }'
+		$holder = New-Entry '{ "name": "b", "env": { "ARCANE_UPLINK_STORAGE_ROOT": "{storageRoot}" }, "holder": true }'
+		$widget = New-Entry '{ "name": "c", "target": "widget" }'
+		[ShotPlan]::GroupKey($plain, "glass") | Should Not Be ([ShotPlan]::GroupKey($holder, "glass"))
+		[ShotPlan]::GroupKey($plain, "glass") | Should Not Be ([ShotPlan]::GroupKey($widget, "glass"))
+	}
+
+	It "reads the demo variant and the storage token from env" {
+		$entry = New-Entry '{ "name": "a", "env": { "ARCANE_UPLINK_DEMO_VARIANT": "no-cpu-sensor", "ARCANE_UPLINK_STORAGE_ROOT": "{storageRoot}" } }'
+		[ShotPlan]::Variant($entry) | Should Be "no-cpu-sensor"
+		[ShotPlan]::UsesStorage($entry) | Should Be $true
+		[ShotPlan]::Variant((New-Entry '{ "name": "b" }')) | Should Be ""
+		[ShotPlan]::UsesStorage((New-Entry '{ "name": "b", "env": { "K": "v" } }')) | Should Be $false
+	}
+
+	It "flags a bad env name and a holder without the storage token" {
+		$badName = New-Entry '{ "name": "a", "env": { "lower": "v" } }'
+		$noStorage = New-Entry '{ "name": "b", "holder": true }'
+		@([ShotPlan]::Lint(@($badName, $noStorage))).Count | Should Be 2
+	}
+
+	It "detects widget windows in the target and in input steps" {
+		[ShotPlan]::NeedsWidgets((New-Entry '{ "name": "a", "target": "widget" }')) | Should Be $true
+		[ShotPlan]::NeedsWidgets((New-Entry '{ "name": "b", "target": "popup", "clicks": [ { "target": "widget", "x": 1, "y": 2 } ] }')) | Should Be $true
+		[ShotPlan]::NeedsWidgets((New-Entry '{ "name": "c", "clicks": [ { "x": 1, "y": 2 } ] }')) | Should Be $false
+	}
+
+	It "ships a widget seed with one open widget" {
+		$seed = Get-Content (Join-Path (Split-Path -Parent $PSScriptRoot) "widgets-demo.json") -Raw | ConvertFrom-Json
+		@($seed.widgets).Count | Should Be 1
+		$seed.widgets[0].open | Should Be $true
+	}
+}

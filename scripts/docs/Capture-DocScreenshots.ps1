@@ -9,12 +9,13 @@
 	window to a fixed size and saves each requested window to a PNG with
 	PrintWindow (or a screen crop for popups that live outside the window).
 
-	Each plan entry is { name, route, theme, target, clicks, settleMs, uiState,
-	uiConfig, mask } where
+	Each plan entry is { name, route, theme, target, clicks, after, settleMs,
+	uiState, uiConfig, mask, env, holder } where
 	  route    - passed to `uplink-ui --route <name>` (omit to stay put); a
 	             `route/tab` deep link (for example settings/appearance,
 	             events/types) also selects a tab, so tab bars are never clicked
-	             by pixel
+	             by pixel; `route/tab?key=value&key=value` also opens a row
+	             detail or dialog (percent-encode spaces as %20)
 	  theme    - theme id (default from -Theme); entries are grouped by theme
 	  target   - main (default), widget, popup (a separate uplink-ui popup
 	             window such as a menu), screen (crop of the main window plus
@@ -27,7 +28,11 @@
 	             Escape to close a dialog); "key" is a virtual-key code and
 	             takes optional "shift"/"ctrl". Other input steps in clicks and
 	             after: { "text": "abc" }, { "wheel": -120, "x", "y" } and
-	             { "drag": [x1, y1, x2, y2] } and { "double": true, "x", "y" }
+	             { "drag": [x1, y1, x2, y2] }, { "double": true, "x", "y" } and
+	             { "waitMs": 3000 } alone (a pause); every step takes waitMs, the
+	             pause after it (default 700), and "keepFocus": true to skip
+	             focusing the window first (needed to click an item of a popup
+	             menu, which closes when the window is focused again)
 	             A window larger than the display is captured in tiles and
 	             moved on screen for clicks that fall outside the display.
 	  settleMs - wait after route and clicks (default 4000)
@@ -43,12 +48,24 @@
 	             redaction for values the demo data cannot control; empty by
 	             default (region captures use screen-rect pixels relative to the
 	             region)
-	  envKey/endpoint - when set, ARCANE_UPLINK_ENDPOINT is set to endpoint
-	             for that group (a debug build then finds no agent)
+	  endpoint - when set, ARCANE_UPLINK_ENDPOINT is set to endpoint for that
+	             group (a debug build then finds no agent)
+	  env      - object of environment variables set for the group's launch
+	             (entries with different values launch separately). With -Demo,
+	             ARCANE_UPLINK_DEMO_VARIANT also restarts the demo agent in that
+	             variant for the group. The value "{storageRoot}" is replaced by
+	             the root of the Storage demo tree, which the script creates with
+	             New-StorageDemoTree.ps1 and maps to a neutral drive letter (subst,
+	             removed again) so no repository path shows in the shot
+	  holder   - true starts the Storage demo tree's file-holder helper for the
+	             group and stops it afterwards (needs "{storageRoot}" in env)
 	An entry with "skip": true is ignored; one that cannot be scripted carries a
 	"manual" reason. "pending": true marks a shot the docs do not reference yet,
 	and "note" holds hints for re-deriving its inputs (both are read only by the
 	plan coverage test).
+
+	With -Build the script first runs `cargo build -p uplink-app` (the debug app
+	has to exist before a capture) and, together with -Demo, builds the demo agent.
 
 	With -Demo the script builds and starts a demo agent (uplink-agent built
 	with the demo-data feature into target/demo-agent/build, run as
@@ -62,7 +79,8 @@
 	ui.json, widgets.json and tray.json in the app config directory are backed
 	up before the first edit and restored byte-identically afterwards, even on
 	failure; SHA-256 values before and after are printed. -WidgetsJson points at
-	a widgets.json to seed (so a widget is open for widget shots).
+	a widgets.json to seed (default scripts/docs/widgets-demo.json, one fictional
+	open widget); it is only written for groups with widget shots.
 
 	The script refuses to start while another uplink-ui is running and never
 	touches the installed agent service.
@@ -89,7 +107,11 @@
 	Capture only the named entries.
 
 .PARAMETER WidgetsJson
-	widgets.json content file to seed before launching.
+	widgets.json content file to seed before launching groups with widget shots;
+	defaults to scripts/docs/widgets-demo.json.
+
+.PARAMETER Build
+	Build the debug app (and, with -Demo, the demo agent) before capturing.
 
 .PARAMETER Demo
 	Serve every group without its own endpoint from a demo agent with fixed,
@@ -139,6 +161,9 @@ param(
 
 	[Parameter(Mandatory = $false)]
 	[string]$WidgetsJson,
+
+	[Parameter(Mandatory = $false)]
+	[switch]$Build,
 
 	[Parameter(Mandatory = $false)]
 	[switch]$ListWindows,
@@ -276,6 +301,13 @@ public static class DocWin {
 			KeyMod((byte)(s & 0xff), (s & 0x100) != 0, false);
 			System.Threading.Thread.Sleep(25);
 		}
+	}
+
+	public static void Hover(IntPtr h, int cx, int cy) {
+		var p = new POINT { X = cx, Y = cy }; ClientToScreen(h, ref p);
+		SetCursorPos(p.X - 4, p.Y);
+		System.Threading.Thread.Sleep(150);
+		SetCursorPos(p.X, p.Y);
 	}
 
 	public static void Wheel(IntPtr h, int cx, int cy, int delta) {
@@ -486,6 +518,7 @@ class DemoAgent {
 	[string]$Exe
 	[string]$DataDir
 	[string]$Endpoint = "\\.\pipe\arcane-uplink-docs-demo"
+	[string]$Variant = ""
 	[System.Diagnostics.Process]$Proc
 
 	DemoAgent([string]$repoRoot, [string]$exe) {
@@ -504,13 +537,27 @@ class DemoAgent {
 	}
 
 	[void] Start() {
+		$this.Start("")
+	}
+
+	# Starts the agent on a fresh data dir; a non-empty variant (for example no-cpu-sensor) selects
+	# the demo variant through ARCANE_UPLINK_DEMO_VARIANT.
+	[void] Start([string]$variant) {
 		$this.Build()
 		if (-not (Test-Path $this.Exe)) { throw "demo agent not found: $($this.Exe)" }
 		if (Test-Path $this.DataDir) { Remove-Item $this.DataDir -Recurse -Force }
 		New-Item -ItemType Directory -Force -Path $this.DataDir | Out-Null
-		$this.Proc = Start-Process -FilePath $this.Exe -PassThru -WindowStyle Hidden -ArgumentList @(
-			"console", "--demo", "--data-dir", $this.DataDir, "--endpoint", $this.Endpoint
-		)
+		$this.Variant = $variant
+		$name = "ARCANE_UPLINK_DEMO_VARIANT"
+		$previous = [Environment]::GetEnvironmentVariable($name, "Process")
+		[Environment]::SetEnvironmentVariable($name, $(if ($variant) { $variant } else { $null }), "Process")
+		try {
+			$this.Proc = Start-Process -FilePath $this.Exe -PassThru -WindowStyle Hidden -ArgumentList @(
+				"console", "--demo", "--data-dir", $this.DataDir, "--endpoint", $this.Endpoint
+			)
+		} finally {
+			[Environment]::SetEnvironmentVariable($name, $previous, "Process")
+		}
 		$leaf = $this.Endpoint.Substring($this.Endpoint.LastIndexOf("\") + 1)
 		$deadline = (Get-Date).AddSeconds(60)
 		while ((Get-Date) -lt $deadline) {
@@ -532,6 +579,96 @@ class DemoAgent {
 	}
 }
 
+# Sets process environment variables for one launch group and puts the previous values back.
+class EnvScope {
+	[hashtable]$Previous = @{}
+
+	[void] Set([string]$name, [string]$value) {
+		if (-not $this.Previous.ContainsKey($name)) {
+			$this.Previous[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
+		}
+		[Environment]::SetEnvironmentVariable($name, $value, "Process")
+	}
+
+	[void] Restore() {
+		foreach ($name in @($this.Previous.Keys)) {
+			[Environment]::SetEnvironmentVariable($name, $this.Previous[$name], "Process")
+		}
+		$this.Previous = @{}
+	}
+}
+
+# The fictional Storage tree (scripts/docs/New-StorageDemoTree.ps1) reached through a neutral path.
+# Without a holder the tree is mapped to a free drive letter (subst). The Restart Manager, which
+# lists what keeps a file open, does not resolve subst drives, so a holder group uses a real
+# folder in the system drive root instead.
+class StorageDemo {
+	static [string] $Token = "{storageRoot}"
+	static [string] $FolderName = "Northwind"
+	[string]$RepoRoot
+	[string]$Drive = ""
+	[string]$Folder = ""
+	[int]$HolderId = 0
+
+	StorageDemo([string]$repoRoot) {
+		$this.RepoRoot = $repoRoot
+	}
+
+	[string] TreeScript() {
+		return (Join-Path $this.RepoRoot "scripts\docs\New-StorageDemoTree.ps1")
+	}
+
+	[string] MarkerPath([string]$path) {
+		return "$path.arcane-uplink-docs"
+	}
+
+	# Creates the tree and returns the root the app scans (a drive root such as X:\ or the real
+	# folder when a holder is requested).
+	[string] Start([bool]$hold) {
+		$tree = Join-Path $this.RepoRoot "target\demo-storage\tree"
+		if ($hold) {
+			$demoFolder = Join-Path ($env:SystemDrive + "\") ([StorageDemo]::FolderName)
+			if ((Test-Path -LiteralPath $demoFolder) -and -not (Test-Path -LiteralPath $this.MarkerPath($demoFolder))) {
+				throw "$demoFolder exists and was not created by this script; refusing to replace it"
+			}
+			$tree = $demoFolder
+		}
+		if ($hold) {
+			$output = @(& $this.TreeScript() -Root $tree -Hold)
+			if ($LASTEXITCODE -ne 0 -or $output.Count -eq 0) { throw "storage demo tree with holder failed" }
+			$this.HolderId = [int]$output[$output.Count - 1]
+			$this.Folder = $tree
+			Set-Content -LiteralPath $this.MarkerPath($tree) -Value "created by Capture-DocScreenshots.ps1" -Encoding Ascii
+			return $tree
+		}
+		& $this.TreeScript() -Root $tree | Out-Null
+		if ($LASTEXITCODE -ne 0) { throw "storage demo tree failed" }
+		$used = @([System.IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name.Substring(0, 1).ToUpper() })
+		$letter = @(90..68 | ForEach-Object { [string][char]$_ } | Where-Object { $used -notcontains $_ })[0]
+		if (-not $letter) { throw "no free drive letter for the storage demo tree" }
+		& subst.exe "${letter}:" $tree
+		if ($LASTEXITCODE -ne 0) { throw "subst ${letter}: failed" }
+		$this.Drive = "${letter}:"
+		return "$($this.Drive)\"
+	}
+
+	[void] Stop() {
+		if ($this.Drive) {
+			& subst.exe $this.Drive /D | Out-Null
+			$this.Drive = ""
+		}
+		if ($this.HolderId -gt 0) {
+			& $this.TreeScript() -StopHolder $this.HolderId
+			$this.HolderId = 0
+		}
+		if ($this.Folder) {
+			Start-Sleep -Milliseconds 500
+			Remove-Item -LiteralPath $this.Folder -Recurse -Force -ErrorAction SilentlyContinue
+			Remove-Item -LiteralPath $this.MarkerPath($this.Folder) -Force -ErrorAction SilentlyContinue
+			$this.Folder = ""
+		}
+	}
+}
 class ShotPlan {
 	static [string[]] $Routes = @("overview", "resources", "software", "network", "reachability", "alerts", "events", "widgets", "settings", "about")
 
@@ -540,7 +677,42 @@ class ShotPlan {
 		$homeLocation = $entry.homeLocation | ConvertTo-Json -Compress
 		$uiState = $entry.uiState | ConvertTo-Json -Compress
 		$uiConfig = $entry.uiConfig | ConvertTo-Json -Compress
-		return "$themeId|$($entry.endpoint)|$homeLocation|$uiState|$uiConfig"
+		$envVars = $entry.env | ConvertTo-Json -Compress
+		$holder = [bool]$entry.holder
+		$widgets = [ShotPlan]::NeedsWidgets($entry)
+		return "$themeId|$($entry.endpoint)|$homeLocation|$uiState|$uiConfig|$envVars|$holder|$widgets"
+	}
+
+	# The entry's env object as an ordered name -> value table (empty without one).
+	static [System.Collections.Specialized.OrderedDictionary] EnvVars([object]$entry) {
+		$vars = [ordered]@{}
+		if ($entry.env) {
+			foreach ($prop in $entry.env.PSObject.Properties) { $vars[$prop.Name] = [string]$prop.Value }
+		}
+		return $vars
+	}
+
+	# The demo agent variant the entry asks for; empty selects the standard demo data.
+	static [string] Variant([object]$entry) {
+		$vars = [ShotPlan]::EnvVars($entry)
+		if ($vars.Contains("ARCANE_UPLINK_DEMO_VARIANT")) { return $vars["ARCANE_UPLINK_DEMO_VARIANT"] }
+		return ""
+	}
+
+	static [bool] UsesStorage([object]$entry) {
+		foreach ($value in [ShotPlan]::EnvVars($entry).Values) {
+			if ($value.Contains("{storageRoot}")) { return $true }
+		}
+		return $false
+	}
+
+	# Whether the entry captures or clicks a widget window, so the widgets seed has to be in place.
+	static [bool] NeedsWidgets([object]$entry) {
+		if ($entry.target -eq "widget") { return $true }
+		foreach ($step in @($entry.clicks) + @($entry.after)) {
+			if ($step -and $step.target -eq "widget") { return $true }
+		}
+		return $false
 	}
 
 	# Flattens the entry's mask rects into x, y, w, h quadruples; throws on a malformed rect.
@@ -568,12 +740,22 @@ class ShotPlan {
 			$names[$name] = $true
 			$hasTab = $false
 			if ($entry.route) {
-				$parts = ([string]$entry.route).Split("/")
+				$split = ([string]$entry.route).Split([char[]]"?", 2)
+				$parts = $split[0].Split("/")
 				if ([ShotPlan]::Routes -notcontains $parts[0]) { $problems.Add("$name`: unknown route '$($parts[0])'") }
 				if ($parts.Count -gt 2 -or ($parts.Count -eq 2 -and $parts[1] -notmatch "^[a-z0-9]+(-[a-z0-9]+)*$")) {
 					$problems.Add("$name`: malformed route '$($entry.route)'")
 				}
+				if ($split.Count -eq 2 -and ($split[1] -notmatch "^[a-z]+=[^&=\s]*(&[a-z]+=[^&=\s]*)*$")) {
+					$problems.Add("$name`: malformed route selector '$($entry.route)' (use route/tab?key=value&key=value, %20 for spaces)")
+				}
 				$hasTab = $parts.Count -eq 2
+			}
+			foreach ($var in [ShotPlan]::EnvVars($entry).Keys) {
+				if ($var -cnotmatch "^[A-Z][A-Z0-9_]*$") { $problems.Add("$name`: env name '$var' must be upper-case letters, digits and underscores") }
+			}
+			if ($entry.holder -and -not [ShotPlan]::UsesStorage($entry)) {
+				$problems.Add("$name`: holder needs an env value with {storageRoot}")
 			}
 			if (-not $hasTab) {
 				foreach ($click in @($entry.clicks)) {
@@ -692,9 +874,17 @@ class ShotRunner {
 		$win = [type]"DocWin"
 		foreach ($c in $inputs) {
 			$target = if ($c.target -eq "widget") { $this.Session.Widget() } else { $this.Session.Main() }
-			$win::SetForegroundWindow($target) | Out-Null
+			if (-not $c.keepFocus) { $win::SetForegroundWindow($target) | Out-Null }
 			$wait = if ($c.waitMs) { [int]$c.waitMs } else { 700 }
-			if ($c.key) {
+			if ($null -eq $c.x -and -not $c.key -and $null -eq $c.text -and -not $c.drag) {
+				# Wait-only step: just the waitMs pause below.
+			} elseif ($c.focusPopup) {
+				$popup = $win::Popup([uint32]$this.Session.Proc.Id)
+				if ($popup -eq [IntPtr]::Zero) { throw "no popup window to focus" }
+				$win::SetForegroundWindow($popup) | Out-Null
+			} elseif ($c.hover) {
+				$win::Hover($target, [int]$c.x, [int]$c.y)
+			} elseif ($c.key) {
 				$win::KeyMod([byte]$c.key, [bool]$c.shift, [bool]$c.ctrl)
 			} elseif ($null -ne $c.text) {
 				$win::Type([string]$c.text)
@@ -717,16 +907,23 @@ class ShotRunner {
 $backup = $null
 $session = $null
 $demoAgent = $null
+$storage = $null
+$envScope = [EnvScope]::new()
 $inheritedEndpoint = $null
 try {
 	$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 	if (-not $Plan) { $Plan = Join-Path $PSScriptRoot "doc-screenshots.json" }
 	if (-not $OutputDir) { $OutputDir = Join-Path $repoRoot "docs\user\images" }
 	if (-not $Exe) { $Exe = Join-Path $repoRoot "target\debug\uplink-ui.exe" }
-	$exePath = (Resolve-Path $Exe).Path
+	if (-not $WidgetsJson) { $WidgetsJson = Join-Path $PSScriptRoot "widgets-demo.json" }
 	if (Get-Process -Name "uplink-ui" -ErrorAction SilentlyContinue) {
 		throw "an uplink-ui process is already running; close it first"
 	}
+	if ($Build) {
+		& cargo build -p uplink-app --manifest-path (Join-Path $repoRoot "Cargo.toml")
+		if ($LASTEXITCODE -ne 0) { throw "uplink-app build failed" }
+	}
+	$exePath = (Resolve-Path $Exe).Path
 	$entries = @((Get-Content $Plan -Raw | ConvertFrom-Json) | Where-Object { -not $_.skip })
 	if ($Only) {
 		$wanted = @($Only | ForEach-Object { $_ -split "," })
@@ -752,7 +949,21 @@ try {
 	$groups = $entries | Group-Object -Property @{ Expression = { [ShotPlan]::GroupKey($_, $Theme) } }
 	foreach ($group in $groups) {
 		$first = $group.Group[0]
+		$backup.Restore()
 		$themeId = if ($first.theme) { $first.theme } else { $Theme }
+		if ($Demo -and [ShotPlan]::Variant($first) -ne $demoAgent.Variant) {
+			$demoAgent.Stop()
+			$demoAgent.Start([ShotPlan]::Variant($first))
+		}
+		$storageRoot = ""
+		if ([ShotPlan]::UsesStorage($first)) {
+			$storage = [StorageDemo]::new($repoRoot)
+			$storageRoot = $storage.Start([bool]$first.holder)
+		}
+		foreach ($pair in [ShotPlan]::EnvVars($first).GetEnumerator()) {
+			if ($pair.Key -eq "ARCANE_UPLINK_DEMO_VARIANT") { continue }
+			$envScope.Set($pair.Key, $pair.Value.Replace("{storageRoot}", $storageRoot))
+		}
 		$ui = [System.Text.Encoding]::UTF8.GetString($backup.Saved["ui.json"]).TrimStart([char]0xFEFF) | ConvertFrom-Json
 		$ui.theme_id = $themeId
 		$ui.title_bar = "themed"
@@ -761,7 +972,7 @@ try {
 			if ($Demo) { $ui | Add-Member -NotePropertyName "time_zone" -NotePropertyValue "UTC" -Force }
 			[ShotPlan]::ApplyUiConfig($ui, $first.uiConfig)
 		[System.IO.File]::WriteAllText((Join-Path $configDir "ui.json"), ($ui | ConvertTo-Json -Depth 10), (New-Object System.Text.UTF8Encoding($false)))
-		if ($WidgetsJson) { Copy-Item $WidgetsJson (Join-Path $configDir "widgets.json") -Force }
+		if ([ShotPlan]::NeedsWidgets($first)) { Copy-Item $WidgetsJson (Join-Path $configDir "widgets.json") -Force }
 		if ($first.endpoint) { [Environment]::SetEnvironmentVariable("ARCANE_UPLINK_ENDPOINT", [string]$first.endpoint, "Process") }
 		$session = [UiSession]::new($exePath, $Width, $Height)
 		$session.Start()
@@ -778,6 +989,11 @@ try {
 		foreach ($shot in $group.Group) { $runner.Capture($shot) }
 		$session.Stop()
 		$session = $null
+		$envScope.Restore()
+		if ($null -ne $storage) {
+			$storage.Stop()
+			$storage = $null
+		}
 		[Environment]::SetEnvironmentVariable("ARCANE_UPLINK_ENDPOINT", $inheritedEndpoint, "Process")
 	}
 } catch {
@@ -785,6 +1001,8 @@ try {
 	$global:LASTEXITCODE = 1
 } finally {
 	if ($null -ne $session) { $session.Stop() }
+	$envScope.Restore()
+	if ($null -ne $storage) { $storage.Stop() }
 	if ($null -ne $demoAgent) {
 		$demoAgent.Stop()
 		[Environment]::SetEnvironmentVariable("ARCANE_UPLINK_ENDPOINT", $null, "Process")
