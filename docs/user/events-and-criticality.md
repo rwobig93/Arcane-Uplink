@@ -99,6 +99,10 @@ Selecting an event opens a dialog with the title, the type, the criticality leve
 
 ![An event detail dialog](images/events-detail.png)
 
+An Arcane Uplink action event, such as ending a process, records what was done and the result:
+
+![The detail dialog of an Arcane Uplink action event](images/events-action-detail.png)
+
 Buttons in the dialog:
 
 - **Copy all** copies the event as text

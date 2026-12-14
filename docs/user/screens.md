@@ -41,9 +41,13 @@ On Windows, CPU temperature comes from the thermal zones your PC firmware report
 
 When the CPU panel has no temperature on Windows, the tab gives the specific reason and, where Arcane Uplink can fix it, one button. **Check again** asks the service to look at the sensor right away and shows the time and result of the check, and a **Details** block lists what was found with a Copy button. See [CPU temperature driver (Windows)](privacy-and-permissions.md#cpu-temperature-driver-windows).
 
+![Resources, Temperatures tab explaining how to enable the CPU temperature](images/pawnio-how-to-enable.png)
+
 ### Storage
 
 The Storage tab shows each drive with its used and free space. Select a drive's **Scan** button to see what uses its space. Nothing is deleted until you choose a delete action and confirm it.
+
+![Storage tab listing a drive with its used and free space](images/resources-storage-volumes.png)
 
 What a scan counts:
 
@@ -72,6 +76,10 @@ When fast scan cannot be used, the tab says "Fast scan was not used: <reason>" a
 | Services | Space attributed to services |
 | Categories | Space grouped into System, Cache, Personal, Containers and similar groups |
 
+![Storage, Folders view after a scan](images/resources-storage-folders.png)
+
+![Storage, Categories view](images/resources-storage-categories.png)
+
 "Not accounted for" is space the drive uses that the scan did not find: folders it could not read, the system's own files and other users' data. To see more of it, use the Windows fast scan, or choose **Measure with administrator rights** on a folder (Windows and Linux).
 
 #### Right-click menu
@@ -85,11 +93,17 @@ Right-click a row, or use Shift+F10 or the Menu key. Items depend on the row:
 
 Items that cannot be used are greyed out with the reason, for example "Windows needs this folder". "Programs may stop working" appears as a warning on items that are allowed. Items that need an administrator show "Needs administrator approval"; see [Actions that change the machine](privacy-and-permissions.md#actions-that-change-the-machine).
 
+![The right-click menu on a Storage folder row](images/storage-context-menu.png)
+
 #### Deleting
 
 Every delete is permanent. Nothing goes to the Recycle Bin or Trash. The dialog always shows "Deleted items don't go to the Recycle Bin and can't be recovered" (Trash on Linux) and asks you to tick "I understand this can't be undone" before **Delete permanently** can be used.
 
+![The delete confirmation dialog for a folder](images/action-confirm-delete.png)
+
 **Force delete...** is for items another program holds open. It lists the programs that have the items open and what each does with them (for example "Has a file open"), and you choose which to end first. "Nothing has these files open" appears when none do. Ending a program needs its own tick ("I understand the risk of ending this program"). On Windows you can also tick "Remove what stays in use at the next restart", which removes the item the next time Windows starts. Its space is not freed until then. A program that only browses a folder is not detected as a holder on Windows.
+
+![The Force delete dialog listing the programs that hold a file open](images/action-force-delete-holders.png)
 
 Some locations are never deleted from Arcane Uplink, such as the Windows component store (WinSxS), the Installer folder, the pagefile, `/usr` and Docker's data. They show a reason instead of an enabled delete item, and **How to clean this up** explains the safe way.
 
@@ -307,6 +321,12 @@ Save a report from the Incidents tab or the incident details as HTML or PDF. Whe
 - For a route change, both routes one above the other, and a hop-by-hop table marking which hops changed in words as well as colour. A hop that only moved one position, or did not answer on one side, is not counted as a change, in the report or in Route history
 
 The HTML report uses the colours of your selected theme and switches to print colours when printed. The PDF is always light so it prints well, and keeps only your theme's accent colours.
+
+![A route change report saved as HTML with a dark theme](images/report-html-dark.png)
+
+![The same report saved as HTML with a light theme](images/report-html-light.png)
+
+![The first page of a route change report saved as PDF](images/report-pdf-page1.png)
 
 ![Reachability, Status tab](images/reachability-status.png)
 
