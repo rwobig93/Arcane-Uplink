@@ -72,6 +72,38 @@ Fix:
 - Windows: close Arcane Uplink and start it with "Run as administrator", make the change, then start it normally again
 - Linux: approve the administrator authorization prompt when it appears
 
+## Permission errors on Linux
+
+Membership in the `arcane-uplink` group grants two things:
+
+- The app can connect to the service. A new membership takes effect for this only after you sign out and back in, or when you start the app with `sg arcane-uplink -c uplink-ui`. Until then the app shows "No access"
+- Everyday changes save without a prompt: targets, alert rules, channels, quiet hours, event types, marking events read and update settings. This takes effect as soon as you are added to the group, from any session. Protected settings and actions on the machine still ask for an administrator password ([Privacy and permissions](privacy-and-permissions.md#what-needs-administrator-rights))
+
+Check that your account is in the group. The list must include `arcane-uplink`:
+
+```bash
+id -nG "$USER"
+```
+
+If a change is still refused, the service log says why. Each refused change writes a "request denied" line with the reason:
+
+```bash
+journalctl -u arcane-uplink-agent | grep -E "request denied|polkit"
+```
+
+| The app says | Cause | Fix |
+|---|---|---|
+| "You do not have permission to do this. Check that your account is in the arcane-uplink group" | Your account is not in the group | Add it as shown in [The app says it is not connected or shows limited mode](#the-app-says-it-is-not-connected-or-shows-limited-mode) |
+| "The system's authorization service refused this change" | The system's permission files for Arcane Uplink are missing or out of date | Install the package again, for example `sudo apt install --reinstall arcane-uplink` or `sudo dnf reinstall arcane-uplink` |
+| "The system's authorization service could not be reached" | The polkit service is not running | Run `sudo systemctl start polkit` and try again |
+| "The service could not identify the program that asked for this change" | The app's process could not be checked | Close Arcane Uplink completely and open it again |
+
+The package installs these permission files. Check that all three exist:
+
+```bash
+sudo ls -l /usr/share/polkit-1/actions/dev.arcaneuplink.policy /usr/share/polkit-1/rules.d/50-arcane-uplink.rules /var/lib/polkit-1/localauthority/10-vendor.d/dev.arcaneuplink.pkla
+```
+
 ## I cannot find the tray icon, or the window will not come back
 
 Cause: closing the window keeps the app in the tray, but your desktop does not show the icon.

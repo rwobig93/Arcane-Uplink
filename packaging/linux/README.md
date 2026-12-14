@@ -233,6 +233,8 @@ standalone tarball's `install.sh`/`uninstall.sh` path, which is
 distro-agnostic (plain `systemd-sysusers`/`useradd` fallback, no package
 manager involved). `systemd-analyze security arcane-uplink-agent.service`
 is recorded during the Ubuntu 24.04 run so the hardening score is tracked.
+Every install path also asserts the polkit policy, rules and `.pkla` are in
+place with the group grant and owner annotations, and gone after removal.
 
 ### Cross-version upgrade with the real agent
 
@@ -267,9 +269,59 @@ Each package is downloaded from the project's package registry, checked against 
 `cargo xtask verify-signature` before it is installed. The leg asserts: the published unit reaches `active`; after
 the candidate installs, the unit is `active` on the candidate binary with a new MainPID, still enabled, the data
 marker and every `store.db` table survive (no table loses rows), the action helper socket (absent from the
-published releases) is enabled and active, the polkit action and rule files are present and the package files
+published releases) is enabled and active, the polkit action, rule and `.pkla` files are present and the package files
 verify (`dpkg --verify` / `rpm -V`), and no file of the old package is left on disk. An admin-disabled unit stays
 disabled and stopped. The in-app updater's Linux path (privileged update helper) is not part of this leg.
+
+## Group access and polkit
+
+Membership in the `arcane-uplink` group is the user-facing grant. It covers
+two independent checks:
+
+| Check | What it reads | When a new membership applies |
+|---|---|---|
+| Agent socket (`/run/arcane-uplink/agent.sock` file mode, then agent admission) | the app process's supplementary groups | after the user signs out and back in, or under `sg arcane-uplink -c uplink-ui` |
+| polkit `dev.arcaneuplink.configure-egress` (everyday changes) | the user's groups from NSS at check time | immediately, from any session |
+
+Files, all in `crates/uplink-agent/dist/linux/` and installed by the deb,
+rpm and agent tarball (removed again on uninstall):
+
+| File | Installed to | Purpose |
+|---|---|---|
+| `dev.arcaneuplink.policy` | `/usr/share/polkit-1/actions/` | the four actions and their defaults; each names `unix-user:arcane-uplink` in `org.freedesktop.policykit.owner` |
+| `50-arcane-uplink.rules` | `/usr/share/polkit-1/rules.d/` | polkit 0.106+: `configure-egress` is `YES` for `subject.isInGroup("arcane-uplink")`; the update-helper start rule |
+| `dev.arcaneuplink.pkla` | `/var/lib/polkit-1/localauthority/10-vendor.d/` | polkit 0.105 (Ubuntu 22.04, Debian 11), which ignores `.rules`: the same group grant |
+
+Why each piece exists:
+
+- The agent runs as `arcane-uplink` and asks polkit about the app's process,
+  which runs as the user. polkit answers that only for root or an account
+  named in the action's owner annotation; without it every check errors
+  with "Only trusted callers (e.g. uid 0 or an action owner) can use
+  CheckAuthorization() for subjects belonging to other identities".
+- `allow_active=yes` alone is not enough: an app launched into a systemd
+  user scope (KDE Plasma, some launchers) or over SSH is in no active logind
+  session, so polkit treats it as inactive and refuses. The rule and the
+  `.pkla` grant the group regardless of session.
+- `configure` stays `auth_admin` and `act` / `inspect` stay
+  `auth_admin_keep`; neither file grants them.
+- polkitd watches both directories and reloads on change, so the
+  maintainer scripts do not restart it. An administrator can revoke the
+  group grant with a later `.pkla` in `/etc/polkit-1/localauthority/50-local.d/`
+  or a lower-numbered `.rules` file in `/etc/polkit-1/rules.d/` that returns
+  `polkit.Result.NO` for `dev.arcaneuplink.configure-egress`.
+
+Diagnose a refused change:
+
+```bash
+journalctl -u arcane-uplink-agent | grep -E "request denied|polkit"
+```
+
+```bash
+sudo pkcheck --action-id dev.arcaneuplink.configure-egress --process "$(pgrep -n uplink-ui)"
+```
+
+`pkcheck` as root exits 0 when the app's process is allowed.
 
 ## In-app updates
 

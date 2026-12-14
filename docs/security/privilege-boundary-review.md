@@ -292,9 +292,15 @@ than their own gate. It fails closed to `Privileged` for a `Configure` command o
 the `Privileged` `SetWatchPaths` may change (see Events settings), so on Linux only the system-file
 watch and silencing System file changed need `auth_admin`.
 `ConsentGate::check` keeps allowing a Unix peer, because the dispatcher's polkit check already
-covered the class. The defaults are used deliberately rather than a `.rules` grant, because polkit
-0.105 (Ubuntu 22.04) ignores `.rules` files; `50-arcane-uplink.rules` grants nothing on the
-agent's actions. Tests: `authz::tests::polkit_action_follows_the_consent_class_only_for_configure`,
+covered the class.
+Since 2026-12-13 the defaults are no longer what grants `configure-egress`: `allow_active` does not
+apply to an app started into a systemd user scope (KDE Plasma) or over SSH, which has no active
+logind session, so every such write was refused. `50-arcane-uplink.rules` (polkit 0.106+, rule
+`subject.isInGroup("arcane-uplink")`) and `dev.arcaneuplink.pkla` (polkit 0.105, which ignores
+`.rules`; `unix-group:arcane-uplink`, `ResultAny/Inactive/Active=yes`) grant it to members of the
+`arcane-uplink` group from any session. Neither grants `configure`, `act` or `inspect`. Every action
+now carries the owner annotation (see "polkit owner annotation" under the root action helper),
+without which the agent could not ask about the app's process at all. Tests: `authz::tests::polkit_action_follows_the_consent_class_only_for_configure`,
 `linux_member_runs_local_and_egress_commands_but_privileged_needs_auth_admin`,
 `linux_egress_action_still_needs_admission_and_an_identifiable_process`,
 `windows_tier_check_ignores_the_class`, `request_class_matches_the_pillars_own_classification`,
@@ -324,11 +330,13 @@ signed-in standard user on a shared or multi-user host, and any code running in 
 session - can make the SYSTEM agent probe, or send an alert notification to, a host of their
 choosing, with no prompt. This is the asymmetry F4 originally reported, re-opened on purpose for
 the egress subset. Since 2026-12-02 (user decision D2, option A) Linux matches it: any member of
-the `arcane-uplink` socket group, from an active local session, can run the `LocalSetting` and
+the `arcane-uplink` socket group can run the `LocalSetting` and
 `Egress` commands with no prompt - including updates `Install` of the pinned, verified release,
 which starts the root update helper. Linux bounds the caller set more tightly than Windows: only
-root, the agent user and socket-group members are admitted at all, and an inactive or remote
-(SSH) session is refused rather than prompted. What bounds it is not
+root, the agent user and socket-group members are admitted at all. Since 2026-12-13 the grant
+follows group membership alone, from any session: an inactive or remote (SSH) session, and any
+process running as a member, is no longer refused (it was before, through `allow_active`), because
+the session check also refused the app itself when started into a systemd user scope. What bounds it is not
 consent but the pillars' own guards, all unchanged and all applied to an unelevated caller:
 `ProbeLimits` (at most 64 targets, bounded ping count, hop count, intervals and timeouts, refused
 never clamped - F3), the `net_guard` SSRF policy on every channel destination, checked on save and
@@ -835,8 +843,10 @@ optional runner separation): `packaging/updater/README.md` "One-time GitLab setu
   maintainer scripts and SELinux transitions; the reasoning is in
   `dist/linux/arcane-uplink-update.service`. The agent unit's hardening is unchanged.
 - Ubuntu 22.04 (polkit 0.105) ignores `.rules` files: `StartUnit` is refused and the install
-  fails closed with a message naming the rules file. The pre-existing `policykit.check` rule has
-  the same limitation there. No `.pkla` was added because it cannot scope by unit or verb.
+  fails closed with a message naming the rules file. No `.pkla` grants this start because a
+  `.pkla` cannot scope by unit or verb. (The `.pkla` added on 2026-12-13 covers only
+  `dev.arcaneuplink.configure-egress`; the former `org.freedesktop.policykit.check` rule was removed
+  then, because polkit has no such action and never consulted it.)
 
 ### Tests
 
@@ -943,7 +953,8 @@ Each item below was reviewed and holds as designed.
   `MemoryDenyWriteExecute=yes`, `ProtectSystem=strict`, `RestrictAddressFamilies`,
   `SystemCallFilter=@system-service bpf perf_event_open`, `PrivateDevices`, `DeviceAllow=`
   (`crates/uplink-agent/dist/linux/arcane-uplink-agent.service`). The polkit rule grants the agent
-  account only `org.freedesktop.policykit.check` (`dist/linux/50-arcane-uplink.rules`). Since
+  account only `org.freedesktop.policykit.check` (`dist/linux/50-arcane-uplink.rules`; removed on
+  2026-12-13 as a no-op, see the owner annotation under the root action helper). Since
   the updater was added it also lets that account start `arcane-uplink-update.service` and nothing else - see "In-app
   updates", B12.
 - **Supply chain.** `deny.toml` denies unknown registries/git sources, yanked crates and
@@ -1155,7 +1166,7 @@ The Linux agent runs as `arcane-uplink` without the rights to end other users' p
 
 **What the helper re-checks, in order.** One request line of at most 64 KiB within 10 s, protocol version 1, unknown top-level fields refused (`act_helper::protocol`); limits and the safety policy on the request (`ActionPolicy::check_request`, the same code the agent runs); the subject - the app process the agent saw on its own socket, by pid, `/proc` start time and effective uid - must still exist unchanged; polkit `CheckAuthorization` for that subject with `dev.arcaneuplink.act` (`Change`) or `dev.arcaneuplink.inspect` (`Inspect`), user interaction allowed, asked by the helper as root; the subject again (polkit may have waited); then the operation, which passes every resolved target (canonical unit id, path opened without following links, live process) through the `TargetGuard`. Any later line other than `Cancel`, a second request included, cancels the job; so does the agent hanging up. Progress is sent at most 10 times a second. One journal line per request records the job, the caller and subject uids, the command kind and the outcome (`journalctl -u 'arcane-uplink-act@*'`).
 
-**polkit owner annotation.** polkit lets only root, or an account named in an action's `org.freedesktop.policykit.owner` annotation, ask about a subject that runs as another user (polkit(8); `may_identity_check_authorization` in polkit's interactive authority). `dev.arcaneuplink.act` and `dev.arcaneuplink.inspect` name `unix-user:arcane-uplink`, so the agent's own check (B17) can reach the app's process at all; the helper needs no annotation as root. `dev.arcaneuplink.configure` and `dev.arcaneuplink.configure-egress` carry no annotation, so the agent's checks for them fail closed for any caller that is not the agent account or root.
+**polkit owner annotation.** polkit lets only root, or an account named in an action's `org.freedesktop.policykit.owner` annotation, ask about a subject that runs as another user (polkit(8); `may_identity_check_authorization` in polkit's interactive authority). `dev.arcaneuplink.act` and `dev.arcaneuplink.inspect` name `unix-user:arcane-uplink`, so the agent's own check (B17) can reach the app's process at all; the helper needs no annotation as root. `dev.arcaneuplink.configure` and `dev.arcaneuplink.configure-egress` carried no annotation, so on every polkit version the agent's checks for them errored for any app user other than root, and every Linux settings-tier write was refused; since 2026-12-13 all four actions name the agent account. The annotation lets a compromised agent account ask polkit about any process for these actions too, which for `configure` can raise an administrator prompt in that user's session, the same residual risk as for `act`.
 
 **Hardening.** Root with `CapabilityBoundingSet=CAP_KILL CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SYS_PTRACE`, `NoNewPrivileges`, `ProtectSystem=full` (`/usr`, `/boot`, `/efi`, `/etc` read-only behind the policy's own deny list), kernel tunables, modules, logs, cgroups, clock and hostname protected, namespaces, realtime and set-uid restricted, `MemoryDenyWriteExecute`, native syscalls only from `@system-service` (which includes `pidfd_open` and `pidfd_send_signal` on systemd 249 and 257), `AF_UNIX` only with a private network namespace (the system bus is a path socket and stays reachable), `RuntimeMaxSec=1h`, idle I/O priority. `ProtectHome` and `PrivateTmp` stay off on purpose: user files in `/home` and the real `/tmp` are what the actions delete and measure.
 
