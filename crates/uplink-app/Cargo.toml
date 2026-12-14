@@ -146,6 +146,7 @@ depends = [
 "../../crates/uplink-agent/dist/linux/arcane-uplink-act@.service" = "/usr/lib/systemd/system/arcane-uplink-act@.service"
 "../../crates/uplink-agent/dist/linux/dev.arcaneuplink.policy" = "/usr/share/polkit-1/actions/dev.arcaneuplink.policy"
 "../../crates/uplink-agent/dist/linux/50-arcane-uplink.rules" = "/usr/share/polkit-1/rules.d/50-arcane-uplink.rules"
+"../../crates/uplink-agent/dist/linux/dev.arcaneuplink.pkla" = "/var/lib/polkit-1/localauthority/10-vendor.d/dev.arcaneuplink.pkla"
 "../../packaging/linux/agent/sysusers.d/arcane-uplink.conf" = "/usr/lib/sysusers.d/arcane-uplink.conf"
 "../../packaging/linux/agent/tmpfiles.d/arcane-uplink.conf" = "/usr/lib/tmpfiles.d/arcane-uplink.conf"
 "../../packaging/linux/agent/scripts/common.sh" = "/usr/lib/arcane-uplink/packaging-common.sh"
@@ -183,6 +184,7 @@ assets = [
   { source = "../../crates/uplink-agent/dist/linux/arcane-uplink-act@.service", dest = "/usr/lib/systemd/system/arcane-uplink-act@.service", mode = "644" },
   { source = "../../crates/uplink-agent/dist/linux/dev.arcaneuplink.policy", dest = "/usr/share/polkit-1/actions/dev.arcaneuplink.policy", mode = "644" },
   { source = "../../crates/uplink-agent/dist/linux/50-arcane-uplink.rules", dest = "/usr/share/polkit-1/rules.d/50-arcane-uplink.rules", mode = "644" },
+  { source = "../../crates/uplink-agent/dist/linux/dev.arcaneuplink.pkla", dest = "/var/lib/polkit-1/localauthority/10-vendor.d/dev.arcaneuplink.pkla", mode = "644" },
   { source = "../../packaging/linux/agent/sysusers.d/arcane-uplink.conf", dest = "/usr/lib/sysusers.d/arcane-uplink.conf", mode = "644" },
   { source = "../../packaging/linux/agent/tmpfiles.d/arcane-uplink.conf", dest = "/usr/lib/tmpfiles.d/arcane-uplink.conf", mode = "644" },
   { source = "../../packaging/linux/agent/generated/uplink-ebpf.bpf.o", dest = "/usr/lib/arcane-uplink/uplink-ebpf.bpf.o", mode = "644" },

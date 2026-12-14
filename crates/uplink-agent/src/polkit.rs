@@ -117,10 +117,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_system_bus_is_an_error_not_an_allow() {
-        // In CI/containers without a system bus this must fail closed. On a
-        // host with polkit this checks an unregistered action, which polkit
-        // also refuses.
+    async fn an_unregistered_action_is_never_allowed() {
+        // Proves only that the check fails closed: without a system bus the
+        // call errors, and with one polkit refuses an unregistered action.
+        // Either way it says nothing about whether a registered action can
+        // be granted; that needs a live polkitd with the shipped policy.
         let authority = ZbusPolkitAuthority {
             connection: OnceCell::new(),
             timeout: Duration::from_secs(5),

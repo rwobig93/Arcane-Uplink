@@ -29,6 +29,7 @@ rm -f /usr/lib/sysusers.d/arcane-uplink.conf
 rm -f /usr/lib/tmpfiles.d/arcane-uplink.conf
 rm -f /usr/share/polkit-1/actions/dev.arcaneuplink.policy
 rm -f /usr/share/polkit-1/rules.d/50-arcane-uplink.rules
+rm -f /var/lib/polkit-1/localauthority/10-vendor.d/dev.arcaneuplink.pkla
 rm -f "$prefix/bin/uplink-agent"
 rm -f /usr/lib/arcane-uplink/uplink-ebpf.bpf.o
 rmdir /usr/lib/arcane-uplink 2>/dev/null || true

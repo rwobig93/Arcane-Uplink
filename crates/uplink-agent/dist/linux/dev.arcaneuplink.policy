@@ -9,7 +9,10 @@
   <!-- Machine-wide service settings: the local API and its token, data
        retention, the watched system paths and turning off or lowering
        System file changed events, and any command not explicitly
-       classified. -->
+       classified.
+       Every action names the agent's service account as an owner: the agent
+       asks polkit about the app's process, which runs as another user, and
+       polkit allows that only for root or an owner (polkit(8)). -->
   <action id="dev.arcaneuplink.configure">
     <description>Change Arcane Uplink service settings</description>
     <message>Authentication is required to change Arcane Uplink service settings</message>
@@ -18,15 +21,18 @@
       <allow_inactive>no</allow_inactive>
       <allow_active>auth_admin</allow_active>
     </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:arcane-uplink</annotate>
   </action>
 
   <!-- Everyday changes: targets, rules, notification channels and their
        test-sends, quiet hours, checking for and installing the latest
        signed update and turning on automatic updates, the log level,
        event types and throughput thresholds.
-       Only members of the
-       arcane-uplink group can reach the agent socket at all; this lets them
-       make these changes from their active session without a prompt. -->
+       Only members of the arcane-uplink group can reach the agent socket at
+       all. 50-arcane-uplink.rules (polkit 0.106 and later) and
+       dev.arcaneuplink.pkla (polkit 0.105) let them make these changes from
+       any session without a prompt; these defaults apply only where neither
+       file is read. -->
   <action id="dev.arcaneuplink.configure-egress">
     <description>Change Arcane Uplink targets, rules and notification channels</description>
     <message>Authentication is required to change Arcane Uplink targets, rules or notification channels</message>
@@ -35,6 +41,7 @@
       <allow_inactive>no</allow_inactive>
       <allow_active>yes</allow_active>
     </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:arcane-uplink</annotate>
   </action>
 
   <!-- Entity actions that change the machine: ending processes,

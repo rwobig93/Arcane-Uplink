@@ -1,9 +1,15 @@
 // Install to /usr/share/polkit-1/rules.d/.
-// The agent runs as the unprivileged `arcane-uplink` user, and polkit only
-// lets root or holders of org.freedesktop.policykit.check query
-// authorisations on behalf of *other* processes.
+// The agent account may ask polkit about the app's process because every
+// action in dev.arcaneuplink.policy names it as an owner.
+
+// Members of the arcane-uplink group make everyday changes without a prompt
+// from any session: an app started into a systemd user scope (KDE, some
+// launchers) or over SSH is in no active logind session, so allow_active
+// alone would refuse it. Group membership is read from NSS at check time.
+// dev.arcaneuplink.pkla grants the same on polkit 0.105, which ignores
+// .rules files.
 polkit.addRule(function (action, subject) {
-  if (action.id == "org.freedesktop.policykit.check" && subject.user == "arcane-uplink") {
+  if (action.id == "dev.arcaneuplink.configure-egress" && subject.isInGroup("arcane-uplink")) {
     return polkit.Result.YES;
   }
 });

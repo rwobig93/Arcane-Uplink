@@ -33,6 +33,8 @@ install -Dm644 "$script_dir/dev.arcaneuplink.policy" \
     /usr/share/polkit-1/actions/dev.arcaneuplink.policy
 install -Dm644 "$script_dir/50-arcane-uplink.rules" \
     /usr/share/polkit-1/rules.d/50-arcane-uplink.rules
+install -Dm644 "$script_dir/dev.arcaneuplink.pkla" \
+    /var/lib/polkit-1/localauthority/10-vendor.d/dev.arcaneuplink.pkla
 install -Dm644 "$script_dir/uplink-ebpf.bpf.o" \
     /usr/lib/arcane-uplink/uplink-ebpf.bpf.o
 

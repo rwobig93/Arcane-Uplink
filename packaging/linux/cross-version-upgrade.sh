@@ -29,7 +29,7 @@
 #           directory, ARCANE_CANDIDATE_DIR) installs over it; and the script
 #           asserts the unit is active on the new binary with a new MainPID,
 #           enabled state, the marker file and store.db rows survived (every
-#           table keeps at least its row count), the polkit action and rule
+#           table keeps at least its row count), the polkit action, rule and .pkla
 #           files verify against the candidate, and no file the old package
 #           owned is left on disk without belonging to the candidate. An
 #           admin-disabled unit must stay disabled and stopped. The upgrade
@@ -240,7 +240,8 @@ RELEASE_BASE="${ARCANE_RELEASE_BASE:-https://gitlab.wobig.tech/api/v4/projects/1
 CANDIDATE_DIR="${ARCANE_CANDIDATE_DIR:-dist}"
 PUBLISHED_DIR="$WORK_DIR/published"
 DATA_DIR=/var/lib/arcane-uplink
-POLKIT_FILES=(/usr/share/polkit-1/actions/dev.arcaneuplink.policy /usr/share/polkit-1/rules.d/50-arcane-uplink.rules)
+POLKIT_FILES=(/usr/share/polkit-1/actions/dev.arcaneuplink.policy /usr/share/polkit-1/rules.d/50-arcane-uplink.rules
+    /var/lib/polkit-1/localauthority/10-vendor.d/dev.arcaneuplink.pkla)
 
 # Published asset name for <kind> and version (the release contract names).
 asset_name() {

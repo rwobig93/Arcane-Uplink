@@ -66,6 +66,38 @@ UNIT="arcane-uplink-agent.service"
 # assert_unit <container> <expected-state> <what>
 assert_unit() { docker_systemd_assert_state "$1" "$UNIT" "$2" "$3"; }
 
+POLKIT_POLICY=/usr/share/polkit-1/actions/dev.arcaneuplink.policy
+POLKIT_RULES=/usr/share/polkit-1/rules.d/50-arcane-uplink.rules
+POLKIT_PKLA=/var/lib/polkit-1/localauthority/10-vendor.d/dev.arcaneuplink.pkla
+
+# assert_polkit_files <container> present|absent
+# Present also checks the lines the arcane-uplink group grant depends on: the
+# group rule (polkit 0.106+), the .pkla entry (polkit 0.105) and the agent
+# account as owner of all four actions.
+assert_polkit_files() {
+    local name="$1" want="$2" f line
+    for f in "$POLKIT_POLICY" "$POLKIT_RULES" "$POLKIT_PKLA"; do
+        if [[ "$want" == present ]]; then
+            docker exec "$name" test -f "$f" || { echo "  FAIL - $f missing" >&2; return 1; }
+        elif docker exec "$name" test -e "$f"; then
+            echo "  FAIL - $f left after remove" >&2
+            return 1
+        fi
+    done
+    if [[ "$want" == present ]]; then
+        docker exec "$name" grep -qF 'subject.isInGroup("arcane-uplink")' "$POLKIT_RULES" \
+            || { echo "  FAIL - $POLKIT_RULES has no arcane-uplink group rule" >&2; return 1; }
+        for line in Identity=unix-group:arcane-uplink Action=dev.arcaneuplink.configure-egress \
+            ResultAny=yes ResultInactive=yes ResultActive=yes; do
+            docker exec "$name" grep -qxF "$line" "$POLKIT_PKLA" \
+                || { echo "  FAIL - $POLKIT_PKLA lacks '$line'" >&2; return 1; }
+        done
+        test "$(docker exec "$name" grep -cF '"org.freedesktop.policykit.owner">unix-user:arcane-uplink<' "$POLKIT_POLICY")" = 4 \
+            || { echo "  FAIL - $POLKIT_POLICY does not name the agent account as owner of all four actions" >&2; return 1; }
+    fi
+    echo "  ok   - polkit policy, rules and .pkla $want"
+}
+
 test_deb_distro() {
     local label="$1" image="$2"
     local name="arcane-uplink-matrix-test-${label}"
@@ -76,6 +108,7 @@ test_deb_distro() {
     docker exec "$name" bash -lc "apt-get update -y && apt-get install -y /workspace/$BUNDLE_DIR/deb/*.deb"
     # A fresh install enables and starts the unit (agent/scripts/common.sh).
     assert_unit "$name" active "fresh install starts the service"
+    assert_polkit_files "$name" present
 
     # --- regression: upgrade with the service RUNNING ---
     echo "=== $label: upgrade while running (reinstall over itself, surrogate for a version bump) ==="
@@ -109,6 +142,7 @@ test_deb_distro() {
         return 1
     fi
     echo "  ok   - purge stops the service"
+    assert_polkit_files "$name" absent
     docker rm -f "$name" >/dev/null
     echo "=== $label: PASS ==="
 }
@@ -122,6 +156,7 @@ test_rpm_distro() {
     start_systemd_container "$name" "$image" "$DNF_BOOTSTRAP"
     docker exec "$name" bash -lc "dnf install -y /workspace/$BUNDLE_DIR/rpm/*.rpm"
     assert_unit "$name" active "fresh install starts the service"
+    assert_polkit_files "$name" present
 
     # --- regression: upgrade with the service RUNNING ---
     echo "=== $label: upgrade while running (reinstall over itself, surrogate for a version bump) ==="
@@ -155,6 +190,7 @@ test_rpm_distro() {
         return 1
     fi
     echo "  ok   - remove stops the service"
+    assert_polkit_files "$name" absent
     docker rm -f "$name" >/dev/null
     echo "=== $label: PASS ==="
 }
@@ -171,12 +207,14 @@ test_tarball_distro() {
     docker exec "$name" bash -lc "mkdir -p /tmp/pkg && tar xzf /workspace/$TARBALL_DIR/*.tar.gz -C /tmp/pkg --strip-components=1 && cd /tmp/pkg && ./install.sh"
     docker exec "$name" systemctl start "$UNIT"
     assert_unit "$name" active "tarball install then manual start"
+    assert_polkit_files "$name" present
     echo "=== $label: remove ==="
     docker exec "$name" bash -lc "cd /tmp/pkg && ./uninstall.sh --purge"
     if docker exec "$name" systemctl is-active "$UNIT" >/dev/null 2>&1; then
         echo "$label: still active after uninstall" >&2
         return 1
     fi
+    assert_polkit_files "$name" absent
     docker rm -f "$name" >/dev/null
     echo "=== $label: PASS ==="
 }

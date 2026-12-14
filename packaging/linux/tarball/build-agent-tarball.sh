@@ -44,6 +44,8 @@ install -m644 crates/uplink-agent/dist/linux/dev.arcaneuplink.policy \
     "$stage_dir/dev.arcaneuplink.policy"
 install -m644 crates/uplink-agent/dist/linux/50-arcane-uplink.rules \
     "$stage_dir/50-arcane-uplink.rules"
+install -m644 crates/uplink-agent/dist/linux/dev.arcaneuplink.pkla \
+    "$stage_dir/dev.arcaneuplink.pkla"
 install -m644 packaging/linux/agent/sysusers.d/arcane-uplink.conf \
     "$stage_dir/sysusers.d/arcane-uplink.conf"
 install -m644 packaging/linux/agent/tmpfiles.d/arcane-uplink.conf \

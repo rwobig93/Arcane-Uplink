@@ -1,0 +1,13 @@
+# Install to /var/lib/polkit-1/localauthority/10-vendor.d/.
+# polkit 0.105 (Ubuntu 22.04, Debian 11) ignores .rules files and reads this
+# instead. Grants exactly what 50-arcane-uplink.rules grants on newer polkit:
+# members of the arcane-uplink group make everyday changes without a prompt
+# from any session. An administrator can override it with a later entry in
+# /etc/polkit-1/localauthority/50-local.d/.
+
+[Arcane Uplink everyday changes for the arcane-uplink group]
+Identity=unix-group:arcane-uplink
+Action=dev.arcaneuplink.configure-egress
+ResultAny=yes
+ResultInactive=yes
+ResultActive=yes
