@@ -227,11 +227,11 @@ impl RunningAgent {
     /// Stops accepting, closes connections and stops collectors.
     pub async fn shutdown(self) -> anyhow::Result<()> {
         let _ = self.shutdown.send(());
-        self.task.await.context("ipc server task panicked")?;
+        let served = self.task.await.context("ipc server task panicked");
         if let Err(err) = self.state.registry().stop_all().await {
             tracing::warn!(%err, "a collector failed to stop");
         }
         tracing::info!("agent stopped");
-        Ok(())
+        served
     }
 }

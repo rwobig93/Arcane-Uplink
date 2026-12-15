@@ -35,6 +35,7 @@ pub mod dispatch;
 pub mod elevated;
 pub mod elevation;
 pub mod events;
+pub mod fatal_log;
 pub mod host;
 pub mod http_clients;
 #[cfg(target_os = "linux")]
@@ -42,6 +43,7 @@ mod instance_lock;
 pub mod local_api;
 pub mod local_clock;
 pub mod logging;
+pub mod panic_hook;
 #[cfg(target_os = "linux")]
 pub mod polkit;
 pub mod run;

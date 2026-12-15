@@ -16,6 +16,7 @@ pub mod pillars;
 pub mod read_source;
 pub mod reports;
 pub mod settings;
+mod supervision;
 #[cfg(test)]
 pub(crate) mod test_support;
 
@@ -64,6 +65,7 @@ use persistence::{
 };
 use pillars::{PillarRegistrar, PillarStores};
 use settings::StoreSettingsStore;
+use supervision::TaskSupervisor;
 
 pub struct Runtime {
     config: RuntimeConfig,
@@ -233,14 +235,16 @@ impl Runtime {
         let agent = host.start(transport, endpoint).await?;
         tracing::info!(?pillars, "agent pillars registered");
 
-        let mut tasks = JoinSet::new();
+        let mut tasks = TaskSupervisor::new(self.shutdown.clone());
+        let mut maintenance = JoinSet::new();
         StoreMaintenance::new(
             self.store.clone(),
             self.maintenance_settings().await,
             storage,
         )
-        .spawn(&mut tasks, self.shutdown.clone());
-        tasks.spawn(events_hub.clone().run_logging_drops(
+        .spawn(&mut maintenance, self.shutdown.clone());
+        tasks.adopt("store-maintenance", maintenance);
+        tasks.spawn("events-drain", events_hub.clone().run_logging_drops(
             event_drafts,
             self.shutdown.clone(),
             Some(events.drop_counter()),
@@ -251,6 +255,7 @@ impl Runtime {
         // Its own token: shutdown stops it before the collectors stop.
         let health_monitor = self.shutdown.child_token();
         tasks.spawn(
+            "service-health",
             ServiceHealthMonitor::new(agent.state().clone(), service_events.clone())
                 .with_source(Arc::clone(&geoip) as Arc<dyn HealthSource>)
                 .with_source(Arc::new(EventsHealth::new(
@@ -260,17 +265,19 @@ impl Runtime {
                 .run(health_monitor.clone()),
         );
         tasks.spawn(
+            "agent-version-events",
             AgentVersionEvents::new(self.settings.clone(), events.clone())
                 .run(updates.clone(), self.shutdown.clone()),
         );
         tasks.spawn(
+            "local-clock",
             self.clock
                 .clone()
                 .refresh_every(self.config.clock_refresh_interval, self.shutdown.clone()),
         );
-        tasks.spawn(Arc::clone(&geoip).run(self.shutdown.clone()));
+        tasks.spawn("geoip", Arc::clone(&geoip).run(self.shutdown.clone()));
         if self.config.update_checks {
-            tasks.spawn(updates.run(
+            tasks.spawn("updates", updates.run(
                 crate::updates::tick_hooks(),
                 crate::updates::TICK_INTERVAL,
                 self.shutdown.clone(),
@@ -328,7 +335,7 @@ const ENTITY_ACTION_STOP_LIMIT: std::time::Duration = std::time::Duration::from_
 
 pub struct RunningRuntime {
     agent: RunningAgent,
-    tasks: JoinSet<()>,
+    tasks: TaskSupervisor,
     shutdown: CancellationToken,
     health_monitor: CancellationToken,
     store: Arc<Store>,
@@ -405,9 +412,9 @@ impl RunningRuntime {
         self.actions.shutdown(ENTITY_ACTION_STOP_LIMIT).await;
         let stopped = self.agent.shutdown().await;
         self.shutdown.cancel();
-        while let Some(joined) = self.tasks.join_next().await {
-            joined.context("runtime background task panicked")?;
-        }
-        stopped
+        let failed = self.tasks.drain(self.store.writer()).await;
+        stopped?;
+        anyhow::ensure!(failed == 0, "{failed} runtime background task(s) failed");
+        Ok(())
     }
 }
