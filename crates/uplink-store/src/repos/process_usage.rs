@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use rusqlite::{params, Transaction};
+use rusqlite::{params, OptionalExtension, Transaction};
 use uplink_core::time::Timestamp;
 
 use crate::error::StoreError;
@@ -310,7 +310,6 @@ fn upsert_app(tx: &Transaction<'_>, app: &ProcessApp, seen_ms: i64) -> rusqlite:
 }
 
 fn load_app(conn: &rusqlite::Connection, id: i64) -> Result<Option<ProcessApp>, StoreError> {
-    use rusqlite::OptionalExtension;
     conn.query_row(
         "SELECT app_key, label, kind, exe_path, service FROM process_apps WHERE id = ?1",
         params![id],
@@ -326,6 +325,32 @@ fn load_app(conn: &rusqlite::Connection, id: i64) -> Result<Option<ProcessApp>, 
     )
     .optional()
     .map_err(StoreError::from)
+}
+
+/// Every [`UsageMetric::id`], so a statement over all metrics seeks the
+/// primary key (which leads with `metric`) instead of scanning the table.
+const METRIC_IDS_SQL: &str = "0, 1, 2";
+
+/// Finer rows of every metric in `[?1, ?2)`.
+fn roll_select_sql(from: &str) -> String {
+    format!(
+        "SELECT metric, bucket_start_unix_ms, app_id, avg_value, max_value FROM {from}
+         WHERE metric IN ({METRIC_IDS_SQL}) AND bucket_start_unix_ms >= ?1 AND bucket_start_unix_ms < ?2"
+    )
+}
+
+/// Every metric's rows of the bucket starting at `?1`.
+fn roll_delete_sql(to: &str) -> String {
+    format!("DELETE FROM {to} WHERE metric IN ({METRIC_IDS_SQL}) AND bucket_start_unix_ms = ?1")
+}
+
+/// First bucket of metric `?3` in `[?1, ?2)`.
+fn first_bucket_sql(table: &str) -> String {
+    format!(
+        "SELECT bucket_start_unix_ms FROM {table}
+         WHERE metric = ?3 AND bucket_start_unix_ms >= ?1 AND bucket_start_unix_ms < ?2
+         ORDER BY bucket_start_unix_ms LIMIT 1"
+    )
 }
 
 /// Rollups of the usage tables, run inside the writer transaction of the
@@ -353,10 +378,51 @@ impl UsageRollup {
         )
     }
 
+    /// Start of the first 10 s bucket in `[from_ms, to_ms)`, if any.
+    pub(crate) fn first_minute_source(
+        tx: &Transaction<'_>,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> rusqlite::Result<Option<i64>> {
+        Self::first_bucket(tx, "process_usage_10s", from_ms, to_ms)
+    }
+
+    /// Start of the first minute bucket in `[from_ms, to_ms)`, if any.
+    pub(crate) fn first_hour_source(
+        tx: &Transaction<'_>,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> rusqlite::Result<Option<i64>> {
+        Self::first_bucket(tx, "process_usage_1m", from_ms, to_ms)
+    }
+
+    /// One primary-key seek per metric, so a wide range costs no more than a
+    /// narrow one.
+    fn first_bucket(
+        tx: &Transaction<'_>,
+        table: &str,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> rusqlite::Result<Option<i64>> {
+        let mut stmt = tx.prepare_cached(&first_bucket_sql(table))?;
+        let mut first: Option<i64> = None;
+        for metric in UsageMetric::ALL {
+            let bucket: Option<i64> = stmt
+                .query_row(params![from_ms, to_ms, metric.id()], |row| row.get(0))
+                .optional()?;
+            first = match (first, bucket) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        Ok(first)
+    }
+
     /// Replaces the `to` bucket at `start_ms` with the top apps of the finer
     /// rows in `[start_ms, end_ms)`, `Other` and `Total`. An app missing from
     /// a finer bucket counts as 0 there, so its usage never inflates; the
-    /// divisor is the number of finer buckets that hold any data.
+    /// divisor is the number of finer buckets that hold any data. A bucket
+    /// whose finer rows are all gone (already expired) is left as it is.
     fn roll(
         tx: &Transaction<'_>,
         from: &str,
@@ -364,11 +430,6 @@ impl UsageRollup {
         start_ms: i64,
         end_ms: i64,
     ) -> rusqlite::Result<()> {
-        tx.execute(
-            &format!("DELETE FROM {to} WHERE bucket_start_unix_ms = ?1"),
-            params![start_ms],
-        )?;
-
         #[derive(Default)]
         struct Totals {
             buckets: BTreeSet<i64>,
@@ -376,10 +437,7 @@ impl UsageRollup {
         }
         let mut per_metric: BTreeMap<i64, Totals> = BTreeMap::new();
         {
-            let mut stmt = tx.prepare(&format!(
-                "SELECT metric, bucket_start_unix_ms, app_id, avg_value, max_value FROM {from}
-                 WHERE bucket_start_unix_ms >= ?1 AND bucket_start_unix_ms < ?2"
-            ))?;
+            let mut stmt = tx.prepare_cached(&roll_select_sql(from))?;
             let rows = stmt.query_map(params![start_ms, end_ms], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
@@ -399,7 +457,13 @@ impl UsageRollup {
             }
         }
 
-        let mut insert = tx.prepare(&format!(
+        if per_metric.is_empty() {
+            return Ok(());
+        }
+        tx.prepare_cached(&roll_delete_sql(to))?
+            .execute(params![start_ms])?;
+
+        let mut insert = tx.prepare_cached(&format!(
             "INSERT INTO {to} (metric, bucket_start_unix_ms, app_id, avg_value, max_value)
              VALUES (?1, ?2, ?3, ?4, ?5)"
         ))?;
@@ -581,6 +645,104 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM process_usage_1h", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count as usize, first.len());
+    }
+
+    #[tokio::test]
+    async fn a_rerun_after_the_finer_rows_expired_keeps_the_bucket() {
+        let store = open_test_store().await;
+        let repo = store.process_usage();
+        tick(&repo, BASE, &[("a", 4.0)], 5.0).await;
+        repo.compute_minute_bucket(from_unix_ms(BASE))
+            .await
+            .unwrap();
+        let rolled = rows(&store, "process_usage_1m", BASE);
+        store
+            .writer()
+            .submit(|tx| {
+                tx.execute("DELETE FROM process_usage_10s", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        repo.compute_minute_bucket(from_unix_ms(BASE))
+            .await
+            .unwrap();
+        assert_eq!(rows(&store, "process_usage_1m", BASE), rolled);
+    }
+
+    #[tokio::test]
+    async fn first_source_bucket_is_the_earliest_across_metrics() {
+        let store = open_test_store().await;
+        let repo = store.process_usage();
+        repo.record_tick(
+            from_unix_ms(BASE + 30_000),
+            vec![sample(UsageMetric::Io, UsageSubject::Total, 1.0)],
+        )
+        .await
+        .unwrap();
+        repo.record_tick(
+            from_unix_ms(BASE + 50_000),
+            vec![sample(UsageMetric::Cpu, UsageSubject::Total, 1.0)],
+        )
+        .await
+        .unwrap();
+        let first = store
+            .writer()
+            .submit_returning(|tx| {
+                Ok((
+                    UsageRollup::first_minute_source(tx, BASE, BASE + MINUTE_MS)?,
+                    UsageRollup::first_minute_source(tx, BASE + 40_000, BASE + MINUTE_MS)?,
+                    UsageRollup::first_minute_source(tx, BASE + MINUTE_MS, BASE + HOUR_MS)?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(first, (Some(BASE + 30_000), Some(BASE + 50_000), None));
+    }
+
+    #[test]
+    fn metric_id_list_covers_every_metric() {
+        let ids: Vec<String> = UsageMetric::ALL
+            .iter()
+            .map(|metric| metric.id().to_string())
+            .collect();
+        assert_eq!(METRIC_IDS_SQL, ids.join(", "));
+    }
+
+    #[tokio::test]
+    async fn roll_statements_seek_the_primary_key() {
+        let store = open_test_store().await;
+        let conn = store.reader_for_test();
+        let statements = [
+            (roll_select_sql("process_usage_10s"), 2),
+            (roll_select_sql("process_usage_1m"), 2),
+            (roll_delete_sql("process_usage_1m"), 1),
+            (roll_delete_sql("process_usage_1h"), 1),
+            (first_bucket_sql("process_usage_10s"), 3),
+            (first_bucket_sql("process_usage_1m"), 3),
+        ];
+        for (sql, nparams) in statements {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let details: Vec<String> = stmt
+                .query_map(
+                    rusqlite::params_from_iter([BASE, BASE + HOUR_MS, 0].iter().take(nparams)),
+                    |row| row.get(3),
+                )
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(
+                details
+                    .iter()
+                    .any(|d| d.starts_with("SEARCH") && d.contains("PRIMARY KEY")),
+                "{sql}: {details:?}"
+            );
+            assert!(
+                !details.iter().any(|d| d.starts_with("SCAN")),
+                "{sql}: {details:?}"
+            );
+        }
     }
 
     fn range(start: i64, end: i64) -> TimeRange {
