@@ -30,8 +30,9 @@ pub struct StoreMetricSink {
     repo: MetricsRepo,
     /// Per-app usage storage; without it the sink reports it unsupported.
     process_usage: Option<ProcessUsageRepo>,
-    /// `series_name -> series_metadata.id`, filled on first write.
-    series_ids: Mutex<HashMap<String, i64>>,
+    /// `series key -> series_metadata.id`, filled on first write. Keyed by the
+    /// key so a steady-state tick formats no series name.
+    series_ids: Mutex<HashMap<SeriesKey, i64>>,
 }
 
 impl StoreMetricSink {
@@ -57,30 +58,29 @@ impl StoreMetricSink {
 
     /// Creates `series_metadata` rows for series not seen by this process yet.
     async fn ensure_series(&self, samples: &[MetricSample]) -> Result<(), PersistError> {
-        let missing: HashMap<String, String> = {
+        let missing: HashMap<SeriesKey, String> = {
             let known = self.series_ids.lock();
             samples
                 .iter()
-                .map(|sample| (sample.key.series_name(), sample.key.metric.unit()))
-                .filter(|(name, _)| !known.contains_key(name))
-                .map(|(name, unit)| (name, unit.to_string()))
+                .filter(|sample| !known.contains_key(&sample.key))
+                .map(|sample| (sample.key.clone(), sample.key.metric.unit().to_string()))
                 .collect()
         };
         let mut writes = ConcurrentWrites::default();
-        for (name, unit) in missing {
+        for (key, unit) in missing {
             let repo = self.repo.clone();
             writes.spawn(async move {
                 let id = repo
                     .upsert_series(
                         PILLAR,
                         None,
-                        name.clone(),
+                        key.series_name(),
                         SERIES_KIND,
                         Some(unit),
                         uplink_core::time::now(),
                     )
                     .await?;
-                Ok((name, id))
+                Ok((key, id))
             });
         }
         let created = writes.finish().await?;
@@ -94,10 +94,9 @@ impl StoreMetricSink {
         samples
             .iter()
             .map(|sample| {
-                let name = sample.key.series_name();
-                let series_id = *ids
-                    .get(&name)
-                    .ok_or_else(|| PersistError(format!("series '{name}' has no id")))?;
+                let series_id = *ids.get(&sample.key).ok_or_else(|| {
+                    PersistError(format!("series '{}' has no id", sample.key.series_name()))
+                })?;
                 Ok(Sample {
                     series_id,
                     ts: StoreBridge::timestamp(sample.ts_unix_ms)?,
@@ -442,7 +441,7 @@ mod tests {
         ])
         .await
         .unwrap();
-        let cached = sink.series_ids.lock()[&disk().series_name()];
+        let cached = sink.series_ids.lock()[&disk()];
 
         temp.store
             .writer()
@@ -471,7 +470,7 @@ mod tests {
         .await
         .expect("a stale cached id is re-created, not a failed tick");
 
-        assert_ne!(sink.series_ids.lock()[&disk().series_name()], cached);
+        assert_ne!(sink.series_ids.lock()[&disk()], cached);
         assert_eq!(temp.sample_values(&disk().series_name()), [2.0]);
         assert_eq!(temp.sample_values(&cpu().series_name()), [10.0, 20.0]);
         assert_eq!(sink.list_series().await.unwrap().len(), 2);

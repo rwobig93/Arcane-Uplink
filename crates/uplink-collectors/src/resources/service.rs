@@ -10,6 +10,7 @@
 //! pillar - avoiding forking backend logic per OS while `resources/common`
 //! stays frozen.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -24,7 +25,8 @@ use uplink_proto::alerts::AlertInput;
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::resources::{
     Command, ConfigureCommand, CpuSensorStatus, Event, ProcessIoScope, ReadCommand,
-    ResourceSettings, ResourceSnapshot, Response, SeriesHistory, Topic, MAX_PROCESS_LIMIT,
+    ResourceSettings, ResourceSnapshot, Response, SeriesHistory, SeriesKey, Topic,
+    MAX_PROCESS_LIMIT,
     MIN_SAMPLE_INTERVAL_MS, PILLAR,
 };
 
@@ -85,6 +87,21 @@ struct ResourceRuntime {
     /// The last forced CPU sensor probe, so a caller that loops on
     /// [`ReadCommand::ProbeCpuSensor`] cannot make the agent hammer the driver.
     cpu_probe: Mutex<Option<(Instant, CpuSensorStatus)>>,
+    /// Series names already formatted, so a steady-state tick formats none.
+    series_names: Mutex<SeriesNames>,
+}
+
+/// Formats each [`SeriesKey`]'s store series name once.
+#[derive(Default)]
+pub struct SeriesNames(HashMap<SeriesKey, Box<str>>);
+
+impl SeriesNames {
+    pub fn name(&mut self, key: &SeriesKey) -> &str {
+        if !self.0.contains_key(key) {
+            self.0.insert(key.clone(), key.series_name().into());
+        }
+        &self.0[key]
+    }
 }
 
 /// A probe requested within this window of the previous forced probe gets that probe's status.
@@ -144,6 +161,7 @@ impl ResourceRuntime {
             usage_task: Mutex::new(None),
             process_subscribers: AtomicUsize::new(0),
             cpu_probe: Mutex::new(None),
+            series_names: Mutex::default(),
         })
     }
 
@@ -204,9 +222,12 @@ impl ResourceRuntime {
         };
 
         let samples = metric_samples(&snapshot);
-        for sample in &samples {
-            self.alerts
-                .emit_metric(sample.key.series_name(), sample.value, sample.ts_unix_ms);
+        if self.alerts.wants_metrics() {
+            let mut names = self.series_names.lock();
+            for sample in &samples {
+                self.alerts
+                    .emit_metric(names.name(&sample.key), sample.value, sample.ts_unix_ms);
+            }
         }
         // A sampler that reads the OS fine but whose samples never reach the
         // store leaves every history view permanently empty, which is exactly

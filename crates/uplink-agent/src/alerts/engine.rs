@@ -137,7 +137,8 @@ fn compile_exclusions(rules: &[Rule]) -> HashMap<String, Vec<CompiledExclusion>>
 /// `Arc` - all mutable state is behind `parking_lot::RwLock` (matching
 /// `uplink_core::collector::CollectorRegistry`'s pattern).
 pub struct AlertEngine {
-    rules: RwLock<Vec<Rule>>,
+    /// Shared so evaluating an input clones a pointer, not the rule set.
+    rules: RwLock<Arc<[Rule]>>,
     threshold_state: RwLock<HashMap<String, ThresholdState>>,
     /// `BandwidthThresholdCrossed` dedup_key -> last observed `above`, so a
     /// repeated crossing signal for an already-open/closed state doesn't
@@ -175,7 +176,7 @@ impl AlertEngine {
         let watched = watch::channel(watched_series_of(&rules)).0;
         Self {
             watched,
-            rules: RwLock::new(rules),
+            rules: RwLock::new(rules.into()),
             threshold_state: RwLock::new(HashMap::new()),
             bandwidth_state: RwLock::new(HashMap::new()),
             exclusions: RwLock::new(exclusions),
@@ -207,8 +208,19 @@ impl AlertEngine {
         let mut matched = self.last_matched.write();
         for rule in rules {
             if let RuleKind::MetricThreshold { series: wanted, .. } = &rule.kind {
-                if wanted == series {
-                    matched.insert(rule.id.clone(), (series.to_owned(), ts_unix_ms));
+                if wanted != series {
+                    continue;
+                }
+                match matched.get_mut(&rule.id) {
+                    Some((known, ts)) => {
+                        if known != series {
+                            *known = series.to_owned();
+                        }
+                        *ts = ts_unix_ms;
+                    }
+                    None => {
+                        matched.insert(rule.id.clone(), (series.to_owned(), ts_unix_ms));
+                    }
                 }
             }
         }
@@ -219,6 +231,7 @@ impl AlertEngine {
     /// Per-rule debounce state for rule ids that still exist is left as-is;
     /// state for removed rule ids is simply never read again.
     pub fn set_rules(&self, rules: Vec<Rule>) {
+        let rules: Arc<[Rule]> = rules.into();
         *self.exclusions.write() = compile_exclusions(&rules);
         self.last_matched.write().retain(|rule_id, (series, _)| {
             rules.iter().any(|rule| {
@@ -231,7 +244,7 @@ impl AlertEngine {
     }
 
     pub fn rules(&self) -> Vec<Rule> {
-        self.rules.read().clone()
+        self.rules.read().to_vec()
     }
 
     pub fn rule(&self, rule_id: &str) -> Option<Rule> {
@@ -249,7 +262,7 @@ impl AlertEngine {
     /// `input` concerns, used in incident summaries; the target id stands in
     /// when it is `None`.
     pub fn evaluate_named(&self, input: &AlertInput, target_name: Option<&str>) -> Vec<Transition> {
-        let rules = self.rules.read().clone();
+        let rules = Arc::clone(&self.rules.read());
         if let AlertInput::Metric {
             series, ts_unix_ms, ..
         } = input
