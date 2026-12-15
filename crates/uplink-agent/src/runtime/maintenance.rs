@@ -1,20 +1,253 @@
 //! [`StoreMaintenance`]: `uplink-store` rollup and retention jobs on
 //! [`MaintenanceSettings`] intervals, stopped by the runtime shutdown token.
+//! [`MaintenanceHealth`] reports how those jobs are doing.
 
+use std::collections::BTreeMap;
+use std::fmt::{Debug, Display};
+use std::future::Future;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
-use uplink_store::rollup::RollupJob;
+use uplink_core::collector::CollectorHealth;
+use uplink_core::time::Timestamp;
+use uplink_store::rollup::{RollupJob, RollupOutcome};
 use uplink_store::Store;
 
 use super::config::{MaintenanceSettings, StorageSettingsCell};
+use crate::events::service_health::HealthSource;
+
+/// Component name of the store maintenance jobs in health events.
+pub const HEALTH_COMPONENT: &str = "agent.store";
+
+/// Consecutive failures of one job after which the store reads as degraded.
+pub const FAILURES_DEGRADED: u32 = 3;
+
+const SIZE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Job {
+    Rollup,
+    Reachability,
+    Retention,
+    Events,
+    PathHistory,
+    NetworkHistory,
+}
+
+impl Job {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rollup => "rollup",
+            Self::Reachability => "reachability retention",
+            Self::Retention => "store retention",
+            Self::Events => "event retention",
+            Self::PathHistory => "route history retention",
+            Self::NetworkHistory => "network history retention",
+        }
+    }
+}
+
+/// What the latest passes of one job achieved.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct JobHealth {
+    pub last_success: Option<Timestamp>,
+    pub consecutive_failures: u32,
+    pub last_error: Option<String>,
+    pub last_duration: Duration,
+    /// How often the job is meant to run.
+    pub interval: Duration,
+}
+
+impl JobHealth {
+    fn problem(&self, job: Job) -> Option<String> {
+        if self.consecutive_failures >= FAILURES_DEGRADED {
+            let error = self.last_error.as_deref().unwrap_or("unknown error");
+            return Some(format!(
+                "{} failed {} times in a row ({error})",
+                job.name(),
+                self.consecutive_failures
+            ));
+        }
+        (self.last_duration > self.interval).then(|| {
+            format!(
+                "{} pass took {} s, over its {} s interval",
+                job.name(),
+                self.last_duration.as_secs(),
+                self.interval.as_secs()
+            )
+        })
+    }
+}
+
+/// Database size: pages in use against the file on disk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreSizes {
+    pub live_bytes: Option<u64>,
+    pub file_bytes: Option<u64>,
+}
+
+#[derive(Default)]
+struct HealthState {
+    jobs: BTreeMap<Job, JobHealth>,
+    sizes: StoreSizes,
+}
+
+/// Outcome of every maintenance job, read by the service health monitor so a
+/// stalled or failing store is reported instead of showing only as file
+/// growth or missing rollups. Degraded once a job fails
+/// [`FAILURES_DEGRADED`] times in a row or a pass outlasts its interval; the
+/// next good pass clears it.
+#[derive(Default)]
+pub struct MaintenanceHealth {
+    state: Mutex<HealthState>,
+    rollup: Mutex<Option<(watch::Receiver<RollupOutcome>, Duration)>>,
+}
+
+impl MaintenanceHealth {
+    pub fn new() -> Arc<Self> {
+        Arc::default()
+    }
+
+    fn watch_rollup(&self, outcome: watch::Receiver<RollupOutcome>, interval: Duration) {
+        *self.rollup.lock() = Some((outcome, interval));
+    }
+
+    pub fn record(
+        &self,
+        job: Job,
+        interval: Duration,
+        at: Timestamp,
+        took: Duration,
+        result: Result<(), String>,
+    ) {
+        let mut state = self.state.lock();
+        let health = state.jobs.entry(job).or_default();
+        health.interval = interval;
+        health.last_duration = took;
+        match result {
+            Ok(()) => {
+                health.last_success = Some(at);
+                health.consecutive_failures = 0;
+                health.last_error = None;
+            }
+            Err(error) => {
+                health.consecutive_failures = health.consecutive_failures.saturating_add(1);
+                health.last_error = Some(error);
+            }
+        }
+    }
+
+    pub fn sizes(&self) -> StoreSizes {
+        self.state.lock().sizes
+    }
+
+    /// Every job's health, the rollup's taken from its own outcome.
+    pub fn jobs(&self) -> BTreeMap<Job, JobHealth> {
+        let mut jobs = self.state.lock().jobs.clone();
+        if let Some((outcome, interval)) = self.rollup.lock().as_ref() {
+            let outcome = outcome.borrow();
+            if outcome.last_run.is_some() {
+                jobs.insert(
+                    Job::Rollup,
+                    JobHealth {
+                        last_success: outcome.last_success,
+                        consecutive_failures: outcome.consecutive_failures,
+                        last_error: outcome.last_error.clone(),
+                        last_duration: outcome.last_duration,
+                        interval: *interval,
+                    },
+                );
+            }
+        }
+        jobs
+    }
+
+    pub fn health(&self) -> CollectorHealth {
+        let problems: Vec<String> = self
+            .jobs()
+            .into_iter()
+            .filter_map(|(job, health)| health.problem(job))
+            .collect();
+        if problems.is_empty() {
+            return CollectorHealth::Healthy;
+        }
+        let sizes = self.sizes();
+        let mib = |bytes: Option<u64>| {
+            bytes.map_or_else(|| "unknown".to_owned(), |b| format!("{} MiB", b >> 20))
+        };
+        CollectorHealth::Degraded {
+            reason: format!(
+                "{} (live {}, file {})",
+                problems.join("; "),
+                mib(sizes.live_bytes),
+                mib(sizes.file_bytes)
+            ),
+        }
+    }
+
+    /// Runs one job pass and records its outcome. A failure is logged and
+    /// swallowed so the caller carries on with the next job.
+    async fn track<T: Debug, E: Display>(
+        &self,
+        job: Job,
+        interval: Duration,
+        run: impl Future<Output = Result<T, E>>,
+    ) {
+        let started = Instant::now();
+        let result = run.await;
+        let took = started.elapsed();
+        let at = uplink_core::time::now();
+        match result {
+            Ok(stats) => {
+                tracing::debug!(?stats, "{} pass complete", job.name());
+                self.record(job, interval, at, took, Ok(()));
+            }
+            Err(err) => {
+                tracing::warn!(%err, "{} pass failed", job.name());
+                self.record(job, interval, at, took, Err(err.to_string()));
+            }
+        }
+    }
+
+    async fn measure(&self, store: &Store) {
+        let file_bytes = tokio::fs::metadata(&store.config().db_path)
+            .await
+            .ok()
+            .map(|meta| meta.len());
+        let live = tokio::time::timeout(
+            SIZE_PROBE_TIMEOUT,
+            store.writer().submit_returning(|tx| {
+                let pragma = |name: &str| {
+                    tx.query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0))
+                };
+                let used = pragma("page_count")? - pragma("freelist_count")?;
+                Ok(u64::try_from(used.max(0) * pragma("page_size")?).unwrap_or(0))
+            }),
+        )
+        .await;
+        self.state.lock().sizes = StoreSizes {
+            live_bytes: live.ok().and_then(Result::ok),
+            file_bytes,
+        };
+    }
+}
+
+impl HealthSource for MaintenanceHealth {
+    fn readings(&self) -> Vec<(String, CollectorHealth)> {
+        vec![(HEALTH_COMPONENT.to_owned(), self.health())]
+    }
+}
 
 pub struct StoreMaintenance {
     store: Arc<Store>,
     settings: MaintenanceSettings,
     storage: Arc<StorageSettingsCell>,
+    health: Arc<MaintenanceHealth>,
 }
 
 impl StoreMaintenance {
@@ -29,12 +262,20 @@ impl StoreMaintenance {
             store,
             settings,
             storage,
+            health: MaintenanceHealth::new(),
         }
     }
 
+    /// The health of the jobs this runs, for the health monitor.
+    pub fn health(&self) -> Arc<MaintenanceHealth> {
+        Arc::clone(&self.health)
+    }
+
     pub fn spawn(self, tasks: &mut JoinSet<()>, shutdown: CancellationToken) {
-        let rollup =
-            RollupJob::new().spawn(self.store.writer().clone(), self.settings.rollup_interval());
+        let rollup_job = RollupJob::new();
+        self.health
+            .watch_rollup(rollup_job.outcome(), self.settings.rollup_interval());
+        let rollup = rollup_job.spawn(self.store.writer().clone(), self.settings.rollup_interval());
         let rollup_shutdown = shutdown.clone();
         tasks.spawn(async move {
             rollup_shutdown.cancelled().await;
@@ -45,6 +286,7 @@ impl StoreMaintenance {
         let store = self.store;
         let interval = self.settings.retention_interval();
         let storage = self.storage;
+        let health = self.health;
         tasks.spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -54,61 +296,70 @@ impl StoreMaintenance {
                     _ = ticker.tick() => {}
                     _ = storage.changed() => {}
                 }
-                let job = storage.retention_job(store.config());
-                let events = storage.events_retention();
-                // Runs first so the job's vacuum, checkpoint and size cap see
-                // the freed pages.
-                match storage
-                    .reachability_retention()
-                    .run_once(&store.probes(), uplink_core::time::now())
-                    .await
-                {
-                    Ok(stats) => tracing::debug!(?stats, "reachability retention pass complete"),
-                    Err(err) => tracing::warn!(%err, "reachability retention pass failed"),
-                }
-                match job
-                    .run_once(
-                        store.writer(),
-                        &store.config().db_path,
-                        uplink_core::time::now(),
-                    )
-                    .await
-                {
-                    Ok(stats) => tracing::debug!(?stats, "store retention pass complete"),
-                    Err(err) => tracing::warn!(%err, "store retention pass failed"),
-                }
-                match events
-                    .run_once(&store.events(), uplink_core::time::now())
-                    .await
-                {
-                    Ok(stats) => tracing::debug!(?stats, "event retention pass complete"),
-                    Err(err) => tracing::warn!(%err, "event retention pass failed"),
-                }
-                match storage
-                    .path_history_retention()
-                    .run_once(&store.probes(), uplink_core::time::now())
-                    .await
-                {
-                    Ok(deleted) => {
-                        tracing::debug!(deleted, "route change history retention pass complete")
-                    }
-                    Err(err) => {
-                        tracing::warn!(%err, "route change history retention pass failed")
-                    }
-                }
-                match storage
-                    .network_history_retention()
-                    .run_once(&store.network(), uplink_core::time::now())
-                    .await
-                {
-                    Ok(deleted) => {
-                        tracing::debug!(deleted, "network history retention pass complete")
-                    }
-                    Err(err) => tracing::warn!(%err, "network history retention pass failed"),
-                }
+                retention_pass(&store, &storage, &health, interval).await;
             }
         });
     }
+}
+
+/// Every retention runs whatever an earlier one did, so one failing or slow
+/// job never keeps the rest from running.
+async fn retention_pass(
+    store: &Store,
+    storage: &StorageSettingsCell,
+    health: &MaintenanceHealth,
+    interval: Duration,
+) {
+    let job = storage.retention_job(store.config());
+    let events = storage.events_retention();
+    // Runs first so the job's vacuum, checkpoint and size cap see the freed
+    // pages.
+    health
+        .track(
+            Job::Reachability,
+            interval,
+            storage
+                .reachability_retention()
+                .run_once(&store.probes(), uplink_core::time::now()),
+        )
+        .await;
+    health
+        .track(
+            Job::Retention,
+            interval,
+            job.run_once(
+                store.writer(),
+                &store.config().db_path,
+                uplink_core::time::now(),
+            ),
+        )
+        .await;
+    health
+        .track(
+            Job::Events,
+            interval,
+            events.run_once(&store.events(), uplink_core::time::now()),
+        )
+        .await;
+    health
+        .track(
+            Job::PathHistory,
+            interval,
+            storage
+                .path_history_retention()
+                .run_once(&store.probes(), uplink_core::time::now()),
+        )
+        .await;
+    health
+        .track(
+            Job::NetworkHistory,
+            interval,
+            storage
+                .network_history_retention()
+                .run_once(&store.network(), uplink_core::time::now()),
+        )
+        .await;
+    health.measure(store).await;
 }
 
 #[cfg(test)]
@@ -124,6 +375,132 @@ mod tests {
     async fn default_cell() -> Arc<StorageSettingsCell> {
         let backing: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::default());
         StorageSettingsCell::load(backing).await
+    }
+
+    fn at() -> Timestamp {
+        uplink_core::time::now()
+    }
+
+    #[test]
+    fn three_failures_degrade_and_one_success_clears_it() {
+        let health = MaintenanceHealth::new();
+        let hour = Duration::from_secs(3600);
+        let fail = || health.record(Job::Events, hour, at(), Duration::ZERO, Err("disk".into()));
+        fail();
+        fail();
+        assert_eq!(health.health(), CollectorHealth::Healthy);
+        fail();
+        match health.health() {
+            CollectorHealth::Degraded { reason } => {
+                assert!(reason.contains("event retention failed 3 times"), "{reason}")
+            }
+            other => panic!("expected degraded, got {other:?}"),
+        }
+        health.record(Job::Events, hour, at(), Duration::ZERO, Ok(()));
+        assert_eq!(health.health(), CollectorHealth::Healthy);
+    }
+
+    #[test]
+    fn a_pass_longer_than_its_interval_degrades_until_a_faster_one() {
+        let health = MaintenanceHealth::new();
+        let hour = Duration::from_secs(3600);
+        health.record(
+            Job::Retention,
+            hour,
+            at(),
+            hour + Duration::from_secs(1),
+            Ok(()),
+        );
+        assert!(matches!(health.health(), CollectorHealth::Degraded { .. }));
+        health.record(Job::Retention, hour, at(), Duration::from_secs(5), Ok(()));
+        assert_eq!(health.health(), CollectorHealth::Healthy);
+    }
+
+    #[tokio::test]
+    async fn a_failing_retention_does_not_stop_the_later_ones_and_is_recorded() {
+        use uplink_store::query::{RowQuery, TimeRange};
+        use uplink_store::repos::probes::ReachabilityEventRow;
+
+        let temp = TempStore::open().await;
+        let now = uplink_core::time::now();
+        let ten_days_ago = (now - time::Duration::days(10)).unix_timestamp() * 1000;
+        temp.store
+            .probes()
+            .record_event(ReachabilityEventRow {
+                target_id: "t1".into(),
+                ts_unix_ms: ten_days_ago,
+                kind: "path_changed".into(),
+                summary: "s".into(),
+                event_json: "{}".into(),
+            })
+            .await
+            .expect("seed event");
+        temp.store
+            .writer()
+            .submit(|tx| {
+                tx.execute("DROP TABLE samples_raw", [])?;
+                Ok(())
+            })
+            .await
+            .expect("break the store retention");
+
+        let cell = default_cell().await;
+        cell.set(StorageSettings {
+            path_history_days: 7,
+            ..StorageSettings::default()
+        })
+        .await
+        .expect("valid settings");
+        let health = MaintenanceHealth::new();
+        retention_pass(&temp.store, &cell, &health, Duration::from_secs(3600)).await;
+
+        let jobs = health.jobs();
+        assert_eq!(jobs[&Job::Retention].consecutive_failures, 1);
+        assert!(jobs[&Job::Retention].last_error.is_some());
+        assert_eq!(jobs[&Job::PathHistory].consecutive_failures, 0);
+        assert!(jobs[&Job::NetworkHistory].last_success.is_some());
+        let range = TimeRange::new(
+            now - time::Duration::days(30),
+            now + time::Duration::days(1),
+        );
+        let left = temp
+            .store
+            .probes()
+            .query_events(None, RowQuery::new(range, 10))
+            .expect("query")
+            .len();
+        assert_eq!(left, 0, "the route history retention still ran");
+        let sizes = health.sizes();
+        assert!(sizes.file_bytes.is_some_and(|bytes| bytes > 0));
+        assert!(sizes.live_bytes.is_some_and(|bytes| bytes > 0));
+    }
+
+    #[tokio::test]
+    async fn the_rollup_outcome_feeds_the_health() {
+        let temp = TempStore::open().await;
+        let mut tasks = JoinSet::new();
+        let shutdown = CancellationToken::new();
+        let maintenance = StoreMaintenance::new(
+            temp.store.clone(),
+            MaintenanceSettings::default(),
+            default_cell().await,
+        );
+        let health = maintenance.health();
+        maintenance.spawn(&mut tasks, shutdown.clone());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !health
+                .jobs()
+                .get(&Job::Rollup)
+                .is_some_and(|rollup| rollup.last_success.is_some())
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the first rollup pass is reported");
+        assert_eq!(health.health(), CollectorHealth::Healthy);
+        shutdown.cancel();
+        while tasks.join_next().await.is_some() {}
     }
 
     #[tokio::test]

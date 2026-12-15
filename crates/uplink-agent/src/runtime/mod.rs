@@ -237,12 +237,13 @@ impl Runtime {
 
         let mut tasks = TaskSupervisor::new(self.shutdown.clone());
         let mut maintenance = JoinSet::new();
-        StoreMaintenance::new(
+        let store_maintenance = StoreMaintenance::new(
             self.store.clone(),
             self.maintenance_settings().await,
             storage,
-        )
-        .spawn(&mut maintenance, self.shutdown.clone());
+        );
+        let store_health = store_maintenance.health();
+        store_maintenance.spawn(&mut maintenance, self.shutdown.clone());
         tasks.adopt("store-maintenance", maintenance);
         tasks.spawn("events-drain", events_hub.clone().run_logging_drops(
             event_drafts,
@@ -258,6 +259,7 @@ impl Runtime {
             "service-health",
             ServiceHealthMonitor::new(agent.state().clone(), service_events.clone())
                 .with_source(Arc::clone(&geoip) as Arc<dyn HealthSource>)
+                .with_source(store_health as Arc<dyn HealthSource>)
                 .with_source(Arc::new(EventsHealth::new(
                     events_hub.clone(),
                     events.drop_counter(),
