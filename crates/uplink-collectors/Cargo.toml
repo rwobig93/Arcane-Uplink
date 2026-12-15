@@ -32,12 +32,12 @@ tokio-rustls = { version = "0.26.5", optional = true }
 rustls = { version = "0.23.45", optional = true }
 webpki-roots = { version = "1.0.9", optional = true }
 x509-parser = { version = "0.18.1", optional = true }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio = { workspace = true, features = ["process"] }
 aya = "0.14.0"
 flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
-futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 libc = "0.2"
 notify = { version = "8.2.0", default-features = false }
 # hickory-proto enables once_cell/critical-section without a provider; std selects the std backend so a standalone package build links

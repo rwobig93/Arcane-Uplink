@@ -2,10 +2,12 @@
 //! drain path. Jobs commit in FIFO order so identities always land before
 //! the rows that reference them.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::future::join_all;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use uplink_core::identity::AppIdentity;
@@ -97,8 +99,9 @@ impl PersistQueue {
         let report = Arc::new(PersistReport::default());
         let writer_report = Arc::clone(&report);
         let writer = tokio::spawn(async move {
+            let mut persisted = PersistedIdentities::default();
             while let Some(job) = rx.recv().await {
-                run_job(store.as_ref(), &writer_report, job).await;
+                run_job(store.as_ref(), &writer_report, &mut persisted, job).await;
             }
         });
         Self { tx, report, writer }
@@ -159,19 +162,66 @@ impl PersistQueue {
     }
 }
 
-async fn run_job(store: &dyn FlowPersistence, report: &PersistReport, job: PersistJob) {
+/// Last identity copy the store accepted per app, so a re-sent identity whose
+/// only change is `last_seen` costs no write.
+#[derive(Default)]
+struct PersistedIdentities(HashMap<String, AppIdentity>);
+
+impl PersistedIdentities {
+    fn is_current(&self, identity: &AppIdentity) -> bool {
+        self.0.get(&identity.id).is_some_and(|saved| {
+            let mut same_seen = saved.clone();
+            same_seen.last_seen = identity.last_seen;
+            same_seen == *identity
+        })
+    }
+}
+
+/// Upserts `identities` concurrently so they share one store batch. A failed
+/// app stays unrecorded so the next send retries it.
+async fn upsert_identities(
+    store: &dyn FlowPersistence,
+    report: &PersistReport,
+    persisted: &mut PersistedIdentities,
+    identities: Vec<AppIdentity>,
+) {
+    // The newest copy of each app wins.
+    let mut seen = HashSet::new();
+    let mut changed: Vec<AppIdentity> = identities
+        .into_iter()
+        .rev()
+        .filter(|identity| seen.insert(identity.id.clone()))
+        .filter(|identity| !persisted.is_current(identity))
+        .collect();
+    changed.reverse();
+    let results = join_all(
+        changed
+            .iter()
+            .map(|identity| store.upsert_identity(identity.clone())),
+    )
+    .await;
+    for (identity, result) in changed.into_iter().zip(results) {
+        match result {
+            Ok(()) => {
+                persisted.0.insert(identity.id.clone(), identity);
+            }
+            Err(err) => report.record_error(err.to_string()),
+        }
+    }
+}
+
+async fn run_job(
+    store: &dyn FlowPersistence,
+    report: &PersistReport,
+    persisted: &mut PersistedIdentities,
+    job: PersistJob,
+) {
     match job {
         PersistJob::Identity(identity) => {
-            if let Err(err) = store.upsert_identity(identity).await {
-                report.record_error(err.to_string());
-            }
+            upsert_identities(store, report, persisted, vec![identity]).await;
         }
         PersistJob::Batch { identities, rows } => {
-            for identity in identities {
-                if let Err(err) = store.upsert_identity(identity).await {
-                    report.record_error(err.to_string());
-                }
-            }
+            upsert_identities(store, report, persisted, identities).await;
             if !rows.is_empty() {
                 if let Err(err) = store.record_rollups(rows).await {
                     report.record_error(err.to_string());
@@ -308,6 +358,50 @@ mod tests {
         queue.try_push(PersistJob::Identity(identity("d"))).unwrap();
         assert!(queue.close_and_drain(Duration::from_secs(5)).await);
         assert_eq!(log(&store), ["id:a", "id:b", "id:c", "rows:1", "id:d"]);
+    }
+
+    #[tokio::test]
+    async fn identities_of_a_batch_reach_the_store_together() {
+        use crate::network::common::test_store::TestStore;
+        use std::sync::atomic::Ordering;
+
+        let gate = Arc::new(Semaphore::new(0));
+        let store = Arc::new(TestStore::gated(Arc::clone(&gate)));
+        let queue = PersistQueue::spawn(store.clone(), 4);
+        let identities: Vec<AppIdentity> =
+            (0..100).map(|n| identity(&format!("app{n}"))).collect();
+        queue
+            .try_push(PersistJob::Batch {
+                identities,
+                rows: vec![row()],
+            })
+            .unwrap();
+        // Serial upserts would stop at the first gated write.
+        for _ in 0..200 {
+            if store.entered.load(Ordering::SeqCst) == 100 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(store.entered.load(Ordering::SeqCst), 100);
+        gate.add_permits(1000);
+        assert!(queue.close_and_drain(Duration::from_secs(5)).await);
+        assert_eq!(store.log().len(), 101);
+    }
+
+    #[tokio::test]
+    async fn last_seen_only_changes_are_not_rewritten() {
+        let store = Arc::new(FakeStore::default());
+        let queue = PersistQueue::spawn(store.clone(), 8);
+        queue.try_push(PersistJob::Identity(identity("a"))).unwrap();
+        let mut later = identity("a");
+        later.last_seen += time::Duration::minutes(1);
+        queue.try_push(PersistJob::Identity(later)).unwrap();
+        let mut renamed = identity("a");
+        renamed.exe_path = "/bin/other".into();
+        queue.try_push(PersistJob::Identity(renamed)).unwrap();
+        assert!(queue.close_and_drain(Duration::from_secs(5)).await);
+        assert_eq!(log(&store), ["id:a", "id:a"]);
     }
 
     #[tokio::test]

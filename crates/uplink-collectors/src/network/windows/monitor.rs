@@ -1012,19 +1012,22 @@ impl Pump {
             self.request_attribution(keys);
             self.settle_attribution().await;
         }
-        let identities = self.pending_identities.take();
-        if !identities.is_empty() {
-            let job = PersistJob::Batch {
-                identities,
-                rows: Vec::new(),
-            };
-            if !self.persist.push_until(job, deadline).await {
-                return;
+        // One job carries the held identities and every row, so no identity
+        // is written twice.
+        let rows = match self.take_batch(true) {
+            Some((PersistJob::Batch { identities, rows }, _)) => {
+                self.pending_identities.extend(identities);
+                rows
             }
+            _ => Vec::new(),
+        };
+        let identities = self.pending_identities.take();
+        if identities.is_empty() && rows.is_empty() {
+            return;
         }
-        if let Some((job, _)) = self.take_batch(true) {
-            self.persist.push_until(job, deadline).await;
-        }
+        self.persist
+            .push_until(PersistJob::Batch { identities, rows }, deadline)
+            .await;
     }
 
     /// Queues the held-back buckets whose keys are attributed. When the
