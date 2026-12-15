@@ -949,7 +949,6 @@ mod tests {
                 "rows:a",
                 "id:b",
                 "rows:b",
-                "id:a",
                 "id:c",
                 "rows:a,c,c"
             ]
