@@ -42,6 +42,12 @@
 .PARAMETER TopThreads
 	How many of the highest-CPU threads to print per run. Default 8.
 
+.PARAMETER AttachPid
+	Pid of an already running uplink-agent (for example a privileged agent). The
+	script samples that process and never starts or stops it; the warmup is skipped
+	and every repeat is a fresh window on the same process. Recorded as
+	`attached = true` in the JSON.
+
 .EXAMPLE
 	powershell -ExecutionPolicy Bypass -File scripts/perf/Measure-AgentThreadCpu.ps1
 
@@ -75,7 +81,11 @@ param(
 
 	[Parameter(Mandatory = $false)]
 	[ValidateRange(1, 32)]
-	[int]$TopThreads = 8
+	[int]$TopThreads = 8,
+
+	[Parameter(Mandatory = $false)]
+	[ValidateRange(1, 4194304)]
+	[int]$AttachPid
 )
 
 #region Script Execution
@@ -85,10 +95,18 @@ try {
 	$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 	Write-Host "Arcane Uplink - agent idle CPU thread decomposition" -ForegroundColor Cyan
 
-	if (-not $AgentExe) {
+	if ($AttachPid) {
+		if (-not (Get-Process -Id $AttachPid -ErrorAction SilentlyContinue)) {
+			Write-Host "FAILURE: no process with PID $AttachPid to attach to" -ForegroundColor Red
+			Exit 1
+		}
+		Write-Host "attaching to PID $AttachPid - sampling only, the process is never started or stopped" -ForegroundColor Yellow
+	}
+
+	if (-not $AttachPid -and -not $AgentExe) {
 		$AgentExe = Join-Path $repoRoot "target\release\uplink-agent.exe"
 	}
-	if (-not (Test-Path $AgentExe)) {
+	if (-not $AttachPid -and -not (Test-Path $AgentExe)) {
 		Write-Host "FAILURE: uplink-agent not found at '$AgentExe'. Build it first: cargo build --release -p uplink-agent" -ForegroundColor Red
 		Exit 1
 	}
@@ -98,19 +116,28 @@ try {
 	for ($i = 1; $i -le $Repeats; $i++) {
 		Write-Host ""
 		Write-Host "=== run $i/$Repeats ===" -ForegroundColor Cyan
-		$harness = [ThreadCpuHarness]::new($AgentExe, $repoRoot)
-		if (-not $harness.Start()) {
-			Write-Host "FAILURE: agent failed to start (run $i)" -ForegroundColor Red
+		if ($AttachPid) {
+			$harness = $null
+			$samplePid = $AttachPid
+		}
+		else {
+			$harness = [ThreadCpuHarness]::new($AgentExe, $repoRoot)
+			if (-not $harness.Start()) {
+				Write-Host "FAILURE: agent failed to start (run $i)" -ForegroundColor Red
 			Exit 1
+			}
+
+			Write-Host "warmup ${WarmupSeconds}s ..." -ForegroundColor DarkGray
+			Start-Sleep -Seconds $WarmupSeconds
+			$samplePid = $harness.Process.Id
 		}
 
-		Write-Host "warmup ${WarmupSeconds}s ..." -ForegroundColor DarkGray
-		Start-Sleep -Seconds $WarmupSeconds
-
-		$sampler = [ThreadSampler]::new($harness.Process.Id)
+		$sampler = [ThreadSampler]::new($samplePid)
 		$result = $sampler.SampleWindow($WindowSeconds, $TopThreads)
-		$harness.StopProcess()
-		$harness.Cleanup()
+		if ($harness) {
+			$harness.StopProcess()
+			$harness.Cleanup()
+		}
 
 		if ($null -eq $result) {
 			Write-Host "FAILURE: sampling window failed (run $i) - process likely exited" -ForegroundColor Red
@@ -124,6 +151,7 @@ try {
 					$t.threadId, $t.cpuSeconds, $t.shareOfTotalPercent, $(if ($t.transient) { "  [seen only at end - pool thread spun up mid-window]" } else { "" })) -ForegroundColor DarkGray
 		}
 
+		$result | Add-Member -MemberType NoteProperty -Name attached -Value ([bool]$AttachPid)
 		$results.Add($result)
 	}
 
@@ -137,7 +165,7 @@ try {
 	New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 	$stamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH-mm-ssZ")
 	$jsonPath = Join-Path $outDir "agent-thread-cpu-$stamp.json"
-	@{ windowSeconds = $WindowSeconds; warmupSeconds = $WarmupSeconds; runs = $results } | ConvertTo-Json -Depth 8 | Set-Content -Path $jsonPath -Encoding UTF8
+	@{ attached = [bool]$AttachPid; windowSeconds = $WindowSeconds; warmupSeconds = $WarmupSeconds; runs = $results } | ConvertTo-Json -Depth 8 | Set-Content -Path $jsonPath -Encoding UTF8
 	Write-Host "JSON written to $jsonPath" -ForegroundColor Green
 
 	$elapsed = [math]::Round(((Get-Date) - $startTime).TotalSeconds, 1)

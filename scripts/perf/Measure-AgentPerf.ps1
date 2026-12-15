@@ -46,6 +46,13 @@
 .PARAMETER ChurnProcesses
 	Long-lived synthetic processes spawned in the load scenario. Default 40.
 
+.PARAMETER AttachPid
+	Pid of an already running uplink-agent (for example a privileged agent or the
+	installed service). The script samples that process and never starts, stops or
+	cleans up anything for it; the agent warmup is skipped and store growth is not
+	measured because its data directory is unknown. Recorded as `attached = true`
+	in the JSON. The agent-start and xtask requirements do not apply.
+
 .EXAMPLE
 	powershell -ExecutionPolicy Bypass -File scripts/perf/Measure-AgentPerf.ps1
 
@@ -94,7 +101,11 @@ param(
 
 	[Parameter(Mandatory = $false)]
 	[ValidateRange(0, 500)]
-	[int]$ChurnProcesses = 40
+	[int]$ChurnProcesses = 40,
+
+	[Parameter(Mandatory = $false)]
+	[ValidateRange(1, 4194304)]
+	[int]$AttachPid
 )
 
 #region Script Execution
@@ -104,21 +115,28 @@ try {
 	$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 	[Logger]::Logger.Log("Arcane Uplink - agent performance budget harness", "Cyan")
 
-	if (-not $AgentExe) {
+	if ($AttachPid) {
+		if (-not (Get-Process -Id $AttachPid -ErrorAction SilentlyContinue)) {
+			[ScriptControl]::StopOnFailure("no process with PID $AttachPid to attach to")
+		}
+		[Logger]::Logger.Log("attaching to PID $AttachPid - sampling only, the process is never started or stopped", "Yellow")
+	}
+
+	if (-not $AttachPid -and -not $AgentExe) {
 		$AgentExe = Join-Path $repoRoot "target\debug\uplink-agent.exe"
 	}
-	if (-not (Test-Path $AgentExe)) {
+	if (-not $AttachPid -and -not (Test-Path $AgentExe)) {
 		[ScriptControl]::StopOnFailure("uplink-agent not found at '$AgentExe'. Build it first: cargo build -p uplink-agent")
 	}
 
 	# DB-growth measurement needs `cargo xtask checkpoint-db` (WAL-aware -
 	# see AgentHarness.CheckpointStats below), not a raw file-size read.
 	$xtaskExe = Join-Path $repoRoot "target\debug\xtask.exe"
-	if (-not (Test-Path $xtaskExe)) {
+	if (-not $AttachPid -and -not (Test-Path $xtaskExe)) {
 		[Logger]::Logger.Log("building cargo xtask (needed for WAL-aware DB-growth measurement)...", "DarkGray")
 		& cargo build -p xtask --manifest-path (Join-Path $repoRoot "Cargo.toml") 2>&1 | Out-Null
 	}
-	if (-not (Test-Path $xtaskExe)) {
+	if (-not $AttachPid -and -not (Test-Path $xtaskExe)) {
 		[ScriptControl]::StopOnFailure("cargo xtask not found at '$xtaskExe' after build")
 	}
 
@@ -130,15 +148,24 @@ try {
 
 	$scenarios = if ($Scenario -eq "both") { @("idle", "load") } else { @($Scenario) }
 	$report = [BudgetReport]::new($repoRoot, $machine)
+	$report.Attached = [bool]$AttachPid
 
 	foreach ($name in $scenarios) {
 		[Logger]::Logger.Log("", "DarkGray")
 		[Logger]::Logger.Log("=== scenario: $name ($Repeats repeats x ${WindowSeconds}s) ===", "Cyan")
 		for ($i = 1; $i -le $Repeats; $i++) {
-			[Logger]::Logger.Log("run $i/$Repeats - starting agent", "DarkGray")
-			$harness = [AgentHarness]::new($AgentExe, $repoRoot, $xtaskExe)
-			if (-not $harness.Start()) {
-				[ScriptControl]::StopOnFailure("agent failed to start (run $i, scenario $name)")
+			if ($AttachPid) {
+				[Logger]::Logger.Log("run $i/$Repeats - sampling attached PID $AttachPid", "DarkGray")
+				$harness = $null
+				$samplePid = $AttachPid
+			}
+			else {
+				[Logger]::Logger.Log("run $i/$Repeats - starting agent", "DarkGray")
+				$harness = [AgentHarness]::new($AgentExe, $repoRoot, $xtaskExe)
+				if (-not $harness.Start()) {
+					[ScriptControl]::StopOnFailure("agent failed to start (run $i, scenario $name)")
+				}
+				$samplePid = $harness.Process.Id
 			}
 
 			$load = $null
@@ -147,31 +174,40 @@ try {
 				$load.Start()
 			}
 
-			[Logger]::Logger.LogLoading("warmup ${WarmupSeconds}s", $WarmupSeconds)
-			$dbBefore = $harness.CheckpointStats()
-			$sampler = [ProcessSampler]::new($harness.Process.Id)
+			if ($harness) {
+				[Logger]::Logger.LogLoading("warmup ${WarmupSeconds}s", $WarmupSeconds)
+				$dbBefore = $harness.CheckpointStats()
+			}
+			$sampler = [ProcessSampler]::new($samplePid)
 			$result = $sampler.SampleWindow($WindowSeconds)
+			if (-not $result) {
+				[ScriptControl]::StopOnFailure("sampling failed (run $i, scenario $name) - the process likely exited")
+			}
+			$result.attached = [bool]$AttachPid
 
 			if ($load) {
 				$result.loadMbPerSec = $load.AchievedMbPerSec()
 				$result.loadProcesses = $load.RunningCount()
 				$load.Stop()
 			}
-			$result.collectorsUnavailable = $harness.UnavailableCollectors()
+			if ($harness) {
+				$result.collectorsUnavailable = $harness.UnavailableCollectors()
 			# Stop the process (flushing its final write batch) before the
 			# "after" checkpoint, and read the data dir before it is
 			# deleted - a prior version of this harness deleted the data
 			# dir in Stop() before growth could be confirmed at all.
-			$harness.StopProcess()
-			$dbAfter = $harness.CheckpointStats()
-			$harness.Cleanup()
+				$harness.StopProcess()
+				$dbAfter = $harness.CheckpointStats()
+				$harness.Cleanup()
 
-			$result.dbGrowthBytes = $dbAfter.totalBytes - $dbBefore.totalBytes
-			$result.dbGrowthSamplesRaw = $dbAfter.samplesRaw - $dbBefore.samplesRaw
-			$result.dbBytesPerHour = if ($result.wallSeconds -gt 0) { [math]::Round(($result.dbGrowthBytes / $result.wallSeconds) * 3600, 0) } else { 0 }
+				$result.dbGrowthBytes = $dbAfter.totalBytes - $dbBefore.totalBytes
+				$result.dbGrowthSamplesRaw = $dbAfter.samplesRaw - $dbBefore.samplesRaw
+				$result.dbBytesPerHour = if ($result.wallSeconds -gt 0) { [math]::Round(($result.dbGrowthBytes / $result.wallSeconds) * 3600, 0) } else { 0 }
+			}
 
 			$report.Add($name, $result)
-			[Logger]::Logger.Log(("run {0}: {1}% of one core, RSS peak {2} MB, db +{3} KB (+{4} samples_raw rows)" -f $i, $result.cpuPercentOfOneCore, $result.peakRssMb, [math]::Round($result.dbGrowthBytes / 1KB, 1), $result.dbGrowthSamplesRaw), "Green")
+			$dbNote = if ($AttachPid) { "store growth not measured when attached" } else { "db +{0} KB (+{1} samples_raw rows)" -f [math]::Round($result.dbGrowthBytes / 1KB, 1), $result.dbGrowthSamplesRaw }
+			[Logger]::Logger.Log(("run {0}: {1}% of one core, RSS peak {2} MB, {3}" -f $i, $result.cpuPercentOfOneCore, $result.peakRssMb, $dbNote), "Green")
 		}
 	}
 
@@ -293,6 +329,7 @@ class ProcessSampler {
 				dbGrowthBytes          = 0
 				dbGrowthSamplesRaw     = 0
 				dbBytesPerHour         = 0
+				attached               = $false
 				collectorsUnavailable  = @()
 			}
 		}
@@ -510,6 +547,7 @@ class BudgetReport {
 	[string]$RepoRoot
 	[hashtable]$Machine
 	[hashtable]$Runs
+	[bool]$Attached
 
 	BudgetReport([string]$repoRoot, [hashtable]$machine) {
 		$this.RepoRoot = $repoRoot
@@ -555,6 +593,7 @@ class BudgetReport {
 		$path = Join-Path $outDir "agent-perf-$stamp.json"
 		$payload = @{
 			machine   = $this.Machine
+			attached  = $this.Attached
 			scenarios = @{}
 		}
 		foreach ($scenario in $this.Runs.Keys) {

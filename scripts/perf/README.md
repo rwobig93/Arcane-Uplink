@@ -20,8 +20,8 @@ Budgets under test:
 
 | Script | Measures | Needs a human? |
 |---|---|---|
-| `Measure-AgentPerf.ps1` / `measure-agent.sh` | Agent CPU, RSS and store growth, idle and under generated load | No |
-| `Measure-AgentThreadCpu.ps1` | Idle agent CPU decomposed by OS thread - no elevation needed, unlike ETW/WPR CPU sampling | No |
+| `Measure-AgentPerf.ps1` / `measure-agent.sh` | Agent CPU, RSS and store growth, idle and under generated load; `-AttachPid` (PowerShell) samples an already running agent, such as a privileged one, without starting or stopping it | No |
+| `Measure-AgentThreadCpu.ps1` | Idle agent CPU decomposed by OS thread - no elevation needed, unlike ETW/WPR CPU sampling; `-AttachPid` samples an already running agent | No |
 | `Measure-WidgetPerf.ps1` | Per-widget CPU and memory cost of the `uplink-ui` process, by difference, per kind, mode and feed (agent or fallback), at N=0/1/2/4 widgets | No - it seeds the widget config and relaunches the UI itself |
 | `Measure-FramePacing.ps1` | Main window redraw pacing (p50/p95/p99/max, missed frames) on an effects theme, without and with an agent | No - it launches the UI itself |
 | `Measure-InputLatency.ps1` | Sidebar click to page-visible latency (p50/p95/max), optionally across a first-run warm-up window | No - it launches the UI itself |
@@ -220,9 +220,9 @@ the reason, and the delta is printed only when both ran.
 With `-HoverSidebar` it seeds `sidebar_collapsed` in `ui.json` and runs the reachable agent state twice: cursor parked outside the window, then the cursor sweeping down the ten collapsed nav icons (`-DwellMs`, default 600 ms per icon), and prints the sweep minus outside delta. `-Page` picks the route (default `overview`); `-TitleBarHeight` and `-ToggleRowHeight` position the icons. The Win32 input helpers and sweep geometry live in `lib/UiInput.psm1`, shared with `Measure-InputLatency.ps1`. `-ExpandedSidebar` keeps the sidebar expanded and sweeps Reachability (the one entry with a tooltip) and the entry below it, to measure tooltip wakes.
 
 `Measure-UiPerf.ps1` samples CPU (percent of one core) and working set for the
-main window visible on the Resources route and hidden to the tray (the real
+main window visible on the chosen route and hidden to the tray (the real
 close-to-tray path), `-Seconds` (default 60) each, and compares them with the
-budget rows: visible <=15% and <=400MB, hidden <=1%. `widgets.json` is emptied
+budget rows: visible <=15% and <=400MB, hidden <=1%. `-Route` (default `resources`, keeping older rows comparable; `overview` is the app default) picks the page the app launches on and is recorded as `route` in the JSON. `widgets.json` is emptied
 for the run, so the hidden figure is the N=0 baseline of
 `Measure-WidgetPerf.ps1`.
 

@@ -3,7 +3,7 @@ using module '.\PerfCommon.psm1'
 <#
 .SYNOPSIS
 	Measures the CPU and memory of the Arcane Uplink UI process with the main
-	window visible on the Resources route and hidden to the tray, against the
+	window visible on a chosen route (Resources by default) and hidden to the tray, against the
 	UI budgets (visible <=15% of one core and <=400MB, hidden <=1% of one core).
 
 .DESCRIPTION
@@ -42,6 +42,12 @@ using module '.\PerfCommon.psm1'
 .PARAMETER Theme
 	Theme id. Default glass.
 
+.PARAMETER Route
+	Route the app is launched on (`--route`), so the visible and hidden states
+	are measured with that page as the one the hidden window last showed.
+	Default resources, which keeps older result rows comparable; overview is
+	the app's own default route.
+
 .PARAMETER UiExe
 	Path to uplink-ui. Defaults to target/release/uplink-ui.exe, then debug.
 
@@ -72,6 +78,10 @@ param(
 	[Parameter(Mandatory = $false)]
 	[ValidateSet("arcane", "bubblegum", "glass", "hacker", "tron")]
 	[string]$Theme = "glass",
+
+	[Parameter(Mandatory = $false)]
+	[ValidateSet("overview", "resources", "software", "network", "reachability", "alerts", "events", "widgets", "settings", "about")]
+	[string]$Route = "resources",
 
 	[Parameter(Mandatory = $false)]
 	[string]$UiExe,
@@ -126,8 +136,8 @@ try {
 	$hiddenRuns = New-Object System.Collections.Generic.List[object]
 	$renderer = "unknown"
 	for ($run = 1; $run -le $Repeats; $run++) {
-		[Logger]::Logger.Log("repeat ${run}/${Repeats}: launching the UI on the resources route", "Cyan")
-		$process = [UiLauncher]::Launch($exe, @("--route", "resources"), @{})
+		[Logger]::Logger.Log("repeat ${run}/${Repeats}: launching the UI on the $Route route", "Cyan")
+		$process = [UiLauncher]::Launch($exe, [UiLauncher]::RouteArguments($Route), @{})
 		try {
 			$sampler = [UiProcessSampler]::new()
 			if (-not $sampler.BindToProcess($process)) {
@@ -174,6 +184,7 @@ try {
 		renderer = $renderer
 		agent    = $agent
 		theme    = $Theme
+		route    = $Route
 		uiExe    = $exe
 		seconds  = $Seconds
 		visible  = $visibleMedian

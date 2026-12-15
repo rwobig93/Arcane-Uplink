@@ -146,3 +146,37 @@ Describe "ConfigFileGuard" {
 
 	Remove-Item -Path $dir -Recurse -Force -ErrorAction SilentlyContinue
 }
+
+Describe "UiLauncher.RouteArguments" {
+	It "passes the route to the app's --route argument" {
+		[UiLauncher]::RouteArguments("overview") -join " " | Should Be "--route overview"
+		[UiLauncher]::RouteArguments("software") -join " " | Should Be "--route software"
+	}
+
+	It "rejects a route the app would not accept" {
+		{ [UiLauncher]::RouteArguments("installs") } | Should Throw "unknown route"
+	}
+}
+
+Describe "perf harness parameters" {
+	function Get-ScriptParameter([string]$script, [string]$name) {
+		$path = Join-Path (Split-Path $PSScriptRoot -Parent) $script
+		$ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$null)
+		return $ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq $name }
+	}
+
+	It "Measure-UiPerf -Route defaults to resources and accepts exactly the launcher's route ids" {
+		$param = Get-ScriptParameter "Measure-UiPerf.ps1" "Route"
+		$param.DefaultValue.Value | Should Be "resources"
+		$validate = $param.Attributes | Where-Object { $_.TypeName.Name -eq "ValidateSet" }
+		$allowed = @($validate.PositionalArguments | ForEach-Object { $_.Value })
+		($allowed | Sort-Object) -join "," | Should Be (([UiLauncher]::RouteIds | Sort-Object) -join ",")
+	}
+
+	It "both agent harnesses take an integer -AttachPid" {
+		foreach ($script in "Measure-AgentPerf.ps1", "Measure-AgentThreadCpu.ps1") {
+			$param = Get-ScriptParameter $script "AttachPid"
+			$param.StaticType.Name | Should Be "Int32"
+		}
+	}
+}

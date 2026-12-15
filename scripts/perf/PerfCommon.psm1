@@ -485,6 +485,17 @@ class UiLauncher {
 		return $null
 	}
 
+	# Route ids the app's `--route` parser accepts (route_name in
+	# crates/uplink-app/src/shell/startup.rs).
+	static [string[]] $RouteIds = @("overview", "resources", "software", "network", "reachability", "alerts", "events", "widgets", "settings", "about")
+
+	static [string[]] RouteArguments([string]$route) {
+		if ([UiLauncher]::RouteIds -notcontains $route) {
+			throw "unknown route '$route'; expected one of: $([UiLauncher]::RouteIds -join ', ')"
+		}
+		return @("--route", $route)
+	}
+
 	static [string] ResolveExe([string]$repoRoot, [string]$override) {
 		if ($override) { return $override }
 		foreach ($candidate in @("target\release\uplink-ui.exe", "target\debug\uplink-ui.exe")) {
