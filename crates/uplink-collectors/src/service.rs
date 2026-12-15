@@ -342,16 +342,25 @@ impl AlertSink {
         self
     }
 
+    /// `false` when no enabled rule uses any series, so a producer can skip
+    /// building its metric samples for the alert engine altogether.
+    pub fn wants_metrics(&self) -> bool {
+        self.watched
+            .as_ref()
+            .is_none_or(|watched| !watched.borrow().is_empty())
+    }
+
     /// Queues one metric sample unless no enabled rule uses `series`.
-    /// `true` if the sample was queued.
-    pub fn emit_metric(&self, series: String, value: f64, ts_unix_ms: i64) -> bool {
+    /// `true` if the sample was queued. The series name is copied only for a
+    /// sample that is queued.
+    pub fn emit_metric(&self, series: &str, value: f64, ts_unix_ms: i64) -> bool {
         let wanted = self
             .watched
             .as_ref()
-            .is_none_or(|watched| watched.borrow().contains(&series));
+            .is_none_or(|watched| watched.borrow().contains(series));
         wanted
             && self.emit(AlertInput::Metric {
-                series,
+                series: series.to_owned(),
                 value,
                 ts_unix_ms,
             })
@@ -482,6 +491,13 @@ impl SettingsStore for MemorySettingsStore {
 pub trait Enricher: Send + Sync {
     /// One result per input IP, in input order. Bogons return defaults.
     async fn enrich(&self, ips: &[IpAddr]) -> Vec<HopEnrichment>;
+
+    /// What [`Self::enrich`] would return minus the slow lookups (host
+    /// names), when that can be answered at once from local data. `None` when
+    /// there is no faster partial answer.
+    fn enrich_local(&self, _ips: &[IpAddr]) -> Option<Vec<HopEnrichment>> {
+        None
+    }
 
     /// Changes whenever previously returned results may be stale (for
     /// example after new databases are loaded). Callers that cache results
@@ -700,11 +716,13 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let (set, watched) = watch::channel(Arc::new(HashSet::new()));
         let sink = AlertSink::new(tx).with_watched_series(watched).for_source();
-        assert!(!sink.emit_metric("a".into(), 1.0, 0));
+        assert!(!sink.wants_metrics());
+        assert!(!sink.emit_metric("a", 1.0, 0));
         assert!(rx.try_recv().is_err());
         set.send_replace(Arc::new(HashSet::from(["a".to_string()])));
-        assert!(sink.emit_metric("a".into(), 1.0, 0));
-        assert!(!sink.emit_metric("b".into(), 1.0, 0));
+        assert!(sink.wants_metrics());
+        assert!(sink.emit_metric("a", 1.0, 0));
+        assert!(!sink.emit_metric("b", 1.0, 0));
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_err());
         assert_eq!(sink.dropped(), 0);

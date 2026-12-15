@@ -29,7 +29,8 @@ use super::probe::{DnsBackend, EnvProbe, FlowBackend, SourcePlan};
 use super::procfs::ProcFs;
 use super::sockets::SocketTableSource;
 use crate::network::common::{
-    DnsObserver, FlowPersistence, FlowSource, HeldRowCap, PendingIdentities, PersistHealth,
+    forward_activity, ActivityLag, DnsObserver, FlowPersistence, FlowSource, HeldRowCap,
+    PendingIdentities, PersistHealth,
     PersistJob, PersistQueue, PersistReport, PersistTotals, PERSIST_DRAIN_TIMEOUT,
     PERSIST_QUEUE_CAPACITY,
 };
@@ -94,6 +95,7 @@ pub struct Shared {
     health: Mutex<CollectorHealth>,
     settings: watch::Sender<NetworkSettings>,
     events: broadcast::Sender<Event>,
+    activity_lag: ActivityLag,
     running: tokio::sync::Mutex<Option<Running>>,
 }
 
@@ -117,6 +119,7 @@ impl Shared {
             capabilities: Mutex::new(capabilities),
             settings: watch::Sender::new(NetworkSettings::default()),
             events: broadcast::channel(1_024).0,
+            activity_lag: ActivityLag::default(),
             running: tokio::sync::Mutex::new(None),
         })
     }
@@ -362,19 +365,10 @@ impl PillarBackend for LinuxNetworkBackend {
                 });
             }
             Topic::Activity => {
-                let mut events = shared.events.subscribe();
+                let events = shared.events.subscribe();
                 tokio::spawn(async move {
-                    loop {
-                        match events.recv().await {
-                            Ok(event) => {
-                                if tx.send(event).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
+                    forward_activity(events, tx, &shared.activity_lag, || shared.capabilities())
+                        .await;
                 });
             }
         }
@@ -671,7 +665,8 @@ async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInp
             }
             _ = live.tick() => {
                 let started = Instant::now();
-                let persist_notes = persister.notes(started);
+                let mut persist_notes = persister.notes(started);
+                persist_notes.extend(shared.activity_lag.note(started));
                 let (tick, faulted) = {
                     let Ok(mut e) = engine.lock() else { break };
                     let (caps, faulted) = shared.compose_capabilities(

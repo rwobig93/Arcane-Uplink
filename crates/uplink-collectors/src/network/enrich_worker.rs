@@ -38,6 +38,19 @@ impl EnrichmentWorker {
         let task = tokio::spawn(async move {
             while let Some(ips) = queued.recv().await {
                 let started = Instant::now();
+                // Local answers (geo/ASN) go out before the slow lookups so
+                // rows written meanwhile already carry them.
+                if let Some(results) = enricher.enrich_local(&ips) {
+                    let batch = EnrichedBatch {
+                        ips: ips.clone(),
+                        results,
+                        elapsed: started.elapsed(),
+                    };
+                    if done.send(batch).await.is_err() {
+                        break;
+                    }
+                }
+                let started = Instant::now();
                 let results = enricher.enrich(&ips).await;
                 let elapsed = started.elapsed();
                 let batch = EnrichedBatch {
@@ -99,6 +112,44 @@ mod tests {
                 })
                 .collect()
         }
+    }
+
+    struct GatedWithLocal(Gated);
+
+    #[async_trait]
+    impl Enricher for GatedWithLocal {
+        async fn enrich(&self, ips: &[IpAddr]) -> Vec<HopEnrichment> {
+            self.0.enrich(ips).await
+        }
+
+        fn enrich_local(&self, ips: &[IpAddr]) -> Option<Vec<HopEnrichment>> {
+            Some(
+                ips.iter()
+                    .map(|_| HopEnrichment {
+                        country: Some("DE".into()),
+                        ..HopEnrichment::default()
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn local_results_arrive_before_the_slow_lookups() {
+        let enricher = Arc::new(GatedWithLocal(Gated {
+            gate: Notify::new(),
+        }));
+        let mut worker = EnrichmentWorker::spawn(enricher.clone());
+        assert!(worker.submit(vec![ip(1)]).is_ok());
+        let first = tokio::time::timeout(Duration::from_secs(5), worker.recv())
+            .await
+            .expect("local batch must not wait for the gate")
+            .expect("batch");
+        assert_eq!(first.results[0].country.as_deref(), Some("DE"));
+        assert_eq!(first.results[0].rdns, None);
+        enricher.0.gate.notify_one();
+        let second = worker.recv().await.expect("batch");
+        assert_eq!(second.results[0].rdns.as_deref(), Some("host-203.0.113.1"));
     }
 
     fn ip(last: u8) -> IpAddr {

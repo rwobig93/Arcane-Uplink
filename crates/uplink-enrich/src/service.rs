@@ -81,9 +81,32 @@ impl EnrichmentService {
             .await
     }
 
-    async fn enrich_one(&self, ip: IpAddr) -> EnrichmentResult {
+    /// Classification and GeoIP/ASN for every IP in `ips` from the local
+    /// databases only: no network access and no waiting on the rDNS rate
+    /// limiter, so `hostname` is always unset. Callers deliver this first and
+    /// follow up with [`Self::enrich_many`] for host names.
+    pub fn geo_many(&self, ips: &[IpAddr]) -> Vec<EnrichmentResult> {
+        ips.iter().copied().map(|ip| self.geo_one(ip)).collect()
+    }
+
+    fn geo_one(&self, ip: IpAddr) -> EnrichmentResult {
         let address_class = bogon::classify(ip);
-        if !address_class.is_publicly_routable() {
+        let geo = address_class
+            .is_publicly_routable()
+            .then(|| self.geoip.lookup(ip));
+        EnrichmentResult {
+            ip,
+            address_class,
+            geo,
+            hostname: None,
+        }
+    }
+
+    async fn enrich_one(&self, ip: IpAddr) -> EnrichmentResult {
+        let EnrichmentResult {
+            address_class, geo, ..
+        } = self.geo_one(ip);
+        if geo.is_none() {
             return EnrichmentResult {
                 ip,
                 address_class,
@@ -92,7 +115,6 @@ impl EnrichmentService {
             };
         }
 
-        let geo = Some(self.geoip.lookup(ip));
         let hostname = match &self.rdns {
             // A single failed rDNS lookup (timeout, resolver error) must not
             // fail the whole batch - just leave that entry's hostname unset.
@@ -302,6 +324,47 @@ mod tests {
             "took {:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn geo_is_available_while_the_rdns_limiter_is_exhausted() {
+        let backend = Arc::new(StubBackend);
+        let config = ReverseDnsConfig {
+            rate_limit_burst: 1,
+            rate_limit_per_sec: 1,
+            ..ReverseDnsConfig::default()
+        };
+        let rdns = ReverseDnsResolver::new(backend, config);
+        let geoip = GeoIpResolver::open_partial(
+            Some(&fixtures_dir().join("GeoIP2-City-Test.mmdb")),
+            Some(&fixtures_dir().join("GeoLite2-ASN-Test.mmdb")),
+        )
+        .expect("fixtures should open");
+        let service = EnrichmentService::new(geoip, Some(Arc::new(rdns)));
+        let ips: Vec<IpAddr> = vec![
+            "89.160.20.112".parse().unwrap(),
+            "1.128.0.123".parse().unwrap(),
+            "10.0.0.1".parse().unwrap(),
+            "89.160.20.113".parse().unwrap(),
+            "89.160.20.114".parse().unwrap(),
+        ];
+
+        let started = tokio::time::Instant::now();
+        let geo = service.geo_many(&ips);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+        assert_eq!(geo.len(), ips.len());
+        assert!(geo[0].geo.is_some());
+        assert!(geo[1].geo.as_ref().unwrap().asn.is_some());
+        assert!(geo[2].geo.is_none());
+        assert!(geo.iter().all(|r| r.hostname.is_none()));
+
+        let full = service.enrich_many(&ips).await;
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(2),
+            "the limiter must have throttled the host names"
+        );
+        assert_eq!(full[0].geo, geo[0].geo);
+        assert_eq!(full[0].hostname.as_deref(), Some("stub.example.test"));
     }
 
     #[test]

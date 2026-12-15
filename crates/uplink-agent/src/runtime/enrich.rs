@@ -215,6 +215,17 @@ impl Enricher for EnrichmentAdapter {
             .collect()
     }
 
+    fn enrich_local(&self, ips: &[IpAddr]) -> Option<Vec<HopEnrichment>> {
+        let service = Arc::clone(&self.service.read());
+        Some(
+            service
+                .geo_many(ips)
+                .into_iter()
+                .map(Self::hop)
+                .collect(),
+        )
+    }
+
     fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }

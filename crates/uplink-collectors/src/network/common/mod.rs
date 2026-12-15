@@ -18,6 +18,7 @@
 //!
 //! Wire types are defined once in `uplink_proto::network` and re-exported.
 
+pub mod activity_forward;
 pub mod dns;
 pub mod flow;
 pub mod persist;
@@ -28,6 +29,7 @@ pub mod source;
 #[cfg(test)]
 pub mod test_store;
 
+pub use activity_forward::{forward_activity, ActivityLag};
 pub use dns::{DnsCache, DnsObservation};
 pub use flow::{
     FirstSeenTracker, FlowActivity, FlowAggregator, FlowBucket, FlowCounters, FlowEvent, FlowKey,

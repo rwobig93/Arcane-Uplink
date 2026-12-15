@@ -24,7 +24,7 @@ use uplink_proto::network::{
 use uplink_proto::query::UnixMs;
 
 use super::super::common::{
-    DnsObservation, DnsObserver, FlowAggregator, FlowBucket, FlowCounters, FlowEvent,
+    forward_activity, ActivityLag, DnsObservation, DnsObserver, FlowAggregator, FlowBucket, FlowCounters, FlowEvent,
     FlowPersistence, FlowSource, HeldRowCap, OpenFlows, PendingIdentities, PersistHealth,
     PersistJob, PersistQueue, PersistReport, PersistTotals, PERSIST_DRAIN_TIMEOUT,
     PERSIST_QUEUE_CAPACITY,
@@ -146,6 +146,7 @@ struct Inner {
     settings: RwLock<NetworkSettings>,
     state: RwLock<State>,
     events: broadcast::Sender<Event>,
+    activity_lag: ActivityLag,
     running: AsyncMutex<Option<Running>>,
     /// Open-connection set handed from a stopped pump to the next one.
     carried_open: Mutex<Option<OpenFlows>>,
@@ -231,6 +232,7 @@ impl WindowsNetworkMonitor {
                     last_health: None,
                 }),
                 events,
+                activity_lag: ActivityLag::default(),
                 running: AsyncMutex::new(None),
                 carried_open: Mutex::new(None),
             }),
@@ -504,22 +506,13 @@ impl PillarBackend for WindowsNetworkMonitor {
             }
             Topic::Activity => {
                 let (tx, rx) = mpsc::channel(256);
-                let mut events = self.inner.events.subscribe();
+                let events = self.inner.events.subscribe();
+                let inner = Arc::clone(&self.inner);
                 tokio::spawn(async move {
-                    loop {
-                        tokio::select! {
-                            _ = tx.closed() => break,
-                            received = events.recv() => match received {
-                                Ok(event) => {
-                                    if tx.send(event).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                                Err(broadcast::error::RecvError::Closed) => break,
-                            },
-                        }
-                    }
+                    forward_activity(events, tx, &inner.activity_lag, || {
+                        read(&inner.state).capabilities.clone()
+                    })
+                    .await;
                 });
                 Ok(rx)
             }
@@ -891,6 +884,7 @@ impl Pump {
         let now = Instant::now();
         notes.extend(self.recent_losses.observe(now, totals).notes());
         notes.extend(self.persist_health.notes(now, &self.persist_report));
+        notes.extend(self.inner.activity_lag.note(now));
         let dropped = self.inner.alerts.recent_dropped(now);
         if dropped > 0 {
             notes.push(format!(
