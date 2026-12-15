@@ -35,14 +35,17 @@ doc comment for why PowerShell classes need it). It is not a script to run on it
 
 `tests/` holds the Pester specs for the pure classes in these scripts
 (`tests/Run-PesterTests.ps1` runs them all; `cargo xtask test` calls it).
-
-The store writer budget is a Rust integration test, not a script here:
+The store budgets are Rust integration tests, not scripts here:
 
 ```powershell
-cargo test -p uplink-store --test bench_writer -- --ignored --nocapture
+cargo test --release -p uplink-store --test bench_writer -- --ignored --nocapture
+cargo test --release -p uplink-store --test bench_maintenance -- --ignored --nocapture
 ```
 
-Run it in `--release` as well as debug - the two differ by roughly 6x, and
+- `bench_writer` drives 2000 series for a simulated hour and prints wall time, process user + kernel CPU and bytes written to storage. The wall-clock figure counts I/O wait, so read the CPU line
+- `bench_maintenance` seeds a store and times the rollup, retention and size-cap jobs through the real writer with a concurrent ingest probe (max wait per job), live vs file size and `EXPLAIN QUERY PLAN` for each maintenance statement. The default seed runs in minutes; `STORE_BENCH_SERIES`, `STORE_BENCH_RAW_HOURS`, `STORE_BENCH_1M_DAYS` and `STORE_BENCH_1H_DAYS` scale it (500 / 26 / 31 / 366 is the 2.7 GB store)
+
+Run them in `--release` - debug differs by roughly 6x, and
 debug numbers are not a product measurement. See the results doc.
 
 ## Measure the agent

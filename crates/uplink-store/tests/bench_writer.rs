@@ -34,6 +34,11 @@
 //! therefore a stronger guarantee than the brief's literal ask, not a
 //! weaker one.
 //!
+//! The wall-clock proxy counts I/O wait as cost, so the run also reports the
+//! process's real user + kernel CPU time (and that as a percentage of the
+//! simulated hour) plus the bytes the process wrote to storage. The budget
+//! assertion still uses the proxy, the stricter of the two.
+//!
 //! ## What is written, and why
 //!
 //! Each simulated second is one `MetricsRepo::insert_samples` call carrying
@@ -57,6 +62,8 @@
 //! remains is reading those 2000 hot leaf pages back through SQLite's default
 //! ~2 MB page cache, which holds only ~500 of them. Numbers are in
 //! `docs/performance/budget-verification.md`.
+
+mod common;
 
 use std::time::Instant;
 
@@ -119,6 +126,9 @@ fn writer_sustains_2000_series_per_second_under_two_percent_cpu_budget() {
 
         let total_writes = SERIES_COUNT * SIMULATED_SECONDS;
         let metrics = store.metrics();
+        let db_path = dir.path().join("bench.db");
+        let cpu_before = common::CpuTimes::now();
+        let written_before = common::process_write_bytes();
         let started = Instant::now();
 
         for second in 0..SIMULATED_SECONDS {
@@ -140,6 +150,10 @@ fn writer_sustains_2000_series_per_second_under_two_percent_cpu_budget() {
         }
 
         let elapsed = started.elapsed();
+        let cpu = common::CpuTimes::now().since(cpu_before);
+        let written = common::process_write_bytes().saturating_sub(written_before);
+        let (main_bytes, wal_bytes) = common::db_and_wal_bytes(&db_path);
+        let cpu_percent_real = (cpu.total().as_secs_f64() / SIMULATED_SECONDS as f64) * 100.0;
         let cpu_percent_proxy = (elapsed.as_secs_f64() / SIMULATED_SECONDS as f64) * 100.0;
         let rows_per_sec = total_writes as f64 / elapsed.as_secs_f64();
 
@@ -147,6 +161,14 @@ fn writer_sustains_2000_series_per_second_under_two_percent_cpu_budget() {
             "bench_writer: {total_writes} writes ({SERIES_COUNT} series x {SIMULATED_SECONDS} simulated seconds) \
              in {elapsed:?} wall-clock ({rows_per_sec:.0} rows/s) => {cpu_percent_proxy:.4}% of a simulated \
              {SIMULATED_SECONDS}s hour (budget: {CPU_BUDGET_PERCENT}%)"
+        );
+
+        println!(
+            "bench_writer: process {cpu} => {cpu_percent_real:.4}% of a simulated {SIMULATED_SECONDS}s hour; \
+             wrote {:.1} MiB to storage; db {:.1} MiB + wal {:.1} MiB at the end",
+            common::mib(written),
+            common::mib(main_bytes),
+            common::mib(wal_bytes)
         );
 
         assert!(

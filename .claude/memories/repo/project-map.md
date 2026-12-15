@@ -70,6 +70,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-proto/src/client.rs` - reconnecting IPC client, `ConnectionStatus` (incl. `access_denied`), `ClientError::is_access_denied`
 - `crates/uplink-store/` - SQLite store: migrations, batched single writer, rollup/retention jobs, LTTB queries, per-pillar repos in `src/repos/` (settings, metrics, installs, network, probes, alerts).
 - `crates/uplink-store/migrations/` - SQL migrations (0001 init .. 0015 process_usage; 0014 reachability incident analysis); never edit applied migrations. `tests/fixtures/released/` + `tests/upgrade_from_released.rs` upgrade a store captured from a released build (generator `scripts/fixtures/released_store_fixture.py`).
+- `crates/uplink-store/tests/` - `bench_writer.rs` (writer CPU/bytes), `bench_maintenance.rs` (rollup/retention/size-cap durations, ingest probe, query plans; env-scaled seed), `common/` (process CPU and I/O helpers), `upgrade_from_released.rs`
 - `docker/ebpf-build/` - eBPF build and Linux network test harness.
 - `docker/reachability-lab/` - netns lab for reachability hop-blame tests.
 - `docker/ui-build/` - Linux image (iced system dev packages, cargo-packager, cargo-generate-rpm, AppImage tools, cargo-deny, git-cliff) for `cargo xtask docker-cargo-ui` and as the CI image.

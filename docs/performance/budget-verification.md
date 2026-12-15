@@ -25,12 +25,13 @@ Every script, its flags and how it measures is in [`scripts/perf/README.md`](../
 cargo build -p uplink-agent
 powershell -ExecutionPolicy Bypass -File scripts/perf/Measure-AgentPerf.ps1
 cargo test --release -p uplink-store --test bench_writer -- --ignored --nocapture
+cargo test --release -p uplink-store --test bench_maintenance -- --ignored --nocapture
 ```
 
 Rules that keep a number valid:
 
 - Measure on an otherwise idle machine and discard a run that overlapped a build. Each result JSON in `target/perf/results/` records the machine state (CPU model, elevation, machine-wide CPU, top consumers)
-- Use release builds for the store writer; debug differs by roughly 6x
+- Use release builds for the store benches (`bench_writer`, `bench_maintenance`); debug differs by roughly 6x. `bench_writer` reports process CPU and bytes written beside wall time - the wall figure counts I/O wait
 - Plain `console` mode never starts the privileged collectors, elevated shell or not (`PrivilegeMode::Degraded`). A full-collector number needs `console --privileged` from an elevated shell or the installed service
 - The `load` scenario is process churn plus loopback TCP. It is not the 1 Gbps attribution test, which needs `iperf3` against a second host and a privileged agent
 - Virtual machines distort clock reads and scheduling. Record whether a number came from a VM or physical hardware, and do not compare across the two
