@@ -149,6 +149,7 @@ Behaviours worth knowing:
   is refused with the reason (`[WidgetFeedPlan]`), never recorded under the wrong
   route; the feed is in the result JSON (`machine.feed`) and its file name.
   Matrix example: `foreach ($m in "window","always-on-top","on-desktop") { Measure-WidgetPerf.ps1 -Feed Agent -Mode $m -Counts 0,1,3 -WindowSeconds 60 }`.
+- **Smooth animations.** `-NoSmoothAnimations` seeds `smoothAnimations: false` in every widget (default on); the result JSON records `machine.smoothAnimations` and `machine.icedBackend`. Set `ICED_BACKEND=tiny-skia|wgpu` in the shell to pick the renderer.
 - **`-Counts`** takes `0,1,2,4` from either `-File` or `-Command` (parsed by
   `[WidgetCountsParser]::Parse`), must include the `0` baseline, and every
   value must be 0-16 - this is a budget harness, not a stress test.

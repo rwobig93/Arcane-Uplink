@@ -55,6 +55,26 @@ Measured 2026-09 to 2026-12 on a Windows 11 development machine (Ryzen 9 9950X3D
 
 Frame pacing on the `tron` theme with effects tier `high` (Overview route, agent attached): p50 15.0 ms, p95 33.6 ms, p99 34.1 ms, max 45.6 ms over 3304 frames. A detached baseline was not taken. Compare p95, p99 and max across runs, not the missed-frame share, which the 1.5x-median rule inflates.
 
+## Widget smooth animations (2026-12-15)
+
+Release build, `Measure-WidgetPerf.ps1 -Feed Agent -Counts 0,1,4 -Repeats 3 -WindowSeconds 20 -Mode window`, installed service agent as feed (`service-agent`), main window hidden to the tray, widgets.json seeded with `smoothAnimations` on (default) or off (`-NoSmoothAnimations`). Machine: Xeon Platinum 8168 virtual machine, 8-16% of one core of unrelated load (editor, assistant, Docker) throughout; contaminated windows were excluded by the harness. The wgpu rows ran on the `Microsoft Basic Render Driver` (WARP, software), so they are not a hardware GPU number.
+
+| Renderer | Kind | Smooth | N=1 CPU / private per widget | N=4 CPU / private per widget | Verdict |
+|---|---|---|---|---|---|
+| tiny-skia | full | on | 2.16% / 6.7 MB | 0.66% / 2.1 MB | N=1 over budget, N=4 pass |
+| tiny-skia | full | off | 1.74% / 7.0 MB | 0.65% / 2.2 MB | N=1 over budget, N=4 pass |
+| tiny-skia | gauges | on | 1.32% / 6.3 MB | 0.50% / 1.8 MB | N=1 over budget, N=4 pass |
+| tiny-skia | gauges | off | 1.54% / 6.6 MB | 0.60% / 1.7 MB | N=1 over budget, N=4 pass |
+| wgpu (WARP) | full | on | 3.24% / 28.4 MB | 2.19% / 22.2 MB | Fail on CPU |
+| wgpu (WARP) | full | off | 3.09% / 31.0 MB | 2.05% / 22.6 MB | Fail on CPU |
+| wgpu (WARP) | gauges | on | 3.32% / 30.4 MB | 1.49% / 22.4 MB | Fail on CPU |
+| wgpu (WARP) | gauges | off | 3.17% / 30.7 MB | 1.49% / 22.5 MB | Fail on CPU |
+
+- Smooth on versus off differs by less than the run-to-run noise on both renderers (largest gap 0.4 points at N=1, none at N=4), so smooth scrolling on tiny-skia (`TINY_SKIA_SCROLLS`) stays enabled
+- The N=1 figure includes the first widget's one-time costs (shared feed, first window surface) and shrinks as N rises; it is over the 1% budget with smooth off as well, so it is not caused by smooth animations
+- Private bytes stay far under 80 MB per widget in every row
+- The earlier 0.47-0.94% rows in the table above were taken before this branch and with a different load profile; do not compare them directly
+
 ## Findings that still apply
 
 - Store writer cost is dominated by WAL checkpoint frequency, not per-row overhead. Raising the checkpoint threshold lowers CPU and widens the window of data lost on power failure; the 1,000-page default was chosen on purpose

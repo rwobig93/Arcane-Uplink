@@ -186,6 +186,10 @@ param(
 	[Parameter(Mandatory = $false)]
 	[switch]$AllowVisibleMainWindow,
 
+	# Writes smoothAnimations=false into every seeded widget (default is on).
+	[Parameter(Mandatory = $false)]
+	[switch]$NoSmoothAnimations,
+
 	[Parameter(Mandatory = $false)]
 	[ValidateRange(0.1, 1000)]
 	[double]$ExternalLoadDeviationThresholdPercent = 10.0,
@@ -304,6 +308,10 @@ class WidgetConfigWriter {
 	}
 
 	[void] WriteWidgets([string]$kind, [string]$mode, [int]$count) {
+		$this.WriteWidgets($kind, $mode, $count, $true)
+	}
+
+	[void] WriteWidgets([string]$kind, [string]$mode, [int]$count, [bool]$smooth) {
 		$size = [WidgetKindSizes]::Sizes[$kind]
 		$modeJson = [WidgetConfigWriter]::ModeJson($mode)
 		$widgets = @()
@@ -316,6 +324,7 @@ class WidgetConfigWriter {
 				geometry = [ordered]@{ width = $size.width; height = $size.height }
 				settings = $null
 			}
+			if (-not $smooth) { $widgets[-1]['smoothAnimations'] = $false }
 		}
 		$file = [ordered]@{
 			version                = 1
@@ -1325,6 +1334,8 @@ try {
 
 	$machine = [MachineState]::Capture()
 	$machine.allowVisibleMainWindow = [bool]$AllowVisibleMainWindow
+	$machine.smoothAnimations = (-not $NoSmoothAnimations)
+	$machine.icedBackend = [string]$env:ICED_BACKEND
 	$machine.agentStartFailed = $false
 	$machine.agentStartFailureReason = $null
 	$machine.feedRoute = $null
@@ -1376,7 +1387,7 @@ try {
 		foreach ($count in $parsedCounts) {
 			[Logger]::Logger.Log("--- N=$count ---", "Cyan")
 			$controller.StopUi()
-			$configWriter.WriteWidgets($Kind, $Mode, $count)
+			$configWriter.WriteWidgets($Kind, $Mode, $count, (-not $NoSmoothAnimations))
 			$trayWriter.EnableCloseToTray()
 			$launchedProcess = $controller.StartUi()
 
