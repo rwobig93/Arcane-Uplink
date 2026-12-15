@@ -46,17 +46,27 @@ Controls how long the service keeps data. Shorter periods save disk space.
 | Setting | Meaning |
 |---|---|
 | Detailed readings kept for (hours) | Every reading as it was taken |
-| Minute history kept for (days) | One summary per minute |
+| Minute history kept for (days) | One summary per minute (default 14, 1 to 365). Settings you saved earlier keep their value |
 | Hourly history kept for (days) | One summary per hour |
 | Event log kept for (days) | How long events, alert history and reachability incidents are listed |
 | Route change history kept for (days) | How long route changes and the paths before them are listed |
 | Reachability probe details kept for (days) | How long each probe run and its hop-by-hop results are kept (default 30, 1 to 365). Charts and the path view cannot show anything older. Incident reports for incidents older than this leave out the hop table |
 | Network connection history kept for (days) | How far back the Network map timeline can be scrolled (default 14, 1 to 90). Older connection records are deleted, and also go first among the per-connection data if the database size limit is reached |
-| Maximum database size (GB) | The most disk space history may use |
+| Maximum database size (GB) | The most disk space history may use (default 4, 1 to 64). See [Sizing the database](#sizing-the-database) |
 | Take a reading every (seconds) | How often resource readings are taken |
 | Record which apps use CPU, memory and disk | On by default. Records the apps using the most CPU, memory and disk every 10 seconds for the per-app charts on the Resources History tab. Turning it off stops new recording; what was already recorded ages out with the history periods above |
 
 Route changes list the hop host names, networks (ASN) and countries as they were known when the route changed. They are not looked up again later, so a hop whose details could not be found at the time shows only its address, and an address reassigned afterwards is not corrected. Route changes recorded before this was added show addresses only.
+
+### Sizing the database
+
+At the default periods each recorded series (one measurement of one disk, network adapter or app group, for example) uses up to about 5.5 MB. A typical computer records 60 to 120 series, so history takes roughly 330 to 660 MB, plus connection, reachability and event data.
+
+| Series recorded | Disk space for history | Smallest size limit that fits |
+|---|---|---|
+| 100 | about 550 MB | 1 GB |
+| 500 | about 2.75 GB | 4 GB (default) |
+| 2000 | about 11 GB | 12 GB |
 
 Each field shows its allowed range. Detailed readings cannot be kept longer than minute history, and minute history cannot be kept longer than hourly history. Choose **Save**. If the new settings shorten any period, a dialog titled "Delete older history?" warns that older readings are deleted at the next cleanup and that this cannot be undone.
 

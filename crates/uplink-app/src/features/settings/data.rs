@@ -853,7 +853,7 @@ mod tests {
         assert_eq!(toasts[0].title.as_deref(), Some(SAVE_FAILED));
         assert_eq!(toasts[0].message, copy::permission_denied());
         assert!(toasts[0].action.is_some());
-        assert_eq!(state.loaded.as_ref().unwrap().0.minute_history_days, 30);
+        assert_eq!(state.loaded.as_ref().unwrap().0.minute_history_days, 14);
     }
 
     #[test]

@@ -37,6 +37,8 @@ pub enum ReadCommand {
     Storage,
     /// The GeoIP download setting and database state ([`Response::Geoip`]).
     Geoip,
+    /// The database compaction state ([`Response::Compaction`]).
+    Compaction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +75,13 @@ pub enum ConfigureCommand {
     /// so the agent can record an outage it could not observe itself.
     /// Replies [`Response::Ack`].
     ReportConnectionLoss(ConnectionLossReport),
+    /// Rewrites the database file to drop its free space and, for a database
+    /// created before cleanup could return free space, lets the cleanup do so
+    /// from then on. Replies [`Response::Compaction`] at once with the
+    /// compaction running; its progress and outcome are read with
+    /// [`ReadCommand::Compaction`]. While one runs, another request replies
+    /// with the running one.
+    CompactStore,
 }
 
 /// An app's account of one lost connection to the agent. Carries no free text.
@@ -113,6 +122,78 @@ pub enum Response {
     LocalApiToken(LocalApiToken),
     Storage(StorageSettings),
     Geoip(GeoIpView),
+    Compaction(CompactionView),
+}
+
+/// Database compaction: the one running, the last outcome and whether the
+/// cleanup already returns free space to the disk.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompactionView {
+    /// Database file size; `None` when it could not be read.
+    pub file_bytes: Option<u64>,
+    /// Whether the history cleanup returns the space it frees to the disk. A
+    /// database created before it could only does so once compacted.
+    pub reclaims_free_space: bool,
+    /// Set while a compaction runs.
+    pub running: Option<CompactionProgress>,
+    /// The latest compaction or skipped compaction since the service started,
+    /// including the automatic one at start.
+    pub last: Option<CompactionRun>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionProgress {
+    pub phase: CompactionPhase,
+    /// Unix milliseconds the compaction was requested.
+    pub started_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompactionPhase {
+    /// Queued behind the database writes ahead of it.
+    Waiting,
+    /// Measuring the file and the free disk space.
+    Checking,
+    /// Rewriting the database; new readings wait until it ends.
+    Compacting,
+    /// Writing the rewritten database back into its file.
+    Finishing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionRun {
+    pub trigger: CompactionTrigger,
+    /// Unix milliseconds it ended.
+    pub finished_at_ms: i64,
+    pub outcome: CompactionOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompactionTrigger {
+    /// The automatic conversion when the service starts.
+    Startup,
+    /// [`ConfigureCommand::CompactStore`].
+    Request,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompactionOutcome {
+    Compacted {
+        bytes_before: u64,
+        bytes_after: u64,
+        took_ms: u64,
+    },
+    /// Over the size the service compacts by itself at start.
+    TooLarge { file_bytes: u64, limit_bytes: u64 },
+    /// Not enough free disk space; `available_bytes` is `None` when it could
+    /// not be read.
+    LowDisk {
+        needed_bytes: u64,
+        available_bytes: Option<u64>,
+    },
+    /// The database is unchanged; `message` is for the log.
+    Failed { message: String },
 }
 
 pub const DETAILED_HISTORY_HOURS: std::ops::RangeInclusive<u32> = 1..=168;
@@ -151,7 +232,7 @@ impl Default for StorageSettings {
     fn default() -> Self {
         Self {
             detailed_history_hours: 24,
-            minute_history_days: 30,
+            minute_history_days: 14,
             hourly_history_days: 365,
             event_log_days: 90,
             path_history_days: 90,
@@ -507,7 +588,20 @@ mod tests {
         let decoded: StorageSettings = FrameCodec::decode(&encoded).unwrap();
         assert_eq!(decoded.detailed_history_hours, 12);
         assert_eq!(decoded.max_database_gb, 4);
+        assert_eq!(decoded.minute_history_days, 14);
         assert!(StorageSettings::default().validate().is_ok());
+    }
+
+    #[test]
+    fn an_explicit_minute_history_survives_the_frame_round_trip() {
+        let saved = StorageSettings {
+            minute_history_days: 30,
+            ..StorageSettings::default()
+        };
+        let decoded: StorageSettings =
+            FrameCodec::decode(&FrameCodec::encode(&saved).unwrap()).unwrap();
+        assert_eq!(decoded.minute_history_days, 30);
+        assert!(decoded.validate().is_ok());
     }
 
     #[test]

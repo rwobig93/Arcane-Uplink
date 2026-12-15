@@ -11,7 +11,7 @@ The measured results below are historical. They were taken during development be
 | Agent idle | <=2% of one core, <=80 MB RSS |
 | Agent under about 1 Gbps attributed traffic | <=3% CPU |
 | Store writer, 2000 series/s | <=2% CPU |
-| Database growth at default retention | <=500 MB |
+| Database growth at default retention | <=5.5 MB per series; total database <= series count x 5.5 MB plus process, flow, probe and event data |
 | Widget, per open widget | <=80 MB private bytes, <=1% of one core at a 1 s update |
 | UI, main window visible | <=15% of one core, <=400 MB RSS |
 | UI hidden to the tray | <=1% of one core |
@@ -47,7 +47,7 @@ Measured 2026-09 to 2026-12 on a Windows 11 development machine (Ryzen 9 9950X3D
 | Agent idle RSS | <=80 MB | 74.5 MB | Pass |
 | Agent under local load, CPU | no budget | 2.74% | Not the budget scenario |
 | Agent under 1 Gbps attributed traffic | <=3% | Not measured | Needs elevation and a second host |
-| Database growth | <=500 MB | 3.48 MB/h raw growth | No steady-state verdict; needs a run long enough for retention to engage |
+| Database growth | <=5.5 MB per series (was <=500 MB total) | 3.48 MB/h raw growth | No steady-state verdict; needs a run long enough for retention to engage |
 | UI visible, Resources route | <=15% CPU, <=400 MB | 3.99% CPU, 44.3 MB peak working set | Pass |
 | UI hidden to the tray | <=1% | 0.64% (one launch read 2.11%) | Pass |
 | Widget CPU per widget, agent feed, `full` kind | <=1% | 0.47-0.94% in every window mode (N = 1 and 3), after fixing per-point clock reads in the feed update | Pass |
