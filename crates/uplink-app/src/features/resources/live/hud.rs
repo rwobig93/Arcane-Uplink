@@ -3,10 +3,11 @@
 use std::time::Duration;
 
 use iced::Element;
-use uplink_proto::resources::{ResourceMetric, ResourceSnapshot, SeriesKey};
+use uplink_proto::resources::{PressureSource, ResourceMetric, ResourceSnapshot, SeriesKey};
 
 use super::buffer::SparkBuffer;
 use super::metrics;
+use super::pressure::Waiting;
 use crate::kit::chart::Tone;
 use crate::kit::gauge::GaugeState;
 use crate::kit::gauge_card::GaugeCard;
@@ -17,6 +18,10 @@ use crate::theme::Palette;
 /// Samples a sparkline holds: the buffer window at the 1 s live cadence.
 const SPARK_CAPACITY: usize = 300;
 const GAUGE_SIZE: f32 = 112.0;
+const WAITING_WARNING: f64 = 10.0;
+const WAITING_DANGER: f64 = 25.0;
+const ESTIMATE_TITLE: &str = "Estimate";
+const ESTIMATE_HINT: &str = "Estimated from Windows performance counters";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RingKind {
@@ -26,16 +31,22 @@ pub enum RingKind {
     Network,
     Gpu,
     Vram,
+    CpuWaiting,
+    MemoryWaiting,
+    DiskWaiting,
 }
 
 impl RingKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::Cpu,
         Self::Memory,
         Self::Disk,
         Self::Network,
         Self::Gpu,
         Self::Vram,
+        Self::CpuWaiting,
+        Self::MemoryWaiting,
+        Self::DiskWaiting,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -46,6 +57,26 @@ impl RingKind {
             Self::Network => "Network",
             Self::Gpu => "GPU",
             Self::Vram => "Video memory",
+            Self::CpuWaiting => Waiting::Cpu.title(false),
+            Self::MemoryWaiting => Waiting::Memory.title(false),
+            Self::DiskWaiting => Waiting::Disk.title(false),
+        }
+    }
+
+    const fn is_waiting(self) -> bool {
+        matches!(
+            self,
+            Self::CpuWaiting | Self::MemoryWaiting | Self::DiskWaiting
+        )
+    }
+
+    /// Severity colour of this ring's reading; waiting rings trip at far lower values.
+    pub fn tone(self, value: Option<f64>) -> Tone {
+        match value {
+            Some(v) if self.is_waiting() && v >= WAITING_DANGER => Tone::Danger,
+            Some(v) if self.is_waiting() && v >= WAITING_WARNING => Tone::Warning,
+            Some(_) if self.is_waiting() => Tone::Success,
+            _ => status_tone(value),
         }
     }
 }
@@ -131,6 +162,33 @@ impl Reading {
                 hint: None,
                 series: None,
             },
+            RingKind::CpuWaiting | RingKind::MemoryWaiting | RingKind::DiskWaiting => {
+                let Some(pressure) = snapshot.pressure.as_ref() else {
+                    return hidden();
+                };
+                let (value, metric) = match kind {
+                    RingKind::CpuWaiting => (
+                        pressure.cpu_some_avg10,
+                        ResourceMetric::PressureCpuSomeAvg10,
+                    ),
+                    RingKind::MemoryWaiting => (
+                        pressure.memory_some_avg10,
+                        ResourceMetric::PressureMemorySomeAvg10,
+                    ),
+                    _ => (pressure.io_some_avg10, ResourceMetric::PressureIoSomeAvg10),
+                };
+                let estimate = pressure
+                    .detail
+                    .as_ref()
+                    .is_some_and(|d| d.source == PressureSource::WindowsEstimate);
+                Self {
+                    visible: true,
+                    value: Some(value),
+                    title: estimate.then(|| ESTIMATE_TITLE.to_owned()),
+                    hint: estimate.then(|| ESTIMATE_HINT.to_owned()),
+                    series: aggregate(metric),
+                }
+            }
         }
     }
 }
@@ -212,7 +270,7 @@ impl Ring {
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.0, 100.0) as f32);
         self.value = value;
-        self.tone = status_tone(reading.value);
+        self.tone = self.kind.tone(reading.value);
         self.gauge.set(value.unwrap_or(0.0), self.tone, clock);
         if let Some(v) = value {
             if self.buffer.push(ts_unix_ms, v) {
@@ -287,6 +345,42 @@ mod tests {
         assert_eq!(status_tone(Some(70.0)), Tone::Warning);
         assert_eq!(status_tone(Some(89.9)), Tone::Warning);
         assert_eq!(status_tone(Some(90.0)), Tone::Danger);
+    }
+
+    #[test]
+    fn waiting_tone_trips_at_ten_and_twenty_five_percent() {
+        let k = RingKind::CpuWaiting;
+        assert_eq!(k.tone(None), Tone::Info);
+        assert_eq!(k.tone(Some(9.9)), Tone::Success);
+        assert_eq!(k.tone(Some(10.0)), Tone::Warning);
+        assert_eq!(k.tone(Some(25.0)), Tone::Danger);
+        assert_eq!(RingKind::Cpu.tone(Some(10.0)), Tone::Success);
+    }
+
+    #[test]
+    fn waiting_rings_follow_pressure_and_flag_estimates() {
+        use uplink_proto::resources::PressureStats;
+        let mut s = snapshot();
+        s.pressure = None;
+        assert!(!Reading::of(RingKind::DiskWaiting, &s, None).visible);
+        s.pressure = Some(PressureStats {
+            cpu_some_avg10: 1.0,
+            memory_some_avg10: 2.0,
+            io_some_avg10: 3.0,
+            detail: None,
+        });
+        let disk = Reading::of(RingKind::DiskWaiting, &s, None);
+        assert!(disk.visible);
+        assert_eq!(disk.value, Some(3.0));
+        assert_eq!(
+            disk.series,
+            Some(SeriesKey::new(ResourceMetric::PressureIoSomeAvg10, None))
+        );
+        assert_eq!(disk.title, None);
+        assert_eq!(
+            Reading::of(RingKind::MemoryWaiting, &s, None).value,
+            Some(2.0)
+        );
     }
 
     #[test]
