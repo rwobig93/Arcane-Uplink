@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
 use uplink_proto::codec::{FrameCodec, FrameError, DEFAULT_MAX_FRAME_LEN};
 use uplink_proto::compat::PeerCompat;
 use uplink_proto::envelope::{Envelope, EventPush, Message, Response, SubscriptionId};
@@ -29,6 +30,10 @@ pub struct SessionConfig {
     pub max_frame_len: u32,
     pub max_subscriptions: usize,
     pub max_in_flight_requests: usize,
+    /// Longest one envelope write may stay blocked before the session is
+    /// closed. It bounds a client that stopped reading; an idle connection
+    /// has no pending write and is never closed by it.
+    pub write_timeout: Duration,
 }
 
 impl Default for SessionConfig {
@@ -40,6 +45,7 @@ impl Default for SessionConfig {
             max_frame_len: DEFAULT_MAX_FRAME_LEN,
             max_subscriptions: 64,
             max_in_flight_requests: 32,
+            write_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -142,12 +148,32 @@ async fn run_session<C: ServerConnection>(
     let codec = FrameCodec::new(config.max_frame_len);
     let (mut reader, mut writer) = tokio::io::split(conn);
     let (out_tx, mut out_rx) = mpsc::channel::<Envelope>(256);
+    // Cancelled when the writer stops for any reason (write error or write
+    // timeout), so the session closes even while the client keeps sending.
+    let writer_stopped = CancellationToken::new();
 
-    let writer_task = tokio::spawn(async move {
+    let write_timeout = config.write_timeout;
+    let writer_peer = ctx.peer.clone();
+    let writer_guard = writer_stopped.clone().drop_guard();
+    let mut writer_task = tokio::spawn(async move {
+        let _stopped = writer_guard;
         while let Some(envelope) = out_rx.recv().await {
-            if let Err(err) = codec.write_message(&mut writer, &envelope).await {
-                tracing::debug!(%err, "ipc write failed");
-                break;
+            match tokio::time::timeout(write_timeout, codec.write_message(&mut writer, &envelope))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::debug!(%err, "ipc write failed");
+                    break;
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        peer = %writer_peer,
+                        timeout_secs = write_timeout.as_secs_f64(),
+                        "ipc client stopped reading; closing the session"
+                    );
+                    break;
+                }
             }
         }
     });
@@ -159,7 +185,12 @@ async fn run_session<C: ServerConnection>(
 
     loop {
         while requests.try_join_next().is_some() {}
-        let envelope: Envelope = match codec.read_message(&mut reader).await {
+        let read = tokio::select! {
+            biased;
+            () = writer_stopped.cancelled() => break,
+            read = codec.read_message(&mut reader) => read,
+        };
+        let envelope: Envelope = match read {
             Ok(Some(envelope)) => envelope,
             Ok(None) => break,
             Err(err) => {
@@ -182,7 +213,12 @@ async fn run_session<C: ServerConnection>(
         let id = envelope.id;
         match envelope.message {
             Message::Request(request) => {
-                let Ok(permit) = Arc::clone(&in_flight).acquire_owned().await else {
+                let permit = tokio::select! {
+                    biased;
+                    () = writer_stopped.cancelled() => break,
+                    permit = Arc::clone(&in_flight).acquire_owned() => permit,
+                };
+                let Ok(permit) = permit else {
                     break;
                 };
                 let dispatcher = Arc::clone(&dispatcher);
@@ -274,11 +310,15 @@ async fn run_session<C: ServerConnection>(
     requests.abort_all();
     while requests.join_next().await.is_some() {}
     drop(out_tx);
-    if tokio::time::timeout(Duration::from_secs(1), writer_task)
+    if tokio::time::timeout(Duration::from_secs(1), &mut writer_task)
         .await
         .is_err()
     {
         tracing::debug!("ipc writer did not drain in time");
+        writer_task.abort();
     }
     tracing::info!(peer = %ctx.peer, "ipc client disconnected");
 }
+
+#[cfg(test)]
+mod tests;
