@@ -1,6 +1,7 @@
 //! The [`Store`] struct: the single entry point consumers use to open the
 //! database and reach every typed repository.
 
+use crate::compact::{CompactOutcome, CompactPhase, Compactor};
 use crate::config::StoreConfig;
 use crate::error::StoreError;
 use crate::pool::ReaderPool;
@@ -60,6 +61,33 @@ impl Store {
             std::fs::create_dir_all(parent)?;
         }
         let conn = open_writer_connection(&config.db_path)?;
+        Self::start(config, conn)
+    }
+
+    /// [`Self::open`], running `compactor` once migrations are applied and
+    /// before any reader or write job touches the database. The compaction's
+    /// own result is handed back separately: a store it skipped or failed to
+    /// compact still opens.
+    pub async fn open_with_compaction(
+        config: StoreConfig,
+        compactor: &Compactor,
+    ) -> Result<(Self, Result<CompactOutcome, StoreError>), StoreError> {
+        if let Some(parent) = config.db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = open_writer_connection(&config.db_path)?;
+        let compactor = compactor.clone();
+        let db_path = config.db_path.clone();
+        let (conn, outcome) = tokio::task::spawn_blocking(move || {
+            let outcome = compactor.run(&conn, &db_path, &|_| {});
+            (conn, outcome)
+        })
+        .await
+        .map_err(|err| StoreError::Io(std::io::Error::other(err)))?;
+        Ok((Self::start(config, conn)?, outcome))
+    }
+
+    fn start(config: StoreConfig, conn: rusqlite::Connection) -> Result<Self, StoreError> {
         let pool = ReaderPool::open(&config.db_path, config.reader_pool_size)?;
         let writer = StoreWriter::spawn(conn, config.writer_batch)?;
         Ok(Self {
@@ -67,6 +95,25 @@ impl Store {
             writer,
             pool,
         })
+    }
+
+    /// Whether the store returns free pages to the file system, which a
+    /// store created before incremental auto-vacuum only does once it has
+    /// been compacted.
+    pub fn reclaims_free_pages(&self) -> Result<bool, StoreError> {
+        let conn = self.pool.get()?;
+        Ok(crate::compact::reclaims_free_pages(&conn)?)
+    }
+
+    /// Compacts the running store on its writer; see [`Compactor::compact`].
+    pub async fn compact(
+        &self,
+        compactor: &Compactor,
+        progress: impl Fn(CompactPhase) + Send + Sync + 'static,
+    ) -> Result<CompactOutcome, StoreError> {
+        compactor
+            .compact(&self.writer, &self.config.db_path, progress)
+            .await
     }
 
     /// Schema version (`PRAGMA user_version`) this build migrates to. A

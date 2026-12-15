@@ -3,6 +3,7 @@
 //! background store maintenance bound to one shutdown token.
 
 pub mod backend_service;
+pub mod compaction;
 pub mod config;
 #[cfg(feature = "demo-data")]
 pub mod demo;
@@ -35,11 +36,12 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uplink_collectors::service::{settings_key, Enricher, PillarBuildContext, SettingsStore};
 use uplink_proto::transport::{Endpoint, Transport};
+use uplink_store::compact::Compactor;
 use uplink_store::Store;
 
 use crate::actions::audit::StoreActionAudit;
 use crate::actions::{ActionPolicy, ActionsHandle, ActionsService};
-use crate::agent_pillar::{AgentState, GeoIpControl, StorageControl};
+use crate::agent_pillar::{AgentState, CompactionControl, GeoIpControl, StorageControl};
 use crate::alerts::fan_in::AlertFanIn;
 use crate::alerts::local_clock::LocalClock;
 use crate::alerts::persistence::StoreAlertsPersistence;
@@ -56,6 +58,7 @@ use crate::http_clients::HttpClients;
 use crate::local_api::control::LocalApiControl;
 use crate::shutdown::StopReason;
 use crate::updates::{UpdatesDeps, UpdatesHub, UpdatesService};
+use compaction::StoreCompaction;
 use enrich::EnrichmentAdapter;
 use geoip_provisioner::{GeoIpControlService, GeoIpProvisioner};
 use maintenance::StoreMaintenance;
@@ -70,6 +73,9 @@ use supervision::TaskSupervisor;
 pub struct Runtime {
     config: RuntimeConfig,
     store: Arc<Store>,
+    /// The automatic compaction when the store opened, for the compaction
+    /// view.
+    startup_compaction: Option<uplink_proto::agent::CompactionRun>,
     settings: Arc<dyn SettingsStore>,
     enrichment: Arc<EnrichmentAdapter>,
     secrets: Arc<dyn SecretStore>,
@@ -84,9 +90,13 @@ impl Runtime {
         config: RuntimeConfig,
         secrets: Arc<dyn SecretStore>,
     ) -> anyhow::Result<Self> {
-        let store = Store::open(config.store.clone())
-            .await
-            .with_context(|| format!("opening store at {}", config.store.db_path.display()))?;
+        let (store, startup_compaction) = Store::open_with_compaction(
+            config.store.clone(),
+            &Compactor::startup(compaction::system_free_space()),
+        )
+        .await
+        .with_context(|| format!("opening store at {}", config.store.db_path.display()))?;
+        let startup_compaction = StoreCompaction::startup_run(startup_compaction);
         let settings = StoreSettingsStore::new(store.settings());
         match settings.import_files(&config.settings_dir).await {
             Ok(0) => {}
@@ -96,6 +106,7 @@ impl Runtime {
         let enrichment = Arc::new(EnrichmentAdapter::open(&config.geoip_dir));
         Ok(Self {
             store: Arc::new(store),
+            startup_compaction,
             settings: Arc::new(settings),
             enrichment,
             secrets,
@@ -219,9 +230,21 @@ impl Runtime {
         ));
         local_api.start_from_settings().await;
         let storage = StorageSettingsCell::load(self.settings.clone()).await;
+        let store_maintenance = StoreMaintenance::new(
+            self.store.clone(),
+            self.maintenance_settings().await,
+            Arc::clone(&storage),
+        );
+        let compaction = StoreCompaction::new(
+            self.store.clone(),
+            Compactor::on_demand(compaction::system_free_space()),
+            store_maintenance.health(),
+            self.startup_compaction.clone(),
+        );
         let host = builder
             .local_api(Arc::clone(&local_api) as Arc<dyn LocalApiControl>)
             .storage(Arc::clone(&storage) as Arc<dyn StorageControl>)
+            .compaction(compaction as Arc<dyn CompactionControl>)
             .geoip(
                 GeoIpControlService::new(Arc::clone(&geoip), self.settings.clone())
                     as Arc<dyn GeoIpControl>,
@@ -237,11 +260,6 @@ impl Runtime {
 
         let mut tasks = TaskSupervisor::new(self.shutdown.clone());
         let mut maintenance = JoinSet::new();
-        let store_maintenance = StoreMaintenance::new(
-            self.store.clone(),
-            self.maintenance_settings().await,
-            storage,
-        );
         let store_health = store_maintenance.health();
         store_maintenance.spawn(&mut maintenance, self.shutdown.clone());
         tasks.adopt("store-maintenance", maintenance);

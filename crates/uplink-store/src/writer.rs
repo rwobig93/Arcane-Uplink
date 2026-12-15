@@ -81,7 +81,14 @@ enum Op {
     /// `PRAGMA wal_checkpoint(TRUNCATE)`, run between transactions: SQLite
     /// rejects a checkpoint on a connection with an open write transaction.
     Checkpoint,
+    /// Work that must run outside any transaction, such as `VACUUM`; also
+    /// run between transactions.
+    Exclusive(ExclusiveOp),
 }
+
+/// Takes the connection outside any transaction and hands its own result
+/// back through a channel it captured.
+type ExclusiveOp = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
 
 struct WriteJob {
     op: Op,
@@ -170,6 +177,39 @@ impl StoreWriter {
             .await?
             .await
             .map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// `PRAGMA wal_checkpoint(PASSIVE)`: copies committed WAL frames into the
+    /// main file as far as open readers allow, without waiting on them or
+    /// truncating the WAL. Under `synchronous = NORMAL` this sync is what
+    /// makes earlier commits survive a power loss, so running it on a timer
+    /// bounds that loss window. Writes queued before it commit first.
+    pub async fn passive_checkpoint(&self) -> Result<(), StoreError> {
+        self.run_exclusive(|conn| {
+            conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_row| Ok(()))
+                .map_err(StoreError::from)
+        })
+        .await
+    }
+
+    /// Runs `op` on the write connection with no transaction open, between
+    /// batches: writes queued before it commit first, and writes queued while
+    /// it runs wait in the queue (holding callers back once it is full) and
+    /// commit after it.
+    pub(crate) async fn run_exclusive<T, F>(&self, op: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+    {
+        let (result_tx, result_rx) = oneshot::channel();
+        let op: ExclusiveOp = Box::new(move |conn| {
+            let _ = result_tx.send(op(conn));
+        });
+        self.send(Op::Exclusive(op), 1)
+            .await?
+            .await
+            .map_err(|_| StoreError::WriterClosed)??;
+        result_rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
     /// Enqueues a write and awaits its batch's commit (or the error that
@@ -323,8 +363,8 @@ impl WriterLoop {
     }
 
     /// Runs queued writes in one transaction per run between checkpoints and
-    /// acks each write with its own outcome; checkpoints run between those
-    /// transactions. An associated function (taking `&mut Connection`
+    /// exclusive jobs and acks each write with its own outcome; checkpoints
+    /// and exclusive jobs run between those transactions. An associated function (taking `&mut Connection`
     /// directly) so batching/flush semantics are testable without the
     /// writer thread.
     fn flush(conn: &mut Connection, batch: &mut Vec<WriteJob>) {
@@ -338,9 +378,19 @@ impl WriterLoop {
             }
             Self::commit(conn, writes);
             if let Some(job) = jobs.next() {
-                let result = conn
-                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_row| Ok(()))
-                    .map_err(StoreError::from);
+                let result = match job.op {
+                    Op::Checkpoint => conn
+                        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_row| Ok(()))
+                        .map_err(StoreError::from),
+                    Op::Exclusive(op) => {
+                        op(conn);
+                        Ok(())
+                    }
+                    Op::Write(op) => {
+                        Self::commit(conn, vec![(op, job.ack)]);
+                        continue;
+                    }
+                };
                 let _ = job.ack.send(result);
             }
         }
@@ -655,6 +705,71 @@ mod tests {
             ack.try_recv().expect("acked").expect("job succeeds");
         }
         assert_eq!(count(&conn), 2);
+    }
+
+    /// An exclusive job batched between writes sees the writes before it
+    /// committed, runs with no transaction open, and the writes after it
+    /// still commit.
+    #[tokio::test]
+    async fn an_exclusive_job_runs_between_the_writes_around_it_outside_a_transaction() {
+        let config = BatchConfig {
+            max_rows: 10_000,
+            flush_interval: Duration::from_millis(50),
+        };
+        let writer = StoreWriter::spawn(test_conn(), config).expect("spawn");
+        let before = writer.enqueue(insert(1)).await.expect("enqueue");
+        let exclusive = writer.run_exclusive(|conn| {
+            let rows = count(conn);
+            Ok((rows, conn.is_autocommit()))
+        });
+        let after = async {
+            tokio::task::yield_now().await;
+            writer.submit(insert(2)).await
+        };
+        let (seen, after) = tokio::time::timeout(PROMPT, async { tokio::join!(exclusive, after) })
+            .await
+            .expect("the batch flushes");
+        before.await.expect("acked").expect("earlier write commits");
+        after.expect("later write commits");
+        assert_eq!(seen.expect("exclusive job runs"), (1, true));
+        assert_eq!(writer.submit_returning(count_in).await.expect("count"), 2);
+    }
+
+    #[tokio::test]
+    async fn an_exclusive_job_error_reaches_its_caller_and_the_writer_carries_on() {
+        let writer = StoreWriter::spawn(test_conn(), BatchConfig::default()).expect("spawn");
+        let failed: Result<(), StoreError> = writer
+            .run_exclusive(|conn| conn.execute_batch("VACUUM missing").map_err(StoreError::from))
+            .await;
+        assert!(matches!(failed, Err(StoreError::Sqlite(_))), "{failed:?}");
+        writer.submit(insert(1)).await.expect("writes go on");
+    }
+
+    /// The committed row reaches the main database file, so a copy of that
+    /// file without its WAL already holds it.
+    #[tokio::test]
+    async fn a_passive_checkpoint_moves_committed_writes_into_the_main_file() {
+        let (dir, path) = file_db();
+        let conn = Connection::open(&path).expect("open");
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .expect("wal mode");
+        conn.pragma_update(None, "wal_autocheckpoint", 0)
+            .expect("no automatic checkpoints");
+        let writer = StoreWriter::spawn(conn, BatchConfig::default()).expect("spawn");
+        let main_file_rows = |name: &str| {
+            let copy = dir.path().join(name);
+            std::fs::copy(&path, &copy).expect("copy the main file");
+            count(&Connection::open(&copy).expect("open the copy"))
+        };
+
+        writer.submit(insert(1)).await.expect("write commits");
+        assert_eq!(main_file_rows("before.db"), 0, "the row is only in the WAL");
+
+        tokio::time::timeout(PROMPT, writer.passive_checkpoint())
+            .await
+            .expect("the checkpoint runs")
+            .expect("the checkpoint succeeds");
+        assert_eq!(main_file_rows("after.db"), 1);
     }
 
     #[tokio::test]

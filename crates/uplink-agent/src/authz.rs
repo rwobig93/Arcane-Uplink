@@ -199,6 +199,9 @@ impl ConsentPolicy {
         // A shorter retention window or smaller size cap deletes every user's
         // history, so it keeps elevation.
         ("agent", "SetStorage", ConsentClass::Privileged),
+        // Rewrites the machine-wide database and holds every user's history
+        // writes until it ends, so it keeps elevation like `SetStorage`.
+        ("agent", "CompactStore", ConsentClass::Privileged),
         // An orderly stop that the service manager turns into a restart. It
         // changes no setting, and `updates` `Install` already lets any
         // interactive user restart the agent.
@@ -448,6 +451,7 @@ impl ConsentClassified for uplink_proto::agent::ConfigureCommand {
             C::SetGeoipDownload { .. } => "SetGeoipDownload",
             C::RefreshGeoip => "RefreshGeoip",
             C::ReportConnectionLoss(_) => "ReportConnectionLoss",
+            C::CompactStore => "CompactStore",
         }
     }
 }
@@ -938,6 +942,7 @@ mod tests {
                 }),
                 ConsentClass::LocalSetting,
             ),
+            (ag::ConfigureCommand::CompactStore, ConsentClass::Privileged),
         ];
 
         let rule = a::Rule {
@@ -1391,6 +1396,7 @@ mod tests {
                 ("agent", "SetLocalApi"),
                 ("agent", "RotateLocalApiToken"),
                 ("agent", "SetStorage"),
+                ("agent", "CompactStore"),
                 ("events", "SetWatchPaths"),
             ]
         );

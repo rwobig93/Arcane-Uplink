@@ -7,9 +7,11 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rusqlite::Connection;
 use tempfile::TempDir;
+use uplink_store::compact::{CompactOutcome, Compactor};
 use uplink_store::{Store, StoreConfig, StoreError};
 
 /// A released fixture copied into a scratch directory, so tests never modify
@@ -143,6 +145,48 @@ async fn a_0_1_0_database_upgrades_and_only_drops_retired_alert_events() {
     // Migration 0012 deletes the retired `alert_fired` event kind; the 0.1.0
     // fixture holds one such row.
     assert_upgrades("v0.1.0", 10, &[("events", 1)]).await;
+}
+
+/// A released store converts to incremental auto-vacuum when the agent opens
+/// it, keeping every row, and opens like any upgraded store afterwards.
+#[tokio::test]
+async fn a_released_database_converts_at_open_and_keeps_its_rows() {
+    for (release, expected_loss) in [("v0.5.0", 0), ("v0.1.0", 1)] {
+        let db = ReleasedDb::copy(release);
+        assert_eq!(db.count("PRAGMA auto_vacuum"), 0, "{release}");
+        let before = db.row_counts();
+
+        let compactor = Compactor::startup(Arc::new(|_: &Path| Some(u64::MAX)));
+        let (store, outcome) =
+            Store::open_with_compaction(StoreConfig::at_path(&db.path), &compactor)
+                .await
+                .expect("upgrade and convert the released database");
+        assert!(
+            matches!(outcome, Ok(CompactOutcome::Compacted(report)) if report.incremental),
+            "{release}: {outcome:?}"
+        );
+        assert!(store.reclaims_free_pages().unwrap());
+        drop(store);
+
+        assert_eq!(db.user_version(), Store::supported_schema_version());
+        assert_eq!(db.count("PRAGMA auto_vacuum"), 2, "{release}");
+        let after = db.row_counts();
+        let lost: i64 = before
+            .iter()
+            .map(|(table, rows)| rows - after.get(table).copied().unwrap_or(0))
+            .sum();
+        assert_eq!(lost, expected_loss, "{release}: only migrations drop rows");
+        let integrity: String = db
+            .connection()
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok", "{release}");
+
+        let schema = db.schema();
+        drop(db.open().await.expect("reopen the converted database"));
+        assert_eq!(db.schema(), schema, "{release}: a second open migrates nothing");
+        assert_eq!(db.row_counts(), after, "{release}: a second open keeps every row");
+    }
 }
 
 #[tokio::test]

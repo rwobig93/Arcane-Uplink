@@ -12,6 +12,7 @@
 //! and the downsampled query API ([`query`], [`lttb`]) are exposed as
 //! separate types so the agent process controls when/how often they run.
 
+pub mod compact;
 pub mod config;
 mod error;
 pub mod lttb;

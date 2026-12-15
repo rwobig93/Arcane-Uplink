@@ -15,6 +15,7 @@ use uplink_proto::agent::{
 use uplink_proto::resources::{ResourceSettings, MIN_SAMPLE_INTERVAL_MS};
 
 use super::client::{Failure, SettingsClient};
+use super::compact;
 use super::form::{action, error_line, field, hint, panel, scroll_page, text_field, Save};
 use super::validation::{
     parse_number, seconds_text, validate_sampling_seconds, validate_whole_in,
@@ -52,6 +53,7 @@ pub enum Message {
     ConfirmSave,
     CancelSave,
     Saved(Result<Loaded, Failure>),
+    Compact(compact::Message),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +188,7 @@ pub struct State {
     loading: bool,
     confirming: bool,
     save: Save,
+    compact: compact::State,
 }
 
 impl Default for State {
@@ -201,6 +204,7 @@ impl Default for State {
             loading: false,
             confirming: false,
             save: Save::Idle,
+            compact: compact::State::default(),
         }
     }
 }
@@ -208,15 +212,17 @@ impl Default for State {
 impl State {
     pub fn load(&mut self, client: &SettingsClient) -> Task<Message> {
         self.loading = true;
+        let compaction = self.compact.load(client).map(Message::Compact);
         let client = client.clone();
-        Task::perform(
+        let settings = Task::perform(
             async move {
                 let storage = client.clone().storage().await?;
                 let resources = client.resource_settings().await?;
                 Ok(Box::new((storage, resources)))
             },
             Message::Loaded,
-        )
+        );
+        Task::batch([settings, compaction])
     }
 
     pub fn update(
@@ -278,6 +284,12 @@ impl State {
                     self.inputs = Inputs::from_settings(&saved.0, &saved.1);
                     self.loaded = Some(saved);
                 }
+            }
+            Message::Compact(message) => {
+                return self
+                    .compact
+                    .update(message, client, ctx)
+                    .map(Message::Compact)
             }
         }
         Task::none()
@@ -514,7 +526,11 @@ impl State {
             .align_y(Alignment::Center),
         );
 
-        let page = scroll_page(panel("Data storage", body, p), p);
+        let mut panels = column![panel("Data storage", body, p)].spacing(16);
+        if let Some(database) = self.compact.view(ctx) {
+            panels = panels.push(database.map(Message::Compact));
+        }
+        let page = scroll_page(panels, p);
         if !self.confirming {
             return page;
         }

@@ -21,8 +21,8 @@ use uplink_core::collector::{Collector, CollectorRegistry, PrivilegeMode};
 use uplink_proto::transport::{Endpoint, Transport};
 
 use crate::agent_pillar::{
-    AgentPillarService, AgentState, GeoIpControl, LogControl, NoLogControl, StorageControl,
-    UnavailableGeoIp, UnavailableStorage,
+    AgentPillarService, AgentState, CompactionControl, GeoIpControl, LogControl, NoLogControl,
+    StorageControl, UnavailableCompaction, UnavailableGeoIp, UnavailableStorage,
 };
 use crate::authz::{platform_authorizer, Authorizer};
 use crate::dispatch::{Dispatcher, PillarService, RegistrationError};
@@ -41,6 +41,7 @@ pub struct AgentHostBuilder {
     local_api: Arc<dyn LocalApiControl>,
     storage: Arc<dyn StorageControl>,
     geoip: Arc<dyn GeoIpControl>,
+    compaction: Arc<dyn CompactionControl>,
     shutdown: Option<Arc<dyn ShutdownControl>>,
     session: SessionConfig,
     pillars: Vec<PillarRegistration>,
@@ -94,6 +95,13 @@ impl AgentHostBuilder {
         self
     }
 
+    /// Wires database compaction into the `agent` pillar. Left unset, reading
+    /// and starting it are refused.
+    pub fn compaction(mut self, compaction: Arc<dyn CompactionControl>) -> Self {
+        self.compaction = compaction;
+        self
+    }
+
     /// Lets the `agent` pillar's `Restart` ask the host to stop. Left unset,
     /// `Restart` is refused.
     pub fn shutdown(mut self, shutdown: Arc<dyn ShutdownControl>) -> Self {
@@ -121,7 +129,8 @@ impl AgentHostBuilder {
         let mut agent_pillar = AgentPillarService::new(Arc::clone(&state), self.log_control)
             .with_local_api(self.local_api)
             .with_storage(self.storage)
-            .with_geoip(self.geoip);
+            .with_geoip(self.geoip)
+            .with_compaction(self.compaction);
         if let Some(shutdown) = self.shutdown {
             agent_pillar = agent_pillar.with_shutdown(shutdown);
         }
@@ -151,6 +160,7 @@ impl AgentHost {
             local_api: Arc::new(UnavailableLocalApi),
             storage: Arc::new(UnavailableStorage),
             geoip: Arc::new(UnavailableGeoIp),
+            compaction: Arc::new(UnavailableCompaction),
             shutdown: None,
             session: SessionConfig::default(),
             pillars: Vec::new(),

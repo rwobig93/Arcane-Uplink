@@ -72,6 +72,14 @@ Each field shows its allowed range. Detailed readings cannot be kept longer than
 
 Changing these settings needs administrator rights (see [Privacy and permissions](privacy-and-permissions.md#what-needs-administrator-rights)). If the app is not allowed, it shows "Changing how long history is kept needs Arcane Uplink started as administrator."
 
+### Compacting the database
+
+The **Database** panel below the settings shows the size of the database file and whether history cleanup returns the space it frees to the disk. A database created by an older version reuses freed space inside the file but keeps the file at its largest size until it is compacted once.
+
+The service compacts such a database by itself when it starts, if the file is at most 256 MiB and the disk has at least twice the file size free. Otherwise the panel says why it did not, for example "Not compacted when the service started: the file is over 256.0 MiB, the most the service compacts by itself."
+
+Choose **Compact database** to compact it now, whatever its size. Compacting needs free disk space of about twice the file size. New readings wait until it finishes, which can take a few minutes for a large database, and are then recorded. The panel shows the progress and then the result, for example "Compacted: 1.2 GiB to 640.0 MiB." Compacting needs administrator rights, like changing the settings above.
+
 ## Network
 
 - **Home location**: used to draw connection lines on the Network map. Choose **Use my current location** to ask your operating system (which may use Wi-Fi to find you) or paste both coordinates into the one field, for example 27.447334, -41.846271, and choose **Save location**. Degrees-minutes-seconds also work. **How to get coordinates** shows how to copy them from Google Maps: right-click the spot and click the coordinates at the top of the menu. **Clear** removes it. Arcane Uplink does not send your location anywhere.

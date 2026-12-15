@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use uplink_host::ipc::HostHandle;
 use uplink_proto::agent::{
-    self, LocalApiConfig, LocalApiToken, LocalApiView, LogLevel, StorageSettings,
+    self, CompactionView, LocalApiConfig, LocalApiToken, LocalApiView, LogLevel, StorageSettings,
 };
 use uplink_proto::network::{self, NetworkSettings};
 use uplink_proto::resources::{self, DiskStats, InterfaceStats, ResourceSettings};
@@ -142,6 +142,19 @@ impl SettingsClient {
         }
     }
 
+    /// The database compaction state: file size, whether cleanup returns free space, the
+    /// compaction running and the last outcome.
+    pub async fn compaction(self) -> Result<CompactionView, Failure> {
+        let command = agent::Command::Read(agent::ReadCommand::Compaction);
+        compaction_view(self.pillar.request(command).await?)
+    }
+
+    /// Starts compacting the database; the reply arrives at once with the compaction running.
+    pub async fn compact_store(self) -> Result<CompactionView, Failure> {
+        let command = agent::Command::Configure(agent::ConfigureCommand::CompactStore);
+        compaction_view(self.pillar.request(command).await?)
+    }
+
     pub async fn set_log_level(self, level: LogLevel) -> Result<(), Failure> {
         self.pillar
             .host()
@@ -157,6 +170,13 @@ impl SettingsClient {
 fn local_api_view(response: agent::Response) -> Result<LocalApiView, Failure> {
     match response {
         agent::Response::LocalApi(view) => Ok(view),
+        other => Err(Failure::unexpected(agent::PILLAR, &other)),
+    }
+}
+
+fn compaction_view(response: agent::Response) -> Result<CompactionView, Failure> {
+    match response {
+        agent::Response::Compaction(view) => Ok(view),
         other => Err(Failure::unexpected(agent::PILLAR, &other)),
     }
 }
@@ -203,5 +223,10 @@ mod tests {
             storage_settings(agent::Response::Ack),
             Err(Failure::UnexpectedReply)
         );
+        assert_eq!(
+            compaction_view(agent::Response::Ack),
+            Err(Failure::UnexpectedReply)
+        );
+        assert!(compaction_view(agent::Response::Compaction(CompactionView::default())).is_ok());
     }
 }

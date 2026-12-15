@@ -332,12 +332,12 @@ impl InstallsRepair {
 }
 
 /// Free space on the volume holding a folder.
-struct VolumeSpace;
+pub(crate) struct VolumeSpace;
 
 impl VolumeSpace {
     /// Bytes available to this process, `None` when the OS does not say.
     #[cfg(windows)]
-    fn available(folder: &Path) -> Option<u64> {
+    pub(crate) fn available(folder: &Path) -> Option<u64> {
         use std::os::windows::ffi::OsStrExt;
         use windows::core::PCWSTR;
         use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -353,13 +353,13 @@ impl VolumeSpace {
 
     #[cfg(target_os = "linux")]
     #[allow(clippy::unnecessary_cast)]
-    fn available(folder: &Path) -> Option<u64> {
+    pub(crate) fn available(folder: &Path) -> Option<u64> {
         let stat = nix::sys::statvfs::statvfs(folder).ok()?;
         Some((stat.blocks_available() as u64).saturating_mul(stat.fragment_size() as u64))
     }
 
     #[cfg(not(any(windows, target_os = "linux")))]
-    fn available(_folder: &Path) -> Option<u64> {
+    pub(crate) fn available(_folder: &Path) -> Option<u64> {
         None
     }
 }

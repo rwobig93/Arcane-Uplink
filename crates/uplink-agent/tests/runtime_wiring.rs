@@ -1047,6 +1047,25 @@ async fn agent_pillar_answers_the_geoip_read_on_a_started_runtime() {
     );
 }
 
+/// Compaction is wired into the running agent: the fresh store reclaims free
+/// space by itself, so the automatic compaction at start had nothing to do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_pillar_answers_the_compaction_read_on_a_started_runtime() {
+    let agent = TestAgent::start("runtime-compaction").await;
+    let response = agent
+        .conn
+        .request(&agent::Command::Read(agent::ReadCommand::Compaction))
+        .await
+        .unwrap();
+    let agent::Response::Compaction(view) = response else {
+        panic!("expected the compaction view, got {response:?}");
+    };
+    assert!(view.reclaims_free_space);
+    assert!(view.file_bytes.is_some_and(|bytes| bytes > 0));
+    assert_eq!(view.running, None);
+    assert_eq!(view.last, None);
+}
+
 /// [`factories`] whose network pillar hands its alert sink to the test, so
 /// the test can report activity once a client is connected.
 fn network_sink_factories(

@@ -61,10 +61,12 @@ pub struct JobHealth {
     pub last_duration: Duration,
     /// How often the job is meant to run.
     pub interval: Duration,
+    /// When the latest pass started.
+    pub last_started: Option<Timestamp>,
 }
 
 impl JobHealth {
-    fn problem(&self, job: Job) -> Option<String> {
+    fn problem(&self, job: Job, compaction: Option<&CompactionWindow>) -> Option<String> {
         if self.consecutive_failures >= FAILURES_DEGRADED {
             let error = self.last_error.as_deref().unwrap_or("unknown error");
             return Some(format!(
@@ -73,7 +75,8 @@ impl JobHealth {
                 self.consecutive_failures
             ));
         }
-        (self.last_duration > self.interval).then(|| {
+        let waited_for_compaction = compaction.is_some_and(|window| window.overlaps(self));
+        (self.last_duration > self.interval && !waited_for_compaction).then(|| {
             format!(
                 "{} pass took {} s, over its {} s interval",
                 job.name(),
@@ -91,10 +94,30 @@ pub struct StoreSizes {
     pub file_bytes: Option<u64>,
 }
 
+/// When the latest database compaction ran. It holds every store write, so a
+/// pass that overlapped it is slow by design.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CompactionWindow {
+    started: Timestamp,
+    /// `None` while it runs.
+    ended: Option<Timestamp>,
+}
+
+impl CompactionWindow {
+    fn overlaps(&self, pass: &JobHealth) -> bool {
+        let Some(pass_started) = pass.last_started else {
+            return false;
+        };
+        let pass_ended = pass_started + pass.last_duration;
+        pass_ended >= self.started && self.ended.is_none_or(|ended| pass_started <= ended)
+    }
+}
+
 #[derive(Default)]
 struct HealthState {
     jobs: BTreeMap<Job, JobHealth>,
     sizes: StoreSizes,
+    compaction: Option<CompactionWindow>,
 }
 
 /// Outcome of every maintenance job, read by the service health monitor so a
@@ -129,6 +152,7 @@ impl MaintenanceHealth {
         let health = state.jobs.entry(job).or_default();
         health.interval = interval;
         health.last_duration = took;
+        health.last_started = Some(at - took);
         match result {
             Ok(()) => {
                 health.last_success = Some(at);
@@ -160,6 +184,7 @@ impl MaintenanceHealth {
                         last_error: outcome.last_error.clone(),
                         last_duration: outcome.last_duration,
                         interval: *interval,
+                        last_started: outcome.last_run,
                     },
                 );
             }
@@ -167,11 +192,28 @@ impl MaintenanceHealth {
         jobs
     }
 
+    /// A database compaction started at `at`. Until it ends, and for every
+    /// pass that overlapped it, a pass outlasting its interval is not a
+    /// problem: the compaction held the writes it was waiting on.
+    pub fn compaction_started(&self, at: Timestamp) {
+        self.state.lock().compaction = Some(CompactionWindow {
+            started: at,
+            ended: None,
+        });
+    }
+
+    pub fn compaction_ended(&self, at: Timestamp) {
+        if let Some(window) = self.state.lock().compaction.as_mut() {
+            window.ended = Some(at);
+        }
+    }
+
     pub fn health(&self) -> CollectorHealth {
+        let compaction = self.state.lock().compaction;
         let problems: Vec<String> = self
             .jobs()
             .into_iter()
-            .filter_map(|(job, health)| health.problem(job))
+            .filter_map(|(job, health)| health.problem(job, compaction.as_ref()))
             .collect();
         if problems.is_empty() {
             return CollectorHealth::Healthy;
@@ -414,6 +456,36 @@ mod tests {
         assert!(matches!(health.health(), CollectorHealth::Degraded { .. }));
         health.record(Job::Retention, hour, at(), Duration::from_secs(5), Ok(()));
         assert_eq!(health.health(), CollectorHealth::Healthy);
+    }
+
+    /// A compaction holds every write, so the passes that waited on it are
+    /// slow by design; a slow pass after it, or a failure, still degrades.
+    #[test]
+    fn a_pass_slowed_by_a_compaction_is_maintenance_not_a_problem() {
+        let health = MaintenanceHealth::new();
+        let minute = Duration::from_secs(60);
+        let slow = Duration::from_secs(300);
+        let start = at();
+        health.compaction_started(start);
+        health.record(Job::Retention, minute, start + slow, slow, Ok(()));
+        assert_eq!(health.health(), CollectorHealth::Healthy, "while it runs");
+
+        health.compaction_ended(start + slow);
+        assert_eq!(health.health(), CollectorHealth::Healthy, "the pass overlapped it");
+        for _ in 0..FAILURES_DEGRADED {
+            health.record(Job::Events, minute, start + slow, Duration::ZERO, Err("disk".into()));
+        }
+        assert!(matches!(health.health(), CollectorHealth::Degraded { .. }));
+        health.record(Job::Events, minute, start + slow, Duration::ZERO, Ok(()));
+
+        let later = start + slow + Duration::from_secs(3600);
+        health.record(Job::Retention, minute, later, slow, Ok(()));
+        match health.health() {
+            CollectorHealth::Degraded { reason } => {
+                assert!(reason.contains("store retention pass took 300 s"), "{reason}")
+            }
+            other => panic!("a slow pass after the compaction degrades, got {other:?}"),
+        }
     }
 
     #[tokio::test]

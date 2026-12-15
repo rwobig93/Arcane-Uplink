@@ -1,6 +1,7 @@
 //! Built-in `agent` pillar: status + collector health (Read), log level,
-//! local REST API configuration, storage, GeoIP downloads, restart and app
-//! connection loss reports (Configure) and periodic status pushes.
+//! local REST API configuration, storage, database compaction, GeoIP
+//! downloads, restart and app connection loss reports (Configure) and
+//! periodic status pushes.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -10,8 +11,9 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 use uplink_core::collector::{CollectorRegistry, PrivilegeMode};
 use uplink_proto::agent::{
-    AgentStatus, CollectorStatus, Command, ConfigureCommand, Event, GeoIpView, LocalApiToken,
-    LogLevel, ReadCommand, Response, StorageSettings, Topic, MIN_STATUS_INTERVAL_MS,
+    AgentStatus, CollectorStatus, Command, CompactionView, ConfigureCommand, Event, GeoIpView,
+    LocalApiToken, LogLevel, ReadCommand, Response, StorageSettings, Topic,
+    MIN_STATUS_INTERVAL_MS,
 };
 use uplink_proto::error::{ErrorCode, RemoteError};
 
@@ -66,6 +68,42 @@ impl StorageControl for UnavailableStorage {
 
     async fn set(&self, _settings: StorageSettings) -> Result<StorageSettings, String> {
         Err(STORAGE_UNAVAILABLE.to_string())
+    }
+}
+
+/// The pillar's handle on database compaction (implemented by
+/// `runtime::compaction::StoreCompaction`).
+#[async_trait]
+pub trait CompactionControl: Send + Sync + 'static {
+    async fn view(&self) -> Result<CompactionView, RemoteError>;
+
+    /// Starts a compaction in the background, or joins the one running, and
+    /// returns at once with it running.
+    async fn start(&self) -> Result<CompactionView, RemoteError>;
+}
+
+/// Default for hosts that wire no store: every command is refused as
+/// unimplemented.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnavailableCompaction;
+
+impl UnavailableCompaction {
+    fn refused() -> RemoteError {
+        RemoteError::new(
+            ErrorCode::Unimplemented,
+            "this agent host does not compact a database",
+        )
+    }
+}
+
+#[async_trait]
+impl CompactionControl for UnavailableCompaction {
+    async fn view(&self) -> Result<CompactionView, RemoteError> {
+        Err(Self::refused())
+    }
+
+    async fn start(&self) -> Result<CompactionView, RemoteError> {
+        Err(Self::refused())
     }
 }
 
@@ -191,6 +229,7 @@ pub struct AgentPillarService {
     geoip: Arc<dyn GeoIpControl>,
     shutdown: Option<Arc<dyn ShutdownControl>>,
     connection_loss: ConnectionLossGate,
+    compaction: Arc<dyn CompactionControl>,
 }
 
 impl AgentPillarService {
@@ -206,7 +245,13 @@ impl AgentPillarService {
             geoip: Arc::new(UnavailableGeoIp),
             shutdown: None,
             connection_loss: ConnectionLossGate::new(),
+            compaction: Arc::new(UnavailableCompaction),
         }
+    }
+
+    pub fn with_compaction(mut self, compaction: Arc<dyn CompactionControl>) -> Self {
+        self.compaction = compaction;
+        self
     }
 
     pub fn with_local_api(mut self, local_api: Arc<dyn LocalApiControl>) -> Self {
@@ -334,6 +379,11 @@ impl AgentPillarService {
                 }
                 Ok(Response::Ack)
             }
+            ConfigureCommand::CompactStore => {
+                let view = self.compaction.start().await?;
+                tracing::info!(peer = %ctx.peer, "database compaction requested over ipc");
+                Ok(Response::Compaction(view))
+            }
         }
     }
 }
@@ -359,6 +409,9 @@ impl PillarService for AgentPillarService {
                 self.storage.view().await.map_err(Self::failed)?,
             )),
             Command::Read(ReadCommand::Geoip) => Ok(Response::Geoip(self.geoip.view()?)),
+            Command::Read(ReadCommand::Compaction) => {
+                Ok(Response::Compaction(self.compaction.view().await?))
+            }
             Command::Configure(command) => {
                 // Second, narrower gate than the tier check: on Windows the
                 // commands that make the LocalSystem agent listen (the local
@@ -540,6 +593,88 @@ mod tests {
             Command::Configure(ConfigureCommand::RefreshGeoip),
         ] {
             let err = pillar().handle(command, &ctx).await.unwrap_err();
+            assert_eq!(err.code, ErrorCode::Unimplemented);
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeCompaction {
+        starts: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl CompactionControl for FakeCompaction {
+        async fn view(&self) -> Result<CompactionView, RemoteError> {
+            Ok(CompactionView {
+                reclaims_free_space: self.starts.load(Ordering::SeqCst) > 0,
+                ..CompactionView::default()
+            })
+        }
+
+        async fn start(&self) -> Result<CompactionView, RemoteError> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Ok(CompactionView {
+                running: Some(uplink_proto::agent::CompactionProgress {
+                    phase: uplink_proto::agent::CompactionPhase::Waiting,
+                    started_at_ms: 1,
+                }),
+                ..CompactionView::default()
+            })
+        }
+    }
+
+    fn elevated_ctx() -> RequestContext {
+        RequestContext {
+            peer: PeerCredentials::Windows(WindowsPeer {
+                pid: 4242,
+                user_sid: "S-1-5-21-1-2-3-1001".into(),
+                is_local_system: false,
+                is_elevated_admin: true,
+                is_interactive: true,
+            }),
+            protocol_version: uplink_proto::handshake::PROTOCOL_VERSION,
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_is_read_by_anyone_and_started_only_with_elevation() {
+        let compaction = Arc::new(FakeCompaction::default());
+        let pillar = pillar().with_compaction(compaction.clone());
+
+        let read = pillar
+            .handle(Command::Read(ReadCommand::Compaction), &unelevated_ctx())
+            .await
+            .expect("reading the state is a plain read");
+        assert!(matches!(read, Response::Compaction(view) if view.running.is_none()));
+
+        let err = pillar
+            .handle(
+                Command::Configure(ConfigureCommand::CompactStore),
+                &unelevated_ctx(),
+            )
+            .await
+            .expect_err("compacting holds every user's history writes");
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        assert_eq!(compaction.starts.load(Ordering::SeqCst), 0);
+
+        let started = pillar
+            .handle(
+                Command::Configure(ConfigureCommand::CompactStore),
+                &elevated_ctx(),
+            )
+            .await
+            .expect("an elevated user may compact");
+        assert!(matches!(started, Response::Compaction(view) if view.running.is_some()));
+        assert_eq!(compaction.starts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn compaction_without_a_store_is_unimplemented() {
+        for command in [
+            Command::Read(ReadCommand::Compaction),
+            Command::Configure(ConfigureCommand::CompactStore),
+        ] {
+            let err = pillar().handle(command, &elevated_ctx()).await.unwrap_err();
             assert_eq!(err.code, ErrorCode::Unimplemented);
         }
     }

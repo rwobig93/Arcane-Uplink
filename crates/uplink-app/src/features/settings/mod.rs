@@ -7,6 +7,7 @@
 mod agent;
 pub mod appearance;
 mod client;
+mod compact;
 mod data;
 mod form;
 mod general;
