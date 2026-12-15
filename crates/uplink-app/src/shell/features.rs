@@ -256,8 +256,11 @@ impl Features {
     }
 
     /// Per-frame bookkeeping after a frame of the shell's stream.
-    pub fn on_frame(&mut self, ctx: &AppCtx) {
+    pub fn on_frame(&mut self, ctx: &AppCtx) -> Task<Message> {
         self.events.on_frame(ctx);
+        self.installs
+            .on_frame(ctx)
+            .map(|m| wrap(FeatureMessage::Installs(m)))
     }
 
     /// Re-renders the times the features hold as text after the zone or clock style changed.

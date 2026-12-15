@@ -89,6 +89,8 @@ pub struct TimelineState {
     list_total: usize,
     /// Rows the selection holds before any series is hidden.
     selection_total: usize,
+    /// Events were added since the buckets and rows were last built.
+    stale: bool,
 }
 
 impl TimelineState {
@@ -106,6 +108,7 @@ impl TimelineState {
             list: Vec::new(),
             list_total: 0,
             selection_total: 0,
+            stale: false,
         }
     }
 
@@ -201,12 +204,40 @@ impl TimelineState {
         if self.events.iter().any(|known| known.id == record.id) {
             return false;
         }
+        self.insert_live(record, now_ms);
+        self.rebuild(clock);
+        true
+    }
+
+    /// Like `append`, but leaves the buckets and rows stale until `flush`, for a page nobody
+    /// is looking at. Returns whether the event was new.
+    pub fn append_deferred(&mut self, record: EventRecord, now_ms: i64) -> bool {
+        if self.events.iter().any(|known| known.id == record.id) {
+            return false;
+        }
+        self.insert_live(record, now_ms);
+        self.stale = true;
+        true
+    }
+
+    /// Rebuilds the buckets and rows once if deferred events arrived since the last build.
+    pub fn flush(&mut self, clock: &MotionClock) -> bool {
+        if !self.stale {
+            return false;
+        }
+        self.rebuild(clock);
+        true
+    }
+
+    pub fn is_stale(&self) -> bool {
+        self.stale
+    }
+
+    fn insert_live(&mut self, record: EventRecord, now_ms: i64) {
         self.refresh_range(now_ms);
         self.events.insert(0, record);
         let start = self.range.start_unix_ms;
         self.events.retain(|event| event.ts_unix_ms >= start);
-        self.rebuild(clock);
-        true
     }
 
     /// Applies a brushed range, snapped to bucket edges. Returns whether a selection resulted.
@@ -265,6 +296,7 @@ impl TimelineState {
     }
 
     fn rebuild(&mut self, clock: &MotionClock) {
+        self.stale = false;
         self.size = bucket_size_for(self.range.start_unix_ms, self.range.end_unix_ms);
         self.buckets = bucket_items(
             &self.events,

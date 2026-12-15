@@ -674,10 +674,7 @@ impl App {
                 Task::none()
             }
             Message::ToastTick(_) => Task::none(),
-            Message::Frame(_) => {
-                self.features.on_frame(&self.ctx);
-                Task::none()
-            }
+            Message::Frame(_) => self.features.on_frame(&self.ctx),
             Message::ThemeReload(_) => {
                 self.reload_themes();
                 Task::none()

@@ -34,6 +34,7 @@ use crate::kit::range_picker::TimeRangePreset;
 use crate::kit::tabs::{TabItem, TabsState};
 use crate::kit::toast::ToastOptions;
 use crate::motion::{Animate, Animated, Easing, MotionDuration};
+use crate::features::Route;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::entity_menu::EntityMenuRequest;
 use crate::shell::events_feed::FeedEvent;
@@ -527,20 +528,27 @@ impl State {
         ])
     }
 
-    /// Whether the tab indicator, a new-row highlight or the Timeline chart moves.
+    /// Whether the tab indicator, a new-row highlight or the Timeline chart moves, or events
+    /// that arrived off-route wait for one rebuild. Nothing moves off-route.
     pub fn wants_frames(&self, ctx: &AppCtx) -> bool {
-        self.tabs.is_animating(&ctx.clock)
-            || ctx.clock.any_active(
-                self.highlights
-                    .values()
-                    .map(|highlight| highlight as &dyn Animate)
-                    .chain([self.timeline.chart() as &dyn Animate]),
-            )
+        ctx.route == Route::Events
+            && (self.timeline.is_stale()
+                || self.tabs.is_animating(&ctx.clock)
+                || ctx.clock.any_active(
+                    self.highlights
+                        .values()
+                        .map(|highlight| highlight as &dyn Animate)
+                        .chain([self.timeline.chart() as &dyn Animate]),
+                ))
     }
 
-    /// Drops new-row highlights that finished fading.
+    /// Drops new-row highlights that finished fading and rebuilds a timeline that went stale
+    /// while the page was off-route.
     pub fn on_frame(&mut self, ctx: &AppCtx) {
         let clock = ctx.clock;
+        if ctx.route == Route::Events {
+            self.timeline.flush(&clock);
+        }
         self.highlights
             .retain(|_, highlight| highlight.is_animating(&clock));
     }
@@ -600,11 +608,16 @@ impl State {
     }
 
     fn on_appended(&mut self, record: EventRecord, ctx: &AppCtx) {
+        let on_route = ctx.route == Route::Events;
         if self.timeline_availability == Availability::Ready
             && record.ts_unix_ms >= self.timeline.range().start_unix_ms
         {
-            self.timeline
-                .append(record.clone(), Self::now(), &ctx.clock);
+            if on_route {
+                self.timeline
+                    .append(record.clone(), Self::now(), &ctx.clock);
+            } else {
+                self.timeline.append_deferred(record.clone(), Self::now());
+            }
         }
         let id = record.id;
         let shown = self.filter.matches(&record);
@@ -612,7 +625,7 @@ impl State {
             return;
         }
         self.availability = Availability::Ready;
-        if shown {
+        if shown && on_route {
             let mut highlight = Animated::new(1.0, MotionDuration::Ambient, Easing::EaseOutCubic);
             highlight.set(0.0, &ctx.clock);
             self.highlights.insert(id, highlight);
@@ -1218,6 +1231,7 @@ mod tests {
     #[test]
     fn an_appended_row_is_prepended_counted_and_highlighted() {
         let (_rt, mut ctx, mut state) = state_with(vec![record(1, Criticality::Event, None)]);
+        ctx.route = Route::Events;
         let appended = record(2, Criticality::Event, None);
         let _ = state.update(
             feed(StreamMessage::Event(Event::Appended(appended.clone()))),
@@ -1238,6 +1252,7 @@ mod tests {
     #[test]
     fn a_shell_frame_prunes_highlights_once_they_finish() {
         let (_rt, mut ctx, mut state) = state_with(Vec::new());
+        ctx.route = Route::Events;
         ctx.clock.set_reduced(false);
         let _ = state.update(
             feed(StreamMessage::Event(Event::Appended(record(
@@ -1254,6 +1269,31 @@ mod tests {
             .tick(ctx.clock.now() + std::time::Duration::from_secs(60));
         state.on_frame(&ctx);
         assert!(state.highlights.is_empty());
+    }
+
+    #[test]
+    fn an_event_appended_off_route_requests_no_frames_and_defers_the_timeline() {
+        let (_rt, mut ctx, mut state) = state_with(Vec::new());
+        ctx.clock.set_reduced(false);
+        state.timeline_availability = Availability::Ready;
+        ctx.route = Route::Overview;
+        let mut appended = record(1, Criticality::Event, None);
+        appended.ts_unix_ms = State::now();
+        let _ = state.update(
+            feed(StreamMessage::Event(Event::Appended(appended))),
+            &mut ctx,
+        );
+        assert_eq!(state.log.newest_id(), Some(1));
+        assert!(state.highlights.is_empty());
+        assert!(state.timeline.is_stale());
+        assert!(!state.wants_frames(&ctx));
+        state.on_frame(&ctx);
+        assert!(state.timeline.is_stale(), "no rebuild off-route");
+
+        ctx.route = Route::Events;
+        assert!(state.wants_frames(&ctx));
+        state.on_frame(&ctx);
+        assert!(!state.timeline.is_stale());
     }
 
     #[test]

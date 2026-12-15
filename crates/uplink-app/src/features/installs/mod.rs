@@ -29,6 +29,7 @@ use self::lib::scope::{ScopeRange, TimelineScope};
 use self::menu_state::{MenuReady, MenuTarget};
 use self::reliability::{unavailable_description, ReliabilityState};
 use self::timeline::TimelineState;
+use crate::features::Route;
 use crate::format::ExportFormat;
 use crate::kit::command_block::Copied;
 use crate::kit::context_area::ContextTrigger;
@@ -118,6 +119,12 @@ pub struct State {
     detail_paths: std::collections::HashMap<String, bool>,
     /// The uninstall dialog chosen from a package menu.
     uninstall: Option<UninstallDialog>,
+    /// An install event arrived while the page was off-route; the data is re-read on show.
+    data_stale: bool,
+    /// An inventory read is in flight.
+    reload_in_flight: bool,
+    /// An install event arrived while a read was in flight; one more read follows it.
+    reload_pending: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -232,6 +239,9 @@ impl State {
             detail: None,
             detail_paths: std::collections::HashMap::new(),
             uninstall: None,
+            data_stale: false,
+            reload_in_flight: false,
+            reload_pending: false,
         }
     }
 
@@ -245,7 +255,7 @@ impl State {
                 }
                 Task::none()
             }
-            Message::Pillar(event) => self.on_pillar(event),
+            Message::Pillar(event) => self.on_pillar(event, ctx),
             Message::Tab(index) => {
                 self.tabs.select(index, &ctx.clock);
                 if index == RELIABILITY_TAB && self.availability == Availability::Ready {
@@ -257,6 +267,7 @@ impl State {
             Message::CapabilitiesLoaded(result) => self.on_capabilities(result, ctx),
             Message::InventoryLoaded { generation, result } => {
                 if generation == self.inventory_generation {
+                    self.reload_in_flight = false;
                     match result {
                         Ok(records) => {
                             self.inventory.set_records(records);
@@ -264,6 +275,10 @@ impl State {
                         }
                         Err(failure) => self.inventory_load = Load::from_failure(&failure),
                     }
+                }
+                if self.reload_pending && !self.reload_in_flight {
+                    self.reload_pending = false;
+                    return self.reload_with_reliability();
                 }
                 Task::none()
             }
@@ -801,12 +816,24 @@ impl State {
         ])
     }
 
-    /// Whether the tab indicator or the timeline chart moves.
+    /// Whether the tab indicator or the timeline chart moves, or events that arrived off-route
+    /// wait for a re-read. Nothing moves off-route.
     pub fn wants_frames(&self, ctx: &AppCtx) -> bool {
-        self.tabs.is_animating(&ctx.clock)
-            || ctx
-                .clock
-                .any_active([self.timeline.chart() as &dyn Animate])
+        ctx.route == Route::Installs
+            && (self.data_stale
+                || self.tabs.is_animating(&ctx.clock)
+                || ctx
+                    .clock
+                    .any_active([self.timeline.chart() as &dyn Animate]))
+    }
+
+    /// Re-reads the data once when the page is shown after install events arrived off-route.
+    pub fn on_frame(&mut self, ctx: &AppCtx) -> Task<Message> {
+        if ctx.route == Route::Installs && self.data_stale {
+            self.data_stale = false;
+            return self.request_reload();
+        }
+        Task::none()
     }
 
     /// Formats the loaded times again after the zone or clock style changed.
@@ -825,16 +852,13 @@ impl State {
         self.reload_all()
     }
 
-    fn on_pillar(&mut self, event: PillarEvent) -> Task<Message> {
+    fn on_pillar(&mut self, event: PillarEvent, ctx: &AppCtx) -> Task<Message> {
         if self.subscription != Some(event.subscription) {
             return Task::none();
         }
         match StreamMessage::parse(&event.data) {
             StreamMessage::Event(event) => match event {
-                Event::Install(_) => {
-                    let data = self.reload_data();
-                    Task::batch([data, self.reload_reliability_if_selected()])
-                }
+                Event::Install(_) => self.on_install_event(ctx),
                 Event::CapabilitiesChanged(capabilities) => {
                     self.capabilities = Some(capabilities);
                     Task::none()
@@ -846,6 +870,28 @@ impl State {
             }
             StreamMessage::Error(_) | StreamMessage::Ignored => Task::none(),
         }
+    }
+
+    fn on_install_event(&mut self, ctx: &AppCtx) -> Task<Message> {
+        if ctx.route != Route::Installs {
+            self.data_stale = true;
+            return Task::none();
+        }
+        self.request_reload()
+    }
+
+    /// Starts a read, or queues one behind the read in flight so a burst costs two at most.
+    fn request_reload(&mut self) -> Task<Message> {
+        if self.reload_in_flight {
+            self.reload_pending = true;
+            return Task::none();
+        }
+        self.reload_with_reliability()
+    }
+
+    fn reload_with_reliability(&mut self) -> Task<Message> {
+        let data = self.reload_data();
+        Task::batch([data, self.reload_reliability_if_selected()])
     }
 
     fn on_unavailable(&mut self, failure: Failure) -> Task<Message> {
@@ -964,6 +1010,8 @@ impl State {
     }
 
     fn reload_data(&mut self) -> Task<Message> {
+        self.data_stale = false;
+        self.reload_in_flight = true;
         self.inventory_generation += 1;
         let generation = self.inventory_generation;
         let inventory = Task::perform(self.client.clone().inventory(), move |result| {
@@ -1072,6 +1120,46 @@ mod tests {
             .timeline
             .set_reliability(vec![reliability(ts)], &ctx.clock, &ctx.palette());
         (runtime, ctx, state)
+    }
+
+    #[test]
+    fn an_install_event_off_route_waits_for_the_page_to_be_shown() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        ctx.route = Route::Overview;
+        let generation = state.inventory_generation;
+        let _ = state.on_install_event(&ctx);
+        assert_eq!(state.inventory_generation, generation, "no read off-route");
+        assert!(!state.wants_frames(&ctx));
+        let _ = state.on_frame(&ctx);
+        assert_eq!(state.inventory_generation, generation);
+
+        ctx.route = Route::Installs;
+        assert!(state.wants_frames(&ctx));
+        let _ = state.on_frame(&ctx);
+        assert_eq!(state.inventory_generation, generation + 1);
+        assert!(!state.data_stale);
+    }
+
+    #[test]
+    fn install_events_while_a_read_is_in_flight_coalesce_into_one_more_read() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        ctx.route = Route::Installs;
+        let generation = state.inventory_generation;
+        let _ = state.on_install_event(&ctx);
+        let _ = state.on_install_event(&ctx);
+        let _ = state.on_install_event(&ctx);
+        assert_eq!(state.inventory_generation, generation + 1);
+        assert!(state.reload_pending);
+
+        let _ = state.update(
+            Message::InventoryLoaded {
+                generation: generation + 1,
+                result: Ok(Vec::new()),
+            },
+            &mut ctx,
+        );
+        assert_eq!(state.inventory_generation, generation + 2);
+        assert!(!state.reload_pending);
     }
 
     #[test]
