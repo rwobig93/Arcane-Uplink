@@ -10,9 +10,9 @@ Right-click a row, or select it and press Shift+F10 or the Menu key, to open a m
 
 ## Overview
 
-A summary of the machine: tiles for CPU, Memory, Disk activity, Disk space, Network and Reachability, plus the Recent alerts and Recent software changes lists. Selecting a tile opens the page behind it. "View all alerts" and "View all software" open the full lists. Choose which disk the tiles measure in [Settings](settings.md#appearance).
+A summary of the machine: tiles for CPU, Memory, Disk activity, Disk space, Network and Reachability, plus the Recent alerts, Recent events and Recent software changes lists. Recent events shows the newest events from the last 7 days, without the Log level. Selecting a tile opens the page behind it. "View all alerts", "View all events" and "View all software" open the full lists. Choose which disk the tiles measure in [Settings](settings.md#appearance).
 
-The **Zen** switch at the right of the title row shows each tile on one line, without gauges or sparklines, and lists only the newest alert and the newest software change. The app remembers your choice.
+The **Zen** switch at the right of the title row shows each tile on one line, without gauges or sparklines, and lists only the newest alert, the newest event and the newest software change. The app remembers your choice.
 
 ![The Overview page](images/overview.png)
 
@@ -22,7 +22,7 @@ Tabs:
 
 | Tab | What it shows |
 |---|---|
-| Overview | Live CPU, memory, disk, GPU and network readings |
+| Overview | Live CPU, memory, disk, GPU and network readings, plus CPU, Memory and Disk waiting rings that turn amber at 10% and red at 25%. On Windows the rings are marked "Estimate" |
 | History | Charts of past readings, for the metrics the service has recorded. Charts and sections with no data in the selected range are hidden. In the CPU cores chart the lines connect, and the tooltip lists the busiest cores first. Beside the CPU cores, Memory used and first disk chart sits a per-app chart (CPU by app, Memory by app, and Disk activity by app on Linux or I/O by app on Windows) showing the 10 busiest apps as stacked bars, with "Other" for everything else. Windows services that share one program, such as svchost, appear as separate entries. On Windows, I/O counts disk, network and device traffic; on Linux it counts disk activity only, and without the service running as root only the service user's own processes report it. Each legend entry shows the app's average and peak in the range, and hovering the program name shows its path. Hovering either chart of a pair shows both at the same time. The per-app charts need "Record which apps use CPU, memory and disk" in Settings > Data storage |
 | Processes | Running processes with a name filter, "Show as tree" or "Show as list", and sorting by CPU, Memory, Disk activity (I/O on Windows) or GPU. CPU is the share of the whole PC. A Service column names the Windows service a process hosts. I/O on Windows includes disk, network and device transfers. Right-click a row, or press Shift+F10 or the Menu key, to copy the name, PID or path, open the file location, end the process, or stop or restart its service |
 | Temperatures | Temperatures grouped into CPU / motherboard, GPU, Drives and Battery panels; Drives and Battery appear only when your PC reports them |
