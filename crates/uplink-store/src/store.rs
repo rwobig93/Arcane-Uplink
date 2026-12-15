@@ -52,7 +52,7 @@ pub struct Store {
 
 impl Store {
     /// Opens (creating if necessary) the database at `config.db_path`,
-    /// applies all pending migrations, and spawns the writer task. A
+    /// applies all pending migrations, and starts the writer thread. A
     /// database written by a newer build fails with
     /// [`StoreError::SchemaTooNew`] and is left unchanged.
     pub async fn open(config: StoreConfig) -> Result<Self, StoreError> {
@@ -61,7 +61,7 @@ impl Store {
         }
         let conn = open_writer_connection(&config.db_path)?;
         let pool = ReaderPool::open(&config.db_path, config.reader_pool_size)?;
-        let writer = StoreWriter::spawn(conn, config.writer_batch);
+        let writer = StoreWriter::spawn(conn, config.writer_batch)?;
         Ok(Self {
             config,
             writer,

@@ -2,7 +2,7 @@
 //!
 //! [`Store`] is the single entry point: [`Store::open`] resolves a
 //! [`StoreConfig`] (agent vs degraded location, see `config`), applies
-//! migrations, and spawns the single writer task. From there, callers reach
+//! migrations, and starts the single writer thread. From there, callers reach
 //! typed, per-domain repositories (`Store::metrics()`, `Store::installs()`,
 //! `Store::network()`, `Store::probes()`, `Store::alerts()`,
 //! `Store::settings()`, `Store::app_identities()`) rather than writing SQL against the schema

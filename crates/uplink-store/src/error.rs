@@ -21,7 +21,7 @@ pub enum StoreError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
-    #[error("store writer task is no longer running")]
+    #[error("store writer is no longer running")]
     WriterClosed,
 
     #[error("batched write failed: {0}")]
