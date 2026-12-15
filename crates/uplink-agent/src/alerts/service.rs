@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -12,7 +13,7 @@ use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, Mutex};
 use uplink_collectors::error::PersistError;
-use uplink_collectors::service::{settings_key, SettingsStore};
+use uplink_collectors::service::{settings_key, LagCounter, SettingsStore};
 use uplink_proto::alerts::{
     AlertFilter, AlertInput, AlertRecord, AlertState, BulkAlertFailure, BulkAlertResult,
     ChannelConfig, ChannelView, Command, ConfigureCommand, Event, ExclusionField, ExclusionPattern,
@@ -42,6 +43,9 @@ const RULES: &str = "rules";
 const CHANNELS: &str = "channels";
 const QUIET_HOURS: &str = "quiet_hours";
 const EVENT_BUFFER: usize = 64;
+
+/// At most one subscriber-lag warning per this interval.
+const LAG_WARN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Delivers toasts to UI sessions subscribed to `Topic::Toasts`.
 pub struct BroadcastToastSink {
@@ -878,11 +882,21 @@ impl AlertsHub {
 
 pub struct AlertsService {
     hub: Arc<AlertsHub>,
+    /// Lifecycle and toast messages subscribers missed by falling behind.
+    lag: Arc<LagCounter>,
 }
 
 impl AlertsService {
     pub fn new(hub: Arc<AlertsHub>) -> Self {
-        Self { hub }
+        Self {
+            hub,
+            lag: Arc::new(LagCounter::new("alerts stream", LAG_WARN_INTERVAL)),
+        }
+    }
+
+    /// Messages alert subscribers missed by falling behind, ever.
+    pub fn lagged_total(&self) -> u64 {
+        self.lag.missed_total()
     }
 
     fn read_error(err: PersistenceError) -> RemoteError {
@@ -901,6 +915,7 @@ impl AlertsService {
     fn forward<E: Clone + Send + 'static>(
         mut source: broadcast::Receiver<E>,
         map: fn(E) -> Event,
+        lag: Arc<LagCounter>,
     ) -> mpsc::Receiver<Event> {
         let (tx, rx) = mpsc::channel(EVENT_BUFFER);
         tokio::spawn(async move {
@@ -914,7 +929,7 @@ impl AlertsService {
                             }
                         }
                         Err(RecvError::Lagged(skipped)) => {
-                            tracing::debug!(skipped, "alerts subscriber lagged");
+                            lag.record(skipped);
                         }
                         Err(RecvError::Closed) => break,
                     },
@@ -1000,8 +1015,8 @@ impl PillarService for AlertsService {
         _ctx: &RequestContext,
     ) -> Result<mpsc::Receiver<Event>, RemoteError> {
         Ok(match topic {
-            Topic::Lifecycle => Self::forward(self.hub.lifecycle.subscribe(), |event| event),
-            Topic::Toasts => Self::forward(self.hub.toasts.tx.subscribe(), Event::Toast),
+            Topic::Lifecycle => Self::forward(self.hub.lifecycle.subscribe(), |event| event, self.lag.clone()),
+            Topic::Toasts => Self::forward(self.hub.toasts.tx.subscribe(), Event::Toast, self.lag.clone()),
         })
     }
 }

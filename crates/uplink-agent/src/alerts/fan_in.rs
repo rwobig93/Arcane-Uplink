@@ -265,6 +265,8 @@ mod tests {
         );
         assert!(lanes.is_empty());
         assert_eq!(sink.dropped_total(), 1);
+        assert_eq!(sink.dropped_metrics_total(), 1);
+        assert_eq!(sink.dropped_events_total(), 0);
     }
 
     #[tokio::test]

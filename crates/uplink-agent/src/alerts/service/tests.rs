@@ -276,6 +276,37 @@ async fn fired_inputs_publish_lifecycle_records() {
 }
 
 #[tokio::test]
+async fn a_lagging_lifecycle_subscriber_is_counted_and_keeps_receiving() {
+    let temp = TempStore::open().await;
+    let hub = hub(&temp, Arc::new(MemorySettingsStore::default())).await;
+    hub.configure(ConfigureCommand::UpsertRule(rule()), None)
+        .await
+        .unwrap();
+    let mut seed = hub.lifecycle.subscribe();
+    hub.handle_input(&cpu(95.0, 1_000)).await;
+    let record = fired(seed.try_recv().unwrap());
+
+    let service = AlertsService::new(hub.clone());
+    let mut stream = service
+        .subscribe(Topic::Lifecycle, &ctx(false))
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    for _ in 0..200 {
+        let _ = hub.lifecycle.send(Event::Fired(record.clone()));
+        tokio::task::yield_now().await;
+    }
+    let mut received = 0;
+    while let Ok(Some(_)) =
+        tokio::time::timeout(std::time::Duration::from_millis(300), stream.recv()).await
+    {
+        received += 1;
+    }
+    assert!(received > 0, "the subscription survives a lag");
+    assert!(service.lagged_total() > 0);
+}
+
+#[tokio::test]
 async fn a_fired_user_alert_writes_no_event_log_row() {
     use crate::alerts::fan_in::AlertFanIn;
     use crate::events::EventSink;

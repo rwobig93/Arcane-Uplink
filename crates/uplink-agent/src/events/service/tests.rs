@@ -769,6 +769,28 @@ async fn a_lagging_stream_subscriber_is_told_to_refresh_read_state() {
     assert_eq!(next(&mut stream).await, Event::ReadStateChanged);
 }
 #[tokio::test]
+async fn a_subscriber_that_misses_appended_events_is_told_to_reload_and_counted() {
+    let (fixture, service) = service().await;
+    let alice = unix_user(1000);
+    let mut stream = service.subscribe(Topic::Stream, &alice).await.expect("sub");
+    // Let the forwarding task park on the broadcast before flooding it.
+    tokio::task::yield_now().await;
+    for _ in 0..200 {
+        fixture
+            .hub
+            .record(draft(EventKind::InstallAdded))
+            .await
+            .expect("stored");
+    }
+    let mut saw_reload = false;
+    while let Ok(Some(event)) = tokio::time::timeout(QUIET, stream.recv()).await {
+        saw_reload |= event == Event::ReadStateChanged;
+    }
+    assert!(saw_reload);
+    assert!(service.stream_lagged_total() > 0);
+}
+
+#[tokio::test]
 async fn an_accepted_change_writes_one_audit_line_without_path_values() {
     let (_fixture, service) = service().await;
     let captured = Captured::default();

@@ -77,17 +77,19 @@ impl EventsHealth {
 
     fn health_at(&self, now: Instant) -> CollectorHealth {
         // Every watch must observe, so the windows stay current.
-        let lost: Vec<&'static str> = self
+        let lost: Vec<String> = self
             .watches
             .iter()
-            .filter(|watch| watch.recent(now) > 0)
-            .map(|watch| watch.reason)
+            .filter_map(|watch| match watch.recent(now) {
+                0 => None,
+                count => Some(format!("{} ({count})", watch.reason)),
+            })
             .collect();
-        match lost.first() {
-            Some(reason) => CollectorHealth::Degraded {
-                reason: (*reason).to_owned(),
+        match lost.is_empty() {
+            true => CollectorHealth::Healthy,
+            false => CollectorHealth::Degraded {
+                reason: lost.join(", "),
             },
-            None => CollectorHealth::Healthy,
         }
     }
 }
@@ -128,7 +130,7 @@ mod tests {
         store.fetch_add(2, Ordering::Relaxed);
         assert_eq!(
             reason(health.health_at(at(10))).as_deref(),
-            Some(STORE_REASON)
+            Some("store write failed (2)")
         );
         assert!(reason(health.health_at(at(20))).is_some());
         assert_eq!(
@@ -146,7 +148,26 @@ mod tests {
         queue.fetch_add(1, Ordering::Relaxed);
         assert_eq!(
             reason(health.health_at(start + Duration::from_secs(1))).as_deref(),
-            Some(QUEUE_REASON)
+            Some("queue full (1)")
+        );
+    }
+
+    #[test]
+    fn every_active_reason_is_listed_with_its_count() {
+        let store = Arc::new(AtomicU64::new(0));
+        let queue = Arc::new(AtomicU64::new(0));
+        let (s, q) = (store.clone(), queue.clone());
+        let start = Instant::now();
+        let health = EventsHealth::from_totals(
+            start,
+            move || s.load(Ordering::Relaxed),
+            move || q.load(Ordering::Relaxed),
+        );
+        store.fetch_add(3, Ordering::Relaxed);
+        queue.fetch_add(7, Ordering::Relaxed);
+        assert_eq!(
+            reason(health.health_at(start + Duration::from_secs(1))).as_deref(),
+            Some("store write failed (3), queue full (7)")
         );
     }
 

@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::broadcast::error::RecvError;
+use uplink_collectors::service::LagCounter;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use uplink_proto::error::{ErrorCode, RemoteError};
@@ -33,7 +34,10 @@ pub const MAX_LIST_KINDS: usize = 64;
 /// Unread count updates are sent at most this often per subscription.
 pub const UNREAD_COUNT_MIN_INTERVAL: Duration = Duration::from_millis(250);
 
-const SUBSCRIPTION_BUFFER: usize = 16;
+const SUBSCRIPTION_BUFFER: usize = 64;
+
+/// At most one subscriber-lag warning per this interval.
+const LAG_WARN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Refusal for a `SetSettings` whose `system_files` differ from the stored
 /// ones.
@@ -224,6 +228,8 @@ pub struct EventsService {
     /// Held from reading the stored settings to storing the new ones, so a
     /// request is classified against the settings it actually replaces.
     settings_lock: tokio::sync::Mutex<()>,
+    /// Appended events that stream subscribers missed by falling behind.
+    stream_lag: Arc<LagCounter>,
 }
 
 impl EventsService {
@@ -231,7 +237,13 @@ impl EventsService {
         Self {
             hub,
             settings_lock: tokio::sync::Mutex::new(()),
+            stream_lag: Arc::new(LagCounter::new("events stream", LAG_WARN_INTERVAL)),
         }
+    }
+
+    /// Appended events stream subscribers missed by falling behind, ever.
+    pub fn stream_lagged_total(&self) -> u64 {
+        self.stream_lag.missed_total()
     }
 
     fn bad_request(message: String) -> RemoteError {
@@ -328,7 +340,9 @@ impl EventsService {
 
     /// Appended events, plus `ReadStateChanged` when `user` changes read
     /// state from any session.
-    fn stream(hub: &EventsHub, user: UserKey) -> mpsc::Receiver<Event> {
+    /// A subscriber that lags is sent `ReadStateChanged`, which makes the app
+    /// reload what it shows and so recover the events it missed.
+    fn stream(hub: &EventsHub, user: UserKey, lag: Arc<LagCounter>) -> mpsc::Receiver<Event> {
         let mut appended = hub.subscribe_stream();
         let mut read_changes = hub.subscribe_read_changes();
         let (tx, rx) = mpsc::channel(SUBSCRIPTION_BUFFER);
@@ -339,8 +353,8 @@ impl EventsService {
                     record = appended.recv() => match record {
                         Ok(record) => Event::Appended(record),
                         Err(RecvError::Lagged(skipped)) => {
-                            tracing::debug!(skipped, "events stream subscriber lagged");
-                            continue;
+                            lag.record(skipped);
+                            Event::ReadStateChanged
                         }
                         Err(RecvError::Closed) => break,
                     },
@@ -463,7 +477,7 @@ impl PillarService for EventsService {
         let user = UserKey::of(&ctx.peer);
         self.hub.ensure_user(&user).await?;
         Ok(match topic {
-            Topic::Stream => Self::stream(&self.hub, user),
+            Topic::Stream => Self::stream(&self.hub, user, self.stream_lag.clone()),
             Topic::UnreadCount => Self::unread_count(self.hub.clone(), user),
         })
     }

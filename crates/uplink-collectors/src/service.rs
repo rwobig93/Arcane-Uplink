@@ -27,8 +27,9 @@
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
@@ -163,6 +164,123 @@ impl AlertLanes {
     }
 }
 
+/// Admits one log line per interval, so a persistent fault cannot flood the
+/// log.
+#[derive(Debug)]
+pub struct WarnGate {
+    interval: Duration,
+    last: Mutex<Option<Instant>>,
+}
+
+impl WarnGate {
+    pub const fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last: Mutex::new(None),
+        }
+    }
+
+    /// `true` when no call was admitted within the interval before `now`.
+    pub fn admit_at(&self, now: Instant) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(|err| err.into_inner());
+        let due = last.is_none_or(|at| now.saturating_duration_since(at) >= self.interval);
+        if due {
+            *last = Some(now);
+        }
+        due
+    }
+
+    pub fn admit(&self) -> bool {
+        self.admit_at(Instant::now())
+    }
+}
+
+/// Messages a broadcast subscriber missed because it fell behind, with a
+/// rate-limited warning.
+#[derive(Debug)]
+pub struct LagCounter {
+    subscriber: &'static str,
+    missed: AtomicU64,
+    warn: WarnGate,
+}
+
+impl LagCounter {
+    pub const fn new(subscriber: &'static str, warn_interval: Duration) -> Self {
+        Self {
+            subscriber,
+            missed: AtomicU64::new(0),
+            warn: WarnGate::new(warn_interval),
+        }
+    }
+
+    /// Counts `skipped` missed messages and warns unless a warning went out
+    /// within the interval.
+    pub fn record(&self, skipped: u64) {
+        let total = self.missed.fetch_add(skipped, Ordering::Relaxed) + skipped;
+        if self.warn.admit() {
+            tracing::warn!(
+                subscriber = self.subscriber,
+                skipped,
+                total,
+                "subscriber lagged and missed messages"
+            );
+        }
+    }
+
+    /// Messages missed since creation.
+    pub fn missed_total(&self) -> u64 {
+        self.missed.load(Ordering::Relaxed)
+    }
+}
+
+/// At most one lane-drop warning per lane in this interval.
+const LANE_DROP_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Inputs dropped from one alert lane, with a rate-limited warning.
+#[derive(Debug)]
+struct LaneDrops {
+    lane: &'static str,
+    total: AtomicU64,
+    warn: WarnGate,
+}
+
+impl LaneDrops {
+    fn new(lane: &'static str) -> Self {
+        Self {
+            lane,
+            total: AtomicU64::new(0),
+            warn: WarnGate::new(LANE_DROP_WARN_INTERVAL),
+        }
+    }
+
+    fn record(&self) {
+        let total = self.total.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.warn.admit() {
+            tracing::warn!(
+                lane = self.lane,
+                total,
+                "alert input dropped because the lane queue is full"
+            );
+        }
+    }
+}
+
+/// Per-lane drop counters shared by every clone of one sink.
+#[derive(Debug)]
+struct LaneDropCounters {
+    metrics: LaneDrops,
+    events: LaneDrops,
+}
+
+impl Default for LaneDropCounters {
+    fn default() -> Self {
+        Self {
+            metrics: LaneDrops::new("metric"),
+            events: LaneDrops::new("event"),
+        }
+    }
+}
+
 /// Non-blocking producer handle into the alert engine. Never blocks a
 /// collection hot path: when the engine's queue is full the input is dropped
 /// and counted. Plain clones share one source counter; [`AlertSink::for_source`]
@@ -174,6 +292,7 @@ pub struct AlertSink {
     watched: Option<watch::Receiver<Arc<HashSet<String>>>>,
     source: Arc<WindowedTally>,
     total: Arc<WindowedTally>,
+    lane_drops: Arc<LaneDropCounters>,
 }
 
 impl AlertSink {
@@ -190,6 +309,7 @@ impl AlertSink {
             watched: None,
             source: Arc::default(),
             total: Arc::default(),
+            lane_drops: Arc::default(),
         }
     }
 
@@ -200,6 +320,7 @@ impl AlertSink {
             watched: None,
             source: Arc::default(),
             total: Arc::default(),
+            lane_drops: Arc::default(),
         }
     }
 
@@ -210,6 +331,7 @@ impl AlertSink {
             watched: self.watched.clone(),
             source: Arc::default(),
             total: self.total.clone(),
+            lane_drops: self.lane_drops.clone(),
         }
     }
 
@@ -240,11 +362,16 @@ impl AlertSink {
         let Some(lanes) = &self.tx else {
             return false;
         };
+        let is_metric = matches!(input, AlertInput::Metric { .. });
         match lanes.lane_for(&input).try_send(input) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.source.record();
                 self.total.record();
+                match is_metric {
+                    true => self.lane_drops.metrics.record(),
+                    false => self.lane_drops.events.record(),
+                }
                 false
             }
             Err(mpsc::error::TrySendError::Closed(_)) => false,
@@ -259,6 +386,18 @@ impl AlertSink {
     /// Inputs dropped across every source, ever.
     pub fn dropped_total(&self) -> u64 {
         self.total.total()
+    }
+
+    /// Metric samples dropped across every source because the metric lane was
+    /// full, ever.
+    pub fn dropped_metrics_total(&self) -> u64 {
+        self.lane_drops.metrics.total.load(Ordering::Relaxed)
+    }
+
+    /// Events dropped across every source because the event lane was full,
+    /// ever.
+    pub fn dropped_events_total(&self) -> u64 {
+        self.lane_drops.events.total.load(Ordering::Relaxed)
     }
 
     /// This source's drops within the health window ending at `now`
@@ -493,6 +632,37 @@ mod tests {
             Ok(AlertInput::Metric { .. })
         ));
         assert_eq!(sink.dropped(), 1);
+    }
+
+    #[tokio::test]
+    async fn drops_are_counted_per_lane_across_sources() {
+        let (metrics_tx, _metrics) = mpsc::channel(1);
+        let (events_tx, _events) = mpsc::channel(1);
+        let root = AlertSink::with_lanes(metrics_tx, events_tx);
+        let source = root.for_source();
+        let health = || AlertInput::CollectorHealth {
+            collector: "network".into(),
+            health: uplink_core::collector::CollectorHealth::Healthy,
+            ts_unix_ms: 0,
+        };
+        assert!(source.emit(metric()));
+        assert!(!source.emit(metric()));
+        assert!(!root.emit(metric()));
+        assert!(root.emit(health()));
+        assert!(!root.emit(health()));
+        assert_eq!(root.dropped_metrics_total(), 2);
+        assert_eq!(root.dropped_events_total(), 1);
+        assert_eq!(source.dropped_metrics_total(), 2);
+    }
+
+    #[test]
+    fn a_warn_gate_admits_once_per_interval() {
+        let gate = WarnGate::new(Duration::from_secs(60));
+        let start = Instant::now();
+        assert!(gate.admit_at(start));
+        assert!(!gate.admit_at(start + Duration::from_secs(59)));
+        assert!(gate.admit_at(start + Duration::from_secs(60)));
+        assert!(!gate.admit_at(start + Duration::from_secs(61)));
     }
 
     #[tokio::test]
