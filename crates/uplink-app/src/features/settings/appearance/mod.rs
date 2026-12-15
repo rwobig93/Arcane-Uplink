@@ -9,7 +9,6 @@ mod view;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use iced::keyboard::Event as KeyEvent;
 use iced::{Element, Event, Subscription, Task};
@@ -25,9 +24,6 @@ use crate::kit::toast::{ToastKind, ToastOptions};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::color::{parse_hex, to_hex};
 use crate::theme::{Palette, ThemeIssue, ThemeSpec, DEFAULT_THEME_ID};
-
-/// How often the gallery re-reads the registry, which the directory watch swaps underneath it.
-const REFRESH: Duration = Duration::from_millis(750);
 
 /// One theme in the gallery.
 #[derive(Debug, Clone, PartialEq)]
@@ -89,7 +85,6 @@ pub struct State {
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    Refresh,
     Noop,
     Select(String),
     Duplicate(String),
@@ -181,7 +176,6 @@ impl State {
     pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
         match message {
             Message::Noop => {}
-            Message::Refresh => self.refresh(ctx),
             Message::Select(id) => {
                 if self.editor.as_ref().is_some_and(|e| e.draft.id() != id) {
                     self.close_editor(ctx);
@@ -324,7 +318,7 @@ impl State {
     }
 
     pub fn subscription(&self, _ctx: &AppCtx) -> Subscription<Message> {
-        let mut subscriptions = vec![iced::time::every(REFRESH).map(|_| Message::Refresh)];
+        let mut subscriptions = Vec::new();
         if self.editor.is_some() || self.confirm_delete.is_some() {
             subscriptions.push(iced::event::listen_with(|event, _, _| match event {
                 Event::Keyboard(KeyEvent::KeyPressed { key, .. }) if modal::is_escape(&key) => {
@@ -336,9 +330,9 @@ impl State {
         Subscription::batch(subscriptions)
     }
 
-    /// Re-reads the theme list, and puts the draft back on screen if a directory reload
-    /// replaced it with the file on disk.
-    fn refresh(&mut self, ctx: &mut AppCtx) {
+    /// Re-reads the theme list after the directory watch swapped the registry, and puts the
+    /// draft back on screen if the reload replaced it with the file on disk.
+    pub fn on_theme_reload(&mut self, ctx: &mut AppCtx) {
         self.sync_lists(ctx);
         let showing_draft = self.editor.as_ref().is_some_and(|e| {
             ctx.theme

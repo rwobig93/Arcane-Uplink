@@ -1,6 +1,8 @@
 //! Subscriptions and live pillar events: activity tracking, the Runs and Events topics, and
 //! whether the screen needs animation frames.
 
+use std::time::Duration;
+
 use iced::futures::{stream, Stream, StreamExt};
 use iced::{keyboard, Subscription, Task};
 use uplink_proto::client::ConnectionStatus;
@@ -16,10 +18,18 @@ use crate::motion::{Animate, MotionClock};
 use crate::shell::ctx::AppCtx;
 use crate::shell::pillar::PillarEvent;
 
+/// Redraw pace of the status dot of a down target, about 15 fps.
+const STATUS_PULSE: Duration = Duration::from_millis(66);
+
 impl State {
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
         let connected = matches!(ctx.connection, ConnectionStatus::Connected { .. });
-        let visible = ctx.route == Route::Reachability;
+        let visible = Self::shown(ctx);
+        let pulse = if visible && self.pulses_status(&ctx.clock) {
+            iced::time::every(STATUS_PULSE).map(Message::Pulse)
+        } else {
+            Subscription::none()
+        };
         let escape = if self.listens_for_escape() {
             iced::event::listen_with(escape_pressed)
         } else {
@@ -32,9 +42,21 @@ impl State {
         };
         Subscription::batch([
             Subscription::run_with((connected, visible), activity_changes),
+            pulse,
             escape,
             hop_keys,
         ])
+    }
+
+    /// The screen is on the Reachability route in a visible main window.
+    fn shown(ctx: &AppCtx) -> bool {
+        ctx.route == Route::Reachability && ctx.main_visible
+    }
+
+    /// Whether a down target's status dot pulses; it redraws on its own timer rather than
+    /// holding the shell's frame stream.
+    fn pulses_status(&self, clock: &MotionClock) -> bool {
+        self.tabs.selected() == STATUS_TAB && !clock.reduced() && self.has_down_target()
     }
 
     /// Whether a dialog is open that Escape dismisses.
@@ -48,7 +70,7 @@ impl State {
 
     /// Whether the shown screen moves.
     pub fn wants_frames(&self, ctx: &AppCtx) -> bool {
-        ctx.route == Route::Reachability && self.needs_frames(&ctx.clock)
+        Self::shown(ctx) && self.needs_frames(&ctx.clock)
     }
 
     pub(super) fn needs_frames(&self, clock: &MotionClock) -> bool {
@@ -56,7 +78,6 @@ impl State {
             return true;
         }
         match self.tabs.selected() {
-            STATUS_TAB => !clock.reduced() && self.has_down_target(),
             PATH_TAB => self.path_graph.needs_frames(clock),
             HISTORY_TAB => clock.any_active([
                 &self.latency_chart as &dyn Animate,

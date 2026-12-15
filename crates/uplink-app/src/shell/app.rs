@@ -677,6 +677,7 @@ impl App {
             Message::Frame(_) => self.features.on_frame(&self.ctx),
             Message::ThemeReload(_) => {
                 self.reload_themes();
+                self.features.on_theme_reload(&mut self.ctx);
                 Task::none()
             }
             Message::WindowOpened(id) => self.on_window_opened(id),

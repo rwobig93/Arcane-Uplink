@@ -34,6 +34,7 @@ impl State {
     pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
         match message {
             Message::Activity { connected, visible } => self.on_activity(connected, visible, ctx),
+            Message::Pulse(_) => Task::none(),
             Message::Pillar(event) => self.on_pillar(event, ctx),
             Message::Escape => {
                 if self.pending_delete.is_some() && !self.deleting {

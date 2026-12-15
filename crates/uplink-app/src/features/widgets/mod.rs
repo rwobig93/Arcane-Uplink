@@ -326,7 +326,7 @@ impl State {
 
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
         Subscription::batch([
-            if ctx.route == Route::Widgets {
+            if ctx.route == Route::Widgets && ctx.main_visible {
                 iced::time::every(POLL_INTERVAL).map(|_| Message::Poll)
             } else {
                 Subscription::none()

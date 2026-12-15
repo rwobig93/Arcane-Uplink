@@ -218,6 +218,8 @@ pub enum Message {
         connected: bool,
         visible: bool,
     },
+    /// Redraws the pulsing status dot of a down target.
+    Pulse(std::time::Instant),
     Pillar(PillarEvent),
     Escape,
     Tab(usize),

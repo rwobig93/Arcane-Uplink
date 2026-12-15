@@ -105,6 +105,34 @@ fn a_lossy_path_holds_app_frames_only_while_its_layout_eases() {
     }
 }
 
+#[test]
+fn a_down_target_pulses_on_its_own_timer_only_while_the_screen_is_visible() {
+    use iced::advanced::subscription::into_recipes;
+
+    let (_rt, mut ctx, mut state) = state();
+    ctx.route = crate::features::Route::Reachability;
+    ctx.main_visible = true;
+    ctx.clock.set_reduced(false);
+    let mut down = status("a", None);
+    down.state = TargetState::Down;
+    let _ = state.update(Message::TargetsLoaded(Ok(vec![down])), &mut ctx);
+    assert_eq!(state.tabs.selected(), STATUS_TAB);
+    assert!(state.has_down_target());
+    assert!(
+        !state.needs_frames(&ctx.clock),
+        "the pulse must not hold the shell frame stream"
+    );
+    let pulsing = into_recipes(state.subscription(&ctx)).len();
+
+    ctx.main_visible = false;
+    assert_eq!(
+        into_recipes(state.subscription(&ctx)).len(),
+        pulsing - 1,
+        "a hidden window drops the pulse timer"
+    );
+    assert!(!state.wants_frames(&ctx));
+}
+
 fn hop_failure_record(ts: i64) -> ReachabilityEventRecord {
     ReachabilityEventRecord {
         event: ReachabilityEvent::HopFailure {

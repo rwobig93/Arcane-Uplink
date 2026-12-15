@@ -204,7 +204,7 @@ impl State {
 
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
         let connected = matches!(ctx.connection, ConnectionStatus::Connected { .. });
-        let visible = ctx.route == Route::Overview;
+        let visible = Self::shown(ctx);
         let pulse = if self.frame_demand(ctx) == FrameDemand::Slow {
             iced::time::every(SLOW_PULSE).map(Message::Pulse)
         } else {
@@ -221,9 +221,14 @@ impl State {
         self.frame_demand(ctx) == FrameDemand::Full
     }
 
+    /// The screen is on the Overview route in a visible main window.
+    fn shown(ctx: &AppCtx) -> bool {
+        ctx.route == Route::Overview && ctx.main_visible
+    }
+
     fn frame_demand(&self, ctx: &AppCtx) -> FrameDemand {
         FrameDemand::decide(
-            ctx.route == Route::Overview,
+            Self::shown(ctx),
             ctx.clock.reduced(),
             matches!(ctx.connection, ConnectionStatus::Connected { .. }),
             self.any_loading(),
@@ -499,6 +504,21 @@ mod tests {
         ctx.route = Route::Overview;
         let _ = state.update(Message::Zen(true), &mut ctx);
         assert!(!state.wants_frames(&ctx));
+    }
+
+    #[test]
+    fn a_hidden_main_window_does_not_show_the_screen() {
+        let (_runtime, mut ctx, state) = state();
+        ctx.route = Route::Overview;
+        ctx.main_visible = true;
+        assert!(State::shown(&ctx));
+        ctx.main_visible = false;
+        assert!(!State::shown(&ctx));
+        assert_eq!(state.frame_demand(&ctx), FrameDemand::None);
+        assert!(!state.wants_frames(&ctx));
+        ctx.main_visible = true;
+        ctx.route = Route::Resources;
+        assert!(!State::shown(&ctx));
     }
 
     #[test]

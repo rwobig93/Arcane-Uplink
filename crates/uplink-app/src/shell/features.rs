@@ -263,6 +263,12 @@ impl Features {
             .map(|m| wrap(FeatureMessage::Installs(m)))
     }
 
+    /// Refreshes what the features keep of the theme registry after the directory watch
+    /// reloaded it.
+    pub fn on_theme_reload(&mut self, ctx: &mut AppCtx) {
+        self.settings.on_theme_reload(ctx);
+    }
+
     /// Re-renders the times the features hold as text after the zone or clock style changed.
     pub fn on_time_settings_changed(&mut self, ctx: &AppCtx) {
         self.events.on_time_settings_changed(ctx);

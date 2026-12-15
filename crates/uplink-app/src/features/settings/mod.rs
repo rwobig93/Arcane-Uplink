@@ -272,7 +272,7 @@ impl State {
     }
 
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
-        let shown = ctx.route == Route::Settings;
+        let shown = ctx.route == Route::Settings && ctx.main_visible;
         let connected = matches!(ctx.connection, ConnectionStatus::Connected { .. });
         let mut subscriptions = vec![Subscription::run_with((connected, shown), entered)];
         if shown && self.tab == Tab::Appearance {
@@ -282,6 +282,11 @@ impl State {
             subscriptions.push(iced::event::listen_with(restart_escape));
         }
         Subscription::batch(subscriptions)
+    }
+
+    /// The theme directory watch reloaded the registry.
+    pub fn on_theme_reload(&mut self, ctx: &mut AppCtx) {
+        self.appearance.on_theme_reload(ctx);
     }
 
     /// Whether the shown tab indicator moves.
