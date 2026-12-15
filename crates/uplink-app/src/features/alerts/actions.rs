@@ -18,6 +18,9 @@ impl State {
     }
 
     pub(super) fn on_pillar(&mut self, event: PillarEvent) -> Task<Message> {
+        if event.is_resync() {
+            return self.reload_alerts();
+        }
         if self.lifecycle_sub != Some(event.subscription) {
             return Task::none();
         }

@@ -853,6 +853,9 @@ impl State {
     }
 
     fn on_pillar(&mut self, event: PillarEvent, ctx: &AppCtx) -> Task<Message> {
+        if event.is_resync() {
+            return self.on_install_event(ctx);
+        }
         if self.subscription != Some(event.subscription) {
             return Task::none();
         }
@@ -1160,6 +1163,22 @@ mod tests {
         );
         assert_eq!(state.inventory_generation, generation + 2);
         assert!(!state.reload_pending);
+    }
+
+    #[test]
+    fn a_lagged_subscription_reloads_once_on_the_page_and_waits_off_it() {
+        let (_rt, mut ctx, mut state) = state_with_records();
+        ctx.route = Route::Overview;
+        let generation = state.inventory_generation;
+        let _ = state.on_pillar(PillarEvent::resync(), &ctx);
+        assert_eq!(state.inventory_generation, generation);
+        assert!(state.data_stale);
+
+        ctx.route = Route::Installs;
+        let _ = state.on_pillar(PillarEvent::resync(), &ctx);
+        let _ = state.on_pillar(PillarEvent::resync(), &ctx);
+        assert_eq!(state.inventory_generation, generation + 1);
+        assert!(state.reload_pending);
     }
 
     #[test]

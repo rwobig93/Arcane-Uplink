@@ -287,6 +287,10 @@ impl State {
         self.subs.alerts = self.client.subscribe_alerts(OWNER);
         self.subs.events = self.client.subscribe_events(OWNER);
         self.subs.installs = self.client.subscribe_installs(OWNER);
+        self.reload_everything()
+    }
+
+    fn reload_everything(&mut self) -> Task<Message> {
         Task::batch([
             Task::perform(self.client.clone().resource_snapshot(), |result| {
                 Message::Resources(result.map(Box::new))
@@ -302,6 +306,14 @@ impl State {
     }
 
     fn on_pillar(&mut self, event: PillarEvent, ctx: &mut AppCtx) -> Task<Message> {
+        if event.is_resync() {
+            // Hidden or off-route the subscriptions are closed and showing reloads everything.
+            return if Self::shown(ctx) {
+                self.reload_everything()
+            } else {
+                Task::none()
+            };
+        }
         let id = Some(event.subscription);
         if id == self.subs.resources {
             match StreamMessage::<resources::Event>::parse(&event.data) {
@@ -519,6 +531,19 @@ mod tests {
         ctx.main_visible = true;
         ctx.route = Route::Resources;
         assert!(!State::shown(&ctx));
+    }
+
+    #[test]
+    fn a_lagged_subscription_reloads_the_shown_screen_and_not_a_hidden_one() {
+        let (_runtime, mut ctx, mut state) = state();
+        ctx.route = Route::Overview;
+        ctx.main_visible = false;
+        let hidden = state.on_pillar(PillarEvent::resync(), &mut ctx);
+        assert_eq!(hidden.units(), 0);
+        ctx.main_visible = true;
+        let shown = state.on_pillar(PillarEvent::resync(), &mut ctx);
+        assert!(shown.units() > 0);
+        assert!(state.targets_loaded.is_some());
     }
 
     #[test]

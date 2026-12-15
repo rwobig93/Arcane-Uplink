@@ -132,6 +132,14 @@ impl State {
     }
 
     pub(super) fn on_pillar(&mut self, event: PillarEvent, ctx: &mut AppCtx) -> Task<Message> {
+        if event.is_resync() {
+            // Hidden or off-route the subscriptions are closed and showing reloads everything.
+            return if Self::shown(ctx) && self.visible {
+                self.reload_all()
+            } else {
+                Task::none()
+            };
+        }
         let from_runs = self.runs_sub == Some(event.subscription);
         let from_events = self.events_sub == Some(event.subscription);
         if !from_runs && !from_events {

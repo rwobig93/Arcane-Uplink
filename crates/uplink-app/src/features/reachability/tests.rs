@@ -929,3 +929,14 @@ fn a_deep_link_picks_the_named_target_and_opens_its_hop_once_the_path_loaded() {
     assert_eq!(detail.key().ttl, 2);
     assert_eq!(detail.key().target_id, "b");
 }
+
+#[test]
+fn a_lagged_subscription_reloads_the_shown_screen_and_not_a_hidden_one() {
+    let (_rt, mut ctx, mut state) = state();
+    ctx.route = crate::features::Route::Reachability;
+    state.visible = true;
+    ctx.main_visible = false;
+    assert_eq!(state.on_pillar(PillarEvent::resync(), &mut ctx).units(), 0);
+    ctx.main_visible = true;
+    assert!(state.on_pillar(PillarEvent::resync(), &mut ctx).units() > 0);
+}

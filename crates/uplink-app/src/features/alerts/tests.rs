@@ -938,3 +938,14 @@ fn a_deep_link_waits_for_the_rules_then_opens_that_rules_editor() {
         "a name that matches no rule ends the selection"
     );
 }
+
+#[test]
+fn a_lagged_subscription_reloads_the_alerts() {
+    let (_runtime, _ctx, mut state) = state();
+    assert!(state.on_pillar(PillarEvent::resync()).units() > 0);
+    let unrelated = PillarEvent {
+        subscription: 5,
+        data: serde_json::Value::Null,
+    };
+    assert_eq!(state.on_pillar(unrelated).units(), 0);
+}

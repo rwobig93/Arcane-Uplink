@@ -965,7 +965,17 @@ impl App {
 
     fn on_host_events(&mut self, events: Vec<HostEvent>) -> Task<Message> {
         let mut tasks = Vec::new();
+        let mut resynced: Vec<String> = Vec::new();
         for event in events {
+            if let HostEvent::PillarLagged { subscription } = &event {
+                // Several lagged subscriptions of one owner need a single reload.
+                if let Some(owner) = self.ctx.host.subscription_owner(*subscription) {
+                    if resynced.contains(&owner) {
+                        continue;
+                    }
+                    resynced.push(owner);
+                }
+            }
             let exiting = matches!(event, HostEvent::ExitForUpdate);
             tasks.push(self.on_host_event(event));
             if exiting {

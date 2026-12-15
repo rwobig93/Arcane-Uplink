@@ -632,6 +632,14 @@ impl State {
     }
 
     fn on_pillar(&mut self, event: PillarEvent, ctx: &mut AppCtx) -> Task<Message> {
+        if event.is_resync() {
+            // Live snapshots are replaced by the next one; only the activity feed has gaps.
+            return if self.activity_sub.is_some() && Self::topics(ctx).activity {
+                self.load_new_apps()
+            } else {
+                Task::none()
+            };
+        }
         let is_live = Some(event.subscription) == self.live_sub;
         let is_activity = Some(event.subscription) == self.activity_sub;
         if !is_live && !is_activity {
@@ -970,6 +978,19 @@ mod tests {
             subscription,
             data: serde_json::to_value(message).unwrap(),
         })
+    }
+
+    #[test]
+    fn a_lagged_subscription_reloads_the_activity_feed_only_while_it_is_shown() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        let mut state = State::new(&ctx);
+        state.activity_sub = Some(42);
+        ctx.route = Route::Network;
+        ctx.main_visible = false;
+        assert_eq!(state.on_pillar(PillarEvent::resync(), &mut ctx).units(), 0);
+        ctx.main_visible = true;
+        assert!(state.on_pillar(PillarEvent::resync(), &mut ctx).units() > 0);
     }
 
     #[test]
