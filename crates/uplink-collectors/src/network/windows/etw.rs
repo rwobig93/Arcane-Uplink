@@ -27,8 +27,10 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use ferrisetw::parser::Parser;
-use ferrisetw::provider::{Provider, TraceFlags};
-use ferrisetw::trace::{stop_trace_by_name, TraceError, UserTrace};
+use ferrisetw::provider::{EventFilter, Provider, TraceFlags};
+use ferrisetw::trace::{
+    stop_trace_by_name, LoggingMode, TraceError, TraceProperties, UserTrace,
+};
 use ferrisetw::{EventRecord, SchemaLocator};
 use tokio::sync::mpsc;
 use uplink_core::identity::ProcessKey;
@@ -41,7 +43,7 @@ use windows::Win32::System::Diagnostics::Etw::{
 use super::super::common::{DnsObservation, DnsObserver, FlowEvent, FlowSource};
 use super::events::{
     classify, decode_dns, decode_kernel_network, decode_kernel_process, filetime_to_unix_ms,
-    to_flow_event, ConnectionDirections, EventProperties, ProcessLifecycleEvent,
+    kernel_network_event_ids, to_flow_event, ConnectionDirections, EventProperties, ProcessLifecycleEvent,
     DNS_CLIENT_PROVIDER, DNS_RESULT_EVENT_IDS, KERNEL_NETWORK_PROVIDER, KERNEL_PROCESS_KEYWORD,
     KERNEL_PROCESS_PROVIDER, PROCESS_START_EVENT_ID, PROCESS_STOP_EVENT_ID,
 };
@@ -329,6 +331,7 @@ impl EtwSession {
     fn start_trace(&self, with_process: bool) -> Result<UserTrace, TraceError> {
         let net = Arc::clone(&self.shared);
         let net_provider = Provider::by_guid(KERNEL_NETWORK_PROVIDER)
+            .add_filter(EventFilter::ByEventIds(kernel_network_event_ids()))
             .add_callback(move |record: &EventRecord, locator: &SchemaLocator| {
                 net.on_kernel_network(record, locator)
             })
@@ -342,6 +345,7 @@ impl EtwSession {
             .build();
         let mut builder = UserTrace::new()
             .named(self.name.clone())
+            .set_trace_properties(session_properties())
             .enable(net_provider)
             .enable(dns_provider);
         if with_process {
@@ -409,6 +413,25 @@ impl EtwSession {
         tokio::task::spawn_blocking(move || session.release_if_idle())
             .await
             .map_err(|err| SourceError::Io(format!("ETW stop task: {err}")))?
+    }
+}
+
+/// Session buffer size in KB.
+const SESSION_BUFFER_KB: u32 = 64;
+/// Floor for the buffer pool; the pool grows with the processor count.
+const SESSION_MIN_BUFFER_POOL: u32 = 64;
+
+/// Per-processor 64 KB buffers with a pool that scales with the core count,
+/// so bursts neither contend on one buffer nor overflow it.
+fn session_properties() -> TraceProperties {
+    let cpus = std::thread::available_parallelism()
+        .map(|count| u32::try_from(count.get()).unwrap_or(u32::MAX))
+        .unwrap_or(1);
+    TraceProperties {
+        buffer_size: SESSION_BUFFER_KB,
+        max_buffer: SESSION_MIN_BUFFER_POOL.max(cpus.saturating_mul(8)),
+        log_file_mode: LoggingMode::EVENT_TRACE_REAL_TIME_MODE,
+        ..TraceProperties::default()
     }
 }
 

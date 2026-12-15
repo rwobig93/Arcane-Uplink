@@ -67,22 +67,40 @@ pub enum NetOp {
     Disconnect,
 }
 
-/// Maps a Kernel-Network event id to its transport and operation. Ids not
-/// listed are ignored on purpose: 14/30 retransmit (not application bytes),
-/// 16/32 reconnect, 17/49 failures, 18/34 protocol copy (would double count
-/// received bytes).
+/// Kernel-Network event ids the collector keeps, with their transport and
+/// operation. Ids not listed are ignored on purpose: 14/30 retransmit (not
+/// application bytes), 16/32 reconnect, 17/49 failures, 18/34 protocol copy
+/// (would double count received bytes). The same table feeds the provider's
+/// event-id filter, so the session never delivers an id [`classify`] drops.
+const KERNEL_NETWORK_EVENTS: [(u16, Transport, NetOp); 14] = [
+    (10, Transport::Tcp, NetOp::Send),
+    (26, Transport::Tcp, NetOp::Send),
+    (11, Transport::Tcp, NetOp::Recv),
+    (27, Transport::Tcp, NetOp::Recv),
+    (12, Transport::Tcp, NetOp::Connect),
+    (28, Transport::Tcp, NetOp::Connect),
+    (13, Transport::Tcp, NetOp::Disconnect),
+    (29, Transport::Tcp, NetOp::Disconnect),
+    (15, Transport::Tcp, NetOp::Accept),
+    (31, Transport::Tcp, NetOp::Accept),
+    (42, Transport::Udp, NetOp::Send),
+    (58, Transport::Udp, NetOp::Send),
+    (43, Transport::Udp, NetOp::Recv),
+    (59, Transport::Udp, NetOp::Recv),
+];
+
+/// Event ids for the Kernel-Network provider's event-id filter.
+pub fn kernel_network_event_ids() -> Vec<u16> {
+    KERNEL_NETWORK_EVENTS.iter().map(|(id, ..)| *id).collect()
+}
+
+/// Maps a Kernel-Network event id to its transport and operation; `None` for
+/// ids outside [`KERNEL_NETWORK_EVENTS`].
 pub fn classify(event_id: u16) -> Option<(Transport, NetOp)> {
-    let op = match event_id {
-        10 | 26 => (Transport::Tcp, NetOp::Send),
-        11 | 27 => (Transport::Tcp, NetOp::Recv),
-        12 | 28 => (Transport::Tcp, NetOp::Connect),
-        13 | 29 => (Transport::Tcp, NetOp::Disconnect),
-        15 | 31 => (Transport::Tcp, NetOp::Accept),
-        42 | 58 => (Transport::Udp, NetOp::Send),
-        43 | 59 => (Transport::Udp, NetOp::Recv),
-        _ => return None,
-    };
-    Some(op)
+    KERNEL_NETWORK_EVENTS
+        .iter()
+        .find(|(id, ..)| *id == event_id)
+        .map(|(_, transport, op)| (*transport, *op))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -499,6 +517,19 @@ mod tests {
             .u64("ParentProcessSequenceNumber", 8_000)
             .u32("SessionID", 1)
             .string("ImageName", GIT)
+    }
+
+    #[test]
+    fn the_filter_ids_are_exactly_the_ids_classify_keeps() {
+        let mut filter = kernel_network_event_ids();
+        filter.sort_unstable();
+        let kept: Vec<u16> = (0..=u16::MAX)
+            .filter(|id| classify(*id).is_some())
+            .collect();
+        assert_eq!(filter, kept);
+        for ignored in [14, 16, 17, 18, 30, 32, 33, 34, 49] {
+            assert!(!filter.contains(&ignored));
+        }
     }
 
     #[test]
