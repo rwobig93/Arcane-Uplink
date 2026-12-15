@@ -88,6 +88,17 @@ pub fn tile_source(id: &str, snapshot: &ResourceSnapshot) -> Option<TileSource> 
                 100.0 / total as f64,
             ))
         }
+        "waiting-cpu" | "waiting-memory" | "waiting-disk" => {
+            let metric = match id {
+                "waiting-cpu" => ResourceMetric::PressureCpuSomeAvg10,
+                "waiting-memory" => ResourceMetric::PressureMemorySomeAvg10,
+                _ => ResourceMetric::PressureIoSomeAvg10,
+            };
+            snapshot
+                .pressure
+                .is_some()
+                .then(|| TileSource::single(metric, None, 1.0))
+        }
         "network-in" | "network-out" => Some(TileSource {
             metric: if id == "network-in" {
                 ResourceMetric::NetRxBps
@@ -168,7 +179,7 @@ mod tests {
 
     use uplink_proto::resources::TemperatureKind;
 
-    use super::super::fixtures::{disk, gpu, snapshot, temperature, temperature_of_kind};
+    use super::super::fixtures::{disk, gpu, pressure, snapshot, temperature, temperature_of_kind};
     use super::super::tiles::{build_tiles, disk_busy_tile_id, disk_tile_id};
     use super::*;
     use crate::config::NetworkRateUnit;
@@ -207,6 +218,24 @@ mod tests {
             tile_source("gpu-load", &s).map(|t| t.metric),
             Some(ResourceMetric::GpuUtilPct)
         );
+    }
+
+    #[test]
+    fn waiting_tiles_read_the_pressure_series_at_scale_one() {
+        let mut s = snap();
+        assert_eq!(tile_source("waiting-cpu", &s), None);
+        s.pressure = Some(pressure(1.0, 2.0, 3.0, None));
+        for (id, metric) in [
+            ("waiting-cpu", ResourceMetric::PressureCpuSomeAvg10),
+            ("waiting-memory", ResourceMetric::PressureMemorySomeAvg10),
+            ("waiting-disk", ResourceMetric::PressureIoSomeAvg10),
+        ] {
+            assert_eq!(
+                tile_source(id, &s),
+                Some(TileSource::single(metric, None, 1.0)),
+                "{id}"
+            );
+        }
     }
 
     #[test]

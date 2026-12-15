@@ -1,8 +1,9 @@
 //! Snapshot builders for the widget tests.
 
 use uplink_proto::resources::{
-    CpuStats, DiskStats, GpuStats, InterfaceStats, MemoryStats, ResourceCapabilities,
-    ResourceSnapshot, SystemStats, TemperatureKind, TemperatureReading,
+    CpuStats, DiskStats, GpuStats, InterfaceStats, MemoryStats, PressureDetail, PressureResource,
+    PressureSource, PressureStats, ResourceCapabilities, ResourceSnapshot, SystemStats,
+    TemperatureKind, TemperatureReading,
 };
 
 pub const GIB: u64 = 1024 * 1024 * 1024;
@@ -85,5 +86,21 @@ pub fn temperature_of_kind(label: &str, celsius: f64, kind: TemperatureKind) -> 
         label: label.to_owned(),
         celsius,
         kind,
+    }
+}
+
+/// Pressure readings; `source` fills `detail` so a test can pick the Windows estimate label.
+pub fn pressure(cpu: f64, memory: f64, io: f64, source: Option<PressureSource>) -> PressureStats {
+    PressureStats {
+        cpu_some_avg10: cpu,
+        memory_some_avg10: memory,
+        io_some_avg10: io,
+        detail: source.map(|source| PressureDetail {
+            source,
+            cpu: PressureResource::default(),
+            memory: PressureResource::default(),
+            io: PressureResource::default(),
+            windows: None,
+        }),
     }
 }

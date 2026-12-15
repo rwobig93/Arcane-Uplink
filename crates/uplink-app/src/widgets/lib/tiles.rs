@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 
 use iced::Color;
 use serde_json::Value;
-use uplink_proto::resources::{ResourceSnapshot, TemperatureKind, TemperatureReading};
+use uplink_proto::resources::{
+    PressureSource, PressureStats, ResourceSnapshot, TemperatureKind, TemperatureReading,
+};
 
 use crate::config::NetworkRateUnit;
 use crate::format::rate::format_network_rate;
@@ -51,8 +53,9 @@ impl TileGroup {
             return Some(Self::Disk);
         }
         Some(match id {
-            "cpu-load" | "cpu-temp" => Self::Cpu,
-            "memory" => Self::Memory,
+            "cpu-load" | "cpu-temp" | "waiting-cpu" => Self::Cpu,
+            "memory" | "waiting-memory" => Self::Memory,
+            "waiting-disk" => Self::Disk,
             "gpu-load" | "gpu-vram" | "gpu-temp" => Self::Gpu,
             "network-in" | "network-out" => Self::Network,
             _ => return None,
@@ -249,7 +252,7 @@ impl TileSettings {
 }
 
 /// Static tile ids, independent of the hardware reported - the picker's base catalogue.
-pub const STATIC_TILE_IDS: [&str; 8] = [
+pub const STATIC_TILE_IDS: [&str; 11] = [
     "cpu-load",
     "cpu-temp",
     "memory",
@@ -258,6 +261,9 @@ pub const STATIC_TILE_IDS: [&str; 8] = [
     "gpu-temp",
     "network-in",
     "network-out",
+    "waiting-cpu",
+    "waiting-memory",
+    "waiting-disk",
 ];
 
 /// Default order of the full strip; one I/O tile per drive is appended by
@@ -289,6 +295,9 @@ fn static_label(id: &str) -> Option<&'static str> {
         "gpu-temp" => "GPU Temp",
         "network-in" => "Network In",
         "network-out" => "Network Out",
+        "waiting-cpu" => "CPU Waiting",
+        "waiting-memory" => "Memory Waiting",
+        "waiting-disk" => "Disk Waiting",
         _ => return None,
     })
 }
@@ -379,7 +388,28 @@ pub fn tile_label(id: &str, snapshot: Option<&ResourceSnapshot>) -> String {
     if let Some(name) = disk_name_from_tile_id(id) {
         return format!("{} (space)", disk_display_name(snapshot, name));
     }
-    static_label(id).map_or_else(|| id.to_owned(), str::to_owned)
+    let label = static_label(id).map_or_else(|| id.to_owned(), str::to_owned);
+    let estimated = snapshot
+        .and_then(|s| s.pressure.as_ref())
+        .is_some_and(is_estimate);
+    if is_waiting_tile_id(id) && estimated {
+        return format!("{label} (estimate)");
+    }
+    label
+}
+
+/// Whether a tile reads the waiting (pressure) figures, which exist only when the snapshot
+/// carries pressure data.
+pub fn is_waiting_tile_id(id: &str) -> bool {
+    matches!(id, "waiting-cpu" | "waiting-memory" | "waiting-disk")
+}
+
+/// Windows derives pressure from counters rather than measuring stall time, so its label says so.
+fn is_estimate(pressure: &PressureStats) -> bool {
+    pressure
+        .detail
+        .as_ref()
+        .is_some_and(|d| d.source == PressureSource::WindowsEstimate)
 }
 
 /// Whether a tile's reading is a bounded 0-100 percentage - the only shape a gauge ring can
@@ -388,7 +418,16 @@ pub fn is_percent_tile_id(id: &str) -> bool {
     if disk_name_from_tile_id(id).is_some() || disk_busy_name_from_tile_id(id).is_some() {
         return true;
     }
-    matches!(id, "cpu-load" | "memory" | "gpu-load" | "gpu-vram")
+    matches!(
+        id,
+        "cpu-load"
+            | "memory"
+            | "gpu-load"
+            | "gpu-vram"
+            | "waiting-cpu"
+            | "waiting-memory"
+            | "waiting-disk"
+    )
 }
 
 fn finite(value: Option<f64>) -> Option<f64> {
@@ -562,6 +601,24 @@ fn disk_busy_tile(snapshot: Option<&ResourceSnapshot>, id: &str, name: &str) -> 
     ))
 }
 
+/// Share of time work waited on a resource; hidden while the snapshot carries no pressure data
+/// and unknown (never 0) for a non-finite reading.
+fn waiting_tile(snapshot: Option<&ResourceSnapshot>, id: &str) -> Option<TileValue> {
+    let pressure = snapshot?.pressure.as_ref()?;
+    let (group, raw) = match id {
+        "waiting-cpu" => (TileGroup::Cpu, pressure.cpu_some_avg10),
+        "waiting-memory" => (TileGroup::Memory, pressure.memory_some_avg10),
+        _ => (TileGroup::Disk, pressure.io_some_avg10),
+    };
+    Some(tile(
+        id,
+        group,
+        tile_label(id, snapshot),
+        percent(Some(raw)),
+        Some(raw),
+    ))
+}
+
 fn compute_tile(
     id: &str,
     snapshot: Option<&ResourceSnapshot>,
@@ -579,6 +636,7 @@ fn compute_tile(
         "memory" => Some(memory_tile(snapshot)),
         "gpu-load" | "gpu-vram" | "gpu-temp" => gpu_tile(snapshot, id),
         "network-in" | "network-out" => Some(network_tile(snapshot, id, unit)),
+        "waiting-cpu" | "waiting-memory" | "waiting-disk" => waiting_tile(snapshot, id),
         _ => None,
     }
 }
@@ -600,7 +658,7 @@ mod tests {
     use serde_json::json;
 
     use super::super::fixtures::{
-        disk, gpu, interface, snapshot, temperature, temperature_of_kind, GIB,
+        disk, gpu, interface, pressure, snapshot, temperature, temperature_of_kind, GIB,
     };
     use super::*;
 
@@ -652,6 +710,7 @@ mod tests {
         snap.gpus = vec![gpu(55.0, 2 * GIB, 8 * GIB, 61.0)];
         snap.interfaces = vec![interface("eth0", Some(1024.0), Some(512.0))];
         snap.temperatures = vec![temperature("cpu/Package 0", 55.0)];
+        snap.pressure = Some(pressure(7.4, 12.6, 3.0, None));
         let all = ids(&STATIC_TILE_IDS);
         let tiles = build_tiles(Some(&snap), &all, BITS);
         assert_eq!(tiles.iter().map(|t| t.id.clone()).collect::<Vec<_>>(), all);
@@ -668,6 +727,59 @@ mod tests {
         // Bits are the default unit: 1024 B/s is 8192 bit/s.
         assert_eq!(find(&tiles, "network-in").value, "8.2 Kbps");
         assert_eq!(find(&tiles, "network-out").value, "4.1 Kbps");
+        assert_eq!(find(&tiles, "waiting-cpu").value, "7%");
+        assert_eq!(find(&tiles, "waiting-memory").value, "13%");
+        assert_eq!(find(&tiles, "waiting-disk").value, "3%");
+        assert_eq!(find(&tiles, "waiting-disk").label, "Disk Waiting");
+    }
+
+    #[test]
+    fn waiting_tiles_are_hidden_without_pressure_data() {
+        let wanted = ids(&["waiting-cpu", "waiting-memory", "waiting-disk"]);
+        assert!(build_tiles(Some(&snapshot()), &wanted, BITS).is_empty());
+        assert!(build_tiles(None, &wanted, BITS).is_empty());
+    }
+
+    #[test]
+    fn a_non_finite_waiting_reading_is_unknown_never_zero() {
+        let mut snap = snapshot();
+        snap.pressure = Some(pressure(f64::NAN, 1.0, 1.0, None));
+        let tiles = build_tiles(Some(&snap), &ids(&["waiting-cpu"]), BITS);
+        assert_eq!(tiles[0].value, UNKNOWN_VALUE);
+        assert_eq!(tiles[0].raw, None);
+    }
+
+    #[test]
+    fn windows_estimated_waiting_labels_say_estimate() {
+        let mut snap = snapshot();
+        snap.pressure = Some(pressure(
+            1.0,
+            2.0,
+            3.0,
+            Some(PressureSource::WindowsEstimate),
+        ));
+        let tiles = build_tiles(Some(&snap), &ids(&["waiting-cpu", "cpu-load"]), BITS);
+        assert_eq!(find(&tiles, "waiting-cpu").label, "CPU Waiting (estimate)");
+        assert_eq!(
+            tile_label("waiting-memory", Some(&snap)),
+            "Memory Waiting (estimate)"
+        );
+        snap.pressure = Some(pressure(1.0, 2.0, 3.0, Some(PressureSource::LinuxSystem)));
+        assert_eq!(tile_label("waiting-memory", Some(&snap)), "Memory Waiting");
+        assert_eq!(tile_label("waiting-memory", None), "Memory Waiting");
+    }
+
+    #[test]
+    fn waiting_tiles_are_opt_in_percent_tiles() {
+        for id in ["waiting-cpu", "waiting-memory", "waiting-disk"] {
+            assert!(is_percent_tile_id(id), "{id}");
+            assert!(available_tile_ids(None).contains(&id.to_owned()));
+        }
+        assert!(!FULL_DEFAULT_TILE_IDS
+            .iter()
+            .chain(&COMPACT_DEFAULT_TILE_IDS)
+            .chain(&GAUGE_DEFAULT_TILE_IDS)
+            .any(|id| is_waiting_tile_id(id)));
     }
 
     #[test]
@@ -764,6 +876,7 @@ mod tests {
         let mut c = disk("C:", Some("C:\\"), 100, 25);
         c.busy_pct = Some(12.0);
         snap.disks = vec![c];
+        snap.pressure = Some(pressure(1.0, 2.0, 3.0, None));
         let mut wanted = ids(&STATIC_TILE_IDS);
         wanted.extend([disk_tile_id("C:"), disk_busy_tile_id("C:")]);
         let tiles = build_tiles(Some(&snap), &wanted, BITS);
@@ -926,6 +1039,7 @@ mod tests {
         let mut snap = snapshot();
         snap.gpus = vec![gpu(55.0, 2 * GIB, 8 * GIB, 61.0)];
         snap.disks = vec![disk("C:", Some("C:\\"), 100, 25)];
+        snap.pressure = Some(pressure(1.0, 2.0, 3.0, None));
         let mut wanted = ids(&STATIC_TILE_IDS);
         wanted.extend([disk_tile_id("C:"), disk_busy_tile_id("C:")]);
         let tiles = build_tiles(Some(&snap), &wanted, BITS);

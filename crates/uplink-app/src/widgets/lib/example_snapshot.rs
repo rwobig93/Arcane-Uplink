@@ -6,8 +6,8 @@
 //! offers) still needs the live feed; this fixture is preview data only.
 
 use uplink_proto::resources::{
-    CpuStats, DiskStats, GpuStats, InterfaceStats, MemoryStats, ResourceCapabilities,
-    ResourceSnapshot, SystemStats, TemperatureKind, TemperatureReading,
+    CpuStats, DiskStats, GpuStats, InterfaceStats, MemoryStats, PressureStats,
+    ResourceCapabilities, ResourceSnapshot, SystemStats, TemperatureKind, TemperatureReading,
 };
 
 use super::tiles::{disk_busy_name_from_tile_id, disk_name_from_tile_id};
@@ -72,7 +72,12 @@ pub fn example_snapshot() -> ResourceSnapshot {
             uptime_secs: 0,
             load_average: None,
         },
-        pressure: None,
+        pressure: Some(PressureStats {
+            cpu_some_avg10: 6.0,
+            memory_some_avg10: 3.0,
+            io_some_avg10: 9.0,
+            detail: None,
+        }),
         temperatures: vec![TemperatureReading {
             label: "CPU Package".to_owned(),
             celsius: 47.0,
