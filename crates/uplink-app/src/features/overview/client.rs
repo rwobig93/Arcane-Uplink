@@ -1,17 +1,21 @@
 //! Reads and subscriptions the overview needs from the resources, network, reachability,
-//! alerts and installs pillars.
+//! alerts, events and installs pillars.
 
 use std::sync::Arc;
 
 use uplink_host::ipc::HostHandle;
 use uplink_proto::alerts::{self, AlertRecord};
+use uplink_proto::events::{self, Criticality, EventListQuery, EventRecord};
 use uplink_proto::installs::{self, InstallEvent};
 use uplink_proto::network::{self, LiveView};
 use uplink_proto::query::{EventQuery, TimeRange};
 use uplink_proto::reachability::{self, TargetStatus};
 use uplink_proto::resources::{self, ResourceSnapshot};
 
-use super::recent::{RECENT_INSTALLS_LIMIT, RECENT_INSTALLS_LOOKBACK_MS};
+use super::recent::{
+    RECENT_EVENTS_LIMIT, RECENT_EVENTS_LOOKBACK_MS, RECENT_INSTALLS_LIMIT,
+    RECENT_INSTALLS_LOOKBACK_MS,
+};
 use crate::client::PillarClient;
 pub use crate::client::{Failure, StreamMessage};
 use uplink_core::time::now_unix_ms;
@@ -69,6 +73,21 @@ impl OverviewClient {
         }
     }
 
+    /// Recent events above the Log level, newest first.
+    pub async fn events(self) -> Result<Vec<EventRecord>, Failure> {
+        let now = now_i64();
+        let mut query = EventListQuery::new(
+            TimeRange::new(now - RECENT_EVENTS_LOOKBACK_MS, now),
+            RECENT_EVENTS_LIMIT,
+        );
+        query.min_criticality = Some(Criticality::Event);
+        let command = events::Command::Read(events::ReadCommand::List(query));
+        match self.pillar.request(command).await? {
+            events::Response::Events(records) => Ok(records),
+            other => Err(Failure::unexpected(events::PILLAR, &other)),
+        }
+    }
+
     /// Recent install events, newest first.
     pub async fn install_events(self) -> Result<Vec<InstallEvent>, Failure> {
         let now = now_i64();
@@ -114,6 +133,10 @@ impl OverviewClient {
     pub fn subscribe_alerts(&self, owner: &str) -> Option<u64> {
         self.pillar
             .subscription_id(owner, &alerts::Topic::Lifecycle)
+    }
+
+    pub fn subscribe_events(&self, owner: &str) -> Option<u64> {
+        self.pillar.subscription_id(owner, &events::Topic::Stream)
     }
 
     pub fn subscribe_installs(&self, owner: &str) -> Option<u64> {

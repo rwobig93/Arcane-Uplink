@@ -5,6 +5,9 @@ use uplink_proto::installs::InstallEventKind;
 
 pub const RECENT_ALERTS_LIMIT: usize = 5;
 pub const RECENT_INSTALLS_LIMIT: u32 = 5;
+pub const RECENT_EVENTS_LIMIT: u32 = 5;
+/// How far back the recent events list looks.
+pub const RECENT_EVENTS_LOOKBACK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// Items each recent-activity list shows in the compact layout.
 pub const ZEN_RECENT_LIMIT: usize = 1;
 /// How far back the recent installs list looks.
@@ -81,6 +84,12 @@ mod tests {
     fn the_standard_limit_is_five() {
         let alerts: Vec<AlertRecord> = (0..10).map(|i| alert(i, 1000 - i)).collect();
         assert_eq!(take_recent_alerts(&alerts, RECENT_ALERTS_LIMIT).len(), 5);
+    }
+
+    #[test]
+    fn the_events_list_shows_five_from_the_last_week() {
+        assert_eq!(RECENT_EVENTS_LIMIT, 5);
+        assert_eq!(RECENT_EVENTS_LOOKBACK_MS, 7 * 24 * 60 * 60 * 1000);
     }
 
     #[test]

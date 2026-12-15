@@ -3,12 +3,15 @@
 use iced::widget::{column, row, scrollable, space, text};
 use iced::{Alignment, Element, Length};
 
+use uplink_proto::events::{Criticality, EventRecord};
+
 use super::recent::{
-    install_kind_label, take_recent_alerts, RECENT_ALERTS_LIMIT, RECENT_INSTALLS_LIMIT,
-    ZEN_RECENT_LIMIT,
+    install_kind_label, take_recent_alerts, RECENT_ALERTS_LIMIT, RECENT_EVENTS_LIMIT,
+    RECENT_INSTALLS_LIMIT, ZEN_RECENT_LIMIT,
 };
 use super::tiles::Feed;
 use super::{Message, State};
+use crate::copy::{event_kind_label, CriticalityLabels};
 use crate::features::alerts::format::{format_date_time, severity_label, severity_tone};
 use crate::features::Route;
 use crate::kit::badge::{Badge, Tone};
@@ -45,6 +48,7 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         title,
         column![first, second].spacing(gap),
         alerts_panel(state, p, ctx),
+        events_panel(state, p, ctx),
         installs_panel(state, p, ctx),
     ];
     let body = if zen {
@@ -154,6 +158,26 @@ fn alert_entry<'a>(
     )
 }
 
+/// Badge tone per level, rising with the level.
+fn criticality_tone(criticality: Criticality) -> Tone {
+    match criticality {
+        Criticality::Log => Tone::Neutral,
+        Criticality::Event => Tone::Info,
+        Criticality::Notify => Tone::Warning,
+        Criticality::Alert => Tone::Danger,
+    }
+}
+
+fn event_entry<'a>(record: &'a EventRecord, p: Palette) -> Element<'a, Message> {
+    entry(
+        Badge::new(CriticalityLabels::name(record.criticality))
+            .tone(criticality_tone(record.criticality)),
+        record.ts_unix_ms,
+        format!("{} - {}", event_kind_label(&record.kind), record.summary),
+        p,
+    )
+}
+
 fn install_entry<'a>(
     event: &'a uplink_proto::installs::InstallEvent,
     p: Palette,
@@ -204,6 +228,49 @@ fn alerts_panel<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, 
     Panel::new(content)
         .title("Recent alerts")
         .footer(link("View all alerts", Route::Alerts, p))
+        .view(p)
+}
+
+fn events_panel<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Message> {
+    if state.zen {
+        let content = match resolve(
+            &state.events,
+            "Events unavailable",
+            "Loading events...",
+            "No recent events",
+        ) {
+            Body::Rows(records) => column(
+                records
+                    .iter()
+                    .take(ZEN_RECENT_LIMIT)
+                    .map(|record| event_entry(record, p)),
+            )
+            .into(),
+            Body::Placeholder(message) => placeholder(message, p),
+        };
+        return zen_panel("Recent events", content, p);
+    }
+    let content = list_body(
+        &state.events,
+        "Events unavailable",
+        "Loading events...",
+        "No recent events",
+        p,
+        ctx,
+        |records| {
+            column(
+                records
+                    .iter()
+                    .take(RECENT_EVENTS_LIMIT as usize)
+                    .map(|record| event_entry(record, p)),
+            )
+            .spacing(6)
+            .into()
+        },
+    );
+    Panel::new(content)
+        .title("Recent events")
+        .footer(link("View all events", Route::Events, p))
         .view(p)
 }
 

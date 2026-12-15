@@ -12,6 +12,7 @@ use iced::futures::{stream, Stream, StreamExt};
 use iced::{Element, Subscription, Task};
 use uplink_proto::alerts::AlertRecord;
 use uplink_proto::client::ConnectionStatus;
+use uplink_proto::events::{self as events_proto, EventRecord};
 use uplink_proto::installs::InstallEvent;
 use uplink_proto::network::{self, LiveView};
 use uplink_proto::reachability::TargetStatus;
@@ -71,16 +72,18 @@ struct Subscriptions {
     network: Option<u64>,
     runs: Option<u64>,
     alerts: Option<u64>,
+    events: Option<u64>,
     installs: Option<u64>,
 }
 
 impl Subscriptions {
-    fn ids(&mut self) -> [&mut Option<u64>; 5] {
+    fn ids(&mut self) -> [&mut Option<u64>; 6] {
         [
             &mut self.resources,
             &mut self.network,
             &mut self.runs,
             &mut self.alerts,
+            &mut self.events,
             &mut self.installs,
         ]
     }
@@ -94,6 +97,7 @@ pub struct State {
     network: Feed<LiveView>,
     targets: Feed<Vec<TargetStatus>>,
     alerts: Feed<Vec<AlertRecord>>,
+    events: Feed<Vec<EventRecord>>,
     installs: Feed<Vec<InstallEvent>>,
     targets_loaded: Option<Instant>,
     /// Compact layout without gauges, sparklines or long lists.
@@ -120,6 +124,7 @@ pub enum Message {
     Network(Result<Box<LiveView>, Failure>),
     Targets(Result<Vec<TargetStatus>, Failure>),
     Alerts(Result<Vec<AlertRecord>, Failure>),
+    Events(Result<Vec<EventRecord>, Failure>),
     Installs(Result<Vec<InstallEvent>, Failure>),
     Open(Route),
     Zen(bool),
@@ -134,6 +139,7 @@ impl State {
             network: Feed::default(),
             targets: Feed::default(),
             alerts: Feed::default(),
+            events: Feed::default(),
             installs: Feed::default(),
             targets_loaded: None,
             zen: ctx.ui.ui_state_bool(OVERVIEW_ZEN, ZEN_DEFAULT),
@@ -168,6 +174,10 @@ impl State {
             }
             Message::Alerts(result) => {
                 absorb(&mut self.alerts, result);
+                Task::none()
+            }
+            Message::Events(result) => {
+                absorb(&mut self.events, result);
                 Task::none()
             }
             Message::Installs(result) => {
@@ -236,7 +246,10 @@ impl State {
     }
 
     fn any_loading(&self) -> bool {
-        self.tiles().any(Tile::is_loading) || self.alerts.loading || self.installs.loading
+        self.tiles().any(Tile::is_loading)
+            || self.alerts.loading
+            || self.events.loading
+            || self.installs.loading
     }
 
     fn on_mode(&mut self, connected: bool, visible: bool, ctx: &mut AppCtx) -> Task<Message> {
@@ -251,6 +264,7 @@ impl State {
             self.resources.degrade(away.clone());
             self.targets.degrade(away.clone());
             self.alerts.degrade(away.clone());
+            self.events.degrade(away.clone());
             self.installs.degrade(away);
             self.refresh_all_tiles(ctx);
             return Task::none();
@@ -264,6 +278,7 @@ impl State {
         self.subs.network = self.client.subscribe_network(OWNER);
         self.subs.runs = self.client.subscribe_runs(OWNER);
         self.subs.alerts = self.client.subscribe_alerts(OWNER);
+        self.subs.events = self.client.subscribe_events(OWNER);
         self.subs.installs = self.client.subscribe_installs(OWNER);
         Task::batch([
             Task::perform(self.client.clone().resource_snapshot(), |result| {
@@ -274,6 +289,7 @@ impl State {
             }),
             self.reload_targets(),
             self.reload_alerts(),
+            self.reload_events(),
             self.reload_installs(),
         ])
     }
@@ -314,6 +330,13 @@ impl State {
             ) {
                 return self.reload_alerts();
             }
+        } else if id == self.subs.events {
+            if matches!(
+                StreamMessage::<events_proto::Event>::parse(&event.data),
+                StreamMessage::Event(events_proto::Event::Appended(_))
+            ) {
+                return self.reload_events();
+            }
         } else if id == self.subs.installs
             && matches!(
                 StreamMessage::<serde::de::IgnoredAny>::parse(&event.data),
@@ -332,6 +355,10 @@ impl State {
 
     fn reload_alerts(&self) -> Task<Message> {
         Task::perform(self.client.clone().alerts(), Message::Alerts)
+    }
+
+    fn reload_events(&self) -> Task<Message> {
+        Task::perform(self.client.clone().events(), Message::Events)
     }
 
     fn reload_installs(&self) -> Task<Message> {
@@ -423,10 +450,38 @@ mod tests {
     fn both_layouts_build_with_and_without_data() {
         let (_runtime, mut ctx, mut state) = state();
         state.alerts.set(Vec::new());
+        state.events.set(Vec::new());
         state.installs.set(Vec::new());
         for zen in [false, true] {
             let _ = state.update(Message::Zen(zen), &mut ctx);
             let _ = state.view(&ViewCtx::new(&ctx));
+        }
+        state.events.set(vec![event_record(2), event_record(1)]);
+        for zen in [false, true] {
+            let _ = state.update(Message::Zen(zen), &mut ctx);
+            let _ = state.view(&ViewCtx::new(&ctx));
+        }
+        state.events.degrade(Failure::NotConnected.message());
+        for zen in [false, true] {
+            let _ = state.update(Message::Zen(zen), &mut ctx);
+            let _ = state.view(&ViewCtx::new(&ctx));
+        }
+    }
+
+    fn event_record(id: i64) -> EventRecord {
+        EventRecord {
+            id,
+            ts_unix_ms: 1_000 * id,
+            kind: events_proto::EventKind::InstallAdded,
+            criticality: events_proto::Criticality::Notify,
+            title: "title".into(),
+            summary: format!("event {id}"),
+            details: None,
+            source_ref: None,
+            dedup_key: None,
+            read: false,
+            fields: Vec::new(),
+            path: None,
         }
     }
 
