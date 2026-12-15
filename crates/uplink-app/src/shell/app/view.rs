@@ -3,6 +3,7 @@
 use iced::widget::{column, container, row, space, stack};
 
 use super::*;
+use crate::kit::visibility_gate::VisibilityGate;
 
 impl App {
     pub(super) fn view(&self, id: window::Id) -> Element<'_, Message> {
@@ -26,7 +27,17 @@ impl App {
         }
     }
 
+    /// A hidden main window is still laid out after every message, so its page is built only
+    /// while it shows; the gate keeps the widget tree (scroll offsets, cursors) in between.
     pub(super) fn view_main(&self) -> Element<'_, Message> {
+        if !self.ctx.main_visible {
+            return VisibilityGate::frozen().into();
+        }
+        self.main_page_builds.set(self.main_page_builds.get() + 1);
+        VisibilityGate::live(self.build_main_page()).into()
+    }
+
+    fn build_main_page(&self) -> Element<'_, Message> {
         let mut ctx = ViewCtx::new(&self.ctx);
         ctx.palette = self.main_palette(ctx.palette);
         let p = ctx.palette;

@@ -51,3 +51,4 @@ pub mod title_bar;
 pub mod toast;
 pub mod tooltip;
 pub mod uninstall_dialog;
+pub mod visibility_gate;

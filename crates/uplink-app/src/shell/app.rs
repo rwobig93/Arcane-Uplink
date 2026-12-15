@@ -249,6 +249,8 @@ pub struct App {
     /// A replacement main window was opened after the previous one was closed to hide it;
     /// it is revealed once it reports open.
     main_reopening: bool,
+    /// How many times the main page was built; tests read it to see hidden frames skip it.
+    main_page_builds: std::cell::Cell<u64>,
 }
 
 /// Start-up work held back while a relaunch as administrator at start hands over, so the
@@ -451,6 +453,7 @@ impl App {
             geometry_generation: 0,
             pending_selection: None,
             main_reopening: false,
+            main_page_builds: std::cell::Cell::new(0),
         };
         // Unit tests share a detached `ui.json` and must never reach a real UAC prompt.
         let elevating = if cfg!(test) {
