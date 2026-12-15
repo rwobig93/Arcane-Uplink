@@ -4,7 +4,7 @@ use iced::widget::{container, responsive, scrollable, text};
 use iced::{Element, Length, Size};
 
 use crate::kit::heatgrid::HeatGridState;
-use crate::motion::{Animate, FramePace, MotionClock};
+use crate::motion::{Animate, Easing, FramePace, MotionClock, MotionDuration};
 use crate::theme::Palette;
 use crate::widgets::lib::feed::FeedState;
 
@@ -20,10 +20,19 @@ pub fn columns_for_width(width: f32) -> usize {
     (((width + CELL_GAP) / (CELL_MIN_WIDTH + CELL_GAP)).floor() as usize).max(1)
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PerCoreBody {
     grid: HeatGridState,
     loaded: bool,
+}
+
+impl Default for PerCoreBody {
+    fn default() -> Self {
+        Self {
+            grid: HeatGridState::with_motion(MotionDuration::WidgetGlide, Easing::Linear),
+            loaded: false,
+        }
+    }
 }
 
 impl PerCoreBody {

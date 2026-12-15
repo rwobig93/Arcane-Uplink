@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::config::NetworkRateUnit;
 use crate::kit::chart::Tone;
 use crate::kit::gauge::GaugeState;
-use crate::motion::{Animate, FramePace, MotionClock};
+use crate::motion::{Animate, Easing, FramePace, MotionClock, MotionDuration};
 use crate::theme::Palette;
 use crate::widgets::lib::feed::FeedState;
 use crate::widgets::lib::tiles::{
@@ -57,8 +57,13 @@ pub struct GaugeTile {
 impl GaugeTile {
     /// `color` is the item colour, if one was chosen.
     pub fn new(value: TileValue, color: Option<Color>) -> Self {
-        let gauge = GaugeState::new(clamp_pct(value.raw), status_tone(value.raw))
-            .with_color(ring_color(value.raw, color));
+        let gauge = GaugeState::with_motion(
+            clamp_pct(value.raw),
+            status_tone(value.raw),
+            MotionDuration::WidgetGlide,
+            Easing::Linear,
+        )
+        .with_color(ring_color(value.raw, color));
         Self {
             value,
             gauge,
@@ -256,6 +261,22 @@ mod tests {
             GaugeTile::new(cpu(92.0), Some(orange)).ring(&p, &clock),
             p.danger
         );
+    }
+
+    #[test]
+    fn a_ring_glides_across_one_sample_interval() {
+        let t0 = Instant::now();
+        let mut tile = GaugeTile::new(cpu(0.0), None);
+        tile.set(cpu(100.0), &MotionClock::new(t0, false));
+        let at = |ms| {
+            tile.gauge.value(&MotionClock::new(
+                t0 + std::time::Duration::from_millis(ms),
+                false,
+            ))
+        };
+        assert!((at(500) - 50.0).abs() < 1.0, "linear glide");
+        assert!(at(900) < 95.0, "still moving late in the interval");
+        assert!((at(1_000) - 100.0).abs() < 0.01);
     }
 
     #[test]

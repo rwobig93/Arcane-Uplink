@@ -45,17 +45,25 @@ pub struct GaugeState {
     /// How much of `custom` shows over the tone, 0 to 1.
     custom_weight: Animated,
     cache: KeyedCache<GaugeKey>,
+    duration: MotionDuration,
+    easing: Easing,
 }
 
 impl GaugeState {
     pub fn new(value: f32, tone: Tone) -> Self {
-        let duration = MotionDuration::Gauge;
+        Self::with_motion(value, tone, MotionDuration::Gauge, EASING)
+    }
+
+    /// A gauge that eases over `duration` with `easing` instead of the default sweep.
+    pub fn with_motion(value: f32, tone: Tone, duration: MotionDuration, easing: Easing) -> Self {
         Self {
-            value: Animated::new(value.clamp(0.0, 100.0), duration, EASING),
-            tone: AnimatedTone::new(tone, duration, EASING),
+            value: Animated::new(value.clamp(0.0, 100.0), duration, easing),
+            tone: AnimatedTone::new(tone, duration, easing),
             custom: Color::TRANSPARENT,
-            custom_weight: Animated::new(0.0, duration, EASING),
+            custom_weight: Animated::new(0.0, duration, easing),
             cache: KeyedCache::default(),
+            duration,
+            easing,
         }
     }
 
@@ -65,7 +73,7 @@ impl GaugeState {
             self.custom = color;
         }
         let weight = if color.is_some() { 1.0 } else { 0.0 };
-        self.custom_weight = Animated::new(weight, MotionDuration::Gauge, EASING);
+        self.custom_weight = Animated::new(weight, self.duration, self.easing);
         self
     }
 

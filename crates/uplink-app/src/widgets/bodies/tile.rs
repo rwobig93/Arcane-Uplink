@@ -78,12 +78,16 @@ pub fn spark_range(tile: &TileValue, config: ChartConfig) -> SparkRange {
 /// Time between sparkline slots.
 const SLOT_INTERVAL: Duration = Duration::from_millis(1_000);
 
-/// Widget sparklines scroll continuously only where redraws are cheap: wgpu. Tiny-skia
-/// rasterises every frame on the CPU, so it keeps the eased slide.
+/// Whether tiny-skia widget sparklines scroll continuously. Every frame is a CPU raster at the
+/// 15 fps widget cap; set to `false` to fall back to the short eased slide there.
+pub const TINY_SKIA_SCROLLS: bool = true;
+
+/// Widget sparklines scroll continuously, on tiny-skia only while [`TINY_SKIA_SCROLLS`] holds.
+/// The per-widget smooth switch and Reduced motion stop the scroll through the tile's clock.
 pub fn scroll_interval(backend: Backend) -> Option<Duration> {
     match backend {
         Backend::Wgpu { .. } => Some(SLOT_INTERVAL),
-        Backend::TinySkia => None,
+        Backend::TinySkia => TINY_SKIA_SCROLLS.then_some(SLOT_INTERVAL),
     }
 }
 
@@ -388,12 +392,15 @@ mod tests {
     }
 
     #[test]
-    fn only_wgpu_scrolls_widget_sparklines() {
+    fn widget_sparklines_scroll_on_both_renderers() {
         assert_eq!(
             scroll_interval(Backend::Wgpu { low_power: true }),
             Some(Duration::from_secs(1))
         );
-        assert_eq!(scroll_interval(Backend::TinySkia), None);
+        assert_eq!(
+            scroll_interval(Backend::TinySkia),
+            TINY_SKIA_SCROLLS.then_some(Duration::from_secs(1))
+        );
     }
 
     #[test]

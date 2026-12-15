@@ -10,7 +10,7 @@ use iced::widget::Canvas;
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::kit::chart::{mix, EasedPoints, KeyedCache, CHART_DURATION, CHART_EASING};
-use crate::motion::{Animate, FramePace, MotionClock, PacedFrame};
+use crate::motion::{Animate, Easing, FramePace, MotionClock, MotionDuration, PacedFrame};
 use crate::theme::Palette;
 
 /// Interpolates a 0-100 load across the palette's success, warning and danger colours.
@@ -66,8 +66,15 @@ pub struct HeatGridState {
 
 impl Default for HeatGridState {
     fn default() -> Self {
+        Self::with_motion(CHART_DURATION, CHART_EASING)
+    }
+}
+
+impl HeatGridState {
+    /// A grid whose cells ease over `duration` with `easing`.
+    pub fn with_motion(duration: MotionDuration, easing: Easing) -> Self {
         Self {
-            loads: EasedPoints::new(CHART_DURATION, CHART_EASING),
+            loads: EasedPoints::new(duration, easing),
             revision: 0,
             fills: KeyedCache::default(),
             labels: KeyedCache::default(),

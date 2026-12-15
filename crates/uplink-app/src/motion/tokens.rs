@@ -10,6 +10,9 @@ pub enum MotionDuration {
     Ambient,
     /// Gauge and bar value changes.
     Gauge,
+    /// Widget ring and cell value changes: one widget sample interval, so values glide into
+    /// the next reading instead of easing and resting.
+    WidgetGlide,
 }
 
 impl MotionDuration {
@@ -21,6 +24,7 @@ impl MotionDuration {
             Self::Slow => 400,
             Self::Ambient => 2000,
             Self::Gauge => 500,
+            Self::WidgetGlide => 1000,
         })
     }
 }
@@ -142,5 +146,13 @@ mod tests {
             Duration::from_millis(120)
         );
         assert_eq!(MotionDuration::Instant.as_duration(), Duration::ZERO);
+        assert_eq!(
+            MotionDuration::Gauge.as_duration(),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            MotionDuration::WidgetGlide.as_duration(),
+            Duration::from_secs(1)
+        );
     }
 }
