@@ -33,8 +33,8 @@ pub struct StoreConfig {
     pub raw_retention: Duration,
     pub rollup_1m_retention: Duration,
     pub rollup_1h_retention: Duration,
-    /// Total on-disk size cap enforced by the retention job after normal
-    /// time-based retention runs. Default 4 GiB.
+    /// Cap on live data (pages in use) enforced by the retention job after
+    /// normal time-based retention runs. Default 4 GiB.
     pub max_db_size_bytes: u64,
     /// Number of pooled read-only reader connections.
     pub reader_pool_size: u32,

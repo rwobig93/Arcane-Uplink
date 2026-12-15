@@ -267,76 +267,146 @@ fn sizes(db_path: &Path) -> (u64, u64) {
 
 /// Statement text, number of bound parameters.
 const MAINTENANCE_STATEMENTS: &[(&str, &str, usize)] = &[
-    ("rollup minute delete", "DELETE FROM rollup_1m WHERE bucket_start_unix_ms = ?1", 1),
     (
         "rollup minute insert",
-        "INSERT INTO rollup_1m (series_id, bucket_start_unix_ms, min_value, max_value, avg_value, last_value)
-         SELECT sr.series_id, ?1, MIN(sr.value), MAX(sr.value), AVG(sr.value),
+        "INSERT OR REPLACE INTO rollup_1m (series_id, bucket_start_unix_ms, min_value, max_value, avg_value, last_value)
+         SELECT sm.id, ?1, MIN(sr.value), MAX(sr.value), AVG(sr.value),
             (SELECT sr2.value FROM samples_raw sr2
-             WHERE sr2.series_id = sr.series_id AND sr2.ts_unix_ms >= ?1 AND sr2.ts_unix_ms < ?2
+             WHERE sr2.series_id = sm.id AND sr2.ts_unix_ms >= ?1 AND sr2.ts_unix_ms < ?2
              ORDER BY sr2.ts_unix_ms DESC LIMIT 1)
-         FROM samples_raw sr
+         FROM series_metadata sm CROSS JOIN samples_raw sr ON sr.series_id = sm.id
          WHERE sr.ts_unix_ms >= ?1 AND sr.ts_unix_ms < ?2
-         GROUP BY sr.series_id",
+         GROUP BY sm.id",
         2,
     ),
-    ("rollup hour delete", "DELETE FROM rollup_1h WHERE bucket_start_unix_ms = ?1", 1),
     (
         "rollup hour insert",
-        "INSERT INTO rollup_1h (series_id, bucket_start_unix_ms, min_value, max_value, avg_value, last_value)
-         SELECT r.series_id, ?1, MIN(r.min_value), MAX(r.max_value), AVG(r.avg_value),
+        "INSERT OR REPLACE INTO rollup_1h (series_id, bucket_start_unix_ms, min_value, max_value, avg_value, last_value)
+         SELECT sm.id, ?1, MIN(r.min_value), MAX(r.max_value), AVG(r.avg_value),
             (SELECT r2.last_value FROM rollup_1m r2
-             WHERE r2.series_id = r.series_id AND r2.bucket_start_unix_ms >= ?1 AND r2.bucket_start_unix_ms < ?2
+             WHERE r2.series_id = sm.id AND r2.bucket_start_unix_ms >= ?1 AND r2.bucket_start_unix_ms < ?2
              ORDER BY r2.bucket_start_unix_ms DESC LIMIT 1)
-         FROM rollup_1m r
+         FROM series_metadata sm CROSS JOIN rollup_1m r ON r.series_id = sm.id
          WHERE r.bucket_start_unix_ms >= ?1 AND r.bucket_start_unix_ms < ?2
-         GROUP BY r.series_id",
+         GROUP BY sm.id",
         2,
+    ),
+    (
+        "rollup catch-up first raw",
+        "SELECT MIN((SELECT sr.ts_unix_ms FROM samples_raw sr
+         WHERE sr.series_id = sm.id AND sr.ts_unix_ms >= ?1 AND sr.ts_unix_ms < ?2
+         ORDER BY sr.ts_unix_ms LIMIT 1))
+         FROM series_metadata sm",
+        2,
+    ),
+    (
+        "rollup catch-up first rollup_1m",
+        "SELECT MIN((SELECT r.bucket_start_unix_ms FROM rollup_1m r
+         WHERE r.series_id = sm.id AND r.bucket_start_unix_ms >= ?1 AND r.bucket_start_unix_ms < ?2
+         ORDER BY r.bucket_start_unix_ms LIMIT 1))
+         FROM series_metadata sm",
+        2,
+    ),
+    (
+        "rollup catch-up last rollup_1m",
+        "SELECT MAX((SELECT r.bucket_start_unix_ms FROM rollup_1m r
+         WHERE r.series_id = sm.id ORDER BY r.bucket_start_unix_ms DESC LIMIT 1))
+         FROM series_metadata sm",
+        0,
     ),
     (
         "usage minute roll select",
         "SELECT metric, bucket_start_unix_ms, app_id, avg_value, max_value FROM process_usage_10s
-         WHERE bucket_start_unix_ms >= ?1 AND bucket_start_unix_ms < ?2",
+         WHERE metric IN (0, 1, 2) AND bucket_start_unix_ms >= ?1 AND bucket_start_unix_ms < ?2",
         2,
     ),
     (
         "usage hour roll select",
         "SELECT metric, bucket_start_unix_ms, app_id, avg_value, max_value FROM process_usage_1m
-         WHERE bucket_start_unix_ms >= ?1 AND bucket_start_unix_ms < ?2",
+         WHERE metric IN (0, 1, 2) AND bucket_start_unix_ms >= ?1 AND bucket_start_unix_ms < ?2",
         2,
     ),
-    ("usage minute delete", "DELETE FROM process_usage_1m WHERE bucket_start_unix_ms = ?1", 1),
-    ("usage hour delete", "DELETE FROM process_usage_1h WHERE bucket_start_unix_ms = ?1", 1),
-    ("retention samples_raw", "DELETE FROM samples_raw WHERE ts_unix_ms < ?1", 1),
-    ("retention rollup_1m", "DELETE FROM rollup_1m WHERE bucket_start_unix_ms < ?1", 1),
-    ("retention rollup_1h", "DELETE FROM rollup_1h WHERE bucket_start_unix_ms < ?1", 1),
-    ("retention process_usage_10s", "DELETE FROM process_usage_10s WHERE bucket_start_unix_ms < ?1", 1),
-    ("retention process_usage_1m", "DELETE FROM process_usage_1m WHERE bucket_start_unix_ms < ?1", 1),
-    ("retention process_usage_1h", "DELETE FROM process_usage_1h WHERE bucket_start_unix_ms < ?1", 1),
     (
-        "size cap samples_raw",
-        "DELETE FROM samples_raw WHERE (series_id, ts_unix_ms) IN
-         (SELECT series_id, ts_unix_ms FROM samples_raw ORDER BY ts_unix_ms ASC LIMIT ?1)",
+        "usage catch-up first 10s",
+        "SELECT bucket_start_unix_ms FROM process_usage_10s
+         WHERE metric = ?3 AND bucket_start_unix_ms >= ?1 AND bucket_start_unix_ms < ?2
+         ORDER BY bucket_start_unix_ms LIMIT 1",
+        3,
+    ),
+    (
+        "usage minute delete",
+        "DELETE FROM process_usage_1m WHERE metric IN (0, 1, 2) AND bucket_start_unix_ms = ?1",
         1,
     ),
     (
-        "size cap rollup_1m",
-        "DELETE FROM rollup_1m WHERE (series_id, bucket_start_unix_ms) IN
-         (SELECT series_id, bucket_start_unix_ms FROM rollup_1m ORDER BY bucket_start_unix_ms ASC LIMIT ?1)",
+        "usage hour delete",
+        "DELETE FROM process_usage_1h WHERE metric IN (0, 1, 2) AND bucket_start_unix_ms = ?1",
         1,
     ),
     (
-        "size cap rollup_1h",
-        "DELETE FROM rollup_1h WHERE (series_id, bucket_start_unix_ms) IN
-         (SELECT series_id, bucket_start_unix_ms FROM rollup_1h ORDER BY bucket_start_unix_ms ASC LIMIT ?1)",
+        "retention and size cap next series_id samples_raw",
+        "SELECT MIN(series_id) FROM samples_raw WHERE series_id >= ?1",
         1,
     ),
     (
-        "size cap process_usage_10s",
-        "DELETE FROM process_usage_10s WHERE (metric, bucket_start_unix_ms) IN
-         (SELECT metric, bucket_start_unix_ms FROM process_usage_10s ORDER BY bucket_start_unix_ms ASC LIMIT ?1)",
+        "retention chunk boundary samples_raw",
+        "SELECT ts_unix_ms FROM samples_raw WHERE series_id = ?1 AND ts_unix_ms < ?2 ORDER BY ts_unix_ms LIMIT 1 OFFSET ?3",
+        3,
+    ),
+    (
+        "retention and size cap delete samples_raw",
+        "DELETE FROM samples_raw WHERE series_id = ?1 AND ts_unix_ms < ?2",
+        2,
+    ),
+    ("size cap oldest samples_raw", "SELECT MIN(ts_unix_ms) FROM samples_raw WHERE series_id = ?1", 1),
+    (
+        "retention and size cap next series_id rollup_1m",
+        "SELECT MIN(series_id) FROM rollup_1m WHERE series_id >= ?1",
         1,
     ),
+    (
+        "retention chunk boundary rollup_1m",
+        "SELECT bucket_start_unix_ms FROM rollup_1m WHERE series_id = ?1 AND bucket_start_unix_ms < ?2 ORDER BY bucket_start_unix_ms LIMIT 1 OFFSET ?3",
+        3,
+    ),
+    (
+        "retention and size cap delete rollup_1m",
+        "DELETE FROM rollup_1m WHERE series_id = ?1 AND bucket_start_unix_ms < ?2",
+        2,
+    ),
+    ("size cap oldest rollup_1m", "SELECT MIN(bucket_start_unix_ms) FROM rollup_1m WHERE series_id = ?1", 1),
+    (
+        "retention and size cap next series_id rollup_1h",
+        "SELECT MIN(series_id) FROM rollup_1h WHERE series_id >= ?1",
+        1,
+    ),
+    (
+        "retention chunk boundary rollup_1h",
+        "SELECT bucket_start_unix_ms FROM rollup_1h WHERE series_id = ?1 AND bucket_start_unix_ms < ?2 ORDER BY bucket_start_unix_ms LIMIT 1 OFFSET ?3",
+        3,
+    ),
+    (
+        "retention and size cap delete rollup_1h",
+        "DELETE FROM rollup_1h WHERE series_id = ?1 AND bucket_start_unix_ms < ?2",
+        2,
+    ),
+    ("size cap oldest rollup_1h", "SELECT MIN(bucket_start_unix_ms) FROM rollup_1h WHERE series_id = ?1", 1),
+    (
+        "retention and size cap next metric process_usage_10s",
+        "SELECT MIN(metric) FROM process_usage_10s WHERE metric >= ?1",
+        1,
+    ),
+    (
+        "retention chunk boundary process_usage_10s",
+        "SELECT bucket_start_unix_ms FROM process_usage_10s WHERE metric = ?1 AND bucket_start_unix_ms < ?2 ORDER BY bucket_start_unix_ms LIMIT 1 OFFSET ?3",
+        3,
+    ),
+    (
+        "retention and size cap delete process_usage_10s",
+        "DELETE FROM process_usage_10s WHERE metric = ?1 AND bucket_start_unix_ms < ?2",
+        2,
+    ),
+    ("size cap oldest process_usage_10s", "SELECT MIN(bucket_start_unix_ms) FROM process_usage_10s WHERE metric = ?1", 1),
     (
         "orphan series prune",
         "DELETE FROM series_metadata
@@ -379,7 +449,9 @@ fn print_query_plans(db_path: &Path, seed: &Seed) {
             .collect();
         println!("  {label}");
         for detail in details {
-            let flag = if detail.starts_with("SCAN") || detail.contains(" SCAN ") {
+            // `sm` is `series_metadata`, one row per series, driving per-series seeks.
+            let series_driver = detail == "SCAN sm" || detail.starts_with("SCAN sm ");
+            let flag = if !series_driver && (detail.starts_with("SCAN") || detail.contains(" SCAN ")) {
                 "   <-- SCAN"
             } else {
                 ""
@@ -482,8 +554,8 @@ fn maintenance_jobs_cost_and_writer_stall() {
         .await;
         report("retention pass", elapsed, cpu, &probe, &db_path);
         println!(
-            "bench_maintenance: retention deleted raw {} rollup_1m {} rollup_1h {}",
-            stats.raw_deleted, stats.rollup_1m_deleted, stats.rollup_1h_deleted
+            "bench_maintenance: retention deleted raw {} rollup_1m {} rollup_1h {}, reclaimed {} pages",
+            stats.raw_deleted, stats.rollup_1m_deleted, stats.rollup_1h_deleted, stats.pages_reclaimed
         );
         {
             let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -522,10 +594,11 @@ fn maintenance_jobs_cost_and_writer_stall() {
         }
         report("size cap", elapsed, cpu, &probe, &db_path);
         println!(
-            "bench_maintenance: size cap trimmed raw {} rollup_1m {} rollup_1h {}",
+            "bench_maintenance: size cap trimmed raw {} rollup_1m {} rollup_1h {}, reclaimed {} pages",
             cap_stats.size_cap_samples_raw_trimmed,
             cap_stats.size_cap_rollup_1m_trimmed,
-            cap_stats.size_cap_rollup_1h_trimmed
+            cap_stats.size_cap_rollup_1h_trimmed,
+            cap_stats.pages_reclaimed
         );
         println!(
             "bench_maintenance: wrote {:.1} MiB to storage across all jobs",

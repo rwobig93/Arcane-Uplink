@@ -89,7 +89,8 @@ pub(crate) const WAL_AUTOCHECKPOINT_PAGES: u32 = 1_000;
 /// RSS, accepted by the user against the 80 MB budget.
 pub(crate) const WRITER_CACHE_SIZE_KIB: i64 = -8 * 1024;
 
-/// Opens the single writer connection: sets WAL mode (persisted in the db
+/// Opens the single writer connection: gives a new file incremental
+/// auto-vacuum (see [`use_incremental_vacuum_if_new`]), sets WAL mode (persisted in the db
 /// file, so reader connections opened afterwards pick it up automatically),
 /// `synchronous = NORMAL` (the recommended pairing with WAL - full durability
 /// on power loss is traded for throughput, acceptable for telemetry data),
@@ -105,12 +106,26 @@ pub(crate) fn open_writer_connection(db_path: &std::path::Path) -> Result<Connec
     let mut conn = Connection::open(db_path)?;
     apply_common_pragmas(&conn)?;
     ensure_schema_not_newer(&conn)?;
+    use_incremental_vacuum_if_new(&conn)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT_PAGES)?;
     conn.pragma_update(None, "cache_size", WRITER_CACHE_SIZE_KIB)?;
     migrations().to_latest(&mut conn)?;
     Ok(conn)
+}
+
+/// Gives a new, still empty database `auto_vacuum = INCREMENTAL`, so the
+/// retention job can hand free pages back to the file system. The mode can
+/// only change before the first page is written, and switching to WAL writes
+/// it, so this runs first; `0001_init.sql` setting it inside the migration is
+/// too late. A database with any pages keeps the mode it has.
+fn use_incremental_vacuum_if_new(conn: &Connection) -> Result<(), StoreError> {
+    let pages: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    if pages == 0 {
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+    }
+    Ok(())
 }
 
 /// Schema version (`user_version`) of a database migrated by this build.
@@ -226,6 +241,41 @@ mod tests {
             .query_row("PRAGMA cache_size", [], |row| row.get(0))
             .expect("read cache_size");
         assert_eq!(cache_size, WRITER_CACHE_SIZE_KIB);
+    }
+
+    fn auto_vacuum(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+            .expect("read auto_vacuum")
+    }
+
+    #[test]
+    fn a_new_database_uses_incremental_auto_vacuum_and_keeps_it_on_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("store.db");
+        {
+            let conn = open_writer_connection(&db_path).expect("create");
+            assert_eq!(auto_vacuum(&conn), 2);
+        }
+        let conn = open_writer_connection(&db_path).expect("reopen");
+        assert_eq!(auto_vacuum(&conn), 2);
+        let journal: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal_mode");
+        assert_eq!(journal, "wal");
+    }
+
+    #[test]
+    fn an_existing_database_keeps_its_auto_vacuum_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("store.db");
+        {
+            let conn = Connection::open(&db_path).expect("open");
+            conn.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE before_upgrade (x);")
+                .expect("write a page");
+            assert_eq!(auto_vacuum(&conn), 0);
+        }
+        let conn = open_writer_connection(&db_path).expect("migrate");
+        assert_eq!(auto_vacuum(&conn), 0);
     }
 
     #[test]
