@@ -456,7 +456,7 @@ fn window_panel<'a>(state: &State, ctx: &ViewCtx, p: Palette) -> Element<'a, Mes
             ),
             setting_row(
                 "Smooth chart scrolling",
-                "Charts glide between samples; turn off to save CPU",
+                "Main window charts glide between samples; turn off to save CPU. Widgets have their own setting",
                 toggler(ctx.config.smooth_chart_scroll)
                     .size(18)
                     .style(p.toggler())

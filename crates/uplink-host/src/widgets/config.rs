@@ -160,6 +160,13 @@ pub struct WidgetConfig {
     /// [`super::desktop::DisplayInfo::id`]); `None` means the primary display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitor: Option<String>,
+    /// Eased rings and scrolling charts; off snaps values. Left out of the file while on.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub smooth_animations: bool,
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -307,7 +314,28 @@ pub(crate) mod tests {
             settings: json!({ "tiles": ["cpu", "memory"] }),
             click_through: false,
             monitor: None,
+            smooth_animations: true,
         }
+    }
+
+    #[test]
+    fn smooth_animations_default_on_and_are_written_only_while_off() {
+        let old: WidgetConfig = serde_json::from_value(json!({
+            "id": "w1", "kind": "summary", "mode": "window",
+            "geometry": { "width": 320.0, "height": 120.0 }
+        }))
+        .unwrap();
+        assert!(old.smooth_animations);
+        let on = serde_json::to_value(sample_widget("w1", WidgetMode::Window)).unwrap();
+        assert!(on.get("smoothAnimations").is_none());
+        let off = WidgetConfig {
+            smooth_animations: false,
+            ..sample_widget("w1", WidgetMode::Window)
+        };
+        let value = serde_json::to_value(&off).unwrap();
+        assert_eq!(value["smoothAnimations"], json!(false));
+        let back: WidgetConfig = serde_json::from_value(value).unwrap();
+        assert!(!back.smooth_animations);
     }
 
     #[test]

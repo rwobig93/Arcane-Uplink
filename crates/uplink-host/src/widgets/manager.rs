@@ -98,6 +98,8 @@ pub struct WidgetView {
     pub click_through: bool,
     /// The display a docked widget spans; `None` for the primary display.
     pub monitor: Option<String>,
+    /// Rings and charts ease; off snaps them to their values.
+    pub smooth_animations: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -162,6 +164,7 @@ impl ManagerState {
             settings: widget.settings.clone(),
             click_through: widget.click_through,
             monitor: widget.monitor.clone(),
+            smooth_animations: widget.smooth_animations,
         }
     }
 
@@ -401,6 +404,7 @@ impl WidgetManager {
                 settings: new.settings,
                 click_through: false,
                 monitor: None,
+                smooth_animations: true,
             };
             state.file.widgets.push(widget.clone());
             let saved = self.save(&mut state);
@@ -548,6 +552,23 @@ impl WidgetManager {
                 return state.view_of(id);
             }
             widget.click_through = enabled;
+            let saved = self.save(&mut state);
+            (state.view_of(id)?, saved)
+        };
+        self.host.push_config(&view);
+        self.changed();
+        saved.map(|()| view)
+    }
+
+    /// Turns eased animation on or off for one widget and pushes it to its window.
+    pub fn set_smooth_animations(&self, id: &str, enabled: bool) -> Result<WidgetView, String> {
+        let (view, saved) = {
+            let mut state = self.lock();
+            let widget = state.file.get_mut(id).ok_or_else(|| unknown(id))?;
+            if widget.smooth_animations == enabled {
+                return state.view_of(id);
+            }
+            widget.smooth_animations = enabled;
             let saved = self.save(&mut state);
             (state.view_of(id)?, saved)
         };
@@ -1137,6 +1158,45 @@ mod tests {
         assert!(h.store.load().widgets.iter().all(|w| !w.click_through));
         assert_eq!(h.manager.clear_click_through(), 0);
         assert!(h.manager.set_click_through("missing", true).is_err());
+    }
+
+    #[test]
+    fn smooth_animations_persist_and_reach_the_window() {
+        let h = harness("smooth-animations", FakeHost::default(), None);
+        let a = h.manager.add(new_widget(WidgetMode::Window)).unwrap();
+        assert!(a.smooth_animations);
+
+        let pushes = || {
+            h.host
+                .log()
+                .iter()
+                .filter(|e| **e == format!("config:{}", a.id))
+                .count()
+        };
+        assert!(
+            h.manager
+                .set_smooth_animations(&a.id, true)
+                .unwrap()
+                .smooth_animations
+        );
+        assert_eq!(pushes(), 0);
+        assert!(
+            !h.manager
+                .set_smooth_animations(&a.id, false)
+                .unwrap()
+                .smooth_animations
+        );
+        assert_eq!(pushes(), 1);
+        assert!(!h.store.load().get(&a.id).unwrap().smooth_animations);
+
+        let restarted = WidgetManager::new(
+            h.store.clone(),
+            Arc::new(FakeHost::default()),
+            Arc::new(FakeFeed::default()),
+        );
+        restarted.restore();
+        assert!(!restarted.view(&a.id).unwrap().smooth_animations);
+        assert!(h.manager.set_smooth_animations("missing", true).is_err());
     }
 
     #[test]

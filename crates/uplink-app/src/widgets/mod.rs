@@ -64,6 +64,10 @@ pub enum Message {
         id: String,
         enabled: bool,
     },
+    SetSmoothAnimations {
+        id: String,
+        enabled: bool,
+    },
     /// Makes every click-through widget interactive again (the tray's way back).
     ClearClickThrough,
 }

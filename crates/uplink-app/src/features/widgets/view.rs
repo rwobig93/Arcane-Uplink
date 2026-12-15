@@ -216,6 +216,7 @@ pub(super) fn widget_item<'a>(
         body = body.push(display_picker(state, widget, p));
     }
     body = body.push(click_through_toggle(widget, p));
+    body = body.push(smooth_animations_toggle(widget, p));
     if let Some(editor) = tile_editor(state, widget, ctx) {
         body = body.push(editor);
     }
@@ -284,6 +285,25 @@ fn click_through_toggle<'a>(widget: &WidgetView, p: Palette) -> Element<'a, Mess
             .on_toggle(move |enabled| Message::SetClickThrough(id.clone(), enabled)),
         hint(
             "Right-click stops working on the widget while this is on",
+            p
+        ),
+    ]
+    .spacing(4)
+    .into()
+}
+
+fn smooth_animations_toggle<'a>(widget: &WidgetView, p: Palette) -> Element<'a, Message> {
+    let id = widget.id.clone();
+    column![
+        toggler(widget.smooth_animations)
+            .label("Smooth animations")
+            .size(18)
+            .text_size(13)
+            .style(p.toggler())
+            .on_toggle(move |enabled| Message::SetSmoothAnimations(id.clone(), enabled)),
+        hint(
+            "Eases rings and scrolls charts. Off shows values as they arrive and uses less CPU. \
+             Reduced motion in Appearance turns it off for every widget",
             p
         ),
     ]

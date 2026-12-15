@@ -837,6 +837,8 @@ pub struct WidgetWindow {
     body: Body,
     /// Passthrough as last applied to the window.
     click_through: bool,
+    /// Whether rings and charts ease; off snaps them like reduced motion does.
+    smooth: bool,
     /// The "Refreshed" note while it shows, tagged so only the latest refresh clears it.
     refreshed: Option<u64>,
 }
@@ -870,8 +872,20 @@ impl WidgetWindow {
             feed: FeedState::default(),
             body: Body::new(&config.kind, &config.settings),
             click_through: config.click_through,
+            smooth: config.smooth_animations,
             refreshed: None,
         }
+    }
+
+    /// Follows the stored smooth animations setting.
+    pub fn set_smooth(&mut self, smooth: bool) {
+        self.smooth = smooth;
+    }
+
+    /// The app's clock with this widget's setting applied: motion is on only while the widget
+    /// is smooth and the app is not on reduced motion.
+    pub fn clock(&self, base: &MotionClock) -> MotionClock {
+        MotionClock::new(base.now(), base.reduced() || !self.smooth)
     }
 
     pub fn kind(&self) -> Option<WidgetKind> {
@@ -932,7 +946,7 @@ impl WidgetWindow {
 
     /// Re-derives the body from the window's feed.
     pub fn refresh(&mut self, unit: NetworkRateUnit, clock: &MotionClock) {
-        self.body.apply(&self.feed, unit, clock);
+        self.body.apply(&self.feed, unit, &self.clock(clock));
     }
 
     /// The minimum the shown tiles need, when it differs from the current one. Waits for a
@@ -1082,7 +1096,8 @@ impl WidgetWindow {
     pub fn view<'a>(&'a self, palette: &Palette, clock: &MotionClock) -> Element<'a, Message> {
         let p = *palette;
         let id = self.widget.clone();
-        let body = container(self.body.view(&p, clock, Some(FramePace::for_widgets())))
+        let clock = self.clock(clock);
+        let body = container(self.body.view(&p, &clock, Some(FramePace::for_widgets())))
             .padding(frame_padding())
             .width(Length::Fill)
             .height(Length::Fill)

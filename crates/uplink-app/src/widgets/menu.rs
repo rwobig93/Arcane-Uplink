@@ -17,6 +17,7 @@ use crate::shell::Message;
 
 pub const REFRESH: &str = "Refresh now";
 pub const CLICK_THROUGH: &str = "Click-through";
+pub const SMOOTH_ANIMATIONS: &str = "Smooth animations";
 pub const SETTINGS: &str = "Widget settings...";
 pub const CLOSE: &str = "Close widget";
 const MODE_HEADER: &str = "Mode";
@@ -104,6 +105,16 @@ impl WidgetMenu<'_> {
             ));
         }
         menu.item(
+            MenuItem::new(
+                SMOOTH_ANIMATIONS,
+                widget(WidgetMessage::SetSmoothAnimations {
+                    id: id.clone(),
+                    enabled: !self.view.smooth_animations,
+                }),
+            )
+            .checked(self.view.smooth_animations),
+        )
+        .item(
             MenuItem::new(CLICK_THROUGH, self.click_through_action())
                 .checked(self.view.click_through)
                 .hint(undo_hint(self.tray)),
@@ -177,6 +188,7 @@ mod tests {
             settings: Value::Null,
             click_through,
             monitor: None,
+            smooth_animations: true,
         }
     }
 
@@ -231,6 +243,27 @@ mod tests {
             };
             assert_eq!(last.label, CLOSE);
         }
+    }
+
+    #[test]
+    fn smooth_animations_is_a_checked_item_that_flips_the_setting() {
+        let modes = modes(true);
+        let mut view = view("full", WidgetMode::Window, false);
+        let menu = menu_for(&view, &modes, false);
+        let entry = item(&menu, SMOOTH_ANIMATIONS).unwrap();
+        assert_eq!(entry.checked, Some(true));
+        assert!(matches!(
+            entry.action,
+            Message::WidgetWindow(WidgetMessage::SetSmoothAnimations { enabled: false, .. })
+        ));
+        view.smooth_animations = false;
+        let menu = menu_for(&view, &modes, false);
+        let entry = item(&menu, SMOOTH_ANIMATIONS).unwrap();
+        assert_eq!(entry.checked, Some(false));
+        assert!(matches!(
+            entry.action,
+            Message::WidgetWindow(WidgetMessage::SetSmoothAnimations { enabled: true, .. })
+        ));
     }
 
     #[test]

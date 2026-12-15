@@ -132,6 +132,7 @@ fn unknown_kinds_keep_their_stored_minimum() {
         settings: Value::Null,
         click_through: false,
         monitor: None,
+        smooth_animations: true,
     };
     assert_eq!(min_size_for(&config), Size::new(300.0, 90.0));
     let full = WidgetConfig {
@@ -173,6 +174,7 @@ fn strip() -> WidgetWindow {
         settings: Value::Null,
         click_through: false,
         monitor: None,
+        smooth_animations: true,
     };
     WidgetWindow::new(
         &config,
@@ -428,4 +430,26 @@ fn the_second_press_of_a_double_click_starts_no_drag() {
     assert_eq!(window.drag(start).units(), 1);
     assert_eq!(window.drag(start + Duration::from_millis(100)).units(), 0);
     assert_eq!(window.drag(start + Duration::from_millis(900)).units(), 1);
+}
+
+#[test]
+fn a_widget_that_is_not_smooth_snaps_its_values_even_when_the_app_allows_motion() {
+    use crate::motion::Easing;
+    use crate::motion::{Animate, Animated};
+
+    let now = Instant::now();
+    let base = MotionClock::new(now, false);
+    let mut window = strip();
+    assert!(!window.clock(&base).reduced());
+
+    window.set_smooth(false);
+    let clock = window.clock(&base);
+    assert!(clock.reduced());
+    let mut value = Animated::new(0.0, Duration::from_millis(300), Easing::Linear);
+    value.set(1.0, &clock);
+    assert_eq!(value.value(&clock), 1.0);
+    assert!(!value.is_animating(&clock));
+
+    window.set_smooth(true);
+    assert!(window.clock(&MotionClock::new(now, true)).reduced());
 }

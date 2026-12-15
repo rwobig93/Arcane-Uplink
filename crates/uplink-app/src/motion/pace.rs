@@ -67,9 +67,10 @@ impl ScrollGate {
         }
     }
 
-    /// Windows that follow the main window also need it shown and the app focused.
+    /// Windows that follow the main window also need it shown and the app focused, and obey
+    /// the Appearance setting; widget windows are gated by their own clock's `reduced`.
     pub fn allows(self, reduced: bool, follows_main: bool) -> bool {
-        self.smooth_scroll
+        (self.smooth_scroll || !follows_main)
             && !reduced
             && !self.effects_off
             && (!follows_main || (self.main_shown && self.focused))
@@ -180,16 +181,15 @@ mod tests {
             smooth_scroll: true,
         };
         assert!(open.allows(false, true));
-        for follows_main in [true, false] {
-            assert!(
-                !ScrollGate {
-                    smooth_scroll: false,
-                    ..open
-                }
-                .allows(false, follows_main),
-                "setting off"
-            );
-        }
+        let setting_off = ScrollGate {
+            smooth_scroll: false,
+            ..open
+        };
+        assert!(!setting_off.allows(false, true), "setting off");
+        assert!(
+            setting_off.allows(false, false),
+            "the setting is for the main window only"
+        );
         assert!(!open.allows(true, true), "reduced motion");
         assert!(!ScrollGate {
             main_shown: false,

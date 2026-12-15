@@ -63,6 +63,7 @@ pub enum Message {
     SetOpen(String, bool),
     SetMode(String, WidgetMode),
     SetClickThrough(String, bool),
+    SetSmoothAnimations(String, bool),
     /// The display a docked widget spans; `None` for the main display.
     SetMonitor(String, Option<String>),
     Remove(String),
@@ -185,6 +186,14 @@ impl State {
                     .widgets
                     .manager()
                     .set_click_through(&id, enabled)
+                    .map(|_| ());
+                self.finish(result, ctx);
+            }
+            Message::SetSmoothAnimations(id, enabled) => {
+                let result = ctx
+                    .widgets
+                    .manager()
+                    .set_smooth_animations(&id, enabled)
                     .map(|_| ());
                 self.finish(result, ctx);
             }

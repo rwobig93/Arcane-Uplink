@@ -247,10 +247,12 @@ impl Runtime {
                 if let Some(open) = pending.iter_mut().find(|p| p.config.id == view.id) {
                     open.config.settings = view.settings;
                     open.config.click_through = view.click_through;
+                    open.config.smooth_animations = view.smooth_animations;
                     open.config.monitor = view.monitor;
                     return None;
                 }
                 let entry = self.windows.get_mut(&view.id)?;
+                entry.set_smooth(view.smooth_animations);
                 entry.set_settings(&view.settings, unit, &ctx.clock);
                 follow_min_size(self.handle.manager(), entry);
                 let passthrough = entry.set_click_through(view.click_through);
@@ -487,6 +489,14 @@ impl Runtime {
                     Err(error) => HostLog::record(format_args!(
                         "widget: click-through for 'widget-{id}' failed: {error}"
                     )),
+                }
+                Task::none()
+            }
+            Message::SetSmoothAnimations { id, enabled } => {
+                if let Err(error) = manager.set_smooth_animations(&id, enabled) {
+                    HostLog::record(format_args!(
+                        "widget: smooth animations for 'widget-{id}' failed: {error}"
+                    ));
                 }
                 Task::none()
             }
@@ -769,6 +779,7 @@ mod tests {
             settings: json!({}),
             click_through: false,
             monitor: monitor.map(str::to_owned),
+            smooth_animations: true,
         };
         let unpinned = view(WidgetMode::Dock, None);
         assert!(restores_to_current_display(WidgetMode::Dock, &unpinned));
