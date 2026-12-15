@@ -252,6 +252,7 @@ impl GeoIpProvisioner {
     /// always due.
     async fn check(&self, force: bool) -> GeoIpStatus {
         let _running = self.running.lock().await;
+        self.remove_superseded().await;
         let unreadable = self.adapter.status() == GeoIpState::Unreadable;
         let max_age = if force {
             MANUAL_REFRESH_MIN_AGE
@@ -260,7 +261,13 @@ impl GeoIpProvisioner {
         };
         let due: Vec<DbIpEdition> = DbIpEdition::ALL
             .into_iter()
-            .filter(|edition| unreadable || needs_refresh(&self.path(*edition), max_age))
+            .filter(|edition| {
+                unreadable
+                    || self
+                        .adapter
+                        .database_in_use(*edition)
+                        .is_none_or(|path| needs_refresh(&path, max_age))
+            })
             .collect();
         if due.is_empty() {
             self.failures.lock().cleared();
@@ -305,12 +312,16 @@ impl GeoIpProvisioner {
     }
 
     /// Installs the current month's release, or the previous month's while
-    /// the current one is not published.
+    /// the current one is not published, as a new version beside the one in
+    /// use; the reload that follows swaps it in and removes the old one.
     async fn fetch(&self, edition: DbIpEdition, months: &[String]) -> Result<(), UpdaterError> {
-        let dest = self.path(edition);
         let mut result = Ok(());
         for month in months {
-            result = self.updater.update_dbip(edition, month, &dest).await;
+            result = self
+                .updater
+                .update_dbip(edition, month, &self.dir)
+                .await
+                .map(drop);
             if !result.as_ref().is_err_and(UpdaterError::is_not_found) {
                 break;
             }
@@ -325,8 +336,13 @@ impl GeoIpProvisioner {
             .unwrap_or(GeoIpState::Unreadable)
     }
 
-    fn path(&self, edition: DbIpEdition) -> PathBuf {
-        self.dir.join(edition.file_name())
+    /// Retries removing versions a reload could not delete because a lookup
+    /// still had them mapped.
+    async fn remove_superseded(&self) {
+        let adapter = Arc::clone(&self.adapter);
+        if let Err(err) = tokio::task::spawn_blocking(move || adapter.remove_superseded()).await {
+            tracing::warn!(%err, "removing old geoip database files failed");
+        }
     }
 
     fn publish(&self, status: GeoIpStatus) {
@@ -609,6 +625,17 @@ mod tests {
             .collect()
     }
 
+    fn database_files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        names.sort();
+        names
+    }
+
     #[tokio::test]
     async fn fresh_databases_are_not_downloaded() {
         let s = setup(Serve::Databases, true, &[(CITY_DB, FRESH), (ASN_DB, FRESH)]);
@@ -675,7 +702,38 @@ mod tests {
 
         assert!(matches!(status, GeoIpStatus::UpdateFailed(_)), "{status:?}");
         assert_eq!(std::fs::read(s.dir.path().join(ASN_DB)).unwrap(), before);
+        assert_eq!(
+            s.adapter.database_in_use(DbIpEdition::Asn),
+            Some(s.dir.path().join(ASN_DB))
+        );
+        assert_eq!(database_files(s.dir.path()), [ASN_DB, CITY_DB]);
         assert!(stray_files(s.dir.path()).is_empty());
+        let hop = &s.adapter.enrich(&[IpAddr::from(SWEDEN)]).await[0];
+        assert_eq!(hop.country.as_deref(), Some("SE"));
+    }
+
+    /// The installed databases are mapped while the update runs; it adds new
+    /// versions beside them, swaps them in and removes the old files, on
+    /// Windows as well as Linux.
+    #[tokio::test]
+    async fn an_update_while_the_old_databases_are_mapped_replaces_them_with_new_versions() {
+        let s = setup(Serve::Databases, true, &[(CITY_DB, STALE), (ASN_DB, STALE)]);
+        let ip = [IpAddr::from(SWEDEN)];
+        assert_eq!(s.adapter.enrich(&ip).await[0].country.as_deref(), Some("SE"));
+
+        let status = s.provisioner.check_if_enabled().await.unwrap();
+
+        assert!(both_present(&status), "{status:?}");
+        for edition in DbIpEdition::ALL {
+            let in_use = s.adapter.database_in_use(edition).unwrap();
+            let version = edition.database(s.dir.path()).version_of(&in_use);
+            assert!(version.is_some_and(|v| v > 0), "{in_use:?}");
+        }
+        let files = database_files(s.dir.path());
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert!(!files.iter().any(|name| name == CITY_DB || name == ASN_DB));
+        assert!(stray_files(s.dir.path()).is_empty());
+        assert_eq!(s.adapter.enrich(&ip).await[0].country.as_deref(), Some("SE"));
     }
 
     #[tokio::test]

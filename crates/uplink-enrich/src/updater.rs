@@ -14,11 +14,16 @@
 //! callers can supply their own HTTP client and tests a fake transport.
 //! Both paths follow the same safety rule: download to a temp file in the
 //! destination directory, verify it (size, gzip/tar decode, and an actual
-//! `maxminddb::Reader` open), then [`std::fs::rename`] over the live path.
-//! `rename` is atomic (and overwrites, via `MOVEFILE_REPLACE_EXISTING` on
-//! Windows / `rename(2)` on Linux) as long as source and destination are on
-//! the same volume, so a crash or failed download can never leave a
-//! truncated/corrupt file at the live path.
+//! `maxminddb::Reader` open), then [`std::fs::rename`] it into place. A
+//! same-volume rename is atomic, so a crash or failed download can never
+//! leave a truncated/corrupt file under a database name.
+//!
+//! DB-IP releases are renamed to a new `<name>-<version>.mmdb`
+//! ([`crate::versioned`]) rather than over the file in use: that file is
+//! memory-mapped, must never change while mapped, and on Windows cannot be
+//! replaced by a rename at all. Whoever loads the new version removes the
+//! older ones. GeoLite2 still renames over the caller's path, which fails on
+//! Windows while that path is mapped and never alters the mapped file.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
@@ -31,6 +36,9 @@ use maxminddb::geoip2;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
+
+use crate::geoip::{GeoIpDatabase, GeoIpError};
+use crate::versioned::VersionedDatabase;
 
 #[derive(Debug, Error)]
 pub enum UpdaterError {
@@ -127,12 +135,27 @@ impl DbIpEdition {
         }
     }
 
-    /// File name of the installed database inside the geoip directory.
-    pub const fn file_name(self) -> &'static str {
+    /// Base name of the installed database files: `<stem>-<version>.mmdb`,
+    /// or `<stem>.mmdb` from releases before databases were versioned.
+    pub const fn stem(self) -> &'static str {
+        match self {
+            DbIpEdition::City => "dbip-city-lite",
+            DbIpEdition::Asn => "dbip-asn-lite",
+        }
+    }
+
+    /// The unversioned file name earlier releases installed; still loaded
+    /// until a versioned install supersedes it.
+    pub const fn legacy_file_name(self) -> &'static str {
         match self {
             DbIpEdition::City => "dbip-city-lite.mmdb",
             DbIpEdition::Asn => "dbip-asn-lite.mmdb",
         }
+    }
+
+    /// This edition's database files in the geoip directory `dir`.
+    pub fn database(self, dir: &Path) -> VersionedDatabase {
+        VersionedDatabase::new(dir, self.stem())
     }
 
     /// Download URL of the release for `year_month` (e.g. `"2026-09"`).
@@ -143,7 +166,10 @@ impl DbIpEdition {
         )
     }
 
-    fn sanity_lookup(self, reader: &maxminddb::Reader<Vec<u8>>) -> Result<(), UpdaterError> {
+    fn sanity_lookup<S: AsRef<[u8]>>(
+        self,
+        reader: &maxminddb::Reader<S>,
+    ) -> Result<(), UpdaterError> {
         let result = reader
             .lookup(SANITY_PROBE)
             .map_err(UpdaterError::SanityLookup)?;
@@ -347,21 +373,25 @@ impl Updater {
     }
 
     /// Downloads the DB-IP Lite `edition` release for `year_month` (e.g.
-    /// `"2026-09"`) and atomically installs it at `dest_path`. The gzip is
+    /// `"2026-09"`) and installs it in the geoip directory `dir` as a new
+    /// version ([`DbIpEdition::database`]), returning its path. The gzip is
     /// streamed to a temp file, decompressed to a second temp file, opened as
     /// an mmdb and given a test lookup before the rename; any failure leaves
-    /// the existing file untouched. `year_month` is a parameter (rather than
-    /// computed here) so a caller can fall back to last month's release when
-    /// the current one isn't published yet.
+    /// the installed versions untouched. Older versions stay until the caller
+    /// has loaded the new one and removes them
+    /// ([`VersionedDatabase::remove_older_than`]). `year_month` is a
+    /// parameter (rather than computed here) so a caller can fall back to
+    /// last month's release when the current one isn't published yet.
     pub async fn update_dbip(
         &self,
         edition: DbIpEdition,
         year_month: &str,
-        dest_path: &Path,
-    ) -> Result<(), UpdaterError> {
+        dir: &Path,
+    ) -> Result<PathBuf, UpdaterError> {
         let url = edition.url(year_month);
-        ensure_parent_dir(dest_path)?;
-        let archive = TempPath::beside(dest_path, "download");
+        std::fs::create_dir_all(dir).map_err(UpdaterError::io(dir))?;
+        let database = edition.database(dir);
+        let archive = TempPath::beside(&database.legacy_path(), "download");
         self.downloader
             .download_to(
                 DownloadRequest::new(&url),
@@ -370,11 +400,10 @@ impl Updater {
             )
             .await?;
         let archive_path = archive.path().to_path_buf();
-        let dest = dest_path.to_path_buf();
-        tokio::task::spawn_blocking(move || install_gzip_file(&archive_path, edition, &dest))
+        tokio::task::spawn_blocking(move || install_gzip_file(&archive_path, edition, &database))
             .await
             .map_err(|err| UpdaterError::Io {
-                path: dest_path.to_path_buf(),
+                path: dir.to_path_buf(),
                 source: std::io::Error::other(err.to_string()),
             })?
     }
@@ -445,19 +474,22 @@ fn ensure_parent_dir(dest_path: &Path) -> Result<(), UpdaterError> {
     std::fs::create_dir_all(dir).map_err(UpdaterError::io(dir))
 }
 
-/// Decompresses `archive` beside `dest`, verifies it as an `edition`
-/// database and renames it over `dest`.
+/// Decompresses `archive` into `database`'s directory, verifies it as an
+/// `edition` database and renames it to the next version. The staged file is
+/// complete, synced and no longer mapped by the time it gets a version name,
+/// and nothing writes to it afterwards.
 fn install_gzip_file(
     archive: &Path,
     edition: DbIpEdition,
-    dest: &Path,
-) -> Result<(), UpdaterError> {
-    let staged = TempPath::beside(dest, "tmp");
+    database: &VersionedDatabase,
+) -> Result<PathBuf, UpdaterError> {
+    let staged = TempPath::beside(&database.legacy_path(), "tmp");
     gunzip_file(archive, staged.path(), MAX_MMDB_BYTES)?;
     verify_mmdb_file(staged.path(), edition)?;
-    std::fs::rename(staged.path(), dest).map_err(UpdaterError::io(dest))?;
+    let dest = database.version_path(database.next_version());
+    std::fs::rename(staged.path(), &dest).map_err(UpdaterError::io(&dest))?;
     staged.keep();
-    Ok(())
+    Ok(dest)
 }
 
 /// Streams the gzip at `src` into a new file at `dest`, failing past
@@ -489,6 +521,8 @@ fn gunzip_file(src: &Path, dest: &Path, max_bytes: u64) -> Result<(), UpdaterErr
 }
 
 /// Size check, an mmdb open and a test lookup decoded as `edition`'s record.
+/// The file is mapped rather than read so verifying a large database does
+/// not briefly double the heap; the mapping is gone when this returns.
 fn verify_mmdb_file(path: &Path, edition: DbIpEdition) -> Result<(), UpdaterError> {
     let actual = std::fs::metadata(path)
         .map_err(UpdaterError::io(path))?
@@ -499,8 +533,10 @@ fn verify_mmdb_file(path: &Path, edition: DbIpEdition) -> Result<(), UpdaterErro
             minimum: MIN_MMDB_SIZE_BYTES,
         });
     }
-    let reader = maxminddb::Reader::open_readfile(path).map_err(UpdaterError::InvalidMmdb)?;
-    edition.sanity_lookup(&reader)
+    let database = GeoIpDatabase::open(path).map_err(|err| match err {
+        GeoIpError::Open { source, .. } => UpdaterError::InvalidMmdb(source),
+    })?;
+    edition.sanity_lookup(database.reader())
 }
 
 /// Verifies `mmdb_bytes` (size + an actual mmdb open) and atomically
@@ -698,19 +734,31 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[tokio::test]
-    async fn update_dbip_installs_a_verified_download_and_cleans_up() {
+    async fn update_dbip_installs_a_verified_download_as_a_new_version_and_cleans_up() {
         let dir = test_dir();
-        let dest = dir.join(DbIpEdition::City.file_name());
         let city = fixture("GeoIP2-City-Test.mmdb");
         let (served, updater) = serving(gzip(&city));
 
-        updater
-            .update_dbip(DbIpEdition::City, "2026-09", &dest)
+        let installed = updater
+            .update_dbip(DbIpEdition::City, "2026-09", &dir)
             .await
             .expect("a valid database installs");
 
-        assert_eq!(std::fs::read(&dest).unwrap(), city);
+        assert_eq!(std::fs::read(&installed).unwrap(), city);
+        let database = DbIpEdition::City.database(&dir);
+        let version = database.version_of(&installed).expect("a versioned name");
+        assert!(version > crate::versioned::LEGACY_VERSION);
+        assert_eq!(installed, database.version_path(version));
         assert_eq!(
             *served.urls.lock(),
             ["https://download.db-ip.com/free/dbip-city-lite-2026-09.mmdb.gz"]
@@ -719,37 +767,69 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The database in use is mapped. An update must neither write to it nor
+    /// need to replace it, which on Windows would fail while it is mapped.
     #[tokio::test]
-    async fn update_dbip_keeps_the_old_file_when_the_download_is_not_a_database() {
+    async fn update_dbip_succeeds_while_the_current_version_is_mapped() {
         let dir = test_dir();
-        let dest = dir.join(DbIpEdition::Asn.file_name());
-        std::fs::write(&dest, b"old").unwrap();
+        let (_, updater) = serving(gzip(&fixture("GeoIP2-City-Test.mmdb")));
+        let first = updater
+            .update_dbip(DbIpEdition::City, "2026-09", &dir)
+            .await
+            .unwrap();
+        let before = std::fs::read(&first).unwrap();
+        let mapped = crate::GeoIpResolver::open_partial(Some(&first), None).unwrap();
+
+        let second = updater
+            .update_dbip(DbIpEdition::City, "2026-10", &dir)
+            .await
+            .expect("an update installs beside the mapped version");
+
+        let database = DbIpEdition::City.database(&dir);
+        assert!(database.version_of(&second) > database.version_of(&first));
+        assert_eq!(std::fs::read(&first).unwrap(), before);
+        assert!(mapped
+            .lookup("89.160.20.112".parse().unwrap())
+            .city
+            .is_some());
+        assert_eq!(
+            database.open_newest().unwrap().unwrap().installed.path,
+            second
+        );
+        drop(mapped);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn update_dbip_keeps_the_installed_version_when_the_download_is_not_a_database() {
+        let dir = test_dir();
+        let current = DbIpEdition::Asn.database(&dir).version_path(5);
+        std::fs::write(&current, b"old").unwrap();
         let (_, updater) = serving(gzip(&[0x42u8; 4096]));
 
         let err = updater
-            .update_dbip(DbIpEdition::Asn, "2026-09", &dest)
+            .update_dbip(DbIpEdition::Asn, "2026-09", &dir)
             .await
             .unwrap_err();
 
         assert!(matches!(err, UpdaterError::InvalidMmdb(_)), "{err}");
-        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
-        assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+        assert_eq!(std::fs::read(&current).unwrap(), b"old");
+        assert_eq!(names(&dir), ["dbip-asn-lite-5.mmdb"]);
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
     async fn update_dbip_rejects_a_body_that_is_not_gzip() {
         let dir = test_dir();
-        let dest = dir.join(DbIpEdition::Asn.file_name());
         let (_, updater) = serving(fixture_bytes());
 
         let err = updater
-            .update_dbip(DbIpEdition::Asn, "2026-09", &dest)
+            .update_dbip(DbIpEdition::Asn, "2026-09", &dir)
             .await
             .unwrap_err();
 
         assert!(matches!(err, UpdaterError::Gzip(_)), "{err}");
-        assert!(!dest.exists());
+        assert!(names(&dir).is_empty(), "{:?}", names(&dir));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -828,11 +908,10 @@ mod tests {
     #[ignore = "performs a real network request against download.db-ip.com"]
     async fn update_dbip_city_downloads_a_real_database() {
         let dir = test_dir();
-        let dest = dir.join("dbip-city-lite.mmdb");
         let [year_month, _] = dbip_release_months(time::OffsetDateTime::now_utc().date());
 
-        Updater::new()
-            .update_dbip(DbIpEdition::City, &year_month, &dest)
+        let dest = Updater::new()
+            .update_dbip(DbIpEdition::City, &year_month, &dir)
             .await
             .expect("live DB-IP download should succeed");
 

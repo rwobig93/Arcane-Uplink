@@ -11,6 +11,8 @@
 //!   limiting.
 //! - [`updater`] - downloads and atomically installs the `.mmdb` files
 //!   `geoip` reads.
+//! - [`versioned`] - the `<name>-<version>.mmdb` files an install adds, so a
+//!   memory-mapped database is never replaced in place.
 //! - [`service`] - [`service::EnrichmentService`], the single public facade
 //!   combining all of the above into one batch call.
 
@@ -19,9 +21,11 @@ pub mod geoip;
 pub mod rdns;
 pub mod service;
 pub mod updater;
+pub mod versioned;
 
 pub use bogon::{classify, AddressClass};
-pub use geoip::{GeoIpResolver, DBIP_ATTRIBUTION_HTML, DBIP_ATTRIBUTION_TEXT};
+pub use geoip::{GeoIpDatabase, GeoIpResolver, DBIP_ATTRIBUTION_HTML, DBIP_ATTRIBUTION_TEXT};
 pub use rdns::{ReverseDnsConfig, ReverseDnsResolver};
 pub use service::{EnrichmentResult, EnrichmentService};
 pub use updater::{DbIpEdition, Updater};
+pub use versioned::VersionedDatabase;

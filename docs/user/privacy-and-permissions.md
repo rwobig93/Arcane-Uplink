@@ -38,7 +38,7 @@ Arcane Uplink contacts the network only for these reasons:
 - Reachability targets and service checks: probes to the hosts you added
 - Notification channels: alert messages to the email server, Discord, Slack, ntfy, Gotify or web address you configured
 - Host name lookups: the service may ask your system's DNS resolver for the names of remote addresses it sees, to label them in the Network pages
-- IP location databases: the service downloads the free DB-IP Lite City and ASN databases from `download.db-ip.com` over HTTPS when they are missing and about once a month after that. The request carries no data about your computer or the addresses it sees. A download that is not a valid database is discarded and the previous copy is kept
+- IP location databases: the service downloads the free DB-IP Lite City and ASN databases from `download.db-ip.com` over HTTPS when they are missing and about once a month after that. The request carries no data about your computer or the addresses it sees. A download that is not a valid database is discarded and the previous copy is kept. The databases live in the `geoip` folder of the service data folder. Each download is saved under a new name, such as `dbip-city-lite-1765800000000.mmdb`, and the service deletes the older copy once it has switched to the new one. Files named `dbip-city-lite.mmdb` and `dbip-asn-lite.mmdb` from earlier versions are still used until the next download replaces them. Do not edit or overwrite these files while the service is running
 
 Your home location is used only to draw lines on the Network map. Arcane Uplink does not send it anywhere. "Use my current location" asks your operating system, which may use Wi-Fi to find you. The location of remote servers is looked up in the DB-IP Lite data on your computer, never online ([attribution on the About page](screens.md#about)).
 
@@ -57,7 +57,7 @@ The service runs with elevated rights so it can see network activity per app, wa
 - Installing, updating and uninstalling needs an administrator (UAC prompt)
 - The service runs as the local system account. The app talks to it over a local pipe, available to signed-in interactive users
 - Most settings changes need no extra rights for a normal user
-- These changes need Arcane Uplink started as administrator ("Run as administrator"): turning the local API on or off, changing its port or creating its token; changing how long history is kept or how often readings are taken; and, in the event settings, changing watched paths and turning System file changed off or lowering its criticality. Turning other event types on or off and changing criticality or thresholds needs no extra rights. The app puts your old values back and tells you when a change is refused
+- These changes need Arcane Uplink started as administrator ("Run as administrator"): turning the local API on or off, changing its port or creating its token; changing how long history is kept or how often readings are taken; compacting the database; and, in the event settings, changing watched paths and turning System file changed off or lowering its criticality. Turning other event types on or off and changing criticality or thresholds needs no extra rights. The app puts your old values back and tells you when a change is refused
 - CPU temperature on Windows comes from the firmware thermal zones and needs no driver or extra rights ([Screens](screens.md#resources)). Many desktop PCs report none; for those you can add the optional PawnIO driver, see [CPU temperature driver (Windows)](#cpu-temperature-driver-windows)
 
 ### CPU temperature driver (Windows)
@@ -116,7 +116,7 @@ To avoid this step, an administrator can turn on **Settings > OS > Always run as
 - The deb and rpm install a system service `arcane-uplink-agent` that runs as the unprivileged `arcane-uplink` account with only the network and performance capabilities it needs
 - To use the app without limited mode, your user must be in the `arcane-uplink` group. The deb and rpm add the account that installed them; for any other account use `sudo usermod -aG arcane-uplink "$USER"` and sign in again. Signing in again is needed only so the app can connect to the service
 - Members of the `arcane-uplink` group can change targets, alert rules, channels, quiet hours and event types, mark events read or unread, check for updates and install the offered update without a prompt. This works from any session, including a remote one such as SSH, so add only accounts you trust with these changes
-- Protected settings ask an administrator to authorize the change through polkit: how long history is kept and how often readings are taken, the local API, the Network settings, and, in the event settings, changing watched paths and turning System file changed off or lowering its criticality
+- Protected settings ask an administrator to authorize the change through polkit: how long history is kept and how often readings are taken, compacting the database, the local API, the Network settings, and, in the event settings, changing watched paths and turning System file changed off or lowering its criticality
 - Installing an update through the app starts a root helper, allowed by a polkit rule that covers only that one unit
 
 ### Actions that change the machine

@@ -7,9 +7,10 @@
 //! Usage: `update_geoip_db [--data-dir <dir> | <dest-dir>]`. Defaults to the
 //! agent's `geoip` directory (`$ARCANE_UPLINK_DATA_DIR/geoip`, else the
 //! service data root); `--data-dir` writes to `<dir>/geoip`. Downloads to a temp file, verifies (size + mmdb
-//! open test), then atomically swaps it into place - see
+//! open test), then installs it as a new `<name>-<version>.mmdb` - see
 //! `crates/uplink-enrich/src/updater.rs` for the actual logic this just
-//! drives.
+//! drives. A running agent picks the new version up at its next start and
+//! removes the older ones then.
 //!
 //! This only ever fetches DB-IP Lite (CC BY 4.0, safe to auto-update). It
 //! never touches GeoLite2: that path requires a user-supplied license key
@@ -35,29 +36,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let updater = Updater::new();
 
-    println!(
-        "Fetching DB-IP City Lite ({year_month}) into {}",
-        dest_dir.display()
-    );
-    updater
-        .update_dbip(
-            DbIpEdition::City,
-            &year_month,
-            &dest_dir.join("dbip-city-lite.mmdb"),
-        )
-        .await?;
-
-    println!(
-        "Fetching DB-IP ASN Lite ({year_month}) into {}",
-        dest_dir.display()
-    );
-    updater
-        .update_dbip(
-            DbIpEdition::Asn,
-            &year_month,
-            &dest_dir.join("dbip-asn-lite.mmdb"),
-        )
-        .await?;
+    for (edition, label) in [
+        (DbIpEdition::City, "City Lite"),
+        (DbIpEdition::Asn, "ASN Lite"),
+    ] {
+        println!(
+            "Fetching DB-IP {label} ({year_month}) into {}",
+            dest_dir.display()
+        );
+        let installed = updater
+            .update_dbip(edition, &year_month, &dest_dir)
+            .await?;
+        println!("Installed {}", installed.display());
+    }
 
     println!("GeoIP databases updated successfully.");
     Ok(())

@@ -15,11 +15,16 @@
 //! Both are read with the same [`maxminddb::Reader`], since DB-IP Lite and
 //! GeoLite2/GeoIP2 both use the MaxMind DB binary format with compatible
 //! field names (this crate decodes them via `maxminddb::geoip2::{City,Asn}`).
+//!
+//! Databases are memory-mapped ([`GeoIpDatabase`]), so the ~100+ MB City
+//! file is backed by the page cache instead of private heap. That is only
+//! sound while a mapped file is never written to or truncated, which is why
+//! updates install each release under a new name (see [`crate::versioned`]).
 
 use std::net::IpAddr;
 use std::path::Path;
 
-use maxminddb::{geoip2, Reader};
+use maxminddb::{geoip2, Mmap, Reader};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -85,37 +90,79 @@ pub struct GeoIpRecord {
     pub asn: Option<AsnInfo>,
 }
 
+/// One memory-mapped `.mmdb` file.
+pub struct GeoIpDatabase {
+    reader: Reader<Mmap>,
+}
+
+impl GeoIpDatabase {
+    /// Maps the database at `path`.
+    ///
+    /// # File rule
+    ///
+    /// The file must not be written to or truncated while the returned value
+    /// (or a resolver holding it) is alive. Files installed by
+    /// [`crate::updater::Updater::update_dbip`] meet this: each is written
+    /// once under a temporary name, synced, validated and then renamed to a
+    /// version name no later install reuses, and superseded versions are only
+    /// ever unlinked. Anything else that writes into a geoip directory must
+    /// follow the same rule: add a new file, never overwrite one in place.
+    pub fn open(path: &Path) -> Result<Self, GeoIpError> {
+        // SAFETY: `open_mmap` requires that the file is not modified or
+        // truncated while it is mapped. Databases are only ever created whole
+        // under a fresh name and never written again (the file rule above and
+        // `crate::versioned`): an update adds a new version, and old versions
+        // are removed by unlinking, which leaves an existing mapping intact on
+        // Linux and fails on Windows while the file is still mapped.
+        let reader = unsafe { Reader::open_mmap(path) }.map_err(|source| GeoIpError::Open {
+            path: path.display().to_string(),
+            source,
+        })?;
+        Ok(Self { reader })
+    }
+
+    pub(crate) fn reader(&self) -> &Reader<Mmap> {
+        &self.reader
+    }
+}
+
 /// Resolves an [`IpAddr`] to city/country and ASN/organization data by
 /// looking it up in one or two local `.mmdb` files. Either database may be
 /// absent (e.g. before the first update runs); lookups against a missing
 /// database simply return `None` for that part of [`GeoIpRecord`] rather
 /// than erroring.
 pub struct GeoIpResolver {
-    city_db: Option<Reader<Vec<u8>>>,
-    asn_db: Option<Reader<Vec<u8>>>,
+    city_db: Option<GeoIpDatabase>,
+    asn_db: Option<GeoIpDatabase>,
 }
 
 impl GeoIpResolver {
-    /// Opens a resolver with both databases present.
+    /// Opens a resolver with both databases present. The files are mapped
+    /// and must follow the rule in [`GeoIpDatabase::open`].
     pub fn open(city_db_path: &Path, asn_db_path: &Path) -> Result<Self, GeoIpError> {
         Ok(Self {
-            city_db: Some(Self::open_one(city_db_path)?),
-            asn_db: Some(Self::open_one(asn_db_path)?),
+            city_db: Some(GeoIpDatabase::open(city_db_path)?),
+            asn_db: Some(GeoIpDatabase::open(asn_db_path)?),
         })
     }
 
     /// Opens a resolver with independently-optional database paths. Useful
     /// on first run, before the bundled DB-IP Lite files have been fetched by
     /// [`crate::updater::Updater`], or when only one of city/ASN data is
-    /// available.
+    /// available. The files are mapped as in [`GeoIpDatabase::open`].
     pub fn open_partial(
         city_db_path: Option<&Path>,
         asn_db_path: Option<&Path>,
     ) -> Result<Self, GeoIpError> {
         Ok(Self {
-            city_db: city_db_path.map(Self::open_one).transpose()?,
-            asn_db: asn_db_path.map(Self::open_one).transpose()?,
+            city_db: city_db_path.map(GeoIpDatabase::open).transpose()?,
+            asn_db: asn_db_path.map(GeoIpDatabase::open).transpose()?,
         })
+    }
+
+    /// A resolver over databases the caller has already opened.
+    pub fn from_databases(city_db: Option<GeoIpDatabase>, asn_db: Option<GeoIpDatabase>) -> Self {
+        Self { city_db, asn_db }
     }
 
     /// A resolver with no databases loaded at all; every [`Self::lookup`]
@@ -128,13 +175,6 @@ impl GeoIpResolver {
         }
     }
 
-    fn open_one(path: &Path) -> Result<Reader<Vec<u8>>, GeoIpError> {
-        Reader::open_readfile(path).map_err(|source| GeoIpError::Open {
-            path: path.display().to_string(),
-            source,
-        })
-    }
-
     /// Looks up `ip` in whichever databases are loaded. Never fails: a
     /// database miss, or an absent database, simply leaves the corresponding
     /// field `None`.
@@ -143,12 +183,15 @@ impl GeoIpResolver {
             city: self
                 .city_db
                 .as_ref()
-                .and_then(|db| Self::lookup_city(db, ip)),
-            asn: self.asn_db.as_ref().and_then(|db| Self::lookup_asn(db, ip)),
+                .and_then(|db| Self::lookup_city(db.reader(), ip)),
+            asn: self
+                .asn_db
+                .as_ref()
+                .and_then(|db| Self::lookup_asn(db.reader(), ip)),
         }
     }
 
-    fn lookup_city(db: &Reader<Vec<u8>>, ip: IpAddr) -> Option<CityInfo> {
+    fn lookup_city(db: &Reader<Mmap>, ip: IpAddr) -> Option<CityInfo> {
         let result = db.lookup(ip).ok()?;
         let city: geoip2::City = result.decode().ok()??;
         Some(CityInfo {
@@ -162,7 +205,7 @@ impl GeoIpResolver {
         })
     }
 
-    fn lookup_asn(db: &Reader<Vec<u8>>, ip: IpAddr) -> Option<AsnInfo> {
+    fn lookup_asn(db: &Reader<Mmap>, ip: IpAddr) -> Option<AsnInfo> {
         let result = db.lookup(ip).ok()?;
         let asn: geoip2::Asn = result.decode().ok()??;
         Some(AsnInfo {
