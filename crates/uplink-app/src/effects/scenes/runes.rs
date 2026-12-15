@@ -28,12 +28,33 @@ const STROKE_STRENGTH: f32 = 0.5;
 const HEADER_BAND: f32 = 130.0;
 const HEADER_STRENGTH: f32 = 0.3;
 
+/// Vertices of a [`Line`]; single segments are stored inline so they need no heap allocation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Points {
+    Segment([Point; 2]),
+    Poly(Vec<Point>),
+}
+
+impl Points {
+    pub fn as_slice(&self) -> &[Point] {
+        match self {
+            Self::Segment(p) => p,
+            Self::Poly(p) => p,
+        }
+    }
+}
+
 /// A painted line: a polyline with one colour.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Line {
-    pub points: Vec<Point>,
+    pub points: Points,
     pub color: Color,
     pub width: f32,
+}
+
+thread_local! {
+    /// Line buffer reused across frames so the outer vector is not reallocated each draw.
+    static SCRATCH: std::cell::RefCell<Vec<Line>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Where and how a glyph is placed.
@@ -93,6 +114,21 @@ impl Runes {
 
     /// Every line of the scene at `t`, in paint order.
     pub fn layout(&self, size: Size, t: f32, palette: &Palette, params: &SceneParams) -> Vec<Line> {
+        let mut lines = Vec::new();
+        self.layout_into(&mut lines, size, t, palette, params);
+        lines
+    }
+
+    /// Clears `lines` and fills it with every line of the scene at `t`.
+    pub fn layout_into(
+        &self,
+        lines: &mut Vec<Line>,
+        size: Size,
+        t: f32,
+        palette: &Palette,
+        params: &SceneParams,
+    ) {
+        lines.clear();
         let high = params.quality == Quality::High;
         let rings = params.get_clamped("rings", DEFAULT_RINGS, 1.0, 3.0).round() as usize;
         let rings = if high { rings } else { 1 };
@@ -104,7 +140,6 @@ impl Runes {
         let center = Point::new(size.width / 2.0, size.height / 2.0);
         let radius = min_dim * 0.46;
         let width = (min_dim / 450.0).clamp(1.0, 3.0);
-        let mut lines = Vec::new();
 
         for ring in 0..rings {
             let outer = ring % 2 == 0;
@@ -119,7 +154,7 @@ impl Runes {
             let glyph_size = r * if outer { 0.17 } else { 0.2 };
 
             Self::push_outline(
-                &mut lines,
+                lines,
                 center,
                 r * 0.86,
                 flow,
@@ -128,7 +163,7 @@ impl Runes {
                 width * 0.6,
             );
             Self::push_outline(
-                &mut lines,
+                lines,
                 center,
                 r * 1.14,
                 flow,
@@ -150,7 +185,7 @@ impl Runes {
                 let glyph = &GLYPHS[(slot * GLYPHS.len() / count + ring * 5) % GLYPHS.len()];
                 let base = turn * RING_PHASE_SPAN * direction;
                 Self::push_glyph(
-                    &mut lines,
+                    lines,
                     glyph.strokes,
                     &placement,
                     |along| base + along * GLYPH_PHASE_SPAN - flow,
@@ -175,7 +210,7 @@ impl Runes {
                 alpha: 0.2 + 0.4 * pulse,
             };
             Self::push_glyph(
-                &mut lines,
+                lines,
                 GLYPHS[(i * 7) % GLYPHS.len()].strokes,
                 &placement,
                 |along| hz + along * GLYPH_PHASE_SPAN - flow,
@@ -183,7 +218,6 @@ impl Runes {
                 high,
             );
         }
-        lines
     }
 
     fn push_outline(
@@ -207,7 +241,7 @@ impl Runes {
                 })
                 .collect();
             lines.push(Line {
-                points,
+                points: Points::Poly(points),
                 color,
                 width,
             });
@@ -223,7 +257,7 @@ impl Runes {
             let mut color = Self::flow_color(palette, phase);
             color.a = 0.35;
             lines.push(Line {
-                points: vec![at(i), at(i + 1)],
+                points: Points::Segment([at(i), at(i + 1)]),
                 color,
                 width,
             });
@@ -259,14 +293,14 @@ impl Runes {
             if high {
                 for i in 0..last {
                     lines.push(Line {
-                        points: vec![points[i], points[i + 1]],
+                        points: Points::Segment([points[i], points[i + 1]]),
                         color: color_at(i as f32 / last as f32),
                         width: placement.width,
                     });
                 }
             } else {
                 lines.push(Line {
-                    points,
+                    points: Points::Poly(points),
                     color: color_at(0.5),
                     width: placement.width,
                 });
@@ -293,17 +327,19 @@ impl AmbientScene for Runes {
     }
 
     fn draw(&self, frame: &mut Frame, t: f32, palette: &Palette, params: &SceneParams) {
-        let lines = self.layout(frame.size(), t, palette, params);
+        let mut lines = SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        self.layout_into(&mut lines, frame.size(), t, palette, params);
         let glow = params.quality == Quality::High && params.intensity > 0.0;
         let paint = |frame: &mut Frame, line: &Line, width: f32, alpha: f32| {
+            let points = line.points.as_slice();
             let path = Path::new(|b| {
-                b.move_to(line.points[0]);
-                for p in &line.points[1..] {
+                b.move_to(points[0]);
+                for p in &points[1..] {
                     b.line_to(*p);
                 }
             });
             let color = params.fade(Color {
-                a: line.color.a * alpha * Self::strength_at(line.points[0].y),
+                a: line.color.a * alpha * Self::strength_at(points[0].y),
                 ..line.color
             });
             frame.stroke(
@@ -323,6 +359,8 @@ impl AmbientScene for Runes {
         for line in &lines {
             paint(frame, line, line.width, 1.0);
         }
+        lines.clear();
+        SCRATCH.with(|s| *s.borrow_mut() = lines);
     }
 }
 
@@ -360,6 +398,28 @@ mod tests {
         assert!(close(&colors(&a), &colors(&b)));
         let c = Runes.layout(SIZE, 5.0, &palette, &params);
         assert!(!close(&colors(&a), &colors(&c)));
+    }
+
+    #[test]
+    fn layout_into_reuses_the_buffer_and_matches_layout() {
+        let palette = Palette::default();
+        let params = SceneParams::default();
+        let mut buf = Vec::new();
+        Runes.layout_into(&mut buf, SIZE, 2.0, &palette, &params);
+        let first = buf.len();
+        Runes.layout_into(&mut buf, SIZE, 2.0, &palette, &params);
+        assert_eq!(buf.len(), first);
+        assert_eq!(buf, Runes.layout(SIZE, 2.0, &palette, &params));
+    }
+
+    #[test]
+    fn high_quality_lines_are_inline_segments() {
+        let palette = Palette::default();
+        let lines = Runes.layout(SIZE, 1.0, &palette, &SceneParams::default());
+        assert!(lines.iter().all(|l| matches!(l.points, Points::Segment(_))));
+        let low = SceneParams::default().with_quality(Quality::Low);
+        let lines = Runes.layout(SIZE, 1.0, &palette, &low);
+        assert!(lines.iter().all(|l| l.points.as_slice().len() >= 2));
     }
 
     #[test]
