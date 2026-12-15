@@ -57,6 +57,26 @@ impl StoreBridge {
     }
 }
 
+/// Runs a synchronous repo read on the blocking pool, so a pooled connection
+/// and a long query never occupy an async worker.
+pub(crate) struct BlockingRead;
+
+impl BlockingRead {
+    pub(crate) async fn run<R, T>(
+        repo: &R,
+        read: impl FnOnce(&R) -> Result<T, PersistError> + Send + 'static,
+    ) -> Result<T, PersistError>
+    where
+        R: Clone + Send + 'static,
+        T: Send + 'static,
+    {
+        let repo = repo.clone();
+        tokio::task::spawn_blocking(move || read(&repo))
+            .await
+            .map_err(|err| PersistError(format!("store read task failed: {err}")))?
+    }
+}
+
 /// Store writes spawned together so they commit in one writer batch instead
 /// of each waiting for its own flush interval.
 pub(crate) struct ConcurrentWrites<T> {

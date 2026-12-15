@@ -16,7 +16,7 @@ use uplink_store::repos::installs::{
 };
 
 use super::labels::StoreLabel;
-use super::StoreBridge;
+use super::{BlockingRead, StoreBridge};
 
 pub struct StoreInstallsPersistence {
     repo: InstallsRepo,
@@ -183,25 +183,30 @@ impl InstallsPersistence for StoreInstallsPersistence {
         query: EventQuery,
         source: Option<PackageSourceKind>,
     ) -> Result<Vec<InstallEvent>, PersistError> {
-        let source = source.as_ref().map(StoreLabel::store_label);
-        self.repo
-            .query_events(StoreBridge::rows(query), source)
-            .map_err(StoreBridge::error)?
-            .into_iter()
-            .map(InstallRows::from_event)
-            .collect()
+        let source = source.as_ref().map(|kind| kind.store_label().to_string());
+        BlockingRead::run(&self.repo, move |repo| {
+            repo.query_events(StoreBridge::rows(query), source.as_deref())
+                .map_err(StoreBridge::error)?
+                .into_iter()
+                .map(InstallRows::from_event)
+                .collect()
+        })
+        .await
     }
 
     async fn load_inventory(
         &self,
         source: &PackageSourceKind,
     ) -> Result<Vec<PackageRecord>, PersistError> {
-        self.repo
-            .load_inventory(source.store_label())
-            .map_err(StoreBridge::error)?
-            .into_iter()
-            .map(InstallRows::record)
-            .collect()
+        let source = source.store_label().to_string();
+        BlockingRead::run(&self.repo, move |repo| {
+            repo.load_inventory(&source)
+                .map_err(StoreBridge::error)?
+                .into_iter()
+                .map(InstallRows::record)
+                .collect()
+        })
+        .await
     }
 
     async fn save_inventory(
@@ -220,9 +225,11 @@ impl InstallsPersistence for StoreInstallsPersistence {
         &self,
         source: &PackageSourceKind,
     ) -> Result<Option<String>, PersistError> {
-        self.repo
-            .load_cursor(source.store_label())
-            .map_err(StoreBridge::error)
+        let source = source.store_label().to_string();
+        BlockingRead::run(&self.repo, move |repo| {
+            repo.load_cursor(&source).map_err(StoreBridge::error)
+        })
+        .await
     }
 
     async fn save_cursor(
@@ -251,12 +258,14 @@ impl InstallsPersistence for StoreInstallsPersistence {
         &self,
         query: EventQuery,
     ) -> Result<Vec<ReliabilityEvent>, PersistError> {
-        self.repo
-            .query_reliability(StoreBridge::rows(query))
-            .map_err(StoreBridge::error)?
-            .into_iter()
-            .map(InstallRows::reliability)
-            .collect()
+        BlockingRead::run(&self.repo, move |repo| {
+            repo.query_reliability(StoreBridge::rows(query))
+                .map_err(StoreBridge::error)?
+                .into_iter()
+                .map(InstallRows::reliability)
+                .collect()
+        })
+        .await
     }
 }
 

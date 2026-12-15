@@ -22,7 +22,7 @@ use uplink_store::repos::process_usage::{
 };
 
 use super::labels::StoreLabel;
-use super::{ConcurrentWrites, StoreBridge};
+use super::{BlockingRead, ConcurrentWrites, StoreBridge};
 
 const SERIES_KIND: &str = "gauge";
 
@@ -245,17 +245,19 @@ impl MetricSink for StoreMetricSink {
     }
 
     async fn list_series(&self) -> Result<Vec<SeriesDescriptor>, PersistError> {
-        self.repo
-            .list_series(PILLAR)
-            .map_err(StoreBridge::error)?
-            .into_iter()
-            .filter(|row| row.app_identity_id.is_none())
-            .map(|row| {
-                let key = SeriesName::parse(&row.series_name)?;
-                let unit = row.unit.unwrap_or_else(|| key.metric.unit().to_string());
-                Ok(SeriesDescriptor { key, unit })
-            })
-            .collect()
+        BlockingRead::run(&self.repo, |repo| {
+            repo.list_series(PILLAR)
+                .map_err(StoreBridge::error)?
+                .into_iter()
+                .filter(|row| row.app_identity_id.is_none())
+                .map(|row| {
+                    let key = SeriesName::parse(&row.series_name)?;
+                    let unit = row.unit.unwrap_or_else(|| key.metric.unit().to_string());
+                    Ok(SeriesDescriptor { key, unit })
+                })
+                .collect()
+        })
+        .await
     }
 
     async fn history(
@@ -263,22 +265,24 @@ impl MetricSink for StoreMetricSink {
         key: &SeriesKey,
         query: HistoryQuery,
     ) -> Result<Vec<SeriesPoint>, PersistError> {
-        let id = self
-            .repo
-            .find_series(PILLAR, None, &key.series_name())
-            .map_err(StoreBridge::error)?;
-        let Some(id) = id else {
-            return Ok(Vec::new());
-        };
-        let points = self
-            .repo
-            .query_series(
-                id,
-                StoreBridge::range(query.range),
-                query.effective_max_points() as usize,
-            )
-            .map_err(StoreBridge::error)?;
-        Ok(StoreBridge::points(points))
+        let series_name = key.series_name();
+        BlockingRead::run(&self.repo, move |repo| {
+            let id = repo
+                .find_series(PILLAR, None, &series_name)
+                .map_err(StoreBridge::error)?;
+            let Some(id) = id else {
+                return Ok(Vec::new());
+            };
+            let points = repo
+                .query_series(
+                    id,
+                    StoreBridge::range(query.range),
+                    query.effective_max_points() as usize,
+                )
+                .map_err(StoreBridge::error)?;
+            Ok(StoreBridge::points(points))
+        })
+        .await
     }
 
     async fn record_process_usage(&self, rows: UsageTickRows) -> Result<(), PersistError> {
@@ -293,16 +297,19 @@ impl MetricSink for StoreMetricSink {
         &self,
         query: ProcessHistoryQuery,
     ) -> Result<ProcessHistory, PersistError> {
-        let series = self
-            .usage_repo()?
-            .query(
-                UsageBridge::stored_metric(query.metric),
-                StoreBridge::range(query.range),
-                query.max_buckets as usize,
-                query.top as usize,
-            )
-            .map_err(StoreBridge::error)?;
-        Ok(UsageBridge::history(query.metric, series))
+        let usage = self.usage_repo()?.clone();
+        BlockingRead::run(&usage, move |repo| {
+            let series = repo
+                .query(
+                    UsageBridge::stored_metric(query.metric),
+                    StoreBridge::range(query.range),
+                    query.max_buckets as usize,
+                    query.top as usize,
+                )
+                .map_err(StoreBridge::error)?;
+            Ok(UsageBridge::history(query.metric, series))
+        })
+        .await
     }
 }
 

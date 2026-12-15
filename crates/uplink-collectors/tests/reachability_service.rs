@@ -428,7 +428,11 @@ async fn engine_localises_an_outage_and_recovers() {
         recovered.hops.is_empty(),
         "no trace when pings answer and none is due"
     );
-    assert_eq!(prober.traces(), 2);
+    assert_eq!(
+        prober.traces(),
+        1,
+        "the second lost series reuses the trace the first forced"
+    );
 
     let mut alerts = Vec::new();
     while let Ok(input) = rx.try_recv() {

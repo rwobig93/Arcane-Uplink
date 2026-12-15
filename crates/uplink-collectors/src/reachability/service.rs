@@ -156,6 +156,48 @@ pub struct ReachabilityEngine {
     wake: Notify,
     scheduler_running: AtomicBool,
     persist_failures: WindowedTally,
+    forced_traces: ForcedTraceLimiter,
+}
+
+/// Spaces the traces a lost ping series forces: a shared outage loses every
+/// target's pings on every run, and each would otherwise trace every time.
+/// Scheduled and requested traces are never held back, but they count as the
+/// target's last trace.
+#[derive(Default)]
+struct ForcedTraceLimiter {
+    last_trace: Mutex<HashMap<String, Instant>>,
+}
+
+impl ForcedTraceLimiter {
+    /// Forced traces run at most once per `trace_interval / FORCED_TRACE_DIVISOR`.
+    const FORCED_TRACE_DIVISOR: u32 = 4;
+
+    /// Whether this run traces, and records it when it does.
+    fn admit(&self, target: &Target, requested: bool, all_lost: bool, now: Instant) -> bool {
+        if !(requested || all_lost) {
+            return false;
+        }
+        let mut last_trace = self.last_trace.lock().unwrap_or_else(PoisonError::into_inner);
+        if !requested {
+            let spacing = Duration::from_secs(u64::from(target.trace_interval_secs.max(1)))
+                / Self::FORCED_TRACE_DIVISOR;
+            let held_back = last_trace
+                .get(&target.id)
+                .is_some_and(|last| now.saturating_duration_since(*last) < spacing);
+            if held_back {
+                return false;
+            }
+        }
+        last_trace.insert(target.id.clone(), now);
+        true
+    }
+
+    fn forget(&self, target_id: &str) {
+        self.last_trace
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(target_id);
+    }
 }
 
 fn unknown_target(target_id: &str) -> RemoteError {
@@ -186,6 +228,7 @@ impl ReachabilityEngine {
             wake: Notify::new(),
             scheduler_running: AtomicBool::new(false),
             persist_failures: WindowedTally::new(),
+            forced_traces: ForcedTraceLimiter::default(),
         })
     }
 
@@ -288,6 +331,7 @@ impl ReachabilityEngine {
             state.scheduler.remove(target_id);
             state.analyzer.forget(target_id);
             state.last_runs.remove(target_id);
+            self.forced_traces.forget(target_id);
             state.targets.values().cloned().collect()
         };
         self.save_targets(targets).await?;
@@ -434,7 +478,11 @@ impl ReachabilityEngine {
         let ping_options = PingOptions::for_target(target, self.config.limits)?;
         let series = self.prober.ping(&resolved, &ping_options).await?;
         run.ping = summarise(&series);
-        if !modes.trace || !(with_trace || run.ping.received == 0) {
+        if !modes.trace
+            || !self
+                .forced_traces
+                .admit(target, with_trace, run.ping.received == 0, Instant::now())
+        {
             return Ok(());
         }
         let mut options = TraceOptions::for_target(target, self.config.limits)?;
@@ -856,5 +904,47 @@ impl Collector for ReachabilityCollector {
 
     fn health(&self) -> CollectorHealth {
         self.health_at(Instant::now())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(id: &str, trace_interval_secs: u32) -> Target {
+        let mut target = Target::new(id, "192.0.2.1");
+        target.trace_interval_secs = trace_interval_secs;
+        target
+    }
+
+    #[test]
+    fn forced_traces_are_spaced_to_a_quarter_of_the_trace_interval() {
+        let limiter = ForcedTraceLimiter::default();
+        let a = target("a", 400);
+        let now = Instant::now();
+        let after = |secs| now + Duration::from_secs(secs);
+
+        assert!(limiter.admit(&a, false, true, now), "the first forced trace runs");
+        assert!(!limiter.admit(&a, false, true, after(99)));
+        assert!(limiter.admit(&a, false, true, after(100)));
+        assert!(!limiter.admit(&a, false, true, after(150)), "spacing counts from the last trace");
+        assert!(
+            limiter.admit(&target("b", 400), false, true, after(150)),
+            "targets are limited independently"
+        );
+    }
+
+    #[test]
+    fn requested_traces_always_run_and_reset_the_forced_spacing() {
+        let limiter = ForcedTraceLimiter::default();
+        let a = target("a", 400);
+        let now = Instant::now();
+
+        assert!(limiter.admit(&a, false, true, now));
+        assert!(limiter.admit(&a, true, false, now + Duration::from_secs(1)));
+        assert!(!limiter.admit(&a, false, true, now + Duration::from_secs(100)));
+        assert!(!limiter.admit(&a, false, false, now + Duration::from_secs(1_000)));
+        limiter.forget("a");
+        assert!(limiter.admit(&a, false, true, now + Duration::from_secs(101)));
     }
 }

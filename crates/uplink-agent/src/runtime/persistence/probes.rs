@@ -17,7 +17,7 @@ use uplink_store::repos::probes::{
 };
 
 use super::labels::{ProtocolColumns, StoreLabel};
-use super::StoreBridge;
+use super::{BlockingRead, StoreBridge};
 
 pub struct StoreProbePersistence {
     repo: ProbesRepo,
@@ -239,12 +239,15 @@ impl ProbePersistence for StoreProbePersistence {
         target_id: &str,
         query: EventQuery,
     ) -> Result<Vec<ProbeRun>, PersistError> {
-        self.repo
-            .query_runs(target_id, StoreBridge::rows(query))
-            .map_err(StoreBridge::error)?
-            .into_iter()
-            .map(ProbeRows::run)
-            .collect()
+        let target_id = target_id.to_string();
+        BlockingRead::run(&self.repo, move |repo| {
+            repo.query_runs(&target_id, StoreBridge::rows(query))
+                .map_err(StoreBridge::error)?
+                .into_iter()
+                .map(ProbeRows::run)
+                .collect()
+        })
+        .await
     }
 
     async fn latency_history(
@@ -252,15 +255,17 @@ impl ProbePersistence for StoreProbePersistence {
         target_id: &str,
         query: HistoryQuery,
     ) -> Result<Vec<SeriesPoint>, PersistError> {
-        let points = self
-            .repo
-            .latency_history(
-                target_id,
+        let target_id = target_id.to_string();
+        BlockingRead::run(&self.repo, move |repo| {
+            repo.latency_history(
+                &target_id,
                 StoreBridge::range(query.range),
                 query.effective_max_points() as usize,
             )
-            .map_err(StoreBridge::error)?;
-        Ok(StoreBridge::points(points))
+            .map(StoreBridge::points)
+            .map_err(StoreBridge::error)
+        })
+        .await
     }
 
     async fn record_event(
@@ -279,12 +284,15 @@ impl ProbePersistence for StoreProbePersistence {
         target_id: Option<&str>,
         query: EventQuery,
     ) -> Result<Vec<ReachabilityEventRecord>, PersistError> {
-        self.repo
-            .query_events(target_id, StoreBridge::rows(query))
-            .map_err(StoreBridge::error)?
-            .into_iter()
-            .map(ProbeRows::event_record)
-            .collect()
+        let target_id = target_id.map(str::to_string);
+        BlockingRead::run(&self.repo, move |repo| {
+            repo.query_events(target_id.as_deref(), StoreBridge::rows(query))
+                .map_err(StoreBridge::error)?
+                .into_iter()
+                .map(ProbeRows::event_record)
+                .collect()
+        })
+        .await
     }
 
     async fn record_analysis(
@@ -304,14 +312,18 @@ impl ProbePersistence for StoreProbePersistence {
         kind: ReachabilityEventKind,
         ts_unix_ms: UnixMs,
     ) -> Result<Option<IncidentAnalysis>, PersistError> {
-        self.repo
-            .query_analysis(target_id, kind.store_label(), ts_unix_ms)
-            .map_err(StoreBridge::error)?
-            .map(|row| {
-                serde_json::from_str(&row.analysis_json)
-                    .map_err(|err| PersistError(format!("decoding incident analysis: {err}")))
-            })
-            .transpose()
+        let target_id = target_id.to_string();
+        let kind = kind.store_label().to_string();
+        BlockingRead::run(&self.repo, move |repo| {
+            repo.query_analysis(&target_id, &kind, ts_unix_ms)
+                .map_err(StoreBridge::error)?
+                .map(|row| {
+                    serde_json::from_str(&row.analysis_json)
+                        .map_err(|err| PersistError(format!("decoding incident analysis: {err}")))
+                })
+                .transpose()
+        })
+        .await
     }
 
     async fn query_blame_history(
@@ -333,12 +345,14 @@ impl ProbePersistence for StoreProbePersistence {
                 ))
             }
         };
-        self.repo
-            .query_blame_history(&filter, StoreBridge::rows(query))
-            .map_err(StoreBridge::error)?
-            .into_iter()
-            .map(ProbeRows::blame_record)
-            .collect()
+        BlockingRead::run(&self.repo, move |repo| {
+            repo.query_blame_history(&filter, StoreBridge::rows(query))
+                .map_err(StoreBridge::error)?
+                .into_iter()
+                .map(ProbeRows::blame_record)
+                .collect()
+        })
+        .await
     }
 }
 
