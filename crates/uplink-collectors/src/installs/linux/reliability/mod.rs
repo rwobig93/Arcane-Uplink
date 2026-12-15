@@ -122,8 +122,9 @@ impl ReliabilityMonitor {
     }
 
     /// Records journal entries after the saved cursor and advances it once
-    /// they are stored.
-    pub async fn sync_journal(&self, store: &dyn InstallsPersistence) {
+    /// they are stored. Returns true when the read was full, so the caller
+    /// should read again at once.
+    pub async fn sync_journal(&self, store: &dyn InstallsPersistence) -> bool {
         let source = JournalReliability::source();
         let cursor = store.load_cursor(&source).await.ok().flatten();
         let batch = match self.journal.read_after(cursor.as_deref()).await {
@@ -134,16 +135,19 @@ impl ReliabilityMonitor {
             Err(_) if cursor.is_some() && self.journal.readable().await => {
                 match self.journal.read_after(None).await {
                     Ok(batch) => batch,
-                    Err(_) => return,
+                    Err(_) => return false,
                 }
             }
-            Err(_) => return,
+            Err(_) => return false,
         };
-        if !batch.events.is_empty() && store.record_reliability(batch.events).await.is_err() {
-            return;
+        let full = batch.is_full();
+        let events = batch.events;
+        if !events.is_empty() && store.record_reliability(events).await.is_err() {
+            return false;
         }
-        if let Some(cursor) = batch.cursor {
-            let _ = store.save_cursor(&source, cursor).await;
+        match batch.cursor {
+            Some(cursor) => store.save_cursor(&source, cursor).await.is_ok() && full,
+            None => false,
         }
     }
 
@@ -332,6 +336,17 @@ mod tests {
                 .get(JournalReliability::SOURCE_LABEL),
             Some(&COREDUMP_CURSOR.to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn a_full_read_asks_for_another_one_at_once() {
+        let first = format!("journalctl -o json --no-pager --since=-30d -n 2000 {MATCHES}");
+        let line = fixture("coredump.jsonl");
+        let full = monitor(FixedCommandRunner::new().with(first.clone(), format!("{}\n", line.trim_end()).repeat(2000)));
+        assert!(full.sync_journal(&MemoryStore::default()).await);
+
+        let partial = monitor(FixedCommandRunner::new().with(first, line));
+        assert!(!partial.sync_journal(&MemoryStore::default()).await);
     }
 
     #[tokio::test]

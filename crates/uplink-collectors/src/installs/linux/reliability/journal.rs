@@ -4,6 +4,9 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
 
 use uplink_core::identity::AppIdentity;
 use uplink_proto::installs::{
@@ -17,7 +20,10 @@ use crate::installs::linux::exec::CommandRunner;
 
 /// Entries read per poll once a cursor exists; the next poll continues
 /// from the last entry read.
-const MAX_PER_READ: &str = "2000";
+const MAX_PER_READ: usize = 2000;
+
+/// How long a journal probe result is reused.
+const PROBE_TTL: Duration = Duration::from_secs(60);
 
 /// Kernel fault lines from one boot this close together belong to one
 /// oops report (`BUG:`, `Oops:`, `Kernel panic` follow each other).
@@ -70,6 +76,16 @@ const PROBE: [&str; 8] = [
 pub struct ReliabilityBatch {
     pub events: Vec<ReliabilityEvent>,
     pub cursor: Option<String>,
+    /// Journal entries the read returned, before classification.
+    pub entries: usize,
+}
+
+impl ReliabilityBatch {
+    /// True when the read hit the per-read entry limit, so more entries may
+    /// already be waiting.
+    pub fn is_full(&self) -> bool {
+        self.entries >= MAX_PER_READ
+    }
 }
 
 /// One classified journal entry.
@@ -90,6 +106,8 @@ enum JournalRecord {
 pub struct JournalReliability {
     runner: Arc<dyn CommandRunner>,
     journalctl_present: bool,
+    /// Outcome and time of the last readability probe.
+    probed: Mutex<Option<(Instant, bool)>>,
 }
 
 impl JournalReliability {
@@ -99,6 +117,7 @@ impl JournalReliability {
         Self {
             runner,
             journalctl_present,
+            probed: Mutex::new(None),
         }
     }
 
@@ -122,7 +141,8 @@ impl JournalReliability {
             }
             None => args.push("--since=-30d"),
         }
-        args.extend(["-n", MAX_PER_READ]);
+        let limit = MAX_PER_READ.to_string();
+        args.extend(["-n", limit.as_str()]);
         args.extend(MATCHES);
         let output = self.runner.run("journalctl", &args).await?;
         Ok(Self::parse_batch(&output))
@@ -147,13 +167,24 @@ impl JournalReliability {
         }
     }
 
+    /// Whether the system journal is readable; the probe result is reused for
+    /// `PROBE_TTL`.
     pub async fn readable(&self) -> bool {
-        self.journalctl_present
-            && self
-                .runner
-                .run("journalctl", &PROBE)
-                .await
-                .is_ok_and(|output| !JournalEntry::parse_all(&output).is_empty())
+        if !self.journalctl_present {
+            return false;
+        }
+        if let Some((at, readable)) = *self.probed.lock() {
+            if at.elapsed() < PROBE_TTL {
+                return readable;
+            }
+        }
+        let readable = self
+            .runner
+            .run("journalctl", &PROBE)
+            .await
+            .is_ok_and(|output| !JournalEntry::parse_all(&output).is_empty());
+        *self.probed.lock() = Some((Instant::now(), readable));
+        readable
     }
 
     /// Classifies one `journalctl -o json` line on its own, without the
@@ -171,7 +202,9 @@ impl JournalReliability {
         let mut batch = ReliabilityBatch::default();
         let mut exits: HashMap<(String, String), (Option<String>, Option<String>)> = HashMap::new();
         let mut last_fault: Option<(Option<String>, i64)> = None;
-        for entry in JournalEntry::parse_all(text) {
+        let entries = JournalEntry::parse_all(text);
+        batch.entries = entries.len();
+        for entry in entries {
             if let Some(cursor) = entry.cursor() {
                 batch.cursor = Some(cursor);
             }
