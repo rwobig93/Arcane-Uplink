@@ -1,4 +1,4 @@
-//! The app's single events subscription pair (`Stream` and `UnreadCount`).
+//! The app's shared events subscription pair (`Stream` and `UnreadCount`); the overview opens its own `Stream` for its recent list.
 //!
 //! The shell opens both once; the Events page, desktop toasts and the unread badge read from
 //! here instead of subscribing themselves. The router re-routes the subscriptions when the agent

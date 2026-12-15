@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use iced::futures::{stream, Stream, StreamExt};
 use iced::{Element, Subscription, Task};
+use uplink_core::time::now_unix_ms;
 use uplink_proto::alerts::AlertRecord;
 use uplink_proto::client::ConnectionStatus;
 use uplink_proto::events::{self as events_proto, EventRecord};
@@ -19,6 +20,7 @@ use uplink_proto::reachability::TargetStatus;
 use uplink_proto::resources::{self, ResourceSnapshot};
 
 use self::client::{Failure, OverviewClient, StreamMessage};
+use self::recent::appended_event_qualifies;
 use self::tile::{Tile, Visual};
 use self::tiles::Feed;
 use crate::config::keys::OVERVIEW_ZEN;
@@ -331,11 +333,12 @@ impl State {
                 return self.reload_alerts();
             }
         } else if id == self.subs.events {
-            if matches!(
-                StreamMessage::<events_proto::Event>::parse(&event.data),
-                StreamMessage::Event(events_proto::Event::Appended(_))
-            ) {
-                return self.reload_events();
+            if let StreamMessage::Event(events_proto::Event::Appended(record)) =
+                StreamMessage::<events_proto::Event>::parse(&event.data)
+            {
+                if appended_event_qualifies(record.criticality, record.ts_unix_ms, now_unix_ms()) {
+                    return self.reload_events();
+                }
             }
         } else if id == self.subs.installs
             && matches!(

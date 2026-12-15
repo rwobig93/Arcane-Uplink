@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use uplink_host::ipc::HostHandle;
 use uplink_proto::alerts::{self, AlertRecord};
-use uplink_proto::events::{self, Criticality, EventListQuery, EventRecord};
+use uplink_proto::events::{self, EventListQuery, EventRecord};
 use uplink_proto::installs::{self, InstallEvent};
 use uplink_proto::network::{self, LiveView};
 use uplink_proto::query::{EventQuery, TimeRange};
@@ -13,8 +13,8 @@ use uplink_proto::reachability::{self, TargetStatus};
 use uplink_proto::resources::{self, ResourceSnapshot};
 
 use super::recent::{
-    RECENT_EVENTS_LIMIT, RECENT_EVENTS_LOOKBACK_MS, RECENT_INSTALLS_LIMIT,
-    RECENT_INSTALLS_LOOKBACK_MS,
+    RECENT_EVENTS_LIMIT, RECENT_EVENTS_LOOKBACK_MS, RECENT_EVENTS_MIN_CRITICALITY,
+    RECENT_INSTALLS_LIMIT, RECENT_INSTALLS_LOOKBACK_MS,
 };
 use crate::client::PillarClient;
 pub use crate::client::{Failure, StreamMessage};
@@ -80,7 +80,7 @@ impl OverviewClient {
             TimeRange::new(now - RECENT_EVENTS_LOOKBACK_MS, now),
             RECENT_EVENTS_LIMIT,
         );
-        query.min_criticality = Some(Criticality::Event);
+        query.min_criticality = Some(RECENT_EVENTS_MIN_CRITICALITY);
         let command = events::Command::Read(events::ReadCommand::List(query));
         match self.pillar.request(command).await? {
             events::Response::Events(records) => Ok(records),

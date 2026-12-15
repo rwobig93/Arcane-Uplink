@@ -1,6 +1,7 @@
 //! Recent-activity lists shown beneath the tiles.
 
 use uplink_proto::alerts::AlertRecord;
+use uplink_proto::events::Criticality;
 use uplink_proto::installs::InstallEventKind;
 
 pub const RECENT_ALERTS_LIMIT: usize = 5;
@@ -8,6 +9,8 @@ pub const RECENT_INSTALLS_LIMIT: u32 = 5;
 pub const RECENT_EVENTS_LIMIT: u32 = 5;
 /// How far back the recent events list looks.
 pub const RECENT_EVENTS_LOOKBACK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// The lowest criticality the recent events list shows.
+pub const RECENT_EVENTS_MIN_CRITICALITY: Criticality = Criticality::Event;
 /// Items each recent-activity list shows in the compact layout.
 pub const ZEN_RECENT_LIMIT: usize = 1;
 /// How far back the recent installs list looks.
@@ -16,6 +19,12 @@ pub const RECENT_INSTALLS_LOOKBACK_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// The newest `limit` alerts; the store already returns them newest first.
 pub fn take_recent_alerts(alerts: &[AlertRecord], limit: usize) -> &[AlertRecord] {
     &alerts[..alerts.len().min(limit)]
+}
+
+/// Whether an appended event belongs in the recent events list, using the list query's own
+/// criticality floor and lookback.
+pub fn appended_event_qualifies(criticality: Criticality, ts_unix_ms: i64, now_ms: i64) -> bool {
+    criticality >= RECENT_EVENTS_MIN_CRITICALITY && ts_unix_ms >= now_ms - RECENT_EVENTS_LOOKBACK_MS
 }
 
 /// Short label for an install event kind, independent of its payload.
@@ -90,6 +99,16 @@ mod tests {
     fn the_events_list_shows_five_from_the_last_week() {
         assert_eq!(RECENT_EVENTS_LIMIT, 5);
         assert_eq!(RECENT_EVENTS_LOOKBACK_MS, 7 * 24 * 60 * 60 * 1000);
+    }
+
+    #[test]
+    fn only_recent_events_above_the_log_level_qualify() {
+        let now = 10 * RECENT_EVENTS_LOOKBACK_MS;
+        assert!(!appended_event_qualifies(Criticality::Log, now, now));
+        assert!(appended_event_qualifies(Criticality::Event, now, now));
+        assert!(appended_event_qualifies(Criticality::Notify, now, now));
+        let stale = now - RECENT_EVENTS_LOOKBACK_MS - 1;
+        assert!(!appended_event_qualifies(Criticality::Notify, stale, now));
     }
 
     #[test]
