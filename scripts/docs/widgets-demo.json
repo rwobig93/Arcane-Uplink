@@ -22,7 +22,10 @@
           "cpu-load",
           "memory",
           "network-in",
-          "network-out"
+          "network-out",
+          "waiting-cpu",
+          "waiting-memory",
+          "waiting-disk"
         ]
       }
     }

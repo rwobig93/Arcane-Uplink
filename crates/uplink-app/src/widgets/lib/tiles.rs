@@ -295,9 +295,9 @@ fn static_label(id: &str) -> Option<&'static str> {
         "gpu-temp" => "GPU Temp",
         "network-in" => "Network In",
         "network-out" => "Network Out",
-        "waiting-cpu" => "CPU Waiting",
-        "waiting-memory" => "Memory Waiting",
-        "waiting-disk" => "Disk Waiting",
+        "waiting-cpu" => "CPU Wait",
+        "waiting-memory" => "Memory Wait",
+        "waiting-disk" => "Disk Wait",
         _ => return None,
     })
 }
@@ -379,7 +379,8 @@ fn disk_display_name<'a>(snapshot: Option<&'a ResourceSnapshot>, name: &'a str) 
         .map_or(name, |d| d.mount_point.as_deref().unwrap_or(&d.name))
 }
 
-/// A tile id's picker label; drive tiles use the current mount point (or the raw drive name
+/// A tile id's picker label, which also carries the Windows "(estimate)" note the narrow live
+/// tile has no room for; drive tiles use the current mount point (or the raw drive name
 /// once it is no longer reported) with the same "(space)"/"(I/O)" suffix as the live tile.
 pub fn tile_label(id: &str, snapshot: Option<&ResourceSnapshot>) -> String {
     if let Some(name) = disk_busy_name_from_tile_id(id) {
@@ -613,7 +614,7 @@ fn waiting_tile(snapshot: Option<&ResourceSnapshot>, id: &str) -> Option<TileVal
     Some(tile(
         id,
         group,
-        tile_label(id, snapshot),
+        static_label(id).unwrap_or(id).to_owned(),
         percent(Some(raw)),
         Some(raw),
     ))
@@ -730,7 +731,7 @@ mod tests {
         assert_eq!(find(&tiles, "waiting-cpu").value, "7%");
         assert_eq!(find(&tiles, "waiting-memory").value, "13%");
         assert_eq!(find(&tiles, "waiting-disk").value, "3%");
-        assert_eq!(find(&tiles, "waiting-disk").label, "Disk Waiting");
+        assert_eq!(find(&tiles, "waiting-disk").label, "Disk Wait");
     }
 
     #[test]
@@ -750,7 +751,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_estimated_waiting_labels_say_estimate() {
+    fn windows_estimated_waiting_picker_labels_say_estimate() {
         let mut snap = snapshot();
         snap.pressure = Some(pressure(
             1.0,
@@ -759,14 +760,14 @@ mod tests {
             Some(PressureSource::WindowsEstimate),
         ));
         let tiles = build_tiles(Some(&snap), &ids(&["waiting-cpu", "cpu-load"]), BITS);
-        assert_eq!(find(&tiles, "waiting-cpu").label, "CPU Waiting (estimate)");
+        assert_eq!(find(&tiles, "waiting-cpu").label, "CPU Wait");
         assert_eq!(
             tile_label("waiting-memory", Some(&snap)),
-            "Memory Waiting (estimate)"
+            "Memory Wait (estimate)"
         );
         snap.pressure = Some(pressure(1.0, 2.0, 3.0, Some(PressureSource::LinuxSystem)));
-        assert_eq!(tile_label("waiting-memory", Some(&snap)), "Memory Waiting");
-        assert_eq!(tile_label("waiting-memory", None), "Memory Waiting");
+        assert_eq!(tile_label("waiting-memory", Some(&snap)), "Memory Wait");
+        assert_eq!(tile_label("waiting-memory", None), "Memory Wait");
     }
 
     #[test]

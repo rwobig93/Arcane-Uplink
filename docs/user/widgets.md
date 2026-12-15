@@ -2,7 +2,7 @@
 
 Audience: people who want live numbers on their desktop.
 
-A widget is a small always-visible window that shows live system values such as CPU, memory, GPU, network and drives. You manage widgets on the **Widgets** page. Items inside a widget, such as "CPU load", are called items.
+A widget is a small always-visible window that shows live system values such as CPU, memory, GPU, network and drives. You manage widgets on the **Widgets** page. Items inside a widget, such as "CPU load", are called items. The CPU Wait, Memory Wait and Disk Wait items show how much time work spends waiting, like the Waiting tab on [Resources](screens.md#resources). On Windows these are estimates, and the item list on the Widgets page marks them "(estimate)".
 
 ![The Widgets page](images/widgets-page.png)
 
@@ -55,8 +55,13 @@ The "Your widgets" list shows each widget as Open or Closed and the mode it runs
 - Turn on "Let clicks pass through to windows below" (click-through)
 - Choose which items it shows under "Items to show": switch items on or off, reorder them with the arrow buttons or by dragging, and pick a chart scale (Fixed 0-100% or Automatic) where it applies
 - Give each item its own color; see [Item colors](#item-colors)
+- Turn "Smooth animations" on or off; see [Smooth animations](#smooth-animations)
 
 The Resource budget panel shows a plain estimate of what your open widgets cost.
+
+## Smooth animations
+
+"Smooth animations" is on by default for each widget. It eases the rings and scrolls the charts between samples. Turn it off, on the Widgets page or in the widget's right-click menu, to show values as they arrive and use less CPU. Reduced motion in Appearance turns it off for every widget. The Appearance setting "Smooth chart scrolling" only affects charts in the main window.
 
 ## Item colors
 
@@ -77,6 +82,7 @@ Right-click a widget to open its menu:
 - Mode: Window, Always on top, On desktop or Docked at top (unavailable modes are greyed out)
 - Fit to screen width / Restore width, for the Full strip layout when it is not docked
 - Click-through
+- Smooth animations
 - Widget settings...
 - Close widget
 
