@@ -187,7 +187,7 @@ fn geometry_event(event: iced::Event, _status: event::Status, id: window::Id) ->
     match event {
         iced::Event::Window(
             window::Event::Moved(_) | window::Event::Resized(_) | window::Event::Rescaled(_),
-        ) => Some(Message::GeometryChanged(id)),
+        ) if crate::motion::is_main_window(id) => Some(Message::GeometryChanged(id)),
         _ => None,
     }
 }
@@ -403,6 +403,7 @@ impl App {
         );
         let (main, open) = window::open(main_window_settings(&ctx, &glass, &rounded));
         frame_probe::register_main(main);
+        crate::motion::set_main_window(main);
         let features = Features::new(&ctx);
         let sidebar = SidebarState::new(&ctx);
         let mut windows = HashMap::new();

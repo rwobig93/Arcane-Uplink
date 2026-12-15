@@ -19,7 +19,7 @@ pub use animated::{Animated, AnimatedColor, AnimatedVec};
 #[cfg(test)]
 pub(crate) use clock::frame_stream_count;
 pub use clock::{
-    frame_interval, frames, main_shown, set_main_shown, Animate, MotionClock, MotionPreference,
+    frame_interval, frames, is_main_window, main_shown, set_main_shown, set_main_window, Animate, MotionClock, MotionPreference,
 };
 pub use pace::{
     set_app_focused, set_effects_off, set_smooth_chart_scroll, FramePace, PacedFrame, ScrollGate,

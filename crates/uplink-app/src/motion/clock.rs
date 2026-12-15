@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use iced::{window, Subscription};
@@ -109,12 +110,36 @@ pub fn frames(active: bool) -> Subscription<Instant> {
     )
 }
 
+/// The window whose redraws pace the frame stream.
+static MAIN_WINDOW: Mutex<Option<window::Id>> = Mutex::new(None);
+
+/// Makes `id` the window whose redraws drive [`frames`]; call whenever the main window is
+/// opened or replaced.
+pub fn set_main_window(id: window::Id) {
+    *MAIN_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
+}
+
+/// Whether `id` is the window registered with [`set_main_window`].
+pub fn is_main_window(id: window::Id) -> bool {
+    *MAIN_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) == Some(id)
+}
+
+/// A redraw of the main window as a frame; redraws of widget and popup windows are ignored so
+/// each vsync yields one frame message however many windows are open.
+fn main_redraw(event: iced::Event, _status: iced::event::Status, id: window::Id) -> Option<Instant> {
+    let main = *MAIN_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    match event {
+        iced::Event::Window(window::Event::RedrawRequested(at)) if main == Some(id) => Some(at),
+        _ => None,
+    }
+}
+
 fn frames_for(active: bool, backend: Backend) -> Subscription<Instant> {
     if !active {
         return Subscription::none();
     }
     match frame_interval(backend) {
-        None => window::frames(),
+        None => iced::event::listen_raw(main_redraw),
         Some(interval) => iced::time::every(interval),
     }
 }
@@ -187,6 +212,20 @@ mod tests {
             assert_eq!(first.len(), 1);
             assert_eq!(first, second);
         }
+    }
+
+    #[test]
+    fn only_main_window_redraws_become_frames() {
+        let main = window::Id::unique();
+        let widget = window::Id::unique();
+        set_main_window(main);
+        let at = Instant::now();
+        let redraw = iced::Event::Window(window::Event::RedrawRequested(at));
+        let ignored = iced::event::Status::Ignored;
+        assert_eq!(main_redraw(redraw.clone(), ignored, main), Some(at));
+        assert_eq!(main_redraw(redraw, ignored, widget), None);
+        let other = iced::Event::Window(window::Event::Focused);
+        assert_eq!(main_redraw(other, ignored, main), None);
     }
 
     #[test]

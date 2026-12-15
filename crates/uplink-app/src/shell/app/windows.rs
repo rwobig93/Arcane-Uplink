@@ -87,6 +87,7 @@ impl App {
         let settings = main_window_settings(&self.ctx, &self.glass, &self.rounded);
         let (main, open) = window::open(settings);
         frame_probe::register_main(main);
+        crate::motion::set_main_window(main);
         self.main = main;
         self.windows.insert(main, WindowKind::Main);
         self.main_reopening = true;
