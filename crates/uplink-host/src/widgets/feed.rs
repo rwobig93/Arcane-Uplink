@@ -11,6 +11,7 @@
 //! other pillar subscription, so the application hands the ones tagged with
 //! [`WidgetFeedHub::owns`] to [`WidgetFeedHub::ingest`].
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::Serialize;
@@ -133,6 +134,34 @@ impl HubState {
     }
 }
 
+/// Frames of one widget window; see [`WidgetFeedHub::receiver`].
+pub struct FeedReceiver {
+    hub: Arc<WidgetFeedHub>,
+    frames: broadcast::Receiver<WidgetFeed>,
+    pending: VecDeque<WidgetFeed>,
+}
+
+impl FeedReceiver {
+    /// The next frame; `None` once the hub is gone.
+    pub async fn recv(&mut self) -> Option<WidgetFeed> {
+        loop {
+            if let Some(frame) = self.pending.pop_front() {
+                return Some(frame);
+            }
+            match self.frames.recv().await {
+                Ok(frame) => return Some(frame),
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    host_log!("widget: feed lagged by {skipped} frames; replaying seed");
+                    let (replay, frames) = self.hub.subscribe();
+                    self.pending = replay.into();
+                    self.frames = frames;
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
+}
+
 fn lock(state: &Mutex<HubState>) -> MutexGuard<'_, HubState> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -161,6 +190,17 @@ impl WidgetFeedHub {
     pub fn subscribe(&self) -> (Vec<WidgetFeed>, broadcast::Receiver<WidgetFeed>) {
         let state = lock(&self.state);
         (state.replay(), self.frames.subscribe())
+    }
+
+    /// A receiver that, after lagging, re-takes the replay (seed and latest frame) instead of
+    /// silently skipping the one-shot seed.
+    pub fn receiver(self: &Arc<Self>) -> FeedReceiver {
+        let (_, frames) = self.subscribe();
+        FeedReceiver {
+            hub: Arc::clone(self),
+            frames,
+            pending: VecDeque::new(),
+        }
     }
 
     /// Whether `subscription` is the feed's own pillar subscription.
@@ -536,6 +576,26 @@ mod tests {
             &replay[0],
             WidgetFeed::Snapshot { snapshot, .. } if snapshot["ts_unix_ms"] == json!(2)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_receiver_that_lagged_still_gets_the_seed() {
+        let hub = Arc::new(WidgetFeedHub::new(
+            Arc::new(FakeSource::default()),
+            Handle::current(),
+        ));
+        hub.set_active(true);
+        let mut receiver = hub.receiver();
+        lock(&hub.state).seed = Some(WidgetFeed::Seed { series: Vec::new() });
+        let burst = CHANNEL_CAPACITY as i64 * 2;
+        for ts in 0..burst {
+            assert!(hub.ingest(7, &snapshot_message(ts)));
+        }
+        assert!(matches!(
+            receiver.recv().await,
+            Some(WidgetFeed::Seed { .. })
+        ));
+        assert_eq!(receiver.recv().await.as_ref().and_then(ts_of), Some(burst - 1));
     }
 
     #[tokio::test]

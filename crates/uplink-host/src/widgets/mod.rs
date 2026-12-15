@@ -35,7 +35,7 @@ pub use self::config::{ConfigStore, WidgetMinSize, WidgetMode};
 pub use self::desktop::{
     DesktopLayer, DesktopStacking, DisplayInfo, DockRequest, ModeAvailability,
 };
-pub use self::feed::{SnapshotFeed, WidgetFeed, WidgetFeedHub};
+pub use self::feed::{FeedReceiver, SnapshotFeed, WidgetFeed, WidgetFeedHub};
 pub use self::manager::{NewWidget, WidgetManager, WidgetView, WidgetsOverview};
 pub use self::scope::Caller;
 pub use self::source::PillarSource;

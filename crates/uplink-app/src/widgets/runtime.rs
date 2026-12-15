@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 use iced::futures::stream::{self, Stream};
 use iced::window::{self, Mode};
 use iced::{event, Element, Event, Size, Subscription, Task};
-use tokio::sync::broadcast::error::RecvError;
 use uplink_host::hostlog::HostLog;
 use uplink_host::widgets::config::{WidgetConfig, WidgetMode};
 use uplink_host::widgets::{WidgetFeed, WidgetFeedHub, WidgetManager};
@@ -672,16 +671,9 @@ impl Hash for FeedSource {
 }
 
 fn feed_frames(source: &FeedSource) -> impl Stream<Item = WidgetFeed> {
-    let (_, receiver) = source.0.subscribe();
-    stream::unfold(receiver, |mut receiver| async move {
-        loop {
-            match receiver.recv().await {
-                Ok(frame) => return Some((frame, receiver)),
-                // A slow window skips ahead; frames are periodic snapshots.
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => return None,
-            }
-        }
+    stream::unfold(source.0.receiver(), |mut receiver| async move {
+        let frame = receiver.recv().await?;
+        Some((frame, receiver))
     })
 }
 

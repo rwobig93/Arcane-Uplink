@@ -211,10 +211,30 @@ impl IpcClient {
         let Ok(mut subscription) = connection.subscribe(&topic).await else {
             return;
         };
+        let mut last: Option<agent::AgentStatus> = None;
         while let Some(Ok(agent::Event::Status(status))) = subscription.next().await {
+            if !status_changed(last.as_ref(), &status) {
+                continue;
+            }
+            last = Some(status.clone());
             events.emit(HostEvent::Agent(status));
         }
     }
+}
+
+/// Whether `next` differs from the last forwarded status in a field a consumer shows. Uptime
+/// counts only per whole minute, the resolution the UI displays it at.
+fn status_changed(last: Option<&agent::AgentStatus>, next: &agent::AgentStatus) -> bool {
+    let Some(last) = last else {
+        return true;
+    };
+    last.agent_version != next.agent_version
+        || last.protocol_version != next.protocol_version
+        || last.privilege_mode != next.privilege_mode
+        || last.paused != next.paused
+        || last.collectors != next.collectors
+        || last.uptime_secs / 60 != next.uptime_secs / 60
+        || next.uptime_secs < last.uptime_secs
 }
 
 #[cfg(test)]
@@ -237,6 +257,29 @@ mod tests {
             json,
             r#"{"kind":"rejected","code":"PermissionDenied","message":"nope"}"#
         );
+    }
+
+    fn status(uptime_secs: u64) -> agent::AgentStatus {
+        agent::AgentStatus {
+            agent_version: "0.1.0".into(),
+            protocol_version: 1,
+            uptime_secs,
+            privilege_mode: uplink_core::collector::PrivilegeMode::Privileged,
+            paused: false,
+            collectors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_unchanged_status_is_not_forwarded() {
+        let first = status(10);
+        assert!(status_changed(None, &first));
+        assert!(!status_changed(Some(&first), &status(12)));
+        assert!(status_changed(Some(&first), &status(65)));
+        assert!(status_changed(Some(&status(100)), &status(5)), "restart");
+        let mut paused = status(12);
+        paused.paused = true;
+        assert!(status_changed(Some(&first), &paused));
     }
 
     #[test]
