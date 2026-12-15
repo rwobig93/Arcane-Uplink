@@ -337,10 +337,6 @@ impl ProbesRepo {
     }
 
     /// Destination average RTT (ms) for `target_id` over `range`, LTTB-downsampled; runs without an RTT are omitted.
-    ///
-    /// A range holding far more runs than `max_points` is first reduced inside
-    /// SQLite to each time bucket's minimum and maximum (plus the first and
-    /// last run), so only a few multiples of `max_points` rows reach LTTB.
     pub fn latency_history(
         &self,
         target_id: &str,
@@ -348,112 +344,23 @@ impl ProbesRepo {
         max_points: usize,
     ) -> Result<Vec<Point>, StoreError> {
         let conn = self.pool.get()?;
-        let (start, end) = (range.start_unix_ms(), range.end_unix_ms());
-        let bucket_target = max_points.saturating_mul(Self::HISTORY_BUCKETS_PER_POINT);
-        // Counts runs without an RTT too: the index alone answers it, and an
-        // overcount only sends a range to the bucketed path a little early.
-        let runs: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM probe_runs WHERE target_id = ?1 AND started_unix_ms >= ?2 AND started_unix_ms < ?3",
-            params![target_id, start, end],
-            |row| row.get(0),
-        )?;
-        if max_points < 3 || usize::try_from(runs).map_or(true, |runs| runs <= bucket_target) {
-            return Ok(lttb(&Self::raw_latency(&conn, target_id, start, end)?, max_points));
-        }
-        let (Some(first), Some(last)) = (
-            Self::edge_latency(&conn, target_id, start, end, "ASC")?,
-            Self::edge_latency(&conn, target_id, start, end, "DESC")?,
-        ) else {
-            return Ok(Vec::new());
-        };
-        let width = (last.ts_unix_ms - first.ts_unix_ms) / bucket_target as i64 + 1;
-        // A bucket's lowest and highest RTT are placed at its first and last
-        // run: positioned within one bucket width, which is far below a pixel.
-        let mut stmt = conn.prepare_cached(
-            "SELECT MIN(started_unix_ms), MAX(started_unix_ms), MIN(latency_ms), MAX(latency_ms)
-             FROM probe_runs
-             WHERE target_id = ?1 AND started_unix_ms >= ?2 AND started_unix_ms < ?3 AND latency_ms IS NOT NULL",
-        )?;
-        let mut points = vec![first, last];
-        points.reserve(bucket_target * 2);
-        let mut bucket_start = first.ts_unix_ms;
-        while bucket_start <= last.ts_unix_ms {
-            let bucket_end = bucket_start.saturating_add(width);
-            let bucket: (Option<i64>, Option<i64>, Option<f64>, Option<f64>) =
-                stmt.query_row(params![target_id, bucket_start, bucket_end], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                })?;
-            if let (Some(first_ts), Some(last_ts), Some(low), Some(high)) = bucket {
-                points.push(Point {
-                    ts_unix_ms: first_ts,
-                    value: low,
-                });
-                points.push(Point {
-                    ts_unix_ms: last_ts,
-                    value: high,
-                });
-            }
-            bucket_start = bucket_end;
-        }
-        points.sort_by(|a, b| {
-            a.ts_unix_ms
-                .cmp(&b.ts_unix_ms)
-                .then(a.value.total_cmp(&b.value))
-        });
-        points.dedup();
-        Ok(lttb(&points, max_points))
-    }
-
-    /// The oldest (`ASC`) or newest (`DESC`) run in the range that has an RTT.
-    fn edge_latency(
-        conn: &rusqlite::Connection,
-        target_id: &str,
-        start: i64,
-        end: i64,
-        order: &str,
-    ) -> Result<Option<Point>, StoreError> {
-        let point = conn
-            .query_row(
-                &format!(
-                    "SELECT started_unix_ms, latency_ms FROM probe_runs
-                     WHERE target_id = ?1 AND started_unix_ms >= ?2 AND started_unix_ms < ?3 AND latency_ms IS NOT NULL
-                     ORDER BY started_unix_ms {order}, id {order} LIMIT 1"
-                ),
-                params![target_id, start, end],
-                |row| {
-                    Ok(Point {
-                        ts_unix_ms: row.get(0)?,
-                        value: row.get(1)?,
-                    })
-                },
-            )
-            .optional()?;
-        Ok(point)
-    }
-
-    /// Candidate points LTTB receives per requested point when SQL reduces a range.
-    const HISTORY_BUCKETS_PER_POINT: usize = 4;
-
-    fn raw_latency(
-        conn: &rusqlite::Connection,
-        target_id: &str,
-        start: i64,
-        end: i64,
-    ) -> Result<Vec<Point>, StoreError> {
         let mut stmt = conn.prepare(
             "SELECT started_unix_ms, latency_ms FROM probe_runs
              WHERE target_id = ?1 AND started_unix_ms >= ?2 AND started_unix_ms < ?3 AND latency_ms IS NOT NULL
              ORDER BY started_unix_ms ASC, id ASC",
         )?;
         let points = stmt
-            .query_map(params![target_id, start, end], |row| {
-                Ok(Point {
-                    ts_unix_ms: row.get(0)?,
-                    value: row.get(1)?,
-                })
-            })?
+            .query_map(
+                params![target_id, range.start_unix_ms(), range.end_unix_ms()],
+                |row| {
+                    Ok(Point {
+                        ts_unix_ms: row.get(0)?,
+                        value: row.get(1)?,
+                    })
+                },
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(points)
+        Ok(lttb(&points, max_points))
     }
 
     pub async fn record_event(&self, event: ReachabilityEventRow) -> Result<(), StoreError> {
@@ -1222,32 +1129,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn latency_history_over_many_runs_keeps_the_point_count_range_and_spikes() {
-        let store = open_test_store().await;
-        let repo = store.probes();
-        let runs = 20_000;
-        seed_runs(&store, runs, |i| if i == 12_345 { 900.0 } else { (i % 50) as f64 }).await;
-        let range = TimeRange::from_unix_ms(0, i64::MAX);
-
-        let bucketed = repo.latency_history("t1", range, 100).expect("bucketed");
-        let conn = repo.pool.get().expect("conn");
-        let raw = lttb(
-            &ProbesRepo::raw_latency(&conn, "t1", 0, i64::MAX).expect("raw"),
-            100,
-        );
-        assert_eq!(bucketed.len(), raw.len());
-        assert_eq!(bucketed.len(), 100);
-        assert_eq!(bucketed[0].ts_unix_ms, 1_000);
-        assert_eq!(bucketed[99].ts_unix_ms, 1_000 + (runs - 1) * 1_000);
-        assert!(bucketed.windows(2).all(|w| w[0].ts_unix_ms <= w[1].ts_unix_ms));
-        assert!(
-            bucketed.iter().any(|p| p.value == 900.0),
-            "a one-run spike survives the reduction"
-        );
-    }
-
-    #[tokio::test]
-    async fn latency_history_at_or_below_the_bucket_threshold_is_the_raw_series() {
+    async fn latency_history_downsamples_to_max_points_and_is_empty_for_unknown_targets() {
         let store = open_test_store().await;
         let repo = store.probes();
         seed_runs(&store, 400, |i| i as f64).await;
@@ -1261,31 +1143,5 @@ mod tests {
             .latency_history("other", TimeRange::from_unix_ms(0, i64::MAX), 100)
             .expect("empty")
             .is_empty());
-    }
-
-    /// Run with `cargo test -p uplink-store --release -- --ignored --nocapture latency_history_timing`.
-    #[tokio::test]
-    #[ignore = "timing measurement"]
-    async fn latency_history_timing_over_500k_runs() {
-        let store = open_test_store().await;
-        let repo = store.probes();
-        seed_runs(&store, 500_000, |i| (i % 97) as f64).await;
-        let range = TimeRange::from_unix_ms(0, i64::MAX);
-
-        let started = std::time::Instant::now();
-        let points = repo.latency_history("t1", range, 600).expect("bucketed");
-        let bucketed = started.elapsed();
-        let conn = repo.pool.get().expect("conn");
-        let started = std::time::Instant::now();
-        let raw = lttb(
-            &ProbesRepo::raw_latency(&conn, "t1", 0, i64::MAX).expect("raw"),
-            600,
-        );
-        let load_all = started.elapsed();
-        println!(
-            "latency_history 500k runs: SQL buckets {bucketed:?} ({} points), load all then LTTB {load_all:?} ({} points)",
-            points.len(),
-            raw.len()
-        );
     }
 }
