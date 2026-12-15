@@ -9,7 +9,7 @@ use uplink_proto::events::{limits, Criticality, EventField, EventKind, SourceRef
 use uplink_proto::query::UnixMs;
 
 /// Default queue depth between sources and the hub.
-pub const DEFAULT_EVENT_QUEUE: usize = 256;
+pub const DEFAULT_EVENT_QUEUE: usize = 1024;
 
 /// An event before settings, dedup and persistence. Criticality is not the
 /// source's choice: the hub takes it from the machine-wide settings.

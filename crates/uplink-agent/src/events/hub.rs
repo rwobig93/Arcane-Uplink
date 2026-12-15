@@ -12,18 +12,26 @@
 //! insert; the stored record is published on `Topic::Stream` and routed by
 //! criticality ([`EventRouter`]).
 //!
+//! A batch the store refuses is streamed and routed at once with negative
+//! ids (stored ids are positive) and queued for writing. The queue is
+//! retried with backoff ahead of any newer batch, so rows are stored in
+//! arrival order and a record is never streamed twice; once rows are stored
+//! every user is sent `ReadStateChanged` so the app reloads them. Past
+//! [`PENDING_CAPACITY`] the oldest queued rows are dropped and counted.
+//!
 //! Unread counts are per user, so the hub never publishes a count. It bumps
 //! a generation counter whenever any user's count may have changed (an
 //! unread-tracking append, or a mark command) and each `Topic::UnreadCount`
 //! subscription recomputes its own user's count from that.
 
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{broadcast, mpsc, watch, Mutex as AsyncMutex};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uplink_collectors::error::PersistError;
 use uplink_collectors::service::{settings_key, SettingsStore};
@@ -49,8 +57,14 @@ pub const DEFAULT_DEDUP_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 const STREAM_BUFFER: usize = 64;
 const DRAIN_BATCH: usize = 64;
-/// Wait before the single retry of a failed batch write.
-const WRITE_RETRY_DELAY: Duration = Duration::from_millis(500);
+/// Wait before the first retry of a failed write; doubles up to
+/// [`RETRY_MAX_DELAY`] while the store keeps failing.
+const RETRY_INITIAL_DELAY: Duration = Duration::from_millis(500);
+const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
+/// Most rows waiting for the store.
+pub const PENDING_CAPACITY: usize = 1024;
+/// Rows written per retry call.
+const RETRY_CHUNK: usize = 256;
 /// Minimum spacing of the queue-overflow log line.
 const DROP_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -92,6 +106,51 @@ pub struct EventsHub {
     generation: watch::Sender<u64>,
     known_users: Mutex<HashSet<UserKey>>,
     store_dropped: AtomicU64,
+    /// Serialises store writes so queued rows always precede newer ones.
+    write_order: AsyncMutex<()>,
+    pending: Mutex<PendingQueue>,
+    pending_depth: AtomicUsize,
+    unpersisted_ids: AtomicI64,
+}
+
+/// Rows the store has not accepted yet, oldest first, and when to retry.
+struct PendingQueue {
+    rows: VecDeque<NewEvent>,
+    delay: Duration,
+    retry_at: Option<Instant>,
+}
+
+impl PendingQueue {
+    fn new() -> Self {
+        Self {
+            rows: VecDeque::new(),
+            delay: RETRY_INITIAL_DELAY,
+            retry_at: None,
+        }
+    }
+
+    /// Appends `rows`, dropping the oldest past [`PENDING_CAPACITY`]; returns
+    /// how many were dropped.
+    fn push(&mut self, rows: Vec<NewEvent>) -> usize {
+        self.rows.extend(rows);
+        let excess = self.rows.len().saturating_sub(PENDING_CAPACITY);
+        self.rows.drain(..excess);
+        excess
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.retry_at.is_none_or(|at| at <= now)
+    }
+
+    fn failed(&mut self, now: Instant) {
+        self.retry_at = Some(now + self.delay);
+        self.delay = (self.delay * 2).min(RETRY_MAX_DELAY);
+    }
+
+    fn recovered(&mut self) {
+        self.delay = RETRY_INITIAL_DELAY;
+        self.retry_at = None;
+    }
 }
 
 impl EventsHub {
@@ -116,6 +175,10 @@ impl EventsHub {
             generation: watch::channel(0).0,
             known_users: Mutex::new(HashSet::new()),
             store_dropped: AtomicU64::new(0),
+            write_order: AsyncMutex::new(()),
+            pending: Mutex::new(PendingQueue::new()),
+            pending_depth: AtomicUsize::new(0),
+            unpersisted_ids: AtomicI64::new(0),
         }))
     }
 
@@ -145,10 +208,15 @@ impl EventsHub {
         let mut ticker = tokio::time::interval(DROP_LOG_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            let retry_at = self.pending.lock().retry_at;
             tokio::select! {
                 () = shutdown.cancelled() => {
                     self.drain_queued(&mut drafts, &mut batch).await;
+                    self.retry_pending(true).await;
                     break;
+                }
+                () = Self::until(retry_at) => {
+                    self.retry_pending(false).await;
                 }
                 _ = ticker.tick() => {
                     if let Some(log) = drop_log.as_mut() {
@@ -162,6 +230,14 @@ impl EventsHub {
                     self.record_drained(&mut batch).await;
                 }
             }
+        }
+    }
+
+    /// Sleeps until `at`; never wakes when there is nothing to wait for.
+    async fn until(at: Option<Instant>) {
+        match at {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
         }
     }
 
@@ -220,20 +296,27 @@ impl EventsHub {
             .iter()
             .map(|(draft, criticality)| EventCodec::new_event(draft, *criticality))
             .collect();
-        let Some(ids) = self.insert_with_retry(rows).await else {
-            return Vec::new();
-        };
+        let ids = self.persist(rows).await;
 
-        let records: Vec<EventRecord> = accepted
-            .into_iter()
-            .zip(ids)
-            .filter_map(|((draft, criticality), id)| {
-                id.map(|id| EventCodec::appended(id, draft, criticality))
-            })
-            .collect();
+        let records: Vec<EventRecord> = match ids {
+            Some(ids) => accepted
+                .into_iter()
+                .zip(ids)
+                .filter_map(|((draft, criticality), id)| {
+                    id.map(|id| EventCodec::appended(id, draft, criticality))
+                })
+                .collect(),
+            None => accepted
+                .into_iter()
+                .map(|(draft, criticality)| {
+                    let id = self.unpersisted_ids.fetch_sub(1, Ordering::Relaxed) - 1;
+                    EventCodec::appended(id, draft, criticality)
+                })
+                .collect(),
+        };
         if records
             .iter()
-            .any(|record| record.criticality.tracks_read_state())
+            .any(|record| record.id > 0 && record.criticality.tracks_read_state())
         {
             self.bump_generation();
         }
@@ -244,34 +327,114 @@ impl EventsHub {
         records
     }
 
-    /// One retry after [`WRITE_RETRY_DELAY`]; a second failure drops the
-    /// batch, logged and counted in [`Self::store_dropped`].
-    async fn insert_with_retry(&self, rows: Vec<NewEvent>) -> Option<Vec<Option<i64>>> {
-        let size = rows.len();
+    /// Writes `rows` behind anything already queued. `None` means the store
+    /// did not take them and they are queued instead.
+    async fn persist(&self, rows: Vec<NewEvent>) -> Option<Vec<Option<i64>>> {
+        let _order = self.write_order.lock().await;
+        if self.has_pending() && !self.flush_pending(false).await {
+            self.enqueue(rows);
+            return None;
+        }
         match self
             .repo
             .insert_many_deduped(rows.clone(), self.dedup_window_ms)
             .await
         {
-            Ok(ids) => return Some(ids),
-            Err(err) => tracing::warn!(%err, size, "failed to record events, retrying"),
-        }
-        tokio::time::sleep(WRITE_RETRY_DELAY).await;
-        match self
-            .repo
-            .insert_many_deduped(rows, self.dedup_window_ms)
-            .await
-        {
             Ok(ids) => Some(ids),
             Err(err) => {
-                tracing::warn!(%err, dropped = size, "failed to record events");
-                self.store_dropped.fetch_add(size as u64, Ordering::Relaxed);
+                tracing::warn!(%err, size = rows.len(), "failed to record events, queued for retry");
+                self.pending.lock().failed(Instant::now());
+                self.enqueue(rows);
                 None
             }
         }
     }
 
-    /// Events lost because the store write failed twice.
+    fn has_pending(&self) -> bool {
+        !self.pending.lock().rows.is_empty()
+    }
+
+    fn enqueue(&self, rows: Vec<NewEvent>) {
+        let mut pending = self.pending.lock();
+        let dropped = pending.push(rows);
+        self.pending_depth
+            .store(pending.rows.len(), Ordering::Relaxed);
+        if dropped > 0 {
+            self.store_dropped
+                .fetch_add(dropped as u64, Ordering::Relaxed);
+            tracing::warn!(dropped, "event retry queue full, oldest events dropped");
+        }
+    }
+
+    /// Writes queued rows when the backoff has elapsed, or at once with
+    /// `force`.
+    pub(crate) async fn retry_pending(&self, force: bool) {
+        let _order = self.write_order.lock().await;
+        if self.has_pending() {
+            self.flush_pending(force).await;
+        }
+    }
+
+    /// `true` when nothing is left queued. The caller holds `write_order`.
+    async fn flush_pending(&self, force: bool) -> bool {
+        if !force && !self.pending.lock().due(Instant::now()) {
+            return false;
+        }
+        let mut wrote = false;
+        let emptied = loop {
+            let chunk: Vec<NewEvent> = {
+                let pending = self.pending.lock();
+                pending.rows.iter().take(RETRY_CHUNK).cloned().collect()
+            };
+            if chunk.is_empty() {
+                break true;
+            }
+            let size = chunk.len();
+            match self
+                .repo
+                .insert_many_deduped(chunk, self.dedup_window_ms)
+                .await
+            {
+                Ok(_) => {
+                    let mut pending = self.pending.lock();
+                    let done = size.min(pending.rows.len());
+                    pending.rows.drain(..done);
+                    self.pending_depth
+                        .store(pending.rows.len(), Ordering::Relaxed);
+                    wrote = true;
+                }
+                Err(err) => {
+                    tracing::warn!(%err, size, "event retry failed");
+                    self.pending.lock().failed(Instant::now());
+                    break false;
+                }
+            }
+        };
+        if emptied {
+            self.pending.lock().recovered();
+        }
+        if wrote {
+            self.announce_stored();
+        }
+        emptied
+    }
+
+    /// Queued rows are now stored: every user's subscription reloads, since
+    /// the copies streamed earlier carried no stored id.
+    fn announce_stored(&self) {
+        self.bump_generation();
+        let users: Vec<UserKey> = self.known_users.lock().iter().cloned().collect();
+        for user in users {
+            let _ = self.read_changes.send(user);
+        }
+    }
+
+    /// Rows queued for the store after a failed write.
+    pub fn pending_depth(&self) -> usize {
+        self.pending_depth.load(Ordering::Relaxed)
+    }
+
+    /// Queued events dropped because the retry queue was full.
     pub fn store_dropped(&self) -> u64 {
         self.store_dropped.load(Ordering::Relaxed)
     }
@@ -1437,38 +1600,183 @@ mod tests {
         assert_eq!(stored.len(), total);
     }
 
-    #[tokio::test]
-    async fn a_failed_write_is_retried_once_and_keeps_the_batch() {
-        let fixture = Fixture::open().await;
-        let block = WriteBlock::engage(&fixture);
-        let hub = fixture.hub.clone();
-        let writing = tokio::spawn(async move {
-            hub.record_batch(vec![
-                draft(EventKind::InstallAdded),
-                draft(EventKind::InstallRemoved),
-            ])
-            .await
-        });
-        tokio::time::sleep(WRITE_RETRY_DELAY / 5).await;
-        block.release();
+    /// Titles of every stored event, oldest first; read straight from the
+    /// database because `list` caps its page size.
+    fn stored_titles(fixture: &Fixture) -> Vec<String> {
+        let conn = rusqlite::Connection::open(&fixture.temp.store.config().db_path)
+            .expect("open reader");
+        let mut statement = conn
+            .prepare("SELECT title FROM events ORDER BY id")
+            .expect("prepare");
+        statement
+            .query_map([], |row| row.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    }
 
-        let records = writing.await.expect("no panic");
+    fn titled(kind: EventKind, title: &str) -> EventDraft {
+        EventDraft {
+            title: title.into(),
+            ..draft(kind)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_store_still_streams_and_routes_the_records_as_unpersisted() {
+        let fixture = Fixture::open().await;
+        fixture
+            .hub
+            .set_settings({
+                let mut settings = fixture.hub.settings();
+                settings.kinds.insert(
+                    EventKind::InstallFailed,
+                    KindSetting::new(true, Criticality::Alert),
+                );
+                settings
+            })
+            .await
+            .expect("settings");
+        let _block = WriteBlock::engage(&fixture);
+        let mut stream = fixture.hub.subscribe_stream();
+
+        let records = fixture
+            .hub
+            .record_batch(vec![
+                titled(EventKind::InstallFailed, "one"),
+                titled(EventKind::InstallAdded, "two"),
+            ])
+            .await;
+
         assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|record| record.id < 0));
+        assert_ne!(records[0].id, records[1].id, "alerts must not share a key");
+        assert_eq!(stream.recv().await.expect("streamed").title, "one");
+        assert_eq!(stream.recv().await.expect("streamed").title, "two");
+        let raised = fixture.alerts.raised();
+        assert_eq!(raised.len(), 1);
+        assert_eq!(raised[0].name, "one");
+        assert_eq!(fixture.hub.pending_depth(), 2);
         assert_eq!(fixture.hub.store_dropped(), 0);
     }
 
     #[tokio::test]
-    async fn a_batch_that_fails_twice_is_counted_as_dropped() {
+    async fn the_queue_is_stored_in_order_without_duplicates_after_recovery() {
+        let fixture = Fixture::open().await;
+        let block = WriteBlock::engage(&fixture);
+        let hub = fixture.hub.clone();
+        hub.ensure_user(&user("unix:1")).await.expect("user");
+        let mut reloads = hub.subscribe_read_changes();
+        let mut stream = hub.subscribe_stream();
+
+        hub.record(titled(EventKind::InstallAdded, "a")).await;
+        hub.record(titled(EventKind::InstallAdded, "b")).await;
+        block.release();
+        let newer = hub.record(titled(EventKind::InstallAdded, "c")).await;
+        assert!(
+            newer.is_some_and(|record| record.id < 0),
+            "a newer batch queues behind rows whose retry is not due yet"
+        );
+
+        let shutdown = CancellationToken::new();
+        let (sink, drafts) = EventSink::channel(8);
+        let run = tokio::spawn(hub.clone().run(drafts, shutdown.clone()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while hub.pending_depth() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("queue drains once the store recovers");
+        assert!(sink.emit(titled(EventKind::InstallAdded, "d")));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while stored_titles(&fixture).len() < 4 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("new draft stored");
+
+        assert_eq!(stored_titles(&fixture), ["a", "b", "c", "d"]);
+        assert_eq!(reloads.recv().await.expect("reload"), user("unix:1"));
+        let mut streamed = Vec::new();
+        while streamed.len() < 4 {
+            let record = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+                .await
+                .expect("streamed")
+                .expect("open");
+            streamed.push(record.title);
+        }
+        assert_eq!(streamed, ["a", "b", "c", "d"]);
+        assert!(stream.try_recv().is_err(), "each record streams once");
+        shutdown.cancel();
+        run.await.expect("no panic");
+    }
+
+    #[tokio::test]
+    async fn the_retry_delay_doubles_while_the_store_keeps_failing() {
         let fixture = Fixture::open().await;
         let _block = WriteBlock::engage(&fixture);
-        let records = fixture
-            .hub
-            .record_batch(vec![
-                draft(EventKind::InstallAdded),
-                draft(EventKind::InstallRemoved),
-            ])
-            .await;
-        assert!(records.is_empty());
-        assert_eq!(fixture.hub.store_dropped(), 2);
+        let hub = fixture.hub.clone();
+        hub.record(draft(EventKind::InstallAdded)).await;
+        let first = hub.pending.lock().retry_at.expect("scheduled");
+        hub.retry_pending(true).await;
+        let second = hub.pending.lock().retry_at.expect("rescheduled");
+        let delay = hub.pending.lock().delay;
+
+        assert!(second > first);
+        assert_eq!(delay, RETRY_INITIAL_DELAY * 4);
+        assert_eq!(hub.pending_depth(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_queue_drops_its_oldest_rows_past_capacity_and_counts_them() {
+        let fixture = Fixture::open().await;
+        let block = WriteBlock::engage(&fixture);
+        let hub = fixture.hub.clone();
+        let extra = 76;
+        let drafts: Vec<EventDraft> = (0..PENDING_CAPACITY + extra)
+            .map(|index| titled(EventKind::InstallAdded, &format!("e{index}")))
+            .collect();
+
+        hub.record_batch(drafts).await;
+
+        assert_eq!(hub.pending_depth(), PENDING_CAPACITY);
+        assert_eq!(hub.store_dropped(), extra as u64);
+        block.release();
+        hub.retry_pending(true).await;
+        let titles = stored_titles(&fixture);
+        assert_eq!(titles.len(), PENDING_CAPACITY);
+        assert_eq!(titles[0], format!("e{extra}"), "the oldest were dropped");
+    }
+
+    #[tokio::test]
+    async fn a_burst_into_the_sink_with_a_stalled_hub_is_counted_and_recovers() {
+        let fixture = Fixture::open().await;
+        let capacity = super::super::sink::DEFAULT_EVENT_QUEUE;
+        let (sink, drafts) = EventSink::channel(capacity);
+        let burst = 10_000;
+        for index in 0..burst {
+            sink.emit(titled(EventKind::InstallAdded, &format!("b{index}")));
+        }
+        assert_eq!(sink.dropped(), (burst - capacity) as u64);
+
+        let started = std::time::Instant::now();
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(fixture.hub.clone().run(drafts, shutdown.clone()));
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while stored_titles(&fixture).len() < capacity {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the queued drafts are all stored");
+        eprintln!(
+            "burst {burst} into {capacity}: dropped {}, recovered in {:?}",
+            sink.dropped(),
+            started.elapsed()
+        );
+        shutdown.cancel();
+        run.await.expect("no panic");
     }
 }
