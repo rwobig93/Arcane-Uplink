@@ -96,6 +96,12 @@ pub fn build(
         started: AtomicBool::new(false),
         baselined: AtomicBool::new(false),
         removals: removal_hold(),
+        winget: Arc::new(attribution::WingetCache::new(
+            Arc::new(attribution::ProcessWingetRunner {
+                timeout: attribution::WINGET_TIMEOUT,
+            }),
+            attribution::WINGET_TTL,
+        )),
     });
 
     let backend: Arc<dyn PillarBackend<Command = Command, Topic = Topic>> = inner.clone();
@@ -127,20 +133,26 @@ struct Inner {
     /// would report every installed program as new.
     baselined: AtomicBool,
     removals: RemovalHold,
+    winget: Arc<attribution::WingetCache>,
 }
 
 /// Sends changes to live subscribers and, unless they are a first-run
-/// baseline, to the alert engine.
+/// baseline, to the alert engine. A baseline reaches subscribers as one event,
+/// since they reload from the store.
 fn publish_events(
     events_tx: &broadcast::Sender<Event>,
     alerts: &AlertSink,
     events: &[uplink_proto::installs::InstallEvent],
     baseline: bool,
 ) {
-    for event in events {
-        if !baseline {
-            alerts.emit(AlertInput::Install(Box::new(event.clone())));
+    if baseline {
+        if let Some(summary) = events.last() {
+            let _ = events_tx.send(Event::Install(Box::new(summary.clone())));
         }
+        return;
+    }
+    for event in events {
+        alerts.emit(AlertInput::Install(Box::new(event.clone())));
         let _ = events_tx.send(Event::Install(Box::new(event.clone())));
     }
 }
@@ -212,8 +224,10 @@ impl Inner {
             .iter_mut()
             .find(|(kind, _)| *kind == PackageSourceKind::WindowsRegistry)
         {
-            let (winget, chocolatey, scoop) = tokio::task::spawn_blocking(|| {
-                let winget = attribution::winget_entries();
+            let installed = attribution::installed_fingerprint(registry_records);
+            let cache = self.winget.clone();
+            let (winget, chocolatey, scoop) = tokio::task::spawn_blocking(move || {
+                let winget = cache.entries(installed);
                 let chocolatey =
                     attribution::subdirectory_names(&attribution::default_chocolatey_lib_dir());
                 let scoop = attribution::default_scoop_apps_dir()
@@ -327,7 +341,7 @@ impl Inner {
         ));
 
         let (winget, chocolatey, scoop) = tokio::task::spawn_blocking(|| {
-            let winget = !attribution::winget_entries().is_empty();
+            let winget = attribution::winget_installed();
             let chocolatey = attribution::default_chocolatey_lib_dir().is_dir();
             let scoop = attribution::default_scoop_apps_dir()
                 .map(|dir| dir.is_dir())
@@ -528,16 +542,27 @@ impl PillarBackend for Inner {
         _topic: Topic,
         _ctx: &BackendContext,
     ) -> Result<mpsc::Receiver<Event>, RemoteError> {
-        let mut broadcast_rx = self.events_tx.subscribe();
+        let broadcast_rx = self.events_tx.subscribe();
         let (tx, rx) = mpsc::channel(64);
-        tokio::spawn(async move {
-            while let Ok(event) = broadcast_rx.recv().await {
-                if tx.send(event).await.is_err() {
+        tokio::spawn(forward_events(broadcast_rx, tx));
+        Ok(rx)
+    }
+}
+
+/// Copies broadcast events to one subscriber. A subscriber that fell behind
+/// skips what it missed and keeps going; it ends with the channel or the
+/// receiver.
+async fn forward_events(mut from: broadcast::Receiver<Event>, to: mpsc::Sender<Event>) {
+    loop {
+        match from.recv().await {
+            Ok(event) => {
+                if to.send(event).await.is_err() {
                     break;
                 }
             }
-        });
-        Ok(rx)
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => break,
+        }
     }
 }
 
@@ -647,18 +672,39 @@ mod tests {
     }
 
     #[test]
-    fn baseline_reaches_subscribers_but_not_the_alert_sink() {
+    fn baseline_reaches_subscribers_as_one_event_and_skips_the_alert_sink() {
         let (events_tx, mut subscriber) = broadcast::channel(4);
         let (tx, mut alerts) = mpsc::channel(4);
         let sink = AlertSink::new(tx);
 
-        publish_events(&events_tx, &sink, &[installed()], true);
+        publish_events(&events_tx, &sink, &[installed(), installed()], true);
         assert!(subscriber.try_recv().is_ok());
+        assert!(subscriber.try_recv().is_err());
         assert!(alerts.try_recv().is_err());
 
         publish_events(&events_tx, &sink, &[installed()], false);
         assert!(subscriber.try_recv().is_ok());
         assert!(matches!(alerts.try_recv().unwrap(), AlertInput::Install(_)));
+    }
+
+    #[tokio::test]
+    async fn the_forwarder_survives_a_lagged_receiver() {
+        let (events_tx, from) = broadcast::channel(2);
+        let (to_tx, mut to) = mpsc::channel(8);
+        for _ in 0..5 {
+            events_tx
+                .send(Event::Install(Box::new(installed())))
+                .unwrap();
+        }
+        let task = tokio::spawn(forward_events(from, to_tx));
+        assert!(to.recv().await.is_some());
+        assert!(to.recv().await.is_some());
+        events_tx
+            .send(Event::Install(Box::new(installed())))
+            .unwrap();
+        assert!(to.recv().await.is_some());
+        drop(events_tx);
+        task.await.unwrap();
     }
 
     struct FixedSource {

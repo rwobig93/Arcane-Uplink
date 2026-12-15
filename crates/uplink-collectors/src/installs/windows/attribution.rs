@@ -11,7 +11,16 @@
 //! run before diffing rather than a forked copy of
 //! `common::InventoryDiff::merge`.
 
+use std::collections::hash_map::DefaultHasher;
+use std::ffi::OsStr;
+use std::hash::{Hash, Hasher};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
 
 use uplink_proto::installs::{PackageRecord, PackageSourceKind};
 
@@ -75,19 +84,130 @@ fn parse_data_row(
     Some(WingetEntry { name, id })
 }
 
-/// Runs `winget list --disable-interactivity` and parses its output. Empty
-/// (not an error) when winget isn't installed or the call fails - it is only
-/// ever a label.
-pub fn winget_entries() -> Vec<WingetEntry> {
-    let output = std::process::Command::new("winget")
-        .args(["list", "--disable-interactivity"])
-        .output();
-    match output {
-        Ok(output) if output.status.success() || !output.stdout.is_empty() => {
-            parse_winget_list(&String::from_utf8_lossy(&output.stdout))
-        }
-        _ => Vec::new(),
+/// How long a `winget list` may run before it is killed.
+pub const WINGET_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a `winget list` result is reused unless the installed set changes.
+pub const WINGET_TTL: Duration = Duration::from_secs(45 * 60);
+
+/// Runs the command that lists winget's packages and returns its stdout, or
+/// `None` when it can't run, fails without output or times out.
+pub trait WingetRunner: Send + Sync {
+    fn list(&self) -> Option<String>;
+}
+
+/// Runs the real `winget list --disable-interactivity`.
+pub struct ProcessWingetRunner {
+    pub timeout: Duration,
+}
+
+impl WingetRunner for ProcessWingetRunner {
+    fn list(&self) -> Option<String> {
+        run_with_timeout("winget", &["list", "--disable-interactivity"], self.timeout)
     }
+}
+
+/// Runs `program` and returns its stdout when it succeeds or printed
+/// something. The child is killed once `timeout` passes.
+pub fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => break None,
+        }
+    };
+    let output = reader.join().unwrap_or_default();
+    let status = status?;
+    (status.success() || !output.is_empty()).then(|| String::from_utf8_lossy(&output).into_owned())
+}
+
+/// Whether `winget.exe` is in a directory of `path`. Looks the file up
+/// without running it; `symlink_metadata` because the app execution alias is
+/// a reparse point that `metadata` can't open.
+pub fn winget_in_path(path: &OsStr) -> bool {
+    std::env::split_paths(path)
+        .any(|dir| std::fs::symlink_metadata(dir.join("winget.exe")).is_ok())
+}
+
+/// [`winget_in_path`] over the process `PATH`.
+pub fn winget_installed() -> bool {
+    std::env::var_os("PATH").is_some_and(|path| winget_in_path(&path))
+}
+
+struct CachedWinget {
+    fetched: Instant,
+    installed: u64,
+    entries: Vec<WingetEntry>,
+}
+
+/// `winget list` result reused for the TTL and refreshed early when the
+/// installed set (see [`installed_fingerprint`]) changed. A failed or
+/// timed-out run keeps the previous entries.
+pub struct WingetCache {
+    runner: Arc<dyn WingetRunner>,
+    ttl: Duration,
+    state: Mutex<Option<CachedWinget>>,
+}
+
+impl WingetCache {
+    pub fn new(runner: Arc<dyn WingetRunner>, ttl: Duration) -> Self {
+        Self {
+            runner,
+            ttl,
+            state: Mutex::new(None),
+        }
+    }
+
+    /// Blocks while winget runs, so call from a blocking context.
+    pub fn entries(&self, installed: u64) -> Vec<WingetEntry> {
+        let mut state = self.state.lock();
+        if let Some(cached) = state.as_ref() {
+            if cached.installed == installed && cached.fetched.elapsed() < self.ttl {
+                return cached.entries.clone();
+            }
+        }
+        let fresh = self.runner.list().map(|out| parse_winget_list(&out));
+        let entries = fresh
+            .or_else(|| state.take().map(|cached| cached.entries))
+            .unwrap_or_default();
+        *state = Some(CachedWinget {
+            fetched: Instant::now(),
+            installed,
+            entries: entries.clone(),
+        });
+        entries
+    }
+}
+
+/// Hash of the names and versions in `records`, independent of order.
+pub fn installed_fingerprint(records: &[PackageRecord]) -> u64 {
+    let mut rows: Vec<(&str, Option<&str>)> = records
+        .iter()
+        .map(|r| (r.name.as_str(), r.version.as_deref()))
+        .collect();
+    rows.sort_unstable();
+    let mut hasher = DefaultHasher::new();
+    rows.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Chocolatey's package directory (`%ChocolateyInstall%\lib`, defaulting to
@@ -253,5 +373,104 @@ My App               Vendor.MyApp              1.2.3                   winget
         apply_labels(&mut records, &winget, &[], &[]);
         apply_labels(&mut records, &winget, &[], &[]);
         assert_eq!(records[0].attributions, vec![PackageSourceKind::Winget]);
+    }
+
+    struct CountingRunner {
+        calls: std::sync::atomic::AtomicUsize,
+        output: Mutex<Option<String>>,
+    }
+
+    impl CountingRunner {
+        fn new(output: Option<&str>) -> Arc<Self> {
+            Arc::new(Self {
+                calls: Default::default(),
+                output: Mutex::new(output.map(str::to_string)),
+            })
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl WingetRunner for CountingRunner {
+        fn list(&self) -> Option<String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.output.lock().clone()
+        }
+    }
+
+    #[test]
+    fn a_second_lookup_inside_the_ttl_reuses_the_cache() {
+        let runner = CountingRunner::new(Some(SAMPLE_WINGET_OUTPUT));
+        let cache = WingetCache::new(runner.clone(), WINGET_TTL);
+        assert_eq!(cache.entries(1).len(), 2);
+        assert_eq!(cache.entries(1).len(), 2);
+        assert_eq!(runner.calls(), 1);
+    }
+
+    #[test]
+    fn a_changed_installed_set_or_expired_ttl_refreshes() {
+        let runner = CountingRunner::new(Some(SAMPLE_WINGET_OUTPUT));
+        let cache = WingetCache::new(runner.clone(), WINGET_TTL);
+        cache.entries(1);
+        cache.entries(2);
+        assert_eq!(runner.calls(), 2);
+
+        let runner = CountingRunner::new(Some(SAMPLE_WINGET_OUTPUT));
+        let cache = WingetCache::new(runner.clone(), Duration::ZERO);
+        cache.entries(1);
+        cache.entries(1);
+        assert_eq!(runner.calls(), 2);
+    }
+
+    #[test]
+    fn a_failed_refresh_keeps_the_previous_entries() {
+        let runner = CountingRunner::new(Some(SAMPLE_WINGET_OUTPUT));
+        let cache = WingetCache::new(runner.clone(), WINGET_TTL);
+        assert_eq!(cache.entries(1).len(), 2);
+        *runner.output.lock() = None;
+        assert_eq!(cache.entries(2).len(), 2);
+        assert_eq!(cache.entries(2).len(), 2);
+        assert_eq!(runner.calls(), 2);
+    }
+
+    #[test]
+    fn a_hung_command_is_killed_at_the_timeout() {
+        let started = Instant::now();
+        let out = run_with_timeout(
+            "ping",
+            &["-n", "30", "127.0.0.1"],
+            Duration::from_millis(300),
+        );
+        assert!(out.is_none());
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_finished_command_returns_its_output() {
+        let out = run_with_timeout("cmd", &["/C", "echo hello"], Duration::from_secs(10));
+        assert_eq!(out.unwrap().trim(), "hello");
+    }
+
+    #[test]
+    fn winget_is_found_by_path_lookup_without_running_it() {
+        let dir = std::env::temp_dir().join(format!("uplink-winget-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = std::env::join_paths([&dir]).unwrap();
+        assert!(!winget_in_path(&path));
+        std::fs::write(dir.join("winget.exe"), b"").unwrap();
+        assert!(winget_in_path(&path));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_fingerprint_follows_names_and_versions_not_order() {
+        let mut a = record("A");
+        a.version = Some("1".into());
+        let b = record("B");
+        let same = installed_fingerprint(&[a.clone(), b.clone()]);
+        assert_eq!(same, installed_fingerprint(&[b.clone(), a.clone()]));
+        a.version = Some("2".into());
+        assert_ne!(same, installed_fingerprint(&[a, b]));
     }
 }
