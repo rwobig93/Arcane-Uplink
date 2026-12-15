@@ -28,9 +28,13 @@
 
 #![no_std]
 #![no_main]
+// `core::intrinsics::atomic_xadd`, see `add`.
+#![allow(internal_features)]
+#![feature(core_intrinsics)]
 
 use core::ffi::c_void;
-use core::ptr::read_volatile;
+use core::intrinsics::{atomic_xadd, AtomicOrdering};
+use core::ptr::{addr_of_mut, read_volatile};
 
 use aya_ebpf::bindings::bpf_pidns_info;
 use aya_ebpf::helpers::{
@@ -38,7 +42,7 @@ use aya_ebpf::helpers::{
     bpf_probe_read_kernel,
 };
 use aya_ebpf::macros::{btf_tracepoint, fentry, fexit, kprobe, map};
-use aya_ebpf::maps::{LruHashMap, LruPerCpuHashMap, PerCpuArray};
+use aya_ebpf::maps::{LruHashMap, PerCpuArray};
 use aya_ebpf::programs::{BtfTracePointContext, FEntryContext, FExitContext, ProbeContext};
 
 // Layouts below are mirrored byte-for-byte by
@@ -68,7 +72,7 @@ pub struct FlowKey {
     pub _pad1: [u8; 4],
 }
 
-/// Cumulative per-CPU counters; userspace sums CPUs and diffs polls.
+/// Cumulative counters shared by all CPUs; userspace diffs polls.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FlowValue {
@@ -142,10 +146,11 @@ pub const DIR_UNKNOWN: u8 = 0;
 pub const DIR_OUTBOUND: u8 = 1;
 pub const DIR_INBOUND: u8 = 2;
 
-/// LRU + per-CPU: bounded under connection churn, no cross-CPU contention.
-/// Loader may resize via `map_max_entries`.
+/// LRU: bounded under connection churn. One value per flow shared by all
+/// CPUs (updated with atomic adds), so the preallocated memory does not
+/// grow with the CPU count. Loader may resize via `map_max_entries`.
 #[map]
-static FLOWS: LruPerCpuHashMap<FlowKey, FlowValue> = LruPerCpuHashMap::with_max_entries(65_536, 0);
+static FLOWS: LruHashMap<FlowKey, FlowValue> = LruHashMap::with_max_entries(65_536, 0);
 
 #[map]
 static SOCKS: LruHashMap<u64, SockInfo> = LruHashMap::with_max_entries(65_536, 0);
@@ -166,6 +171,7 @@ const TCP_ESTABLISHED: i32 = 1;
 const TCP_SYN_SENT: i32 = 2;
 const TCP_SYN_RECV: i32 = 3;
 const TCP_CLOSE: i32 = 7;
+const BPF_NOEXIST: u64 = 1;
 
 #[inline(always)]
 fn off(field: &u32) -> usize {
@@ -342,40 +348,61 @@ fn tcp_sock_state(sk: *const c_void) -> (u8, bool) {
     }
 }
 
+/// Atomic add whose result is unused. With `Relaxed` LLVM emits
+/// `BPF_ATOMIC | BPF_ADD` without `BPF_FETCH` (the original `BPF_XADD`
+/// encoding) that every supported kernel accepts; a fetching or seq_cst add
+/// can become `atomic_fetch_add`, which needs 5.12+. The intrinsic is used
+/// because `bpfel-unknown-none` does not expose `core::sync::atomic::AtomicU64`.
+#[inline(always)]
+fn add(counter: *mut u64, n: u64) {
+    let _ = unsafe { atomic_xadd::<u64, u64, { AtomicOrdering::Relaxed }>(counter, n) };
+}
+
+#[inline(always)]
+fn add_to(value: *mut FlowValue, bytes: u64, is_tx: bool, connect: bool) {
+    unsafe {
+        if is_tx {
+            add(addr_of_mut!((*value).tx_bytes), bytes);
+            add(addr_of_mut!((*value).tx_calls), 1);
+        } else {
+            add(addr_of_mut!((*value).rx_bytes), bytes);
+            add(addr_of_mut!((*value).rx_calls), 1);
+        }
+        if connect {
+            add(addr_of_mut!((*value).connects), 1);
+        }
+    }
+}
+
+/// Adds one update to the flow's shared counters. A new flow is inserted
+/// already holding the update with `BPF_NOEXIST`, so a concurrent first
+/// insert on another CPU is never overwritten: the loser gets `-EEXIST`
+/// and retries as an atomic add to the winner's entry.
 #[inline(always)]
 fn account(key: &FlowKey, bytes: u64, is_tx: bool, connect: bool) {
-    let value = match FLOWS.get_ptr_mut(key) {
-        Some(v) => v,
+    if let Some(value) = FLOWS.get_ptr_mut(key) {
+        add_to(value, bytes, is_tx, connect);
+        return;
+    }
+    let (tx, rx) = if is_tx { (bytes, 0) } else { (0, bytes) };
+    let first = FlowValue {
+        tx_bytes: tx,
+        rx_bytes: rx,
+        tx_calls: is_tx as u64,
+        rx_calls: !is_tx as u64,
+        connects: connect as u64,
+    };
+    if FLOWS.insert(key, &first, BPF_NOEXIST).is_ok() {
+        return;
+    }
+    match FLOWS.get_ptr_mut(key) {
+        Some(value) => add_to(value, bytes, is_tx, connect),
+        // The winner's entry was evicted or removed before this lookup.
         None => {
-            let zero = FlowValue {
-                tx_bytes: 0,
-                rx_bytes: 0,
-                tx_calls: 0,
-                rx_calls: 0,
-                connects: 0,
-            };
-            // BPF_NOEXIST: a concurrent insert on another CPU wins; either
-            // way the lookup below finds this CPU's slot.
-            let _ = FLOWS.insert(key, &zero, 1);
-            match FLOWS.get_ptr_mut(key) {
-                Some(v) => v,
-                None => {
-                    bump(STAT_FLOW_UPDATE_FAILED);
-                    return;
-                }
+            if FLOWS.insert(key, &first, BPF_NOEXIST).is_err() {
+                bump(STAT_FLOW_UPDATE_FAILED);
             }
         }
-    };
-    let value = unsafe { &mut *value };
-    if is_tx {
-        value.tx_bytes = value.tx_bytes.wrapping_add(bytes);
-        value.tx_calls = value.tx_calls.wrapping_add(1);
-    } else {
-        value.rx_bytes = value.rx_bytes.wrapping_add(bytes);
-        value.rx_calls = value.rx_calls.wrapping_add(1);
-    }
-    if connect {
-        value.connects = value.connects.wrapping_add(1);
     }
 }
 
@@ -449,12 +476,14 @@ fn on_udp_recv(sk: *const c_void, skb: *const c_void, bytes: i64) {
 
 /// `int tcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t size)`;
 /// arg 3 is the return value in fexit context (works before 5.17's
-/// `bpf_get_func_ret`).
+/// `bpf_get_func_ret`). The `int` return is not sign-extended in its 64-bit
+/// slot, so it is read as `i32`: as `i64` an `-EAGAIN` reads as 2^32 - 11
+/// bytes sent.
 #[fexit(function = "tcp_sendmsg")]
 pub fn fexit_tcp_sendmsg(ctx: FExitContext) -> u32 {
     let sk: *const c_void = ctx.arg(0);
-    let ret: i64 = ctx.arg(3);
-    on_tcp(sk, ret, true);
+    let ret: i32 = ctx.arg(3);
+    on_tcp(sk, ret as i64, true);
     0
 }
 
@@ -472,8 +501,8 @@ pub fn fentry_tcp_cleanup_rbuf(ctx: FEntryContext) -> u32 {
 pub fn fexit_udp_sendmsg(ctx: FExitContext) -> u32 {
     let sk: *const c_void = ctx.arg(0);
     let msg: *const c_void = ctx.arg(1);
-    let ret: i64 = ctx.arg(3);
-    on_udp_send(sk, msg, ret, false);
+    let ret: i32 = ctx.arg(3);
+    on_udp_send(sk, msg, ret as i64, false);
     0
 }
 
@@ -482,8 +511,8 @@ pub fn fexit_udp_sendmsg(ctx: FExitContext) -> u32 {
 pub fn fexit_udpv6_sendmsg(ctx: FExitContext) -> u32 {
     let sk: *const c_void = ctx.arg(0);
     let msg: *const c_void = ctx.arg(1);
-    let ret: i64 = ctx.arg(3);
-    on_udp_send(sk, msg, ret, true);
+    let ret: i32 = ctx.arg(3);
+    on_udp_send(sk, msg, ret as i64, true);
     0
 }
 

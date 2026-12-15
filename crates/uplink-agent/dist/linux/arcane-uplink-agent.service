@@ -96,7 +96,7 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET
 # @system-service is the systemd baseline allow-list; bpf/perf_event_open are
 # added explicitly for the aya loader (uplink-collectors/network/linux/ebpf)
 # loading/attaching crates/uplink-ebpf's fentry/fexit/kprobe/BTF-tracepoint
-# programs and reading the per-CPU flow map. Coordinate further additions
+# programs and reading the flow map. Coordinate further additions
 # if the loader needs syscalls outside this set - an overly
 # strict filter fails the eBPF collector silently (degraded mode) rather
 # than loudly, so always test with the real collector binary, not a stub.

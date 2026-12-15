@@ -1,5 +1,5 @@
 //! Userspace mirrors of the `uplink-ebpf` map layouts and the pure poll
-//! diffing that turns cumulative per-CPU counters into [`FlowEvent`]s.
+//! diffing that turns cumulative flow counters into [`FlowEvent`]s.
 //!
 //! Layouts are duplicated (not shared through a crate) because
 //! `uplink-ebpf` is a nightly, `bpfel-unknown-none`, dual-licensed crate
@@ -129,18 +129,6 @@ impl RawFlowKey {
             DIR_INBOUND => Direction::Inbound,
             _ => infer_direction(self.local_port, self.remote_port, ephemeral),
         }
-    }
-}
-
-impl RawFlowValue {
-    pub fn sum<'a>(values: impl IntoIterator<Item = &'a RawFlowValue>) -> Self {
-        values.into_iter().fold(Self::default(), |acc, v| Self {
-            tx_bytes: acc.tx_bytes.wrapping_add(v.tx_bytes),
-            rx_bytes: acc.rx_bytes.wrapping_add(v.rx_bytes),
-            tx_calls: acc.tx_calls.wrapping_add(v.tx_calls),
-            rx_calls: acc.rx_calls.wrapping_add(v.rx_calls),
-            connects: acc.connects.wrapping_add(v.connects),
-        })
     }
 }
 

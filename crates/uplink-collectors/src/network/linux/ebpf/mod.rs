@@ -1,6 +1,6 @@
 //! aya loader glue for `crates/uplink-ebpf`: BTF offset injection, fentry /
 //! fexit with per-hook kprobe fallback, BTF tracepoint lifecycle, and a 1s
-//! poll of the LRU per-CPU flow map on a dedicated thread.
+//! poll of the shared LRU flow map on a dedicated thread.
 
 pub mod btf;
 pub mod maps;
@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use aya::maps::{MapData, PerCpuArray, PerCpuHashMap};
+use aya::maps::{HashMap as BpfHashMap, MapData, PerCpuArray};
 use aya::programs::{BtfTracePoint, FEntry, FExit, KProbe};
 use aya::{Ebpf, EbpfLoader};
 use tokio::sync::mpsc;
@@ -216,7 +216,7 @@ fn attach_lifecycle(ebpf: &mut Ebpf, btf: &aya::Btf) -> Result<AttachMode, Strin
 struct Loaded {
     // Programs and links live as long as this value.
     _ebpf: Ebpf,
-    flows: PerCpuHashMap<MapData, RawFlowKey, RawFlowValue>,
+    flows: BpfHashMap<MapData, RawFlowKey, RawFlowValue>,
     stats: Option<PerCpuArray<MapData, u64>>,
     reports: Vec<HookReport>,
     /// Every non-`ns_local` tgid is still a valid `/proc` pid here.
@@ -274,7 +274,7 @@ fn load(object: &AlignedObject, max_flows: u32, force_kprobe: bool) -> Result<Lo
     let flows = ebpf
         .take_map("FLOWS")
         .ok_or("missing FLOWS map")
-        .and_then(|m| PerCpuHashMap::try_from(m).map_err(|_| "FLOWS map type mismatch"))?;
+        .and_then(|m| BpfHashMap::try_from(m).map_err(|_| "FLOWS map type mismatch"))?;
     let stats = ebpf
         .take_map("STATS")
         .and_then(|m| PerCpuArray::try_from(m).ok());
@@ -314,12 +314,8 @@ fn poll_loop(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             _ => return,
         }
-        let current: Vec<(RawFlowKey, RawFlowValue)> = loaded
-            .flows
-            .iter()
-            .filter_map(Result::ok)
-            .map(|(key, per_cpu)| (key, RawFlowValue::sum(per_cpu.iter())))
-            .collect();
+        let current: Vec<(RawFlowKey, RawFlowValue)> =
+            loaded.flows.iter().filter_map(Result::ok).collect();
         let poll = table.diff(current, IDLE_POLLS);
         for key in &poll.remove {
             let _ = loaded.flows.remove(key);

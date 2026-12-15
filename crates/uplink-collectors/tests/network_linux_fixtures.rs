@@ -869,10 +869,6 @@ fn flow_table_diffs_evicts_and_idles() {
     // Re-created key with smaller counters counts from zero.
     let again = table.diff(vec![(k1, value(7, 0, 0))], 3);
     assert_eq!(again.deltas[0].tx_bytes, 7);
-    assert_eq!(
-        RawFlowValue::sum([value(1, 2, 0), value(3, 4, 1)].iter()).rx_bytes,
-        6
-    );
 }
 
 #[test]

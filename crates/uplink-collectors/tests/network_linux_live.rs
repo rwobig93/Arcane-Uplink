@@ -362,6 +362,157 @@ async fn ebpf_attributes_curl_and_udp_with_ports() {
     );
 }
 
+/// Pins the calling thread to `cpu`; best effort.
+fn pin_to_cpu(cpu: usize) {
+    // SAFETY: zeroed cpu_set_t is a valid empty set; pid 0 is this thread.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(cpu, &mut set);
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+}
+
+/// One UDP flow written from a thread per CPU at once: every CPU updates
+/// the same map entry, so the totals only match if the kernel-side adds
+/// neither lose nor double-count concurrent updates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ebpf_counts_concurrent_sends_on_one_flow_exactly() {
+    if !live("ebpf") {
+        return;
+    }
+    let (source, mut rx) = start_ebpf().await;
+    let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let target = receiver.local_addr().unwrap();
+    let sender = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = cpus.clamp(4, 32);
+    let start = Arc::new(std::sync::Barrier::new(threads));
+    let workers: Vec<_> = (0..threads)
+        .map(|i| {
+            let (sender, start) = (sender.clone(), start.clone());
+            std::thread::spawn(move || {
+                pin_to_cpu(i % cpus);
+                let datagram = [7u8; 512];
+                let (mut bytes, mut calls) = (0u64, 0u64);
+                start.wait();
+                for _ in 0..20_000 {
+                    if let Ok(n) = sender.send_to(&datagram, target) {
+                        bytes += n as u64;
+                        calls += 1;
+                    }
+                }
+                (bytes, calls)
+            })
+        })
+        .collect();
+    let (sent, calls) = workers
+        .into_iter()
+        .map(|w| w.join().unwrap())
+        .fold((0, 0), |(b, c), (wb, wc)| (b + wb, c + wc));
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    let events = drain(&mut rx);
+    source.stop().await.unwrap();
+
+    let observed = bytes(
+        &events,
+        std::process::id(),
+        |e| e.key.remote_port == target.port(),
+        true,
+    );
+    eprintln!("{threads} threads on {cpus} CPUs: {calls} sends, sent={sent} observed={observed}");
+    assert!(calls > 0, "no datagram was sent");
+    assert_eq!(observed, sent, "concurrent per-flow tx bytes");
+}
+
+/// Non-blocking sends into a full TCP send buffer fail with `EAGAIN`; only
+/// the bytes the kernel accepted may be counted, not the error codes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ebpf_ignores_failed_tcp_sends() {
+    if !live("ebpf") {
+        return;
+    }
+    let (source, mut rx) = start_ebpf().await;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    // Accepted but never read, so the client's send buffer fills.
+    let (_peer, _) = listener.accept().unwrap();
+    client.set_nonblocking(true).unwrap();
+    let chunk = vec![0u8; 64 * 1024];
+    let (mut accepted, mut refused) = (0u64, 0u32);
+    while refused < 200 {
+        match client.write(&chunk) {
+            Ok(n) => accepted += n as u64,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => refused += 1,
+            Err(e) => panic!("send: {e}"),
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    let events = drain(&mut rx);
+    source.stop().await.unwrap();
+
+    let observed = bytes(
+        &events,
+        std::process::id(),
+        |e| e.key.remote_port == port,
+        true,
+    );
+    eprintln!("accepted={accepted} refused={refused} observed={observed}");
+    assert_eq!(observed, accepted, "EAGAIN returns must not count as bytes");
+}
+
+/// Map type, `max_entries` and `memlock` of this process's flow maps
+/// (`key_size` 56, `value_size` 40), from `/proc/self/fdinfo`.
+fn flow_maps() -> Vec<(u32, u32, u64)> {
+    let mut maps = Vec::new();
+    for entry in std::fs::read_dir("/proc/self/fdinfo").unwrap().flatten() {
+        let Ok(info) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let field = |name: &str| {
+            info.lines()
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+                .map(|v| v.trim().to_string())
+        };
+        if field("key_size").as_deref() != Some("56")
+            || field("value_size").as_deref() != Some("40")
+        {
+            continue;
+        }
+        let num = |name: &str| field(name).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        maps.push((
+            num("map_type") as u32,
+            num("max_entries") as u32,
+            num("memlock"),
+        ));
+    }
+    maps
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ebpf_flow_map_is_one_shared_lru() {
+    if !live("ebpf") {
+        return;
+    }
+    const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
+    let (source, _rx) = start_ebpf().await;
+    let maps = flow_maps();
+    source.stop().await.unwrap();
+    for (map_type, max_entries, memlock) in &maps {
+        eprintln!(
+            "FLOWS map_type={map_type} max_entries={max_entries} memlock={memlock} ({:.1} MiB)",
+            *memlock as f64 / (1024.0 * 1024.0)
+        );
+    }
+    assert!(!maps.is_empty(), "no flow map fd found");
+    for (map_type, max_entries, memlock) in maps {
+        assert_eq!(map_type, BPF_MAP_TYPE_LRU_HASH, "FLOWS must not be per-CPU");
+        assert_eq!(max_entries, 65_536);
+        // Shared: independent of the CPU count (about 11 MiB on 6.x).
+        assert!(memlock < 24 << 20, "FLOWS memlock {memlock}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_dns_capture_observes_port53_response() {
     if !live("ebpf") {
