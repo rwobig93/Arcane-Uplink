@@ -99,7 +99,7 @@ fn group_sections<'a>(
                 content = content.push(match options_body(state, &row.kind, editable, p) {
                     Some(body) => {
                         let key = TypeGroup::option_key(&row.kind);
-                        let open = config.ui_state_bool(&key, group.default_open());
+                        let open = config.ui_state_bool(&key, TypeGroup::option_default_open(&key));
                         Collapsible::new(key, open, header, body).view(p, Message::Section)
                     }
                     None => header,

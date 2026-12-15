@@ -206,7 +206,8 @@ impl State {
             }
             Message::Types(types::Message::Section(toggle)) => {
                 if types::TypeGroup::is_option_key(&toggle.key) {
-                    UiStateToggle::apply(ctx, &toggle, false);
+                    let default_open = types::TypeGroup::option_default_open(&toggle.key);
+                    UiStateToggle::apply(ctx, &toggle, default_open);
                 } else if let Some(group) = types::TypeGroup::ALL
                     .into_iter()
                     .find(|group| group.section_key() == toggle.key)

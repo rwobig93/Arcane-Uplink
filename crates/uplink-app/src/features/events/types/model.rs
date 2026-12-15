@@ -70,6 +70,16 @@ impl TypeGroup {
         }
     }
 
+    /// Whether the option body stored under `key` is open before the user has toggled it; the
+    /// view and the toggle handler both use this so a stored value and the fallback agree.
+    pub fn option_default_open(key: &str) -> bool {
+        EventKind::known()
+            .iter()
+            .find(|kind| Self::option_key(kind) == key)
+            .and_then(Self::of)
+            .is_some_and(Self::default_open)
+    }
+
     /// Sections are open before the user has collapsed them.
     pub fn section_default_open(self) -> bool {
         true
@@ -761,6 +771,35 @@ mod tests {
         let throughput = TypeGroup::option_key(&EventKind::NetworkThroughput);
         assert_ne!(first, throughput);
         assert!(TypeGroup::is_option_key(&first));
+    }
+
+    fn toggled(config: &mut crate::config::UiConfig, kind: &EventKind, open: bool) -> bool {
+        let key = TypeGroup::option_key(kind);
+        let default = TypeGroup::option_default_open(&key);
+        config.set_ui_state_bool(&key, open, default);
+        config.ui_state_bool(&key, default)
+    }
+
+    #[test]
+    fn option_bodies_collapse_and_expand_from_either_default() {
+        let mut config = crate::config::UiConfig::default();
+        for kind in [EventKind::InstallAdded, EventKind::NetworkThroughput] {
+            let key = TypeGroup::option_key(&kind);
+            let start = TypeGroup::option_default_open(&key);
+            assert_eq!(config.ui_state_bool(&key, start), start);
+            assert_eq!(toggled(&mut config, &kind, !start), !start);
+            assert_eq!(toggled(&mut config, &kind, start), start);
+            assert_eq!(toggled(&mut config, &kind, !start), !start);
+        }
+    }
+
+    #[test]
+    fn option_defaults_follow_the_kind_group() {
+        let open = |kind: EventKind| TypeGroup::option_default_open(&TypeGroup::option_key(&kind));
+        assert!(open(EventKind::InstallAdded));
+        assert!(open(EventKind::ReachabilityIncident));
+        assert!(!open(EventKind::NetworkThroughput));
+        assert!(!open(EventKind::SystemFileChanged));
     }
 
     #[test]
