@@ -13,8 +13,7 @@ use std::time::{Duration, Instant};
 
 use iced::mouse::{self, Button, Cursor, ScrollDelta};
 use iced::widget::canvas::{
-    self, fill::Rule, gradient::Linear, Action, Event, Fill, Frame, Geometry, Gradient, Path,
-    Stroke, Style, Text,
+    self, gradient::Linear, Action, Event, Frame, Geometry, Gradient, Path, Stroke, Style, Text,
 };
 use iced::widget::{container, row, space, text, Canvas};
 use iced::{
@@ -22,10 +21,9 @@ use iced::{
 };
 use uplink_proto::network::FlowStat;
 
-use super::basemap::Basemap;
-use super::edge_fade::{EdgeFade, FadeColors};
+use super::edge_fade::{scaled, EdgeFade, FadeColors};
 use super::model::{MapModel, Marker};
-use super::projection::{GeoBounds, GeoPoint, ScreenPoint, Viewport};
+use super::projection::{GeoPoint, ScreenPoint, Viewport};
 use super::{arcs, Message, State};
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::chart::{tooltip_origin, KeyedCache};
@@ -279,21 +277,10 @@ impl<'a> MapCanvas<'a> {
     }
 
     fn draw_basemap(&self, frame: &mut Frame, size: Size) {
-        let viewport = self.viewport;
-        let corner = |lon, lat| viewport.project(GeoPoint::new(lon, lat), size).to_point();
-        let world = GeoBounds::WORLD;
-        let north_west = corner(world.west, world.north);
-        let south_east = corner(world.east, world.south);
-        frame.fill_rectangle(
-            north_west,
-            Size::new(south_east.x - north_west.x, south_east.y - north_west.y),
-            self.colors.ocean,
-        );
-
         let scale = mark_scale(size);
         EdgeFade::for_canvas(size, scale).draw(
             frame,
-            &viewport,
+            &self.viewport,
             size,
             &FadeColors {
                 ocean: self.colors.ocean,
@@ -303,29 +290,13 @@ impl<'a> MapCanvas<'a> {
             0.6 * scale,
             OUTLINE_MIN_STEP_PX,
         );
-
-        let visible = viewport.visible(size);
-        let outlines =
-            Basemap::world().outline_path(&viewport, size, &visible, 0.0, OUTLINE_MIN_STEP_PX);
-        frame.fill(
-            &outlines,
-            Fill {
-                style: Style::Solid(self.colors.land),
-                rule: Rule::EvenOdd,
-            },
-        );
-        frame.stroke(
-            &outlines,
-            Stroke::default()
-                .with_color(self.colors.outline)
-                .with_width(0.6 * mark_scale(size)),
-        );
     }
 
     fn draw_layer(&self, frame: &mut Frame, size: Size, pointer: &Pointer) {
         let viewport = self.viewport;
         let project = |geo: GeoPoint| viewport.project(geo, size).to_point();
         let scale = mark_scale(size);
+        let edge = EdgeFade::for_canvas(size, scale).canvas(size);
 
         for arc in &self.model.arcs {
             let progress = self.progress(pointer, &arc.id, size);
@@ -335,40 +306,31 @@ impl<'a> MapCanvas<'a> {
             let start = project(arc.source());
             let end = project(arc.target());
             let width = (1.2 + 0.6 * (arc.count.max(1) as f32).log2()).min(4.0) * scale;
-            let style = if start.distance(end) >= 1.0 {
-                Style::Gradient(Gradient::Linear(
-                    Linear::new(start, end)
-                        .add_stop(0.0, self.colors.arc_from)
-                        .add_stop(1.0, self.colors.arc_to),
-                ))
-            } else {
-                Style::Solid(self.colors.arc_to)
+            let style = |fade: f32| {
+                if start.distance(end) >= 1.0 {
+                    Style::Gradient(Gradient::Linear(
+                        Linear::new(start, end)
+                            .add_stop(0.0, scaled(self.colors.arc_from, fade))
+                            .add_stop(1.0, scaled(self.colors.arc_to, fade)),
+                    ))
+                } else {
+                    Style::Solid(scaled(self.colors.arc_to, fade))
+                }
             };
             let path = arcs::great_circle(arc.source(), arc.target(), f64::from(progress));
             for run in arcs::split_at_antimeridian(&path) {
                 if run.len() < 2 {
                     continue;
                 }
-                let line = Path::new(|builder| {
-                    builder.move_to(project(run[0]));
-                    for &point in &run[1..] {
-                        builder.line_to(project(point));
-                    }
-                });
-                frame.stroke(
-                    &line,
-                    Stroke {
-                        style,
-                        width,
-                        ..Stroke::default()
-                    },
-                );
+                let points: Vec<Point> = run.iter().map(|&geo| project(geo)).collect();
+                edge.stroke_polyline(frame, &points, width, style);
             }
         }
 
         for marker in &self.model.markers {
             let progress = self.progress(pointer, &marker.id, size);
             let center = project(marker.position);
+            let fade = edge.factor(center);
             let radius = Self::radius(marker, size) * (0.35 + 0.65 * progress);
             let color = if marker.clustered {
                 self.colors.cluster
@@ -376,13 +338,13 @@ impl<'a> MapCanvas<'a> {
                 self.colors.marker
             };
             let dot = Path::circle(center, radius);
-            frame.fill(&dot, with_alpha(color, alpha::MAP_MARKER * progress));
+            frame.fill(&dot, with_alpha(color, alpha::MAP_MARKER * progress * fade));
             frame.stroke(
                 &dot,
                 Stroke::default()
                     .with_color(with_alpha(
                         self.colors.marker_edge,
-                        alpha::MAP_MARKER_EDGE * progress,
+                        alpha::MAP_MARKER_EDGE * progress * fade,
                     ))
                     .with_width(scale),
             );
@@ -390,11 +352,15 @@ impl<'a> MapCanvas<'a> {
 
         if let Some(home) = self.model.home {
             let center = project(home);
-            frame.fill(&Path::circle(center, 4.5 * scale), self.colors.home);
+            let fade = edge.factor(center);
+            frame.fill(
+                &Path::circle(center, 4.5 * scale),
+                scaled(self.colors.home, fade),
+            );
             frame.stroke(
                 &Path::circle(center, 8.0 * scale),
                 Stroke::default()
-                    .with_color(with_alpha(self.colors.home, alpha::MAP_HOME_RING))
+                    .with_color(with_alpha(self.colors.home, alpha::MAP_HOME_RING * fade))
                     .with_width(1.5 * scale),
             );
         }
@@ -742,6 +708,7 @@ pub fn framed<'a>(map: Element<'a, Message>, p: Palette) -> Element<'a, Message>
 
 #[cfg(test)]
 mod tests {
+    use super::super::projection::GeoBounds;
     use super::*;
 
     #[test]

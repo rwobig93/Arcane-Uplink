@@ -57,6 +57,7 @@ pub struct GeoBounds {
 }
 
 impl GeoBounds {
+    #[cfg(test)]
     pub const WORLD: Self = Self {
         west: -180.0,
         south: -90.0,
@@ -202,6 +203,7 @@ impl Viewport {
     }
 
     /// The longitude/latitude box the canvas shows, for culling.
+    #[cfg(test)]
     pub fn visible(&self, size: Size) -> GeoBounds {
         let top_left = self.unproject(ScreenPoint::new(0.0, 0.0), size);
         let bottom_right = self.unproject(
