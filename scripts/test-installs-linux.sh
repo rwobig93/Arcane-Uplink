@@ -56,6 +56,7 @@ run_distro() {
     -v "${REPO_ROOT}:/workspace" \
     -v "${TARGET_VOLUME}:/cargo-target" \
     -e CARGO_TARGET_DIR=/cargo-target \
+    -e CARGO_INCREMENTAL=0 \
     -w /workspace \
     "$image" \
     bash -lc "set -euo pipefail; $bootstrap; $RUSTUP_INSTALL; $TEST_CMD"

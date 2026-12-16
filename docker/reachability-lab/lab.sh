@@ -14,6 +14,7 @@
 set -euo pipefail
 
 export CARGO_TARGET_DIR=/target
+export CARGO_INCREMENTAL=0
 export RUSTUP_TOOLCHAIN=1.97.1
 readonly NAMESPACES=(client r1 r2 r3 target)
 readonly TRANSIT_HOPS=10.0.1.1,10.0.2.2,10.0.3.2

@@ -14,6 +14,7 @@ Format: `path - what lives here / when to look here`.
 - `scripts/ci/tests/` - hand-run shell tests for CI release scripts (release-idempotency.sh, fake glab/git/curl).
 - `scripts/ci/release-pawnio-sources.sh` - builds reproducible PawnIO and PawnIO.Modules source archives (pinned commits, submodules included) that `release-publish.sh` attaches to every release.
 - `scripts/publish-ui-build-image.{sh,ps1}` - human/agent-run build and push of the ui-build CI image; updates UI_BUILD_TAG/UI_BUILD_DIGEST in `templates.yml`, refuses an existing tag without `--force`; `scripts/tests/` - Pester specs for root scripts.
+- `scripts/Clear-DockerBuildCache.ps1` - removes repo Linux target volumes, prunes images/build cache, `-Compact` shrinks the Docker vhdx, `-RegisterScheduledTask`; spec `scripts/tests/ClearDockerBuildCache.Tests.ps1`.
 - `scripts/ci/linux-runtime/` - Linux tray/notification/device runtime harness (Docker).
 - `xtask/src/version.rs` - `cargo xtask version current|next|write|check|lint` (Conventional Commits bump since latest `v*` tag; exit 3 = nothing to release); wrappers `scripts/version.{ps1,sh}`. `xtask/src/{sign_artifacts,minisign_sign,updater_manifest}.rs` - in-process minisign signing of installers and `latest.json`; `xtask/src/notices.rs` - `cargo xtask notices` generates `THIRD_PARTY_NOTICES` (also run by `cargo xtask lint`).
 - `assets/geoip/` - runtime location for downloaded mmdb files (never committed).

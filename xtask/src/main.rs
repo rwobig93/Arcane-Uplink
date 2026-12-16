@@ -974,6 +974,8 @@ impl Xtask {
             "arcane-uplink-rustup:/usr/local/rustup",
             "-e",
             "CARGO_TARGET_DIR=/target",
+            "-e",
+            "CARGO_INCREMENTAL=0",
             image,
             "cargo",
         ];

@@ -15,6 +15,7 @@ set -euo pipefail
 cd /work
 
 export CARGO_TARGET_DIR=/target/collectors
+export CARGO_INCREMENTAL=0
 OBJ=/target/ebpf/bpfel-unknown-none/release/uplink-ebpf
 mode="${1:-fixtures}"
 

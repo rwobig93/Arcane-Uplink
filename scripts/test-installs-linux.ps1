@@ -41,6 +41,7 @@ function Invoke-Distro([string]$Name, [string]$Image, [string]$Bootstrap) {
         -v "${repoRoot}:/workspace" `
         -v "${targetVolume}:/cargo-target" `
         -e CARGO_TARGET_DIR=/cargo-target `
+        -e CARGO_INCREMENTAL=0 `
         -w /workspace `
         $Image `
         bash -lc $script

@@ -72,3 +72,7 @@ The tag is `<rust-toolchain.toml channel>-<first 12 characters of the git tree h
 
 - Changelog and release notes: `git-cliff` 2.14.2 (`cargo install --locked git-cliff@2.14.2`). See [Changelog and release notes](../../CONTRIBUTING.md#changelog-and-release-notes).
 - Docker, only for `cargo xtask test-network-linux`, `test-installs-linux`, `test-reachability-netns` and `build-ebpf`.
+
+## Reclaiming Docker disk
+
+The Linux checks keep their build output in Docker volumes inside `docker_data.vhdx`, which never shrinks on its own. `scripts/Clear-DockerBuildCache.ps1` removes this repo's Linux target volumes, prunes unused images and trims the build cache (`-WhatIf` previews). Add `-Compact` (elevated, Hyper-V module) to shut down WSL and compact the vhdx, or `-RegisterScheduledTask` for a weekly elevated compaction.
