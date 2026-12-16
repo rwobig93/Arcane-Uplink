@@ -37,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 use uplink_collectors::service::{settings_key, Enricher, PillarBuildContext, SettingsStore};
 use uplink_proto::transport::{Endpoint, Transport};
 use uplink_store::compact::Compactor;
+use uplink_store::rollup::RollupHold;
 use uplink_store::Store;
 
 use crate::actions::audit::StoreActionAudit;
@@ -195,9 +196,11 @@ impl Runtime {
             enricher: Arc::clone(&self.enrichment) as Arc<dyn Enricher>,
             throughput_watch: events_hub.throughput_watch().handle(),
         };
+        let rollup_hold = RollupHold::new();
         let metric_sink = StoreMetricSink::new(self.store.metrics())
             .with_process_usage(self.store.process_usage())
-            .with_checkpoints(self.store.writer().clone());
+            .with_checkpoints(self.store.writer().clone())
+            .with_rollup_hold(rollup_hold.clone());
         let metric_flusher = metric_sink.flusher();
         let stores = PillarStores {
             metrics: Arc::new(metric_sink),
@@ -235,7 +238,8 @@ impl Runtime {
             self.store.clone(),
             self.maintenance_settings().await,
             Arc::clone(&storage),
-        );
+        )
+        .with_rollup_hold(rollup_hold);
         let compaction = StoreCompaction::new(
             self.store.clone(),
             Compactor::on_demand(compaction::system_free_space()),

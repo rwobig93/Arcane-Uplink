@@ -15,7 +15,7 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use uplink_core::collector::CollectorHealth;
 use uplink_core::time::Timestamp;
-use uplink_store::rollup::{RollupJob, RollupOutcome};
+use uplink_store::rollup::{RollupHold, RollupJob, RollupOutcome};
 use uplink_store::Store;
 
 use super::config::{MaintenanceSettings, StorageSettingsCell};
@@ -290,6 +290,7 @@ pub struct StoreMaintenance {
     settings: MaintenanceSettings,
     storage: Arc<StorageSettingsCell>,
     health: Arc<MaintenanceHealth>,
+    rollup_hold: RollupHold,
 }
 
 impl StoreMaintenance {
@@ -305,7 +306,15 @@ impl StoreMaintenance {
             settings,
             storage,
             health: MaintenanceHealth::new(),
+            rollup_hold: RollupHold::new(),
         }
+    }
+
+    /// Keeps the minute rollup behind the oldest raw sample `hold` reports
+    /// as not committed yet.
+    pub fn with_rollup_hold(mut self, hold: RollupHold) -> Self {
+        self.rollup_hold = hold;
+        self
     }
 
     /// The health of the jobs this runs, for the health monitor.
@@ -314,7 +323,7 @@ impl StoreMaintenance {
     }
 
     pub fn spawn(self, tasks: &mut JoinSet<()>, shutdown: CancellationToken) {
-        let rollup_job = RollupJob::new();
+        let rollup_job = RollupJob::new().with_hold(self.rollup_hold);
         self.health
             .watch_rollup(rollup_job.outcome(), self.settings.rollup_interval());
         let rollup = rollup_job.spawn(self.store.writer().clone(), self.settings.rollup_interval());

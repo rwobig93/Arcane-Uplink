@@ -15,7 +15,11 @@
 //! writer stalled are rolled up later. Each bucket is its own write that
 //! commits as soon as it is queued, one pass rolls a bounded number of
 //! buckets, and a stretch without data is skipped with one seek per series.
+//! A producer that holds raw samples back from the store (batched writes)
+//! publishes the oldest one through a [`RollupHold`]; the minute pass leaves
+//! that sample's minute and every later one for a later pass.
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -93,6 +97,40 @@ const LAST_1H_SQL: &str = "SELECT MAX((SELECT r.bucket_start_unix_ms FROM rollup
      WHERE r.series_id = sm.id ORDER BY r.bucket_start_unix_ms DESC LIMIT 1))
      FROM series_metadata sm";
 
+/// The timestamp of the oldest raw sample a producer has accepted but not
+/// committed yet, queued or in flight. The minute pass reads it as each of
+/// its writes runs, so a sample written late - its batch stuck behind a long
+/// write such as a VACUUM - still lands in its minute's rollup: neither that
+/// minute nor the mark moves on until the sample has committed. Clones share
+/// the value.
+#[derive(Debug, Clone)]
+pub struct RollupHold(Arc<AtomicI64>);
+
+impl RollupHold {
+    const NONE: i64 = i64::MAX;
+
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicI64::new(Self::NONE)))
+    }
+
+    /// Publishes the oldest uncommitted sample, or `None` once every sample
+    /// has committed.
+    pub fn set(&self, oldest_unix_ms: Option<i64>) {
+        self.0
+            .store(oldest_unix_ms.unwrap_or(Self::NONE), Ordering::SeqCst);
+    }
+
+    pub fn oldest(&self) -> Option<i64> {
+        Some(self.0.load(Ordering::SeqCst)).filter(|&ms| ms != Self::NONE)
+    }
+}
+
+impl Default for RollupHold {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// What one scheduled pass ([`RollupJob::run_once`]) did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RollupPass {
@@ -122,6 +160,7 @@ pub struct RollupOutcome {
 pub struct RollupJob {
     max_minutes_per_pass: usize,
     max_hours_per_pass: usize,
+    hold: RollupHold,
     outcome: Arc<watch::Sender<RollupOutcome>>,
 }
 
@@ -136,6 +175,7 @@ impl RollupJob {
         Self {
             max_minutes_per_pass: DEFAULT_MINUTES_PER_PASS,
             max_hours_per_pass: DEFAULT_HOURS_PER_PASS,
+            hold: RollupHold::new(),
             outcome: Arc::new(watch::channel(RollupOutcome::default()).0),
         }
     }
@@ -145,6 +185,13 @@ impl RollupJob {
     pub fn with_max_buckets_per_pass(mut self, minutes: usize, hours: usize) -> Self {
         self.max_minutes_per_pass = minutes.max(1);
         self.max_hours_per_pass = hours.max(1);
+        self
+    }
+
+    /// Keeps the minute pass behind the oldest sample `hold` reports as not
+    /// committed yet.
+    pub fn with_hold(mut self, hold: RollupHold) -> Self {
+        self.hold = hold;
         self
     }
 
@@ -198,10 +245,17 @@ impl RollupJob {
     ) -> Result<RollupPass, StoreError> {
         let started = Instant::now();
         let now_ms = to_unix_ms(now);
-        let minutes = catch_up(writer, Level::Minute, now_ms, self.max_minutes_per_pass).await;
+        let minutes = catch_up(
+            writer,
+            Level::Minute,
+            now_ms,
+            Some(&self.hold),
+            self.max_minutes_per_pass,
+        )
+        .await;
         // An hour only rolls once all its minutes have, so hours still run
         // after a failed minute catch-up.
-        let hours = catch_up(writer, Level::Hour, now_ms, self.max_hours_per_pass).await;
+        let hours = catch_up(writer, Level::Hour, now_ms, None, self.max_hours_per_pass).await;
         let result = match (minutes, hours) {
             (Ok((minutes_rolled, minutes_left)), Ok((hours_rolled, hours_left))) => {
                 Ok(RollupPass {
@@ -264,17 +318,23 @@ impl RollupJob {
 }
 
 /// Rolls up to `max_buckets` buckets of `level`, one write each. Returns the
-/// buckets rolled and whether completed buckets are left.
+/// buckets rolled and whether completed buckets are left. `hold` is read as
+/// each write runs, not when it is queued: a write queued behind a stalled
+/// one must see the samples that piled up meanwhile.
 async fn catch_up(
     writer: &StoreWriter,
     level: Level,
     now_ms: i64,
+    hold: Option<&RollupHold>,
     max_buckets: usize,
 ) -> Result<(usize, bool), StoreError> {
     let mut rolled = 0;
     for _ in 0..max_buckets {
+        let hold = hold.cloned();
         let step = writer
-            .submit_rows_returning(FLUSH_NOW_ROWS, move |tx| level.step(tx, now_ms))
+            .submit_rows_returning(FLUSH_NOW_ROWS, move |tx| {
+                level.step(tx, now_ms, hold.and_then(|hold| hold.oldest()))
+            })
             .await?;
         rolled += usize::from(step.rolled);
         if !step.more {
@@ -377,25 +437,35 @@ impl Level {
 
     /// Rolls the first bucket with data between the mark and the target and
     /// moves the mark past it, or moves the mark to the target when there is
-    /// no data left. The rollup and the mark commit together.
-    fn step(self, tx: &Transaction<'_>, now_ms: i64) -> rusqlite::Result<Step> {
+    /// no data left. The rollup and the mark commit together. The bucket
+    /// holding `uncommitted_ms`, the oldest sample not committed yet, and
+    /// every later one are left alone.
+    fn step(
+        self,
+        tx: &Transaction<'_>,
+        now_ms: i64,
+        uncommitted_ms: Option<i64>,
+    ) -> rusqlite::Result<Step> {
         let width = self.width_ms();
-        let Some(target) = self.target_ms(tx, now_ms)? else {
+        let Some(settled) = self.target_ms(tx, now_ms)? else {
             return Ok(Step::default());
         };
         let mark = match read_mark(tx, self.mark_key())? {
             Some(mark) => mark,
             None => self
                 .last_rolled(tx)?
-                .map_or(target - width, |last| last + width),
+                .map_or(settled - width, |last| last + width),
         };
         // A mark past the target means the clock moved back: the bucket
         // before the target is rolled again and the mark follows the clock.
-        let cursor = if mark > target {
-            target - width
+        let cursor = if mark > settled {
+            settled - width
         } else {
             floor_to(mark, width)
         };
+        // Capped after the clock check, so a sample behind the mark waits
+        // for its write instead of moving the mark back.
+        let target = uncommitted_ms.map_or(settled, |ms| settled.min(floor_to(ms, width)));
         if cursor >= target {
             return Ok(Step::default());
         }
@@ -691,6 +761,91 @@ mod tests {
             (1.0, 9.0, 9.0),
             "the late sample counts"
         );
+    }
+
+    /// Blocks the writer thread until the returned sender is dropped or
+    /// sent to, so later writes queue behind it.
+    async fn hold_writer(store: &crate::Store) -> std::sync::mpsc::Sender<()> {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let writer = store.writer().clone();
+        tokio::spawn(async move {
+            writer
+                .submit(move |_tx| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(30));
+                    Ok(())
+                })
+                .await
+        });
+        entered_rx.await.expect("writer entered the gate");
+        release_tx
+    }
+
+    /// A batch of samples stuck behind a long write (a VACUUM) while the
+    /// pass's write is queued after it: the minute holding the oldest of them
+    /// must stay unrolled until they commit.
+    #[tokio::test]
+    async fn a_minute_with_uncommitted_samples_waits_for_them() {
+        let store = open_test_store().await;
+        let id = series(&store).await;
+        sample(&store, id, BASE + 5_000, 1.0).await;
+        sample(&store, id, BASE + MINUTE_MS + 5_000, 2.0).await;
+        let hold = RollupHold::new();
+        let job = RollupJob::new().with_hold(hold.clone());
+        job.run_once(store.writer(), at_minute(1)).await.unwrap();
+        assert_eq!(minute_rows(&store, id), vec![BASE]);
+
+        let release = hold_writer(&store).await;
+        let pass = tokio::spawn({
+            let job = job.clone();
+            let writer = store.writer().clone();
+            async move { job.run_once(&writer, at_minute(2)).await }
+        });
+        // Let the pass queue its write behind the stalled one before the
+        // late samples are reported.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let late = BASE + MINUTE_MS + 50_000;
+        hold.set(Some(late));
+        release.send(()).expect("release the writer");
+        let held = pass.await.expect("pass task").expect("pass");
+        assert_eq!(held.minutes_rolled, 0, "the held minute waits");
+        assert!(!held.backlog, "a held minute is not a backlog");
+        assert_eq!(minute_rows(&store, id), vec![BASE]);
+
+        sample(&store, id, late, 9.0).await;
+        hold.set(None);
+        let released = job.run_once(store.writer(), at_minute(2)).await.unwrap();
+        assert_eq!(released.minutes_rolled, 1);
+        let row = store
+            .metrics()
+            .rollup_row("rollup_1m", id, BASE + MINUTE_MS)
+            .expect("read rollup row")
+            .expect("minute rolled once its samples committed");
+        assert_eq!((row.0, row.1, row.3), (2.0, 9.0, 9.0), "the late sample counts");
+    }
+
+    #[tokio::test]
+    async fn a_hold_behind_the_mark_does_not_move_it_back() {
+        let store = open_test_store().await;
+        let id = series(&store).await;
+        sample_minutes(&store, id, 5).await;
+        let hold = RollupHold::new();
+        let job = RollupJob::new().with_hold(hold.clone());
+        job.run_once(store.writer(), at_minute(1)).await.unwrap();
+        job.run_once(store.writer(), at_minute(5)).await.unwrap();
+
+        hold.set(Some(BASE + MINUTE_MS + 5_000));
+        let held = job.run_once(store.writer(), at_minute(6)).await.unwrap();
+        assert_eq!(held.minutes_rolled, 0);
+        hold.set(None);
+        sample(&store, id, BASE + 5 * MINUTE_MS + 5_000, 50.0).await;
+        let next = job.run_once(store.writer(), at_minute(6)).await.unwrap();
+        assert_eq!(
+            next.minutes_rolled, 1,
+            "the pass resumes at the mark, not at the held minute"
+        );
+        assert_eq!(minute_rows(&store, id).len(), 6);
     }
 
     #[tokio::test]

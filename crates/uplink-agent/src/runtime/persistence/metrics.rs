@@ -5,7 +5,9 @@
 //! by a [`MetricFlusher`]: one commit per window rewrites each series' page
 //! once instead of once per tick. The live feed does not wait for the store,
 //! and history and listing include samples still waiting, so only a crash or
-//! kill can lose them - at most one window.
+//! kill can lose them - at most one window - or a store stalled long enough
+//! to fill [`MAX_HELD_SAMPLES`]. The oldest sample not committed yet is
+//! published through a [`RollupHold`] so the minute rollup waits for it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -31,6 +33,7 @@ use uplink_store::repos::process_usage::{
     ProcessApp, ProcessUsageRepo, UsageMetric as StoredMetric, UsageSample, UsageSeries,
     UsageSubject,
 };
+use uplink_store::rollup::RollupHold;
 use uplink_store::{Point, StoreWriter};
 
 use super::labels::StoreLabel;
@@ -42,11 +45,17 @@ const SERIES_KIND: &str = "gauge";
 /// history a crash or kill can lose.
 pub const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Waiting samples at which the recording tick writes them itself instead of
-/// leaving them for the timer: about eight 1 s ticks of 2000 series. Bounds
-/// memory when the store falls behind, since that tick then waits for the
-/// write.
+/// Waiting samples at which the recording tick starts a write itself instead
+/// of leaving them for the timer: about eight 1 s ticks of 2000 series. The
+/// tick does not wait for that write.
 const MAX_PENDING_SAMPLES: usize = 16_384;
+
+/// Waiting samples kept while the store is behind (a VACUUM, a slow disk);
+/// past it the oldest are dropped, so memory stays bounded without the
+/// recording tick - and the live snapshot it publishes - waiting for the
+/// store. About half a minute of 2000 series, several minutes on a typical
+/// host. A batch already being written is held on top of this.
+const MAX_HELD_SAMPLES: usize = 4 * MAX_PENDING_SAMPLES;
 
 /// A recorded sample not written yet.
 struct PendingSample {
@@ -78,6 +87,10 @@ struct Pending {
     /// Set by the final flush at shutdown: later samples are written as they
     /// arrive.
     closed: bool,
+    /// A write started by a full queue has not taken its batch yet.
+    write_queued: bool,
+    /// Timestamp of the oldest sample in `in_flight` or `samples`.
+    hold: RollupHold,
 }
 
 /// Store access and waiting samples, shared by the sink and its flusher.
@@ -109,6 +122,7 @@ impl SinkCore {
         let _turn = self.write_turn.lock().await;
         let batch = {
             let mut pending = self.pending.lock();
+            pending.write_queued = false;
             let capacity = pending.samples.len();
             let batch = Arc::new(std::mem::replace(
                 &mut pending.samples,
@@ -124,6 +138,7 @@ impl SinkCore {
             let mut pending = self.pending.lock();
             pending.in_flight = None;
             pending.failure = written.err().map(|err| err.0);
+            pending.publish_hold();
         }
         match &self.pending.lock().failure {
             Some(reason) => Err(PersistError(reason.clone())),
@@ -258,6 +273,32 @@ impl Pending {
             .flat_map(|batch| batch.iter())
             .chain(&self.samples)
     }
+
+    /// Queues a tick, moving the hold back if it holds an older sample.
+    fn queue(&mut self, tick: Vec<PendingSample>) {
+        let oldest = tick.iter().map(|sample| sample.ts_unix_ms).min();
+        if let Some(oldest) = oldest {
+            let held = self.hold.oldest().map_or(oldest, |held| held.min(oldest));
+            self.hold.set(Some(held));
+        }
+        self.samples.extend(tick);
+    }
+
+    /// Drops the oldest queued samples beyond `max` and returns how many.
+    fn shed(&mut self, max: usize) -> usize {
+        let excess = self.samples.len().saturating_sub(max);
+        if excess > 0 {
+            self.samples.drain(..excess);
+            self.publish_hold();
+        }
+        excess
+    }
+
+    /// Republishes the oldest sample not committed yet.
+    fn publish_hold(&self) {
+        self.hold
+            .set(self.waiting().map(|sample| sample.ts_unix_ms).min());
+    }
 }
 
 /// Stored history with the samples still waiting to be written merged in.
@@ -323,6 +364,16 @@ impl StoreMetricSink {
     /// so a power loss loses at most about one window more than a crash.
     pub fn with_checkpoints(mut self, writer: StoreWriter) -> Self {
         self.checkpoints = Some(writer);
+        self
+    }
+
+    /// Publishes the oldest sample not committed yet through `hold`, for the
+    /// rollup job to wait on.
+    pub fn with_rollup_hold(self, hold: RollupHold) -> Self {
+        let mut pending = self.core.pending.lock();
+        pending.hold = hold;
+        pending.publish_hold();
+        drop(pending);
         self
     }
 
@@ -494,11 +545,14 @@ impl SeriesName {
 #[async_trait]
 impl MetricSink for StoreMetricSink {
     /// Queues the tick for the next timed write and returns without waiting
-    /// for the store, unless the queue is full or the sink was flushed for
-    /// shutdown: then the tick is written before this returns. Every
-    /// timestamp is checked first, so a bad sample fails the tick and queues
-    /// none of it. Ticks are written in the order they were recorded, so a
-    /// later sample for the same series and timestamp wins.
+    /// for the store. A full queue starts a write without waiting for it,
+    /// and past [`MAX_HELD_SAMPLES`] the oldest waiting samples are dropped
+    /// and the tick fails, so a stalled store never holds up the caller's
+    /// live snapshot. After the sink was flushed for shutdown the tick is
+    /// written before this returns. Every timestamp is checked first, so a
+    /// bad sample fails the tick and queues none of it. Ticks are written in
+    /// the order they were recorded, so a later sample for the same series
+    /// and timestamp wins.
     ///
     /// Fails while the latest write has failed, so the collector stays
     /// degraded from a failed write until one commits.
@@ -507,16 +561,29 @@ impl MetricSink for StoreMetricSink {
             .into_iter()
             .map(PendingSample::accept)
             .collect::<Result<Vec<_>, _>>()?;
-        let (write_now, failure) = {
+        let (write_now, start_write, failure) = {
             let mut pending = self.core.pending.lock();
-            pending.samples.extend(accepted);
-            (
-                pending.closed || pending.samples.len() >= MAX_PENDING_SAMPLES,
-                pending.failure.clone(),
-            )
+            pending.queue(accepted);
+            let dropped = pending.shed(MAX_HELD_SAMPLES);
+            let start_write = !pending.closed
+                && !pending.write_queued
+                && pending.samples.len() >= MAX_PENDING_SAMPLES;
+            pending.write_queued |= start_write;
+            let failure = match dropped {
+                0 => pending.failure.clone(),
+                dropped => Some(format!(
+                    "the store is behind; dropped the {dropped} oldest waiting samples"
+                )),
+            };
+            (pending.closed, start_write, failure)
         };
         if write_now {
             return self.core.flush().await.map(drop);
+        }
+        if start_write {
+            // Its failure reaches a later tick through `Pending::failure`.
+            let core = Arc::clone(&self.core);
+            tokio::spawn(async move { core.write_pending().await });
         }
         failure.map_or(Ok(()), |reason| Err(PersistError(reason)))
     }
@@ -734,18 +801,117 @@ mod tests {
         );
     }
 
+    /// `count` cpu samples valued and timed from `first` on.
+    fn cpu_tick(first: i64, count: usize) -> Vec<MetricSample> {
+        (first..first + count as i64)
+            .map(|i| sample(&cpu(), i as f64, i))
+            .collect()
+    }
+
+    /// Blocks the store's writer thread until the returned sender is sent
+    /// to or dropped, as a VACUUM would.
+    async fn stall_writer(temp: &TempStore) -> std::sync::mpsc::Sender<()> {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let writer = temp.store.writer().clone();
+        tokio::spawn(async move {
+            writer
+                .submit(move |_tx| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(30));
+                    Ok(())
+                })
+                .await
+        });
+        entered_rx.await.expect("writer stalled");
+        release_tx
+    }
+
+    async fn until(mut done: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("condition reached");
+    }
+
     #[tokio::test]
-    async fn a_tick_that_fills_the_queue_is_written_before_record_returns() {
+    async fn a_tick_that_fills_the_queue_starts_a_write_without_the_timer() {
         let temp = TempStore::open().await;
-        let sink = StoreMetricSink::new(temp.store.metrics());
-        let tick: Vec<_> = (0..MAX_PENDING_SAMPLES as i64)
-            .map(|i| sample(&cpu(), i as f64, 1_000 + i))
-            .collect();
-        sink.record(tick).await.unwrap();
+        let sink = StoreMetricSink::new(temp.store.metrics()).with_flush_interval(NEVER);
+        sink.record(cpu_tick(1_000, MAX_PENDING_SAMPLES))
+            .await
+            .unwrap();
+        until(|| temp.sample_values(&cpu().series_name()).len() == MAX_PENDING_SAMPLES).await;
+    }
+
+    /// A stalled writer must not hold up `record`, which the collector
+    /// awaits before publishing its live snapshot, and the samples it keeps
+    /// meanwhile stay bounded.
+    #[tokio::test]
+    async fn a_stalled_store_neither_blocks_record_nor_grows_the_queue_unbounded() {
+        let temp = TempStore::open().await;
+        let sink = StoreMetricSink::new(temp.store.metrics()).with_flush_interval(NEVER);
+        let release = stall_writer(&temp).await;
+
+        let quick = Duration::from_secs(5);
+        tokio::time::timeout(quick, sink.record(cpu_tick(1_000, MAX_PENDING_SAMPLES)))
+            .await
+            .expect("a full queue does not wait for the store")
+            .unwrap();
+        until(|| sink.core.pending.lock().in_flight.is_some()).await;
+
+        let next = 1_000 + MAX_PENDING_SAMPLES as i64;
+        let err = tokio::time::timeout(quick, sink.record(cpu_tick(next, MAX_HELD_SAMPLES + 10)))
+            .await
+            .expect("an overfull queue does not wait for the store")
+            .expect_err("dropped samples fail the tick");
+        assert!(err.0.contains("dropped the 10 oldest"), "{err}");
+        assert_eq!(sink.core.pending.lock().samples.len(), MAX_HELD_SAMPLES);
+
+        release.send(()).unwrap();
+        sink.flusher().flush().await.unwrap();
+        let stored = temp.sample_values(&cpu().series_name());
+        assert_eq!(stored.len(), MAX_PENDING_SAMPLES + MAX_HELD_SAMPLES);
+        assert!(!stored.contains(&(next as f64)), "the oldest waiting sample was dropped");
+        sink.record(cpu_tick(0, 1))
+            .await
+            .expect("a tick after the backlog committed succeeds");
+    }
+
+    #[tokio::test]
+    async fn the_rollup_hold_follows_the_oldest_sample_until_it_commits() {
+        let temp = TempStore::open().await;
+        let hold = RollupHold::new();
+        let sink = StoreMetricSink::new(temp.store.metrics())
+            .with_flush_interval(NEVER)
+            .with_rollup_hold(hold.clone());
+        assert_eq!(hold.oldest(), None);
+        sink.record(vec![sample(&cpu(), 1.0, 5_000), sample(&disk(), 1.0, 3_000)])
+            .await
+            .unwrap();
+        assert_eq!(hold.oldest(), Some(3_000));
+
+        let release = stall_writer(&temp).await;
+        let flush = tokio::spawn({
+            let flusher = sink.flusher();
+            async move { flusher.flush().await }
+        });
+        until(|| sink.core.pending.lock().in_flight.is_some()).await;
+        sink.record(vec![sample(&cpu(), 2.0, 9_000)]).await.unwrap();
         assert_eq!(
-            temp.sample_values(&cpu().series_name()).len(),
-            MAX_PENDING_SAMPLES
+            hold.oldest(),
+            Some(3_000),
+            "a batch being written still holds the rollup"
         );
+
+        release.send(()).unwrap();
+        flush.await.unwrap().unwrap();
+        assert_eq!(hold.oldest(), Some(9_000));
+        sink.flusher().flush().await.unwrap();
+        assert_eq!(hold.oldest(), None);
     }
 
     #[tokio::test]
