@@ -76,6 +76,41 @@ Release build, `Measure-WidgetPerf.ps1 -Feed Agent -Counts 0,1,4 -Repeats 3 -Win
 - Private bytes stay far under 80 MB per widget in every row
 - The earlier 0.47-0.94% rows in the table above were taken before this branch and with a different load profile; do not compare them directly
 
+## Phase 23 and 24 verification (2026-12-15)
+
+Release build of the branch `feat/pressure-events-widget-motion`, rebuilt immediately before. Machine: Xeon Platinum 8168 virtual machine (8 logical cores, RDP session), software rendering only (`Microsoft Basic Render Driver`, tiny-skia where the setting is Auto), installed privileged service agent as the feed. The machine was not idle: other sessions ran cargo and rustc builds during much of the run (machine-wide CPU 43-61% during the store benches, 9-16% external during the tiny-skia UI harnesses). The harnesses exclude contaminated windows and say so; a run that lost every window is marked not measured. "Old" is the 22-1 baseline taken earlier the same day on the same machine, not the historical rows above.
+
+| Metric | Budget | Old (22-1) | New | Verdict |
+|---|---|---|---|---|
+| UI visible, Resources route, CPU / peak working set | <=15% / <=400 MB | 0.28% / 41.5 MB | 0.23% / 42 MB | Pass |
+| UI visible, Overview route, CPU / peak working set | <=15% / <=400 MB | not measured | 0.05% / 42.4 MB | Pass |
+| UI hidden to the tray, Resources / Overview start | <=1% | 0.08% / not measured | 0% / 0% | Pass |
+| Frame pacing, Overview, `tron`, agent attached (p50 / p95 / p99 / max) | no budget | 33.3 / 33.9 / 34.4 / 39.4 ms | 33.3 / 33.9 / 34.5 / 35.7 ms (1812 frames, 0 missed) | Unchanged |
+| Input latency, default renderer (wgpu on WARP), p50 / p95 / max | no budget | 177 / 272 / 273 ms | 181 / 252 / 263 ms (UI CPU 290%) | Unchanged, WARP-bound |
+| Input latency, tiny-skia, p50 / p95 / max | no budget | not measured | 87 / 118 / 163 ms (UI CPU 30.9%) | Informational |
+| Widget `full`, tiny-skia, N=1 CPU / private per widget | <=1% / <=80 MB | 2.16% / 6.7 MB | 1.23% / 6.7 MB | CPU fail, memory pass |
+| Widget `full`, tiny-skia, N=4 | <=1% / <=80 MB | 0.66% / 2.1 MB | 0.50% / 2.0 MB | Pass |
+| Widget `gauges`, tiny-skia, N=1 | <=1% / <=80 MB | 1.32% / 6.3 MB | 0.77% / 6.4 MB | Pass |
+| Widget `gauges`, tiny-skia, N=4 | <=1% / <=80 MB | 0.50% / 1.8 MB | 0.44% / 1.6 MB | Pass |
+| Widget `full`, wgpu (WARP), N=1 | <=1% / <=80 MB | 3.24% / 28.4 MB | 2.38% / 29.9 MB | CPU fail, memory pass |
+| Widget `full`, wgpu (WARP), N=4 | <=1% / <=80 MB | 2.19% / 22.2 MB | not measured | Every window contaminated by external builds |
+| Widget `gauges`, wgpu (WARP), N=0/1/4 | <=1% / <=80 MB | 3.32% / 30.4 MB at N=1 | not measured | Every window contaminated by external builds, on both attempts |
+| Widget `network-map`, tiny-skia, smooth on, N=1 / N=4 | <=1% / <=80 MB | new kind | 1.23% / 9.3 MB, 0.33% / 2.9 MB | N=1 CPU fail, N=4 pass |
+| Widget `network-map`, tiny-skia, smooth off, N=1 / N=4 | <=1% / <=80 MB | new kind | 1.77% / 10.3 MB, 0.64% / 3.0 MB | N=1 CPU fail, N=4 pass |
+| Store writer, 2000 series/s, per tick | <=2% | 5.43% (22-1 wall proxy: 55.6% of a simulated hour) | 29.0% process CPU (953 s kernel, 92 s user), 68.4% wall proxy, 101 GB written | Fail |
+| Store writer, 2000 series/s, 5 s window plus passive checkpoint | <=2% | no prior number | 14.2% process CPU (450 s kernel, 63 s user), 48.9% wall proxy, 52.9 GB written | Fail |
+| Store maintenance (`bench_maintenance`, default seed: 100 series, 2 h raw, 2 d 1m, 30 d 1h) | no budget | no prior number | minute rollup x120 1.9 s, hour rollup x48 0.74 s, retention 2.6 s (max probe wait 1.17 s), size cap 1.5 s (max probe wait 1.12 s), 195 MiB written | Informational |
+
+Findings:
+
+- Widget N=1 is not within 1% on the `full` kind (1.23% on tiny-skia, 2.38% on wgpu/WARP). It is within 1% on `gauges` on tiny-skia (0.77%). The N=1 figure still carries the first widget's one-time feed and surface cost; N=4 passes on tiny-skia for every kind measured. After 23-29, `full` N=1 fell from 2.16% to 1.23% and `gauges` N=1 from 1.32% to 0.77% on tiny-skia, but `full` is still over budget
+- Map widget, smooth on versus off: on is not more expensive than off (N=1 1.23% vs 1.77%, N=4 0.33% vs 0.64%). Run-to-run noise at N=1 on this machine is about 0.4 points, so read it as no measurable cost for smooth, not as smooth being faster
+- Network > Map route frame pacing (`-Page network/map`, `glass`, tiny-skia, agent attached, 60 s): 735 frames, p50 99.7 ms, p95 100.5 ms, p99 100.8 ms, max 101.9 ms, 0 missed. The Network route on its default tab measured 728 frames, p50 99.8 ms, p95 100.5 ms, p99 101.1 ms, max 102.2 ms. The map route adds no frames over the page's own 10 Hz cadence, so the idle map requests no frames of its own. The 10 Hz cadence itself belongs to the Network page and was not isolated further
+- `bench_writer` reproduces the high number rather than the recorded 5.43%: 29.0% process CPU per tick (the earlier loaded run showed 31%). It was run with `--test-threads=1`. It is not a build-load artifact: CPU is 91% kernel time and the run wrote 101 GB for a 179 MB database, which points at the VM's storage path under per-tick commits. The 5.43% figure came from the Ryzen physical machine, so the two are not comparable, and this machine was loaded (43-61% machine-wide), so a quiet-disk rerun on physical hardware is still needed before calling it a store regression. The 5 s window cadence roughly halves CPU (14.2%) and bytes written, as designed, and still fails the 2% budget here
+- `bench_writer --ignored` without `--test-threads=1` runs both tests concurrently in one process, so each test's process CPU and bytes lines include the other's work; use `--test-threads=1` for a valid reading
+- Harness gaps closed for this run: `Measure-WidgetPerf.ps1 -Kind` accepts `network-map` (360 x 180), and `-Page` of `Measure-FramePacing.ps1` and `-Route` of `Measure-UiPerf.ps1` accept `network/map`
+- Not run: frame pacing detached pass (stopping the service needs elevation), the 24-4 manual edge and fade check on opaque and glass themes, and the elevated runs in `temp/human-review/perf-human-runs.md`
+
 ## Findings that still apply
 
 - Store writer cost is dominated by WAL checkpoint frequency, not per-row overhead. Raising the checkpoint threshold lowers CPU and widens the window of data lost on power failure; the 1,000-page default was chosen on purpose

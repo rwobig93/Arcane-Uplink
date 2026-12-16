@@ -80,7 +80,7 @@ param(
 	[string]$Theme = "glass",
 
 	[Parameter(Mandatory = $false)]
-	[ValidateSet("overview", "resources", "software", "network", "reachability", "alerts", "events", "widgets", "settings", "about")]
+	[ValidateSet("overview", "resources", "software", "network", "network/map", "reachability", "alerts", "events", "widgets", "settings", "about")]
 	[string]$Route = "resources",
 
 	[Parameter(Mandatory = $false)]

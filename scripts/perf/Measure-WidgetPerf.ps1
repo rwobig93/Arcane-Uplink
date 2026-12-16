@@ -62,7 +62,7 @@ using module '.\PerfCommon.psm1'
 
 .PARAMETER Kind
 	Widget kind id (full, compact-horizontal, compact-vertical, gauges or
-	per-core - `WidgetKind::id` in crates/uplink-app/src/widgets/kind.rs).
+	per-core, network-map - `WidgetKind::id` in crates/uplink-app/src/widgets/kind.rs).
 
 	.PARAMETER Mode
 	Widget layering mode (window, always-on-top or on-desktop - also accepted
@@ -147,7 +147,7 @@ using module '.\PerfCommon.psm1'
 [CmdletBinding()]
 param(
 	[Parameter(Mandatory = $false)]
-	[ValidateSet("full", "compact-horizontal", "compact-vertical", "gauges", "per-core")]
+	[ValidateSet("full", "compact-horizontal", "compact-vertical", "gauges", "per-core", "network-map")]
 	[string]$Kind = "full",
 
 	[Parameter(Mandatory = $false)]
@@ -275,6 +275,7 @@ class WidgetKindSizes {
 		"compact-vertical"   = @{ width = 140; height = 260 }
 		"gauges"             = @{ width = 200; height = 80 }
 		"per-core"           = @{ width = 360; height = 80 }
+		"network-map"        = @{ width = 360; height = 180 }
 	}
 }
 

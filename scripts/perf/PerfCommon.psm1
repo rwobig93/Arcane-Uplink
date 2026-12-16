@@ -487,7 +487,7 @@ class UiLauncher {
 
 	# Route ids the app's `--route` parser accepts (route_name in
 	# crates/uplink-app/src/shell/startup.rs).
-	static [string[]] $RouteIds = @("overview", "resources", "software", "network", "reachability", "alerts", "events", "widgets", "settings", "about")
+	static [string[]] $RouteIds = @("overview", "resources", "software", "network", "network/map", "reachability", "alerts", "events", "widgets", "settings", "about")
 
 	static [string[]] RouteArguments([string]$route) {
 		if ([UiLauncher]::RouteIds -notcontains $route) {
