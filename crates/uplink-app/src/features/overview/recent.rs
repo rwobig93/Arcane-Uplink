@@ -1,7 +1,7 @@
 //! Recent-activity lists shown beneath the tiles.
 
 use uplink_proto::alerts::AlertRecord;
-use uplink_proto::events::Criticality;
+use uplink_proto::events::{self, Criticality};
 use uplink_proto::installs::InstallEventKind;
 
 pub const RECENT_ALERTS_LIMIT: usize = 5;
@@ -25,6 +25,18 @@ pub fn take_recent_alerts(alerts: &[AlertRecord], limit: usize) -> &[AlertRecord
 /// criticality floor and lookback.
 pub fn appended_event_qualifies(criticality: Criticality, ts_unix_ms: i64, now_ms: i64) -> bool {
     criticality >= RECENT_EVENTS_MIN_CRITICALITY && ts_unix_ms >= now_ms - RECENT_EVENTS_LOOKBACK_MS
+}
+
+/// Whether a streamed event means the recent events list should be read again: an appended
+/// row that qualifies, or a read-state change that can alter which rows are stored.
+pub fn event_reloads_recent(event: &events::Event, now_ms: i64) -> bool {
+    match event {
+        events::Event::Appended(record) => {
+            appended_event_qualifies(record.criticality, record.ts_unix_ms, now_ms)
+        }
+        events::Event::ReadStateChanged => true,
+        _ => false,
+    }
 }
 
 /// Short label for an install event kind, independent of its payload.
@@ -109,6 +121,12 @@ mod tests {
         assert!(appended_event_qualifies(Criticality::Notify, now, now));
         let stale = now - RECENT_EVENTS_LOOKBACK_MS - 1;
         assert!(!appended_event_qualifies(Criticality::Notify, stale, now));
+    }
+
+    #[test]
+    fn a_read_state_change_reloads_the_recent_events() {
+        assert!(event_reloads_recent(&events::Event::ReadStateChanged, 0));
+        assert!(!event_reloads_recent(&events::Event::UnreadCount(3), 0));
     }
 
     #[test]

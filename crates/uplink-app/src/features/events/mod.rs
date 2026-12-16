@@ -587,7 +587,9 @@ impl State {
                 self.log.set_unread(count);
                 Task::none()
             }
-            StreamMessage::Event(Event::ReadStateChanged) => self.reload(),
+            StreamMessage::Event(Event::ReadStateChanged) => {
+                Task::batch([self.reload(), self.load_timeline()])
+            }
             StreamMessage::Degraded(_) => {
                 self.mark_unavailable(&Failure::NotConnected);
                 Task::none()
@@ -1335,6 +1337,17 @@ mod tests {
         assert_eq!(state.generation, before + 1);
         let _ = state.update(Message::Feed(FeedEvent::Resync), &mut ctx);
         assert_eq!(state.generation, before + 2);
+    }
+
+    #[test]
+    fn a_read_state_change_also_reloads_the_timeline() {
+        let (_rt, mut ctx, mut state) = state_with(Vec::new());
+        let before = state.timeline_generation;
+        let _ = state.update(
+            feed(StreamMessage::Event(Event::ReadStateChanged)),
+            &mut ctx,
+        );
+        assert_eq!(state.timeline_generation, before + 1);
     }
 
     #[test]

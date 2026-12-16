@@ -366,6 +366,23 @@ impl EventFilter {
     }
 }
 
+/// Sort key that lists the newest row first; the id breaks ties between equal times.
+pub fn newest_first_key(record: &EventRecord) -> (std::cmp::Reverse<i64>, std::cmp::Reverse<i64>) {
+    (
+        std::cmp::Reverse(record.ts_unix_ms),
+        std::cmp::Reverse(record.id),
+    )
+}
+
+/// Whether `known` is the streamed, not yet stored copy of the stored row `stored`.
+pub fn is_unstored_twin(known: &EventRecord, stored: &EventRecord) -> bool {
+    known.id < 0
+        && stored.id >= 0
+        && known.ts_unix_ms == stored.ts_unix_ms
+        && known.kind == stored.kind
+        && known.title == stored.title
+}
+
 /// Loaded rows, newest first, and the current user's unread count.
 #[derive(Debug, Clone, Default)]
 pub struct EventLog {
@@ -404,8 +421,14 @@ impl EventLog {
         self.records.first().map(|record| record.id)
     }
 
+    /// The oldest stored id, which paging continues from; streamed rows that are not stored
+    /// yet carry negative ids and are skipped.
     pub fn oldest_id(&self) -> Option<i64> {
-        self.records.last().map(|record| record.id)
+        self.records
+            .iter()
+            .map(|record| record.id)
+            .filter(|id| *id >= 0)
+            .min()
     }
 
     pub fn get(&self, id: i64) -> Option<&EventRecord> {
@@ -414,7 +437,7 @@ impl EventLog {
 
     /// Replaces every row with a freshly loaded page.
     pub fn replace(&mut self, mut records: Vec<EventRecord>) {
-        records.sort_by_key(|record| std::cmp::Reverse(record.id));
+        records.sort_by_key(newest_first_key);
         records.dedup_by_key(|record| record.id);
         self.records = records;
         self.revision += 1;
@@ -429,8 +452,7 @@ impl EventLog {
                 self.records.push(record);
             }
         }
-        self.records
-            .sort_by_key(|record| std::cmp::Reverse(record.id));
+        self.records.sort_by_key(newest_first_key);
         self.records.len() - before
     }
 
@@ -440,13 +462,30 @@ impl EventLog {
         if self.records.iter().any(|known| known.id == record.id) {
             return false;
         }
+        self.drop_unstored_twins(&record);
         if is_unread(&record) {
             self.unread = self.unread.saturating_add(1);
         }
-        let at = self.records.partition_point(|known| known.id > record.id);
+        let key = newest_first_key(&record);
+        let at = self
+            .records
+            .partition_point(|known| newest_first_key(known) < key);
         self.records.insert(at, record);
         self.revision += 1;
         true
+    }
+
+    /// Removes the streamed, not yet stored copy of `stored`, so its stored announce does not
+    /// leave a duplicate.
+    fn drop_unstored_twins(&mut self, stored: &EventRecord) {
+        let unread_lost = self
+            .records
+            .iter()
+            .filter(|known| is_unstored_twin(known, stored) && is_unread(known))
+            .count() as u32;
+        self.records
+            .retain(|known| !is_unstored_twin(known, stored));
+        self.unread = self.unread.saturating_sub(unread_lost);
     }
 
     /// Marks one row read; returns whether it changed.
@@ -753,6 +792,52 @@ mod tests {
         assert!(log.get(3).unwrap().read);
         assert_eq!(log.unread(), 3);
         assert_eq!(log.revision(), revision);
+    }
+
+    #[test]
+    fn an_unstored_row_sorts_by_time_not_id() {
+        let mut log = EventLog::default();
+        let mut old = record(5, EventKind::InstallAdded, Criticality::Event, true);
+        old.ts_unix_ms = 1_000;
+        let mut fresh = record(-1, EventKind::InstallAdded, Criticality::Event, true);
+        fresh.ts_unix_ms = 2_000;
+        log.replace(vec![old]);
+        assert!(log.prepend(fresh));
+        assert_eq!(log.newest_id(), Some(-1));
+        assert_eq!(log.records().last().map(|r| r.id), Some(5));
+    }
+
+    #[test]
+    fn paging_continues_from_the_oldest_stored_id() {
+        let mut log = EventLog::default();
+        let mut stored = record(5, EventKind::InstallAdded, Criticality::Event, true);
+        stored.ts_unix_ms = 1_000;
+        let mut unstored = record(-1, EventKind::InstallAdded, Criticality::Event, true);
+        unstored.ts_unix_ms = 2_000;
+        log.replace(vec![stored, unstored]);
+        assert_eq!(log.oldest_id(), Some(5));
+        log.replace(vec![record(
+            -2,
+            EventKind::InstallAdded,
+            Criticality::Event,
+            true,
+        )]);
+        assert_eq!(log.oldest_id(), None);
+    }
+
+    #[test]
+    fn the_stored_copy_replaces_the_unstored_one() {
+        let mut log = EventLog::default();
+        let mut unstored = record(-1, EventKind::InstallAdded, Criticality::Event, false);
+        unstored.ts_unix_ms = 2_000;
+        assert!(log.prepend(unstored.clone()));
+        assert_eq!(log.unread(), 1);
+        let mut stored = unstored;
+        stored.id = 9;
+        assert!(log.prepend(stored));
+        assert_eq!(log.len(), 1);
+        assert_eq!(log.newest_id(), Some(9));
+        assert_eq!(log.unread(), 1);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use uplink_proto::events::EventRecord;
 use uplink_proto::query::TimeRange;
 
-use super::lib::KindGroup;
+use super::lib::{is_unstored_twin, newest_first_key, KindGroup};
 use crate::copy::CriticalityLabels;
 use crate::features::installs::lib::calendar::{display_offset, format_date_time, format_time};
 use crate::format::{ExportCell, ExportTable};
@@ -192,7 +192,13 @@ impl TimelineState {
         self.range = self.preset.window_ending_at(now_ms);
     }
 
-    pub fn set_events(&mut self, events: Vec<EventRecord>, capped: bool, clock: &MotionClock) {
+    pub fn set_events(
+        &mut self,
+        mut events: Vec<EventRecord>,
+        capped: bool,
+        clock: &MotionClock,
+    ) {
+        events.sort_by_key(newest_first_key);
         self.events = events;
         self.capped = capped;
         self.rebuild(clock);
@@ -235,7 +241,13 @@ impl TimelineState {
 
     fn insert_live(&mut self, record: EventRecord, now_ms: i64) {
         self.refresh_range(now_ms);
-        self.events.insert(0, record);
+        self.events
+            .retain(|known| !is_unstored_twin(known, &record));
+        let key = newest_first_key(&record);
+        let at = self
+            .events
+            .partition_point(|known| newest_first_key(known) < key);
+        self.events.insert(at, record);
         let start = self.range.start_unix_ms;
         self.events.retain(|event| event.ts_unix_ms >= start);
     }
@@ -578,5 +590,19 @@ mod tests {
         assert!(!state.append(installed(2, NOW + 1_000), NOW + 2_000, &clock));
         assert_eq!(state.list_total(), 2);
         assert_eq!(state.event_at(0).map(|e| e.id), Some(2));
+    }
+
+    #[test]
+    fn a_stored_copy_replaces_the_unstored_one_in_time_order() {
+        let (mut state, clock) = setup();
+        state.set_events(vec![installed(1, NOW - 2 * HOUR_MS)], false, &clock);
+        assert!(state.append(installed(-1, NOW + 1_000), NOW + 2_000, &clock));
+        assert_eq!(state.event_at(0).map(|e| e.id), Some(-1));
+        let mut stored = installed(-1, NOW + 1_000);
+        stored.id = 7;
+        stored.title = "Title -1".into();
+        assert!(state.append(stored, NOW + 2_000, &clock));
+        assert_eq!(state.event_count(), 2);
+        assert_eq!(state.event_at(0).map(|e| e.id), Some(7));
     }
 }

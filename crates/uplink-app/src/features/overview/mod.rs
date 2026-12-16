@@ -20,7 +20,7 @@ use uplink_proto::reachability::TargetStatus;
 use uplink_proto::resources::{self, ResourceSnapshot};
 
 use self::client::{Failure, OverviewClient, StreamMessage};
-use self::recent::appended_event_qualifies;
+use self::recent::event_reloads_recent;
 use self::tile::{Tile, Visual};
 use self::tiles::Feed;
 use crate::config::keys::OVERVIEW_ZEN;
@@ -350,10 +350,10 @@ impl State {
                 return self.reload_alerts();
             }
         } else if id == self.subs.events {
-            if let StreamMessage::Event(events_proto::Event::Appended(record)) =
+            if let StreamMessage::Event(parsed) =
                 StreamMessage::<events_proto::Event>::parse(&event.data)
             {
-                if appended_event_qualifies(record.criticality, record.ts_unix_ms, now_unix_ms()) {
+                if event_reloads_recent(&parsed, now_unix_ms()) {
                     return self.reload_events();
                 }
             }
