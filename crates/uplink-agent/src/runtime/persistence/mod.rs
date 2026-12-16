@@ -21,7 +21,7 @@ pub use device_baseline::StoreBaselineStore;
 pub use flows::StoreFlowPersistence;
 pub use installs::StoreInstallsPersistence;
 pub use installs_repair::InstallsRepair;
-pub use metrics::StoreMetricSink;
+pub use metrics::{MetricFlusher, StoreMetricSink};
 pub use probes::StoreProbePersistence;
 
 /// Store-side conversions shared by the adapters.

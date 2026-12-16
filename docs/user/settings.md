@@ -56,6 +56,8 @@ Controls how long the service keeps data. Shorter periods save disk space.
 | Take a reading every (seconds) | How often resource readings are taken |
 | Record which apps use CPU, memory and disk | On by default. Records the apps using the most CPU, memory and disk every 10 seconds for the per-app charts on the Resources History tab. Turning it off stops new recording; what was already recorded ages out with the history periods above |
 
+Resource readings are saved to disk in groups every 5 seconds. Live charts and history still show every reading straight away. Stopping or restarting the service normally loses nothing. If the service crashes or is ended by force, history can miss up to the last 5 seconds of readings, and after a power cut or system crash up to about the last 10 seconds.
+
 Route changes list the hop host names, networks (ASN) and countries as they were known when the route changed. They are not looked up again later, so a hop whose details could not be found at the time shows only its address, and an address reassigned afterwards is not corrected. Route changes recorded before this was added show addresses only.
 
 ### Sizing the database

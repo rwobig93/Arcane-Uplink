@@ -195,11 +195,12 @@ impl Runtime {
             enricher: Arc::clone(&self.enrichment) as Arc<dyn Enricher>,
             throughput_watch: events_hub.throughput_watch().handle(),
         };
+        let metric_sink = StoreMetricSink::new(self.store.metrics())
+            .with_process_usage(self.store.process_usage())
+            .with_checkpoints(self.store.writer().clone());
+        let metric_flusher = metric_sink.flusher();
         let stores = PillarStores {
-            metrics: Arc::new(
-                StoreMetricSink::new(self.store.metrics())
-                    .with_process_usage(self.store.process_usage()),
-            ),
+            metrics: Arc::new(metric_sink),
             installs: Arc::new(StoreInstallsPersistence::new(self.store.installs())),
             flows: Arc::new(StoreFlowPersistence::new(
                 self.store.app_identities(),
@@ -263,6 +264,9 @@ impl Runtime {
         let store_health = store_maintenance.health();
         store_maintenance.spawn(&mut maintenance, self.shutdown.clone());
         tasks.adopt("store-maintenance", maintenance);
+        // Shutdown cancels this after the collectors stop, and the drain
+        // joins it before the final checkpoint, so its last write is kept.
+        tasks.spawn("resource-samples", metric_flusher.run(self.shutdown.clone()));
         tasks.spawn("events-drain", events_hub.clone().run_logging_drops(
             event_drafts,
             self.shutdown.clone(),

@@ -51,6 +51,9 @@ async fn sample_path_with_no_watched_series() {
         sink.record(samples).await.expect("tick persists");
         record += at.elapsed();
     }
+    let at = Instant::now();
+    sink.flusher().flush().await.expect("queued ticks persist");
+    record += at.elapsed();
     println!("record: {record:?} over {RECORD_TICKS} ticks x {SERIES} series");
 
     let samples = tick(1);

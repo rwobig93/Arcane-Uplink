@@ -37,6 +37,12 @@ const HOUR_MS: i64 = 60 * MINUTE_MS;
 /// commits as soon as it is queued instead of waiting out the flush interval.
 const FLUSH_NOW_ROWS: usize = 1 << 20;
 
+/// How far behind the clock a minute must end before it is rolled up. Raw
+/// samples commit a few seconds after they are taken (writers batch them),
+/// and the mark never revisits a rolled minute, so rolling a minute the
+/// moment it ends would leave its last samples out of `rollup_1m` for good.
+const RAW_SETTLE_MS: i64 = 15_000;
+
 const DEFAULT_MINUTES_PER_PASS: usize = 60;
 const DEFAULT_HOURS_PER_PASS: usize = 24;
 
@@ -304,13 +310,13 @@ impl Level {
         }
     }
 
-    /// End of the last bucket that may be rolled: the start of the current
-    /// minute, or for hours the start of the hour holding the minute mark,
-    /// so an hour rolls only after all its minutes have. `None` until the
-    /// minute pass has stored a mark.
+    /// End of the last bucket that may be rolled: the start of the minute
+    /// [`RAW_SETTLE_MS`] ago, or for hours the start of the hour holding the
+    /// minute mark, so an hour rolls only after all its minutes have. `None`
+    /// until the minute pass has stored a mark.
     fn target_ms(self, tx: &Transaction<'_>, now_ms: i64) -> rusqlite::Result<Option<i64>> {
         match self {
-            Self::Minute => Ok(Some(floor_to(now_ms, MINUTE_MS))),
+            Self::Minute => Ok(Some(floor_to(now_ms - RAW_SETTLE_MS, MINUTE_MS))),
             Self::Hour => Ok(read_mark(tx, MINUTE_MARK_KEY)?.map(|mark| floor_to(mark, HOUR_MS))),
         }
     }
@@ -604,9 +610,10 @@ mod tests {
             .expect("rows")
     }
 
-    /// A clock reading one second into minute `minute` of `BASE`.
+    /// A clock reading 30 seconds into minute `minute` of `BASE`, past the
+    /// settle delay of the minute before.
     fn at_minute(minute: i64) -> Timestamp {
-        from_unix_ms(BASE + minute * MINUTE_MS + 1_000)
+        from_unix_ms(BASE + minute * MINUTE_MS + 30_000)
     }
 
     #[tokio::test]
@@ -651,6 +658,32 @@ mod tests {
         assert_eq!(again.minutes_rolled, 0, "a rolled minute is not rolled again");
     }
 
+    /// A sample taken at the end of a minute but committed a few seconds
+    /// into the next one still lands in that minute's rollup.
+    #[tokio::test]
+    async fn a_minute_waits_for_samples_committed_just_after_it_ends() {
+        let store = open_test_store().await;
+        let id = series(&store).await;
+        let job = RollupJob::new();
+        sample(&store, id, BASE + 5_000, 1.0).await;
+
+        let early = job
+            .run_once(store.writer(), from_unix_ms(BASE + MINUTE_MS + 5_000))
+            .await
+            .expect("pass just after the minute ends");
+        assert_eq!(early.minutes_rolled, 0, "the minute is still settling");
+
+        sample(&store, id, BASE + 59_000, 9.0).await;
+        let settled = job.run_once(store.writer(), at_minute(1)).await.unwrap();
+        assert_eq!(settled.minutes_rolled, 1);
+        let row = store
+            .metrics()
+            .rollup_row("rollup_1m", id, BASE)
+            .expect("read rollup row")
+            .expect("minute rolled up");
+        assert_eq!((row.0, row.1, row.3), (1.0, 9.0, 9.0), "the late sample counts");
+    }
+
     #[tokio::test]
     async fn a_pass_stops_at_its_bound_and_the_next_one_continues() {
         let store = open_test_store().await;
@@ -681,7 +714,7 @@ mod tests {
 
         job.run_once(store.writer(), at_minute(1)).await.unwrap();
         let pass = job
-            .run_once(store.writer(), from_unix_ms(later + MINUTE_MS + 1_000))
+            .run_once(store.writer(), from_unix_ms(later + MINUTE_MS + 30_000))
             .await
             .unwrap();
         assert_eq!(

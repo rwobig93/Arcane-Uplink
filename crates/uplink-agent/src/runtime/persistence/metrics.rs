@@ -1,63 +1,169 @@
 //! [`MetricSink`] over `MetricsRepo`: resource samples persist to
 //! `samples_raw`; listing and history read `series_metadata` without writing.
+//!
+//! Samples wait in memory and are written together every [`FLUSH_INTERVAL`]
+//! by a [`MetricFlusher`]: one commit per window rewrites each series' page
+//! once instead of once per tick. The live feed does not wait for the store,
+//! and history and listing include samples still waiting, so only a crash or
+//! kill can lose them - at most one window.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
+use tokio::time::{Instant, MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
 use uplink_collectors::error::PersistError;
 use uplink_collectors::resources::common::process_usage::UsageApp;
 use uplink_collectors::resources::common::{
     MetricSample, MetricSink, UsageMetric as CollectedMetric, UsageTickRows,
 };
-use uplink_proto::query::{HistoryQuery, SeriesPoint};
+use uplink_proto::query::{HistoryQuery, SeriesPoint, TimeRange as ProtoRange};
 use uplink_proto::resources::{
     ProcessHistory, ProcessHistoryApp, ProcessHistoryQuery, ProcessIoScope, ResourceMetric,
     SeriesDescriptor, SeriesKey, UsageMetric, PILLAR,
 };
+use uplink_store::lttb::lttb;
 use uplink_store::repos::metrics::{MetricsRepo, Sample};
 use uplink_store::repos::process_usage::{
     ProcessApp, ProcessUsageRepo, UsageMetric as StoredMetric, UsageSample, UsageSeries,
     UsageSubject,
 };
+use uplink_store::{Point, StoreWriter};
 
 use super::labels::StoreLabel;
 use super::{BlockingRead, ConcurrentWrites, StoreBridge};
 
 const SERIES_KIND: &str = "gauge";
 
-pub struct StoreMetricSink {
-    repo: MetricsRepo,
-    /// Per-app usage storage; without it the sink reports it unsupported.
-    process_usage: Option<ProcessUsageRepo>,
-    /// `series key -> series_metadata.id`, filled on first write. Keyed by the
-    /// key so a steady-state tick formats no series name.
-    series_ids: Mutex<HashMap<SeriesKey, i64>>,
+/// How long samples wait in memory before they are written, and so the most
+/// history a crash or kill can lose.
+pub const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Waiting samples at which the recording tick writes them itself instead of
+/// leaving them for the timer: about eight 1 s ticks of 2000 series. Bounds
+/// memory when the store falls behind, since that tick then waits for the
+/// write.
+const MAX_PENDING_SAMPLES: usize = 16_384;
+
+/// A recorded sample not written yet.
+struct PendingSample {
+    key: SeriesKey,
+    ts_unix_ms: i64,
+    value: f64,
 }
 
-impl StoreMetricSink {
-    pub fn new(repo: MetricsRepo) -> Self {
-        Self {
-            repo,
-            process_usage: None,
-            series_ids: Mutex::new(HashMap::new()),
+impl PendingSample {
+    /// Checks the timestamp now, so a bad sample fails its own tick rather
+    /// than the write it would later join.
+    fn accept(sample: MetricSample) -> Result<Self, PersistError> {
+        StoreBridge::timestamp(sample.ts_unix_ms)?;
+        Ok(Self {
+            key: sample.key,
+            ts_unix_ms: sample.ts_unix_ms,
+            value: sample.value,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Pending {
+    samples: Vec<PendingSample>,
+    /// The batch being written, kept readable until it has committed.
+    in_flight: Option<Arc<Vec<PendingSample>>>,
+    /// Why the latest write failed; cleared by the next one that commits.
+    failure: Option<String>,
+    /// Set by the final flush at shutdown: later samples are written as they
+    /// arrive.
+    closed: bool,
+}
+
+/// Store access and waiting samples, shared by the sink and its flusher.
+struct SinkCore {
+    repo: MetricsRepo,
+    /// `series key -> series_metadata.id`, filled on first write. Keyed by the
+    /// key so a steady-state write formats no series name.
+    series_ids: Mutex<HashMap<SeriesKey, i64>>,
+    pending: Mutex<Pending>,
+    /// Held from taking a batch until it is written, so batches commit in the
+    /// order their samples were recorded and a flush returns only after every
+    /// earlier batch has committed.
+    write_turn: tokio::sync::Mutex<()>,
+}
+
+impl SinkCore {
+    /// Writes every waiting sample and returns how many were written, or why
+    /// the latest write failed. Runs as its own task so a caller dropped
+    /// mid-write (a sampling task aborted at stop) cannot lose the batch it
+    /// took.
+    async fn flush(self: &Arc<Self>) -> Result<usize, PersistError> {
+        let core = Arc::clone(self);
+        tokio::spawn(async move { core.write_pending().await })
+            .await
+            .map_err(|err| PersistError(format!("sample write task failed: {err}")))?
+    }
+
+    async fn write_pending(&self) -> Result<usize, PersistError> {
+        let _turn = self.write_turn.lock().await;
+        let batch = {
+            let mut pending = self.pending.lock();
+            let capacity = pending.samples.len();
+            let batch = Arc::new(std::mem::replace(
+                &mut pending.samples,
+                Vec::with_capacity(capacity),
+            ));
+            if !batch.is_empty() {
+                pending.in_flight = Some(Arc::clone(&batch));
+            }
+            batch
+        };
+        if !batch.is_empty() {
+            let written = self.write(&batch).await;
+            let mut pending = self.pending.lock();
+            pending.in_flight = None;
+            pending.failure = written.err().map(|err| err.0);
+        }
+        match &self.pending.lock().failure {
+            Some(reason) => Err(PersistError(reason.clone())),
+            None => Ok(batch.len()),
         }
     }
 
-    /// Enables per-app usage recording and queries over `repo`.
-    pub fn with_process_usage(mut self, repo: ProcessUsageRepo) -> Self {
-        self.process_usage = Some(repo);
-        self
-    }
-
-    fn usage_repo(&self) -> Result<&ProcessUsageRepo, PersistError> {
-        self.process_usage
-            .as_ref()
-            .ok_or_else(|| PersistError("per-app usage storage is not enabled".into()))
+    /// Writes `samples` as one store write: every sample commits or none do,
+    /// and samples keep their order, so a later sample for the same series
+    /// and timestamp wins.
+    ///
+    /// Retention prunes series left without data, so a cached id can go
+    /// stale. The store reports stale ids and writes nothing rather than
+    /// failing, so the write forgets them, registers the series again and
+    /// retries once. Invalidating on the write keeps every check on the
+    /// single writer, ordered against the prune, instead of the retention
+    /// scheduler having to reach into this cache. A re-registered series is
+    /// inside retention's grace window, so one retry suffices.
+    async fn write(&self, samples: &[PendingSample]) -> Result<(), PersistError> {
+        let mut missing = Vec::new();
+        for _ in 0..2 {
+            self.ensure_series(samples).await?;
+            let write = self
+                .repo
+                .insert_samples(self.rows(samples)?)
+                .await
+                .map_err(StoreBridge::error)?;
+            if write.is_complete() {
+                return Ok(());
+            }
+            self.forget(&write.missing_series);
+            missing = write.missing_series;
+        }
+        Err(PersistError(format!(
+            "series ids {missing:?} were pruned again right after re-registering"
+        )))
     }
 
     /// Creates `series_metadata` rows for series not seen by this process yet.
-    async fn ensure_series(&self, samples: &[MetricSample]) -> Result<(), PersistError> {
+    async fn ensure_series(&self, samples: &[PendingSample]) -> Result<(), PersistError> {
         let missing: HashMap<SeriesKey, String> = {
             let known = self.series_ids.lock();
             samples
@@ -89,7 +195,7 @@ impl StoreMetricSink {
     }
 
     /// Store rows for `samples`, which must all have cached series ids.
-    fn rows(&self, samples: &[MetricSample]) -> Result<Vec<Sample>, PersistError> {
+    fn rows(&self, samples: &[PendingSample]) -> Result<Vec<Sample>, PersistError> {
         let ids = self.series_ids.lock();
         samples
             .iter()
@@ -107,9 +213,185 @@ impl StoreMetricSink {
     }
 
     /// Drops cached ids the store no longer has. Matching on the id leaves
-    /// an entry a concurrent tick already re-registered alone.
+    /// an entry a concurrent write already re-registered alone.
     fn forget(&self, missing: &[i64]) {
         self.series_ids.lock().retain(|_, id| !missing.contains(id));
+    }
+
+    /// Waiting values of `key` inside `range`, by timestamp; the latest
+    /// recorded value wins a repeated timestamp, as it does in the store.
+    ///
+    /// Readers take this before reading the store: a sample missing here has
+    /// already committed (a batch stays readable until it has), so the store
+    /// read that follows sees it.
+    fn pending_points(&self, key: &SeriesKey, range: ProtoRange) -> BTreeMap<i64, f64> {
+        let pending = self.pending.lock();
+        pending
+            .waiting()
+            .filter(|sample| {
+                sample.key == *key
+                    && sample.ts_unix_ms >= range.start_unix_ms
+                    && sample.ts_unix_ms < range.end_unix_ms
+            })
+            .map(|sample| (sample.ts_unix_ms, sample.value))
+            .collect()
+    }
+
+    /// Series with samples not committed yet, in first-recorded order; taken
+    /// before reading the store, as [`Self::pending_points`].
+    fn pending_keys(&self) -> Vec<SeriesKey> {
+        let pending = self.pending.lock();
+        let mut seen = HashSet::new();
+        pending
+            .waiting()
+            .filter(|sample| seen.insert(&sample.key))
+            .map(|sample| sample.key.clone())
+            .collect()
+    }
+}
+
+impl Pending {
+    /// Every sample not committed yet, oldest first.
+    fn waiting(&self) -> impl Iterator<Item = &PendingSample> {
+        self.in_flight
+            .iter()
+            .flat_map(|batch| batch.iter())
+            .chain(&self.samples)
+    }
+}
+
+/// Stored history with the samples still waiting to be written merged in.
+struct PendingMerge;
+
+impl PendingMerge {
+    /// Waiting values replace stored points at the same timestamp; the result
+    /// is downsampled again only if the extra points pushed it past
+    /// `max_points`.
+    fn points(stored: Vec<Point>, pending: BTreeMap<i64, f64>, max_points: usize) -> Vec<Point> {
+        if pending.is_empty() {
+            return stored;
+        }
+        let mut merged: Vec<Point> = stored
+            .into_iter()
+            .filter(|point| !pending.contains_key(&point.ts_unix_ms))
+            .collect();
+        merged.extend(
+            pending
+                .into_iter()
+                .map(|(ts_unix_ms, value)| Point { ts_unix_ms, value }),
+        );
+        merged.sort_by_key(|point| point.ts_unix_ms);
+        if merged.len() > max_points {
+            lttb(&merged, max_points)
+        } else {
+            merged
+        }
+    }
+}
+
+pub struct StoreMetricSink {
+    core: Arc<SinkCore>,
+    /// Per-app usage storage; without it the sink reports it unsupported.
+    process_usage: Option<ProcessUsageRepo>,
+    flush_interval: Duration,
+    /// Writer the flusher checkpoints after each timed write; none skips it.
+    checkpoints: Option<StoreWriter>,
+}
+
+impl StoreMetricSink {
+    pub fn new(repo: MetricsRepo) -> Self {
+        Self {
+            core: Arc::new(SinkCore {
+                repo,
+                series_ids: Mutex::new(HashMap::new()),
+                pending: Mutex::new(Pending::default()),
+                write_turn: tokio::sync::Mutex::new(()),
+            }),
+            process_usage: None,
+            flush_interval: FLUSH_INTERVAL,
+            checkpoints: None,
+        }
+    }
+
+    /// Enables per-app usage recording and queries over `repo`.
+    pub fn with_process_usage(mut self, repo: ProcessUsageRepo) -> Self {
+        self.process_usage = Some(repo);
+        self
+    }
+
+    /// Has the flusher run a passive WAL checkpoint after each timed write,
+    /// so a power loss loses at most about one window more than a crash.
+    pub fn with_checkpoints(mut self, writer: StoreWriter) -> Self {
+        self.checkpoints = Some(writer);
+        self
+    }
+
+    /// Replaces [`FLUSH_INTERVAL`] for flushers made after this call; for
+    /// tests and benches.
+    pub fn with_flush_interval(mut self, interval: Duration) -> Self {
+        self.flush_interval = interval;
+        self
+    }
+
+    /// The task that writes this sink's samples; the runtime runs exactly one.
+    pub fn flusher(&self) -> MetricFlusher {
+        MetricFlusher {
+            core: Arc::clone(&self.core),
+            interval: self.flush_interval,
+            checkpoints: self.checkpoints.clone(),
+        }
+    }
+
+    fn usage_repo(&self) -> Result<&ProcessUsageRepo, PersistError> {
+        self.process_usage
+            .as_ref()
+            .ok_or_else(|| PersistError("per-app usage storage is not enabled".into()))
+    }
+}
+
+/// Writes a [`StoreMetricSink`]'s waiting samples on a timer and once more at
+/// shutdown.
+#[derive(Clone)]
+pub struct MetricFlusher {
+    core: Arc<SinkCore>,
+    interval: Duration,
+    checkpoints: Option<StoreWriter>,
+}
+
+impl MetricFlusher {
+    /// Writes waiting samples every interval until `shutdown`, then writes
+    /// what is left; samples recorded after that are written as they arrive.
+    /// Write failures reach the collector through [`MetricSink::record`].
+    pub async fn run(self, shutdown: CancellationToken) {
+        let mut ticker = tokio::time::interval_at(Instant::now() + self.interval, self.interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                _ = ticker.tick() => {}
+            }
+            if matches!(self.core.flush().await, Ok(written) if written > 0) {
+                self.checkpoint().await;
+            }
+        }
+        self.core.pending.lock().closed = true;
+        if let Err(err) = self.core.flush().await {
+            tracing::warn!(%err, "resource samples not written at shutdown");
+        }
+    }
+
+    /// Writes every waiting sample now and returns once they have committed.
+    pub async fn flush(&self) -> Result<(), PersistError> {
+        self.core.flush().await.map(drop)
+    }
+
+    async fn checkpoint(&self) {
+        let Some(writer) = &self.checkpoints else {
+            return;
+        };
+        if let Err(err) = writer.passive_checkpoint().await {
+            tracing::debug!(%err, "timed WAL checkpoint failed");
+        }
     }
 }
 
@@ -211,41 +493,37 @@ impl SeriesName {
 
 #[async_trait]
 impl MetricSink for StoreMetricSink {
-    /// Persists the whole tick as one store write: every sample commits or
-    /// none do, the call returns once they have (or with the failure), and
-    /// samples keep their input order, so a later sample for the same series
-    /// and timestamp wins. Every sample is resolved before anything is
-    /// written, so a bad sample fails the tick without a partial write.
+    /// Queues the tick for the next timed write and returns without waiting
+    /// for the store, unless the queue is full or the sink was flushed for
+    /// shutdown: then the tick is written before this returns. Every
+    /// timestamp is checked first, so a bad sample fails the tick and queues
+    /// none of it. Ticks are written in the order they were recorded, so a
+    /// later sample for the same series and timestamp wins.
     ///
-    /// Retention prunes series left without data, so a cached id can go
-    /// stale. The store reports stale ids and writes nothing rather than
-    /// failing, so the tick forgets them, registers the series again and
-    /// retries as one write. Invalidating on the write keeps every check on
-    /// the single writer, ordered against the prune, instead of the
-    /// retention scheduler having to reach into this cache. A re-registered
-    /// series is inside retention's grace window, so one retry suffices.
+    /// Fails while the latest write has failed, so the collector stays
+    /// degraded from a failed write until one commits.
     async fn record(&self, samples: Vec<MetricSample>) -> Result<(), PersistError> {
-        let mut missing = Vec::new();
-        for _ in 0..2 {
-            self.ensure_series(&samples).await?;
-            let write = self
-                .repo
-                .insert_samples(self.rows(&samples)?)
-                .await
-                .map_err(StoreBridge::error)?;
-            if write.is_complete() {
-                return Ok(());
-            }
-            self.forget(&write.missing_series);
-            missing = write.missing_series;
+        let accepted = samples
+            .into_iter()
+            .map(PendingSample::accept)
+            .collect::<Result<Vec<_>, _>>()?;
+        let (write_now, failure) = {
+            let mut pending = self.core.pending.lock();
+            pending.samples.extend(accepted);
+            (
+                pending.closed || pending.samples.len() >= MAX_PENDING_SAMPLES,
+                pending.failure.clone(),
+            )
+        };
+        if write_now {
+            return self.core.flush().await.map(drop);
         }
-        Err(PersistError(format!(
-            "series ids {missing:?} were pruned again right after re-registering"
-        )))
+        failure.map_or(Ok(()), |reason| Err(PersistError(reason)))
     }
 
     async fn list_series(&self) -> Result<Vec<SeriesDescriptor>, PersistError> {
-        BlockingRead::run(&self.repo, |repo| {
+        let pending = self.core.pending_keys();
+        let mut series: Vec<SeriesDescriptor> = BlockingRead::run(&self.core.repo, |repo| {
             repo.list_series(PILLAR)
                 .map_err(StoreBridge::error)?
                 .into_iter()
@@ -255,9 +533,20 @@ impl MetricSink for StoreMetricSink {
                     let unit = row.unit.unwrap_or_else(|| key.metric.unit().to_string());
                     Ok(SeriesDescriptor { key, unit })
                 })
-                .collect()
+                .collect::<Result<_, PersistError>>()
         })
-        .await
+        .await?;
+        let stored: HashSet<SeriesKey> = series.iter().map(|s| s.key.clone()).collect();
+        series.extend(
+            pending
+                .into_iter()
+                .filter(|key| !stored.contains(key))
+                .map(|key| SeriesDescriptor {
+                    unit: key.metric.unit().to_string(),
+                    key,
+                }),
+        );
+        Ok(series)
     }
 
     async fn history(
@@ -266,23 +555,22 @@ impl MetricSink for StoreMetricSink {
         query: HistoryQuery,
     ) -> Result<Vec<SeriesPoint>, PersistError> {
         let series_name = key.series_name();
-        BlockingRead::run(&self.repo, move |repo| {
+        let max_points = query.effective_max_points() as usize;
+        let pending = self.core.pending_points(key, query.range);
+        let stored = BlockingRead::run(&self.core.repo, move |repo| {
             let id = repo
                 .find_series(PILLAR, None, &series_name)
                 .map_err(StoreBridge::error)?;
             let Some(id) = id else {
                 return Ok(Vec::new());
             };
-            let points = repo
-                .query_series(
-                    id,
-                    StoreBridge::range(query.range),
-                    query.effective_max_points() as usize,
-                )
-                .map_err(StoreBridge::error)?;
-            Ok(StoreBridge::points(points))
+            repo.query_series(id, StoreBridge::range(query.range), max_points)
+                .map_err(StoreBridge::error)
         })
-        .await
+        .await?;
+        Ok(StoreBridge::points(PendingMerge::points(
+            stored, pending, max_points,
+        )))
     }
 
     async fn record_process_usage(&self, rows: UsageTickRows) -> Result<(), PersistError> {
@@ -335,8 +623,25 @@ mod tests {
         SeriesKey::new(ResourceMetric::DiskReadBps, Some("C:[0]".into()))
     }
 
+    /// Records one tick and writes it at once.
+    async fn record_flushed(sink: &StoreMetricSink, samples: Vec<MetricSample>) {
+        sink.record(samples).await.expect("tick queued");
+        sink.flusher().flush().await.expect("tick written");
+    }
+
+    fn whole_range() -> HistoryQuery {
+        HistoryQuery::new(TimeRange::new(0, 10_000), 0)
+    }
+
+    fn values(points: Vec<SeriesPoint>) -> Vec<(i64, f64)> {
+        points.into_iter().map(|p| (p.ts_unix_ms, p.value)).collect()
+    }
+
+    /// No flush interval elapses within a test unless it waits for one.
+    const NEVER: Duration = Duration::from_secs(3600);
+
     #[tokio::test]
-    async fn samples_persist_to_raw_series() {
+    async fn samples_reach_the_store_only_when_flushed_but_are_readable_before() {
         let temp = TempStore::open().await;
         let sink = StoreMetricSink::new(temp.store.metrics());
         let memory = SeriesKey::new(ResourceMetric::MemoryUsedBytes, None);
@@ -350,26 +655,135 @@ mod tests {
             .await
             .unwrap();
 
+        assert!(temp.sample_values(&cpu().series_name()).is_empty());
+        assert_eq!(
+            values(sink.history(&cpu(), whole_range()).await.unwrap()),
+            [(1_000, 10.0), (2_000, 20.0)],
+            "history includes samples not written yet"
+        );
+        assert_eq!(sink.list_series().await.unwrap().len(), 2);
+
+        sink.flusher().flush().await.unwrap();
         assert_eq!(temp.sample_values("resources.cpu.total_pct"), [10.0, 20.0]);
         assert_eq!(temp.sample_values("resources.memory.used_bytes"), [1.0]);
+        assert_eq!(
+            values(sink.history(&cpu(), whole_range()).await.unwrap()),
+            [(1_000, 10.0), (2_000, 20.0)],
+            "written samples are not read twice"
+        );
+        assert_eq!(sink.list_series().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_flusher_writes_on_its_interval() {
+        let temp = TempStore::open().await;
+        let sink = StoreMetricSink::new(temp.store.metrics())
+            .with_checkpoints(temp.store.writer().clone())
+            .with_flush_interval(Duration::from_millis(20));
+        let shutdown = CancellationToken::new();
+        let flusher = tokio::spawn(sink.flusher().run(shutdown.clone()));
+
+        sink.record(vec![sample(&cpu(), 1.0, 1_000)]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while temp.sample_values(&cpu().series_name()).is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the timer writes the tick");
+
+        shutdown.cancel();
+        flusher.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_writes_waiting_samples_and_later_ticks_are_written_at_once() {
+        let temp = TempStore::open().await;
+        let sink = StoreMetricSink::new(temp.store.metrics()).with_flush_interval(NEVER);
+        let shutdown = CancellationToken::new();
+        let flusher = tokio::spawn(sink.flusher().run(shutdown.clone()));
+
+        sink.record(vec![sample(&cpu(), 1.0, 1_000)]).await.unwrap();
+        assert!(temp.sample_values(&cpu().series_name()).is_empty());
+        shutdown.cancel();
+        flusher.await.unwrap();
+        assert_eq!(temp.sample_values(&cpu().series_name()), [1.0]);
+
+        sink.record(vec![sample(&cpu(), 2.0, 2_000)]).await.unwrap();
+        assert_eq!(temp.sample_values(&cpu().series_name()), [1.0, 2.0]);
+    }
+
+    /// A kill drops what is in memory: everything written before it stays,
+    /// and only the samples of the open window are gone.
+    #[tokio::test]
+    async fn a_kill_loses_only_the_samples_of_the_open_window() {
+        let temp = TempStore::open().await;
+        let sink = StoreMetricSink::new(temp.store.metrics());
+        record_flushed(&sink, vec![sample(&cpu(), 1.0, 1_000)]).await;
+        sink.record(vec![sample(&cpu(), 2.0, 2_000)]).await.unwrap();
+        drop(sink);
+
+        let restarted = StoreMetricSink::new(temp.store.metrics());
+        assert_eq!(temp.sample_values(&cpu().series_name()), [1.0]);
+        assert_eq!(
+            values(restarted.history(&cpu(), whole_range()).await.unwrap()),
+            [(1_000, 1.0)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tick_that_fills_the_queue_is_written_before_record_returns() {
+        let temp = TempStore::open().await;
+        let sink = StoreMetricSink::new(temp.store.metrics());
+        let tick: Vec<_> = (0..MAX_PENDING_SAMPLES as i64)
+            .map(|i| sample(&cpu(), i as f64, 1_000 + i))
+            .collect();
+        sink.record(tick).await.unwrap();
+        assert_eq!(
+            temp.sample_values(&cpu().series_name()).len(),
+            MAX_PENDING_SAMPLES
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bad_timestamp_fails_its_tick_and_queues_none_of_it() {
+        let temp = TempStore::open().await;
+        let sink = StoreMetricSink::new(temp.store.metrics());
+        sink.record(vec![sample(&cpu(), 1.0, i64::MAX), sample(&disk(), 1.0, 1_000)])
+            .await
+            .expect_err("an unrepresentable timestamp fails the tick");
+        record_flushed(&sink, vec![sample(&cpu(), 2.0, 2_000)]).await;
+        assert!(temp.sample_values(&disk().series_name()).is_empty());
+        assert_eq!(temp.sample_values(&cpu().series_name()), [2.0]);
+    }
+
+    #[test]
+    fn waiting_points_replace_stored_ones_and_stay_within_max_points() {
+        let point = |ts_unix_ms, value| Point { ts_unix_ms, value };
+        let stored = vec![point(1, 1.0), point(2, 2.0), point(3, 3.0)];
+        let pending = BTreeMap::from([(3, 30.0), (4, 4.0)]);
+        assert_eq!(
+            PendingMerge::points(stored.clone(), pending.clone(), 10),
+            vec![point(1, 1.0), point(2, 2.0), point(3, 30.0), point(4, 4.0)]
+        );
+        let capped = PendingMerge::points(stored.clone(), pending, 3);
+        assert_eq!(capped.len(), 3);
+        assert_eq!(capped.first(), Some(&point(1, 1.0)));
+        assert_eq!(capped.last(), Some(&point(4, 4.0)));
+        assert_eq!(PendingMerge::points(stored.clone(), BTreeMap::new(), 2), stored);
     }
 
     #[tokio::test]
     async fn lists_series_and_reads_history_across_sink_restarts() {
         let temp = TempStore::open().await;
         let first = StoreMetricSink::new(temp.store.metrics());
-        first
-            .record(vec![
-                sample(&cpu(), 10.0, 1_000),
-                sample(&disk(), 5.5, 1_000),
-            ])
-            .await
-            .unwrap();
+        record_flushed(
+            &first,
+            vec![sample(&cpu(), 10.0, 1_000), sample(&disk(), 5.5, 1_000)],
+        )
+        .await;
         let restarted = StoreMetricSink::new(temp.store.metrics());
-        restarted
-            .record(vec![sample(&cpu(), 20.0, 2_000)])
-            .await
-            .unwrap();
+        record_flushed(&restarted, vec![sample(&cpu(), 20.0, 2_000)]).await;
 
         assert_eq!(
             restarted.list_series().await.unwrap(),
@@ -409,15 +823,13 @@ mod tests {
         );
         let gpu = SeriesKey::new(ResourceMetric::TemperatureCelsius, Some("GPU 0".into()));
         let first = StoreMetricSink::new(temp.store.metrics());
-        first
-            .record(vec![sample(&zone, 40.0, 1_000), sample(&gpu, 61.0, 1_000)])
-            .await
-            .unwrap();
+        record_flushed(
+            &first,
+            vec![sample(&zone, 40.0, 1_000), sample(&gpu, 61.0, 1_000)],
+        )
+        .await;
         let restarted = StoreMetricSink::new(temp.store.metrics());
-        restarted
-            .record(vec![sample(&zone, 41.0, 2_000)])
-            .await
-            .unwrap();
+        record_flushed(&restarted, vec![sample(&zone, 41.0, 2_000)]).await;
 
         assert_eq!(
             temp.sample_values("resources.sensor.temperature_c[Thermal zone (board)]"),
@@ -442,13 +854,12 @@ mod tests {
     async fn a_cached_series_pruned_by_retention_is_re_created_on_the_next_write() {
         let temp = TempStore::open().await;
         let sink = StoreMetricSink::new(temp.store.metrics());
-        sink.record(vec![
-            sample(&cpu(), 10.0, 1_000),
-            sample(&disk(), 1.0, 1_000),
-        ])
-        .await
-        .unwrap();
-        let cached = sink.series_ids.lock()[&disk()];
+        record_flushed(
+            &sink,
+            vec![sample(&cpu(), 10.0, 1_000), sample(&disk(), 1.0, 1_000)],
+        )
+        .await;
+        let cached = sink.core.series_ids.lock()[&disk()];
 
         temp.store
             .writer()
@@ -475,9 +886,13 @@ mod tests {
             sample(&disk(), 2.0, 2_000),
         ])
         .await
-        .expect("a stale cached id is re-created, not a failed tick");
+        .unwrap();
+        sink.flusher()
+            .flush()
+            .await
+            .expect("a stale cached id is re-created, not a failed write");
 
-        assert_ne!(sink.series_ids.lock()[&disk()], cached);
+        assert_ne!(sink.core.series_ids.lock()[&disk()], cached);
         assert_eq!(temp.sample_values(&disk().series_name()), [2.0]);
         assert_eq!(temp.sample_values(&cpu().series_name()), [10.0, 20.0]);
         assert_eq!(sink.list_series().await.unwrap().len(), 2);

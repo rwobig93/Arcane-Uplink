@@ -41,11 +41,13 @@
 //!
 //! ## What is written, and why
 //!
-//! Each simulated second is one `MetricsRepo::insert_samples` call carrying
-//! that second's 2000 samples, awaited to its commit - the same shape the
-//! agent's `StoreMetricSink::record` uses for one sampling tick. Earlier
-//! revisions enqueued one closure per row instead; a later change moved both the
-//! agent and this benchmark to the batched path.
+//! Two cadences are measured over the same samples. Per tick: each simulated
+//! second is one `MetricsRepo::insert_samples` call carrying that second's
+//! 2000 samples, awaited to its commit. Per window: the agent's
+//! `StoreMetricSink` queues ticks and its flusher writes them every 5 s as
+//! one `insert_samples` call, followed by `StoreWriter::passive_checkpoint`;
+//! that run does the same. Committing a window at once rewrites each series'
+//! leaf page once per window instead of once per tick.
 //!
 //! ## Where the time goes (measured)
 //!
@@ -80,17 +82,41 @@ fn to_unix_ms(ts: Timestamp) -> i64 {
     (ts.unix_timestamp_nanos() / 1_000_000) as i64
 }
 
-#[test]
-#[ignore = "benchmark: run explicitly, see module doc comment"]
-fn writer_sustains_2000_series_per_second_under_two_percent_cpu_budget() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("build current-thread runtime");
+/// How often the simulated hour's samples are committed.
+#[derive(Debug, Clone, Copy)]
+struct Cadence {
+    /// Simulated seconds of samples per commit.
+    seconds_per_commit: i64,
+    /// Run a passive WAL checkpoint after each commit.
+    checkpoint: bool,
+}
 
-    runtime.block_on(async move {
+impl Cadence {
+    const PER_TICK: Self = Self {
+        seconds_per_commit: 1,
+        checkpoint: false,
+    };
+
+    /// The agent's metric sink: a 5 s window and a passive checkpoint.
+    const SINK_WINDOW: Self = Self {
+        seconds_per_commit: 5,
+        checkpoint: true,
+    };
+
+    /// Writes the simulated hour at this cadence, prints wall-clock time,
+    /// process CPU and bytes written, and asserts the CPU budget.
+    fn run(self, label: &str) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread runtime");
+        runtime.block_on(self.run_async(label));
+    }
+
+    async fn run_async(self, label: &str) {
         let dir = tempfile::tempdir().expect("create tempdir");
-        let store = Store::open(StoreConfig::at_path(dir.path().join("bench.db")))
+        let db_path = dir.path().join("bench.db");
+        let store = Store::open(StoreConfig::at_path(&db_path))
             .await
             .expect("open store");
 
@@ -126,27 +152,38 @@ fn writer_sustains_2000_series_per_second_under_two_percent_cpu_budget() {
 
         let total_writes = SERIES_COUNT * SIMULATED_SECONDS;
         let metrics = store.metrics();
-        let db_path = dir.path().join("bench.db");
         let cpu_before = common::CpuTimes::now();
         let written_before = common::process_write_bytes();
         let started = Instant::now();
 
-        for second in 0..SIMULATED_SECONDS {
-            let ts = base + time::Duration::seconds(second);
-            let value = (second % 100) as f64;
-            let samples: Vec<Sample> = series_ids
-                .iter()
-                .map(|&series_id| Sample {
-                    series_id,
-                    ts,
-                    value,
+        let mut second = 0;
+        while second < SIMULATED_SECONDS {
+            let window = second..(second + self.seconds_per_commit).min(SIMULATED_SECONDS);
+            let samples: Vec<Sample> = window
+                .clone()
+                .flat_map(|second| {
+                    let ts = base + time::Duration::seconds(second);
+                    let value = (second % 100) as f64;
+                    series_ids.iter().map(move |&series_id| Sample {
+                        series_id,
+                        ts,
+                        value,
+                    })
                 })
                 .collect();
             let write = metrics
                 .insert_samples(samples)
                 .await
-                .expect("the second's batch commits");
+                .expect("the window's batch commits");
             assert!(write.is_complete(), "every bench series exists");
+            if self.checkpoint {
+                store
+                    .writer()
+                    .passive_checkpoint()
+                    .await
+                    .expect("passive checkpoint");
+            }
+            second = window.end;
         }
 
         let elapsed = started.elapsed();
@@ -158,13 +195,13 @@ fn writer_sustains_2000_series_per_second_under_two_percent_cpu_budget() {
         let rows_per_sec = total_writes as f64 / elapsed.as_secs_f64();
 
         println!(
-            "bench_writer: {total_writes} writes ({SERIES_COUNT} series x {SIMULATED_SECONDS} simulated seconds) \
-             in {elapsed:?} wall-clock ({rows_per_sec:.0} rows/s) => {cpu_percent_proxy:.4}% of a simulated \
+            "bench_writer [{label}]: {total_writes} writes ({SERIES_COUNT} series x {SIMULATED_SECONDS} simulated seconds, \
+             {self:?}) in {elapsed:?} wall-clock ({rows_per_sec:.0} rows/s) => {cpu_percent_proxy:.4}% of a simulated \
              {SIMULATED_SECONDS}s hour (budget: {CPU_BUDGET_PERCENT}%)"
         );
 
         println!(
-            "bench_writer: process {cpu} => {cpu_percent_real:.4}% of a simulated {SIMULATED_SECONDS}s hour; \
+            "bench_writer [{label}]: process {cpu} => {cpu_percent_real:.4}% of a simulated {SIMULATED_SECONDS}s hour; \
              wrote {:.1} MiB to storage; db {:.1} MiB + wal {:.1} MiB at the end",
             common::mib(written),
             common::mib(main_bytes),
@@ -176,5 +213,17 @@ fn writer_sustains_2000_series_per_second_under_two_percent_cpu_budget() {
             "writer CPU-time proxy {cpu_percent_proxy:.4}% exceeded the {CPU_BUDGET_PERCENT}% budget \
              (elapsed {elapsed:?} for {total_writes} writes)"
         );
-    });
+    }
+}
+
+#[test]
+#[ignore = "benchmark: run explicitly, see module doc comment"]
+fn writer_sustains_2000_series_per_second_under_two_percent_cpu_budget() {
+    Cadence::PER_TICK.run("per tick");
+}
+
+#[test]
+#[ignore = "benchmark: run explicitly, see module doc comment"]
+fn writer_sustains_2000_series_in_5_second_windows_under_two_percent_cpu_budget() {
+    Cadence::SINK_WINDOW.run("5 s window");
 }

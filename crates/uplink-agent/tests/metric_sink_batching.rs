@@ -1,23 +1,28 @@
-//! `StoreMetricSink` writes a whole sampling tick as one batched store write.
-//! These pin what batching must not cost: every sample still
-//! persists, samples keep their order, and a batch that fails is a failed
-//! tick - reported to the caller and, through the resources runtime, as a
-//! degraded collector - never a silent partial or dropped write.
+//! `StoreMetricSink` queues sampling ticks and writes them together as one
+//! batched store write. These pin what batching must not cost: every sample
+//! still persists, samples keep their order, the live feed does not wait for
+//! the store, and a batch that fails is reported to the caller and, through
+//! the resources runtime, as a degraded collector - never a silent partial
+//! write.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 use uplink_agent::runtime::persistence::StoreMetricSink;
 use uplink_collectors::error::SourceError;
 use uplink_collectors::resources::common::{MetricSample, MetricSink, ResourceSampler};
 use uplink_collectors::resources::service::build_parts;
-use uplink_collectors::service::PillarBuildContext;
+use uplink_collectors::service::{BackendContext, PillarBuildContext};
 use uplink_core::collector::{Collector, CollectorHealth, PrivilegeMode};
+use uplink_proto::query::{HistoryQuery, TimeRange};
 use uplink_proto::resources::{
-    CpuStats, MemoryStats, ProcessSort, ProcessStats, ResourceCapabilities, ResourceMetric,
-    ResourceSettings, ResourceSnapshot, SeriesKey, SystemStats,
+    Command, CpuStats, Event, MemoryStats, ProcessSort, ProcessStats, ReadCommand,
+    ResourceCapabilities, ResourceMetric, ResourceSettings, ResourceSnapshot, Response, SeriesKey,
+    SystemStats, Topic,
 };
 use uplink_store::{Store, StoreConfig};
 
@@ -47,6 +52,15 @@ impl TestStore {
 
     fn sink(&self) -> StoreMetricSink {
         StoreMetricSink::new(self.store.metrics())
+    }
+
+    /// A sink whose flusher runs every `interval` until the token is
+    /// cancelled.
+    fn flushed_sink(&self, interval: Duration) -> (Arc<StoreMetricSink>, CancellationToken) {
+        let sink = Arc::new(self.sink().with_flush_interval(interval));
+        let shutdown = CancellationToken::new();
+        tokio::spawn(sink.flusher().run(shutdown.clone()));
+        (sink, shutdown)
     }
 
     fn connection(path: &Path) -> rusqlite::Connection {
@@ -128,10 +142,11 @@ async fn every_sample_in_a_tick_persists() {
         .collect();
     let recorded = samples.len();
 
-    sink.record(samples).await.expect("the tick persists");
+    sink.record(samples).await.expect("the tick is queued");
     sink.record(vec![sample(&cpu(), 1.0, 1_000)])
         .await
-        .expect("a second tick persists");
+        .expect("a second tick is queued");
+    sink.flusher().flush().await.expect("both ticks persist");
 
     assert_eq!(
         store.raw_rows(),
@@ -162,6 +177,7 @@ async fn later_samples_for_the_same_series_and_timestamp_win() {
     ])
     .await
     .expect("first tick");
+    sink.flusher().flush().await.expect("first write");
     assert_eq!(
         store.values(&cpu().series_name()),
         [(1_000, 3.0), (2_000, 2.0)],
@@ -171,44 +187,130 @@ async fn later_samples_for_the_same_series_and_timestamp_win() {
     sink.record(vec![sample(&cpu(), 4.0, 2_000)])
         .await
         .expect("second tick");
+    sink.record(vec![sample(&cpu(), 5.0, 1_000)])
+        .await
+        .expect("third tick");
+    sink.flusher().flush().await.expect("second write");
     assert_eq!(
         store.values(&cpu().series_name()),
-        [(1_000, 3.0), (2_000, 4.0)],
-        "a later tick wins over an earlier one"
+        [(1_000, 5.0), (2_000, 4.0)],
+        "a later tick wins over an earlier one, written together or apart"
     );
 }
 
+/// A failed write loses its own window only; every tick recorded until a
+/// write commits again reports the failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_batch_fails_the_tick_and_writes_none_of_it() {
+async fn a_failed_write_fails_the_ticks_after_it_until_a_write_commits() {
     let store = TestStore::open().await;
     let sink = store.sink();
+    let flusher = sink.flusher();
     sink.record(vec![sample(&cpu(), 1.0, 1_000)])
         .await
         .expect("healthy tick");
+    flusher.flush().await.expect("healthy write");
 
     store.fail_sample_writes();
-    let err = sink
-        .record(vec![
-            sample(&cpu(), 2.0, 2_000),
-            sample(&disk(0), 2.0, 2_000),
-            sample(&disk(1), 2.0, 2_000),
-        ])
-        .await
-        .expect_err("a failed batch must fail the tick");
+    sink.record(vec![
+        sample(&cpu(), 2.0, 2_000),
+        sample(&disk(0), 2.0, 2_000),
+        sample(&disk(1), 2.0, 2_000),
+    ])
+    .await
+    .expect("the store is not touched yet");
+    let err = flusher.flush().await.expect_err("a failed batch fails its write");
     assert!(
         err.to_string().contains(INJECTED),
         "the failure names its cause: {err}"
     );
     assert_eq!(store.raw_rows(), 1, "no part of a failed batch persists");
+    let err = sink
+        .record(vec![sample(&cpu(), 3.0, 3_000)])
+        .await
+        .expect_err("the next tick reports the failed write");
+    assert!(err.to_string().contains(INJECTED), "{err}");
 
     store.restore_sample_writes();
-    sink.record(vec![sample(&cpu(), 3.0, 3_000)])
+    flusher.flush().await.expect("the sink recovers once the store does");
+    sink.record(vec![sample(&cpu(), 4.0, 4_000)])
         .await
-        .expect("the sink recovers once the store does");
+        .expect("ticks succeed again after a write commits");
+    flusher.flush().await.expect("write");
     assert_eq!(
         store.values(&cpu().series_name()),
-        [(1_000, 1.0), (3_000, 3.0)]
+        [(1_000, 1.0), (3_000, 3.0), (4_000, 4.0)],
+        "the tick reporting the failure was still queued"
     );
+}
+
+/// The live feed publishes every tick while none of them has reached the
+/// store, and history already includes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_subscribers_see_every_tick_before_it_is_written() {
+    let store = TestStore::open().await;
+    let (sink, shutdown) = store.flushed_sink(Duration::from_secs(3600));
+    let ctx = PillarBuildContext::in_memory(PrivilegeMode::Privileged);
+    let parts = build_parts(
+        &ctx,
+        Arc::clone(&sink) as Arc<dyn MetricSink>,
+        Box::new(FastSampler),
+        "resources.test",
+    )
+    .expect("the resources pillar builds");
+    let mut live = parts
+        .backend
+        .subscribe(
+            Topic::Snapshot {
+                interval_ms: 250,
+                include_processes: false,
+            },
+            &BackendContext::in_process(),
+        )
+        .await
+        .expect("subscribed");
+
+    let ticks = tokio::time::timeout(TIMEOUT, async {
+        let mut ticks = BTreeSet::new();
+        while ticks.len() < 3 {
+            let Some(Event::Snapshot(snapshot)) = live.recv().await else {
+                panic!("the live feed ended");
+            };
+            ticks.insert(snapshot.ts_unix_ms);
+        }
+        ticks
+    })
+    .await
+    .expect("three ticks reach the live feed");
+    assert_eq!(store.raw_rows(), 0, "nothing was written yet");
+
+    let first = *ticks.first().expect("a tick");
+    let query = HistoryQuery::new(TimeRange::new(first, first + 60_000), 0);
+    let Response::History(history) = parts
+        .backend
+        .handle(
+            Command::Read(ReadCommand::History {
+                series: cpu(),
+                query,
+            }),
+            &BackendContext::in_process(),
+        )
+        .await
+        .expect("history read")
+    else {
+        panic!("expected history");
+    };
+    let read: BTreeSet<i64> = history.points.iter().map(|p| p.ts_unix_ms).collect();
+    assert!(ticks.is_subset(&read), "history {read:?} misses ticks {ticks:?}");
+
+    shutdown.cancel();
+    tokio::time::timeout(TIMEOUT, async {
+        while store.raw_rows() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("stopping the flusher writes the queued ticks");
+    parts.collectors[0].stop().await.expect("the collector stops");
 }
 
 /// Samples instantly and always succeeds, so health reflects persistence only.
@@ -276,10 +378,11 @@ async fn wait_for(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_batch_marks_the_collector_degraded_until_a_batch_commits() {
     let store = TestStore::open().await;
+    let (sink, flusher) = store.flushed_sink(Duration::from_millis(100));
     let ctx = PillarBuildContext::in_memory(PrivilegeMode::Privileged);
     let parts = build_parts(
         &ctx,
-        Arc::new(store.sink()),
+        sink as Arc<dyn MetricSink>,
         Box::new(FastSampler),
         "resources.test",
     )
@@ -317,4 +420,5 @@ async fn a_failed_batch_marks_the_collector_degraded_until_a_batch_commits() {
         "the next committed batch clears the degradation"
     );
     collector.stop().await.expect("the collector stops");
+    flusher.cancel();
 }
