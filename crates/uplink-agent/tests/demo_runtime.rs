@@ -24,9 +24,14 @@ use uplink_proto::transport::{
 use uplink_proto::{alerts, host_changes, installs, network, reachability, resources};
 use uplink_store::StoreConfig;
 
-const NOW: i64 = 1_800_000_000_000;
 const DAY_MS: i64 = 86_400_000;
 const TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Reference time captured once per process and rounded to the day; it must follow the wall clock because the agent's startup retention pass prunes events older than 90 days against real time.
+fn now() -> i64 {
+    static NOW: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *NOW.get_or_init(|| uplink_core::time::now_unix_ms() / DAY_MS * DAY_MS)
+}
 
 struct ReadTier;
 
@@ -90,14 +95,14 @@ impl DemoAgent {
         let running = runtime
             .start(
                 builder,
-                DemoMode::factories(DemoClock::fixed(NOW)),
+                DemoMode::factories(DemoClock::fixed(now())),
                 &transport(),
                 &endpoint,
             )
             .await
             .unwrap();
         let sink = running.event_sink();
-        for draft in DemoSeed::event_drafts(NOW) {
+        for draft in DemoSeed::event_drafts(now()) {
             assert!(sink.emit(draft));
         }
         let stream = transport().connect(&endpoint).await.unwrap();
@@ -118,8 +123,8 @@ impl DemoAgent {
 
     /// The event log once the hub has written every seeded draft.
     async fn event_log(&self) -> Vec<events::EventRecord> {
-        let list = EventListQuery::new(TimeRange::new(NOW - 90 * DAY_MS, NOW + DAY_MS), 500);
-        let expected = DemoSeed::event_drafts(NOW).len();
+        let list = EventListQuery::new(TimeRange::new(now() - 90 * DAY_MS, now() + DAY_MS), 500);
+        let expected = DemoSeed::event_drafts(now()).len();
         let mut records = Vec::new();
         for _ in 0..100 {
             let events::Response::Events(found) = ask(
@@ -176,7 +181,7 @@ async fn run_demo_agent() -> (Answers, Vec<events::EventRecord>) {
 async fn history_and_incident_detail_are_populated() {
     let agent = DemoAgent::start().await;
     let conn = &agent.conn;
-    let range = TimeRange::new(NOW - DAY_MS, NOW);
+    let range = TimeRange::new(now() - DAY_MS, now());
 
     let resources::Response::History(history) = ask(
         conn,
@@ -212,7 +217,7 @@ async fn history_and_incident_detail_are_populated() {
     let installs::Response::Reliability(reliability) = ask(
         conn,
         installs::Command::Read(installs::ReadCommand::Reliability {
-            query: EventQuery::new(TimeRange::new(NOW - 30 * DAY_MS, NOW), 100),
+            query: EventQuery::new(TimeRange::new(now() - 30 * DAY_MS, now()), 100),
         }),
     )
     .await
@@ -224,7 +229,7 @@ async fn history_and_incident_detail_are_populated() {
     let installs::Response::Events(changes) = ask(
         conn,
         installs::Command::Read(installs::ReadCommand::Events {
-            query: EventQuery::new(TimeRange::new(NOW - 90 * DAY_MS, NOW), 100),
+            query: EventQuery::new(TimeRange::new(now() - 90 * DAY_MS, now()), 100),
             source: None,
         }),
     )
@@ -242,7 +247,7 @@ async fn history_and_incident_detail_are_populated() {
         conn,
         reachability::Command::Read(reachability::ReadCommand::Events {
             target_id: None,
-            query: EventQuery::new(TimeRange::new(NOW - 7 * DAY_MS, NOW), 100),
+            query: EventQuery::new(TimeRange::new(now() - 7 * DAY_MS, now()), 100),
         }),
     )
     .await
@@ -295,7 +300,7 @@ async fn every_pillar_answers_and_two_runs_are_identical() {
     let resources::Response::Snapshot(snapshot) = &first.snapshot else {
         panic!("expected a snapshot");
     };
-    assert_eq!(snapshot.ts_unix_ms, NOW);
+    assert_eq!(snapshot.ts_unix_ms, now());
     assert!(snapshot.top_processes.len() >= 5 && snapshot.pressure.is_some());
     assert!(!snapshot.gpus.is_empty() && !snapshot.temperatures.is_empty());
 

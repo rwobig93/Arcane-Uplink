@@ -1001,9 +1001,12 @@ async fn events_pillar_answers_list_and_unread_count_for_sunk_events() {
     };
     assert_eq!(count(&agent.conn).await, 0);
 
+    // A current timestamp: the retention pass the runtime starts with prunes
+    // events past the 90-day window, so an old one can vanish before it is
+    // counted.
     assert!(agent.running.event_sink().emit(EventDraft::new(
         EventKind::InstallAdded,
-        1_000,
+        uplink_core::time::now_unix_ms(),
         "Installed",
         "an app was installed",
     )));
