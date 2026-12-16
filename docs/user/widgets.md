@@ -42,6 +42,7 @@ The Network map widget shows the same world map as the Map tab on the **Network*
 - The whole world always fits the window. Resize the widget and the map, dots and arcs scale with it
 - The map does not pan, zoom or show details on hover. Drag it to move the widget and right-click it for the widget menu. For details, open the Map tab on the Network page
 - Without a home location there are no arcs. Set one on the Network page
+- Map dots fade in when a server appears and fade out when it goes away. They show instantly when reduced motion is on
 - The widget uses the Network page's live data, so it adds no data feed of its own. While a map widget shows, Arcane Uplink keeps receiving live network data even when the Network page is not open
 - If live data stops, the widget keeps the last map and shows why at the bottom
 
