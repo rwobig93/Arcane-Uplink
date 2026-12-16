@@ -12,19 +12,25 @@
 //! insert; the stored record is published on `Topic::Stream` and routed by
 //! criticality ([`EventRouter`]).
 //!
-//! A batch the store refuses is streamed and routed at once with negative
-//! ids (stored ids are positive) and queued for writing. The queue is
-//! retried with backoff ahead of any newer batch, so rows are stored in
-//! arrival order and a record is never streamed twice; once rows are stored
-//! every user is sent `ReadStateChanged` so the app reloads them. Past
-//! [`PENDING_CAPACITY`] the oldest queued rows are dropped and counted.
+//! A batch the store refuses is queued for writing and streamed and routed
+//! at once with negative ids (stored ids are positive). While queued, a
+//! draft repeating the `dedup_key` of a queued row inside the dedup window
+//! is dropped before it streams, as the store would drop it; a repeat of a
+//! row the store already holds still streams once and is dropped when the
+//! queue is written. The queue is retried with backoff ahead of any newer
+//! batch, so rows are stored in arrival order and a queued record is never
+//! streamed again once stored. Only when the queue is empty is every user
+//! sent `ReadStateChanged`, so the app's reload from the store never hides
+//! rows still waiting. Past [`PENDING_CAPACITY`] the oldest queued rows are
+//! dropped and counted.
 //!
 //! Unread counts are per user, so the hub never publishes a count. It bumps
 //! a generation counter whenever any user's count may have changed (an
 //! unread-tracking append, or a mark command) and each `Topic::UnreadCount`
 //! subscription recomputes its own user's count from that.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -113,29 +119,87 @@ pub struct EventsHub {
     unpersisted_ids: AtomicI64,
 }
 
+/// What became of one row handed to [`EventsHub::persist`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Persisted {
+    Stored(i64),
+    Queued,
+    /// A repeat inside the dedup window, of a stored or a queued row.
+    Repeat,
+}
+
 /// Rows the store has not accepted yet, oldest first, and when to retry.
 struct PendingQueue {
     rows: VecDeque<NewEvent>,
+    /// Timestamps of the queued rows per `dedup_key`; holds only keys of
+    /// queued rows, so it is bounded by [`PENDING_CAPACITY`].
+    keys: HashMap<String, Vec<i64>>,
+    dedup_window_ms: i64,
     delay: Duration,
     retry_at: Option<Instant>,
 }
 
 impl PendingQueue {
-    fn new() -> Self {
+    fn new(dedup_window_ms: i64) -> Self {
         Self {
             rows: VecDeque::new(),
+            keys: HashMap::new(),
+            dedup_window_ms,
             delay: RETRY_INITIAL_DELAY,
             retry_at: None,
         }
     }
 
-    /// Appends `rows`, dropping the oldest past [`PENDING_CAPACITY`]; returns
-    /// how many were dropped.
-    fn push(&mut self, rows: Vec<NewEvent>) -> usize {
-        self.rows.extend(rows);
+    /// Appends each of `rows` unless it repeats a queued row (or an earlier
+    /// one of `rows`) the way the store's dedup would, then drops the oldest
+    /// past [`PENDING_CAPACITY`]. Returns the outcome per row and how many
+    /// were dropped for capacity.
+    fn push(&mut self, rows: Vec<NewEvent>) -> (Vec<Persisted>, usize) {
+        let mut outcomes = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(key) = &row.dedup_key {
+                if self.repeats(key, row.ts_unix_ms) {
+                    outcomes.push(Persisted::Repeat);
+                    continue;
+                }
+                self.keys
+                    .entry(key.clone())
+                    .or_default()
+                    .push(row.ts_unix_ms);
+            }
+            outcomes.push(Persisted::Queued);
+            self.rows.push_back(row);
+        }
         let excess = self.rows.len().saturating_sub(PENDING_CAPACITY);
-        self.rows.drain(..excess);
-        excess
+        self.remove_oldest(excess);
+        (outcomes, excess)
+    }
+
+    /// Mirrors the store: a queued row with `key` at or after
+    /// `ts_unix_ms - window` makes this a repeat.
+    fn repeats(&self, key: &str, ts_unix_ms: i64) -> bool {
+        let since = ts_unix_ms.saturating_sub(self.dedup_window_ms.max(0));
+        self.keys
+            .get(key)
+            .is_some_and(|stamps| stamps.iter().any(|&stamp| stamp >= since))
+    }
+
+    fn remove_oldest(&mut self, count: usize) {
+        let count = count.min(self.rows.len());
+        for row in self.rows.drain(..count) {
+            let Some(key) = row.dedup_key else {
+                continue;
+            };
+            if let Entry::Occupied(mut entry) = self.keys.entry(key) {
+                let stamps = entry.get_mut();
+                if let Some(index) = stamps.iter().position(|&stamp| stamp == row.ts_unix_ms) {
+                    stamps.swap_remove(index);
+                }
+                if stamps.is_empty() {
+                    entry.remove();
+                }
+            }
+        }
     }
 
     fn due(&self, now: Instant) -> bool {
@@ -160,6 +224,7 @@ impl EventsHub {
             .settings
             .load_or_default(&settings_key(PILLAR, SETTINGS_NAME))
             .await?;
+        let dedup_window_ms = i64::try_from(deps.dedup_window.as_millis()).unwrap_or(i64::MAX);
         Ok(Arc::new(Self {
             repo: deps.repo,
             names: EventNames::new(deps.settings.clone()),
@@ -169,14 +234,14 @@ impl EventsHub {
             settings: RwLock::new(settings),
             config_lock: AsyncMutex::new(()),
             router: EventRouter::new(deps.alerts),
-            dedup_window_ms: i64::try_from(deps.dedup_window.as_millis()).unwrap_or(i64::MAX),
+            dedup_window_ms,
             stream: broadcast::channel(STREAM_BUFFER).0,
             read_changes: broadcast::channel(STREAM_BUFFER).0,
             generation: watch::channel(0).0,
             known_users: Mutex::new(HashSet::new()),
             store_dropped: AtomicU64::new(0),
             write_order: AsyncMutex::new(()),
-            pending: Mutex::new(PendingQueue::new()),
+            pending: Mutex::new(PendingQueue::new(dedup_window_ms)),
             pending_depth: AtomicUsize::new(0),
             unpersisted_ids: AtomicI64::new(0),
         }))
@@ -296,24 +361,20 @@ impl EventsHub {
             .iter()
             .map(|(draft, criticality)| EventCodec::new_event(draft, *criticality))
             .collect();
-        let ids = self.persist(rows).await;
+        let outcomes = self.persist(rows).await;
 
-        let records: Vec<EventRecord> = match ids {
-            Some(ids) => accepted
-                .into_iter()
-                .zip(ids)
-                .filter_map(|((draft, criticality), id)| {
-                    id.map(|id| EventCodec::appended(id, draft, criticality))
-                })
-                .collect(),
-            None => accepted
-                .into_iter()
-                .map(|(draft, criticality)| {
-                    let id = self.unpersisted_ids.fetch_sub(1, Ordering::Relaxed) - 1;
-                    EventCodec::appended(id, draft, criticality)
-                })
-                .collect(),
-        };
+        let records: Vec<EventRecord> = accepted
+            .into_iter()
+            .zip(outcomes)
+            .filter_map(|((draft, criticality), outcome)| {
+                let id = match outcome {
+                    Persisted::Stored(id) => id,
+                    Persisted::Queued => self.unpersisted_ids.fetch_sub(1, Ordering::Relaxed) - 1,
+                    Persisted::Repeat => return None,
+                };
+                Some(EventCodec::appended(id, draft, criticality))
+            })
+            .collect();
         if records
             .iter()
             .any(|record| record.id > 0 && record.criticality.tracks_read_state())
@@ -327,25 +388,26 @@ impl EventsHub {
         records
     }
 
-    /// Writes `rows` behind anything already queued. `None` means the store
-    /// did not take them and they are queued instead.
-    async fn persist(&self, rows: Vec<NewEvent>) -> Option<Vec<Option<i64>>> {
+    /// Writes `rows` behind anything already queued; one outcome per row.
+    /// When the store does not take them they are queued instead.
+    async fn persist(&self, rows: Vec<NewEvent>) -> Vec<Persisted> {
         let _order = self.write_order.lock().await;
         if self.has_pending() && !self.flush_pending(false).await {
-            self.enqueue(rows);
-            return None;
+            return self.enqueue(rows);
         }
         match self
             .repo
             .insert_many_deduped(rows.clone(), self.dedup_window_ms)
             .await
         {
-            Ok(ids) => Some(ids),
+            Ok(ids) => ids
+                .into_iter()
+                .map(|id| id.map_or(Persisted::Repeat, Persisted::Stored))
+                .collect(),
             Err(err) => {
                 tracing::warn!(%err, size = rows.len(), "failed to record events, queued for retry");
                 self.pending.lock().failed(Instant::now());
-                self.enqueue(rows);
-                None
+                self.enqueue(rows)
             }
         }
     }
@@ -354,9 +416,9 @@ impl EventsHub {
         !self.pending.lock().rows.is_empty()
     }
 
-    fn enqueue(&self, rows: Vec<NewEvent>) {
+    fn enqueue(&self, rows: Vec<NewEvent>) -> Vec<Persisted> {
         let mut pending = self.pending.lock();
-        let dropped = pending.push(rows);
+        let (outcomes, dropped) = pending.push(rows);
         self.pending_depth
             .store(pending.rows.len(), Ordering::Relaxed);
         if dropped > 0 {
@@ -364,6 +426,7 @@ impl EventsHub {
                 .fetch_add(dropped as u64, Ordering::Relaxed);
             tracing::warn!(dropped, "event retry queue full, oldest events dropped");
         }
+        outcomes
     }
 
     /// Writes queued rows when the backoff has elapsed, or at once with
@@ -397,8 +460,7 @@ impl EventsHub {
             {
                 Ok(_) => {
                     let mut pending = self.pending.lock();
-                    let done = size.min(pending.rows.len());
-                    pending.rows.drain(..done);
+                    pending.remove_oldest(size);
                     self.pending_depth
                         .store(pending.rows.len(), Ordering::Relaxed);
                     wrote = true;
@@ -412,15 +474,18 @@ impl EventsHub {
         };
         if emptied {
             self.pending.lock().recovered();
-        }
-        if wrote {
-            self.announce_stored();
+            // A reload while rows are still queued would drop them from the
+            // app's list, so rows stored by an earlier partial flush wait for
+            // this announce too.
+            if wrote {
+                self.announce_stored();
+            }
         }
         emptied
     }
 
-    /// Queued rows are now stored: every user's subscription reloads, since
-    /// the copies streamed earlier carried no stored id.
+    /// Every queued row is now stored: every user's subscription reloads,
+    /// since the copies streamed earlier carried no stored id.
     fn announce_stored(&self) {
         self.bump_generation();
         let users: Vec<UserKey> = self.known_users.lock().iter().cloned().collect();
@@ -1574,6 +1639,19 @@ mod tests {
                 .execute_batch("DROP TRIGGER block_events;")
                 .expect("drop trigger");
         }
+
+        /// Lets every insert through except of a row titled `title`, which
+        /// fails the whole write it is part of.
+        fn narrow_to(&self, title: &str) {
+            self.0
+                .execute_batch(&format!(
+                    "DROP TRIGGER block_events;
+                     CREATE TRIGGER block_events BEFORE INSERT ON events
+                     WHEN NEW.title = '{title}'
+                     BEGIN SELECT RAISE(ABORT, 'blocked'); END;"
+                ))
+                .expect("narrow trigger");
+        }
     }
 
     #[tokio::test]
@@ -1711,6 +1789,122 @@ mod tests {
         assert!(stream.try_recv().is_err(), "each record streams once");
         shutdown.cancel();
         run.await.expect("no panic");
+    }
+
+    fn keyed(title: &str, ts_unix_ms: i64) -> EventDraft {
+        EventDraft {
+            ts_unix_ms,
+            ..titled(EventKind::InstallFailed, title)
+        }
+        .with_dedup_key("install:k")
+    }
+
+    #[tokio::test]
+    async fn repeats_of_a_queued_key_are_dropped_before_they_stream() {
+        let fixture = Fixture::open().await;
+        fixture
+            .hub
+            .set_settings({
+                let mut settings = fixture.hub.settings();
+                settings.kinds.insert(
+                    EventKind::InstallFailed,
+                    KindSetting::new(true, Criticality::Alert),
+                );
+                settings
+            })
+            .await
+            .expect("settings");
+        let block = WriteBlock::engage(&fixture);
+        let hub = fixture.hub.clone();
+        let mut stream = hub.subscribe_stream();
+        let window = i64::try_from(DEFAULT_DEDUP_WINDOW.as_millis()).expect("window");
+
+        let first = hub
+            .record_batch(vec![keyed("one", 1_000), keyed("repeat in batch", 2_000)])
+            .await;
+        let later = hub.record(keyed("repeat later", 3_000)).await;
+        let outside = hub.record(keyed("outside window", 1_000 + window + 1)).await;
+
+        assert_eq!(first.len(), 1);
+        assert!(first[0].id < 0);
+        assert_eq!(later, None);
+        assert!(outside.is_some_and(|record| record.id < 0));
+        assert_eq!(stream.recv().await.expect("streamed").title, "one");
+        assert_eq!(stream.recv().await.expect("streamed").title, "outside window");
+        assert!(stream.try_recv().is_err(), "repeats are not streamed");
+        let raised: Vec<String> = fixture
+            .alerts
+            .raised()
+            .into_iter()
+            .map(|alert| alert.name)
+            .collect();
+        assert_eq!(raised, ["one", "outside window"]);
+        assert_eq!(hub.pending_depth(), 2);
+
+        block.release();
+        hub.retry_pending(true).await;
+        assert_eq!(stored_titles(&fixture), ["one", "outside window"]);
+        assert!(hub.pending.lock().keys.is_empty());
+        assert!(
+            hub.record(keyed("after recovery", 3_000)).await.is_none(),
+            "the store dedups once the queue is written"
+        );
+    }
+
+    #[test]
+    fn queued_keys_leave_the_dedup_set_with_their_rows() {
+        let mut queue = PendingQueue::new(600);
+        let row = |ts_unix_ms| NewEvent {
+            ts_unix_ms,
+            dedup_key: Some("k".into()),
+            ..EventCodec::new_event(&draft(EventKind::InstallAdded), Criticality::Event)
+        };
+
+        let (outcomes, dropped) = queue.push(vec![row(1_000), row(1_500), row(2_000)]);
+        assert_eq!(
+            outcomes,
+            [Persisted::Queued, Persisted::Repeat, Persisted::Queued]
+        );
+        assert_eq!(dropped, 0);
+        assert!(queue.repeats("k", 2_500));
+        queue.remove_oldest(1);
+        assert_eq!(queue.keys["k"], [2_000]);
+        assert!(!queue.repeats("k", 2_601));
+        queue.remove_oldest(1);
+        assert!(queue.keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_partial_flush_does_not_reload_while_rows_are_still_queued() {
+        let fixture = Fixture::open().await;
+        let hub = fixture.hub.clone();
+        hub.ensure_user(&user("unix:1")).await.expect("user");
+        let block = WriteBlock::engage(&fixture);
+        let mut reloads = hub.subscribe_read_changes();
+        let total = RETRY_CHUNK + 10;
+        hub.record_batch(
+            (0..total)
+                .map(|index| titled(EventKind::InstallAdded, &format!("e{index}")))
+                .collect(),
+        )
+        .await;
+        assert_eq!(hub.pending_depth(), total);
+
+        block.narrow_to(&format!("e{}", RETRY_CHUNK + 5));
+        hub.retry_pending(true).await;
+        assert_eq!(stored_titles(&fixture).len(), RETRY_CHUNK);
+        assert_eq!(hub.pending_depth(), 10);
+        assert!(
+            reloads.try_recv().is_err(),
+            "a reload now would hide the rows still queued"
+        );
+
+        block.release();
+        hub.retry_pending(true).await;
+        assert_eq!(hub.pending_depth(), 0);
+        assert_eq!(stored_titles(&fixture).len(), total);
+        assert_eq!(reloads.try_recv().expect("reload"), user("unix:1"));
+        assert!(reloads.try_recv().is_err(), "one reload once the queue is empty");
     }
 
     #[tokio::test]
