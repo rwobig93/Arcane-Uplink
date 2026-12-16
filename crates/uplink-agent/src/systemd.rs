@@ -3,8 +3,10 @@
 //! agent-requested stop. A restart request exits 75, which
 //! `Restart=on-failure` turns into a restart.
 
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use sd_notify::NotifyState;
 use uplink_core::collector::PrivilegeMode;
@@ -25,6 +27,39 @@ use crate::shutdown::{ShutdownSignal, StopReason};
 fn notify(states: &[NotifyState<'_>]) {
     if let Err(err) = sd_notify::notify(states) {
         tracing::warn!(%err, "sd_notify failed");
+    }
+}
+
+/// How often the start-up timeout is pushed out while the store opens.
+const START_EXTEND_EVERY: Duration = Duration::from_secs(20);
+/// How far each push moves the start-up timeout from now.
+const START_EXTEND_BY: Duration = Duration::from_secs(60);
+
+/// The `sd_notify` line that moves the start-up deadline `by` from now.
+fn extend_timeout_message(by: Duration) -> String {
+    format!("EXTEND_TIMEOUT_USEC={}", by.as_micros())
+}
+
+fn notify_extend_timeout(by: Duration) {
+    notify(&[NotifyState::Custom(&extend_timeout_message(by))]);
+}
+
+/// Drives `work` while calling `extend(by)` at once and then every `every`,
+/// so a long start (a store conversion) is not cut off by the unit's start
+/// timeout. Stops extending when `work` ends.
+async fn with_start_extension<T>(
+    work: impl Future<Output = T>,
+    every: Duration,
+    by: Duration,
+    mut extend: impl FnMut(Duration),
+) -> T {
+    tokio::pin!(work);
+    let mut ticker = tokio::time::interval(every);
+    loop {
+        tokio::select! {
+            output = &mut work => return output,
+            _ = ticker.tick() => extend(by),
+        }
     }
 }
 
@@ -71,16 +106,21 @@ pub fn run(options: RunOptions) -> anyhow::Result<StopReason> {
             .log_control(Arc::clone(&log_control))
             .shutdown(Arc::new(stop.clone()));
         let started = async {
-            Runtime::open(
-                RuntimeConfig::resolve_with_override(
-                    PrivilegeMode::Privileged,
-                    options.data_dir.clone(),
-                )?,
-                default_secret_store()?,
+            let config = RuntimeConfig::resolve_with_override(
+                PrivilegeMode::Privileged,
+                options.data_dir.clone(),
+            )?;
+            let secrets = default_secret_store()?;
+            let opened = with_start_extension(
+                Runtime::open(config, secrets),
+                START_EXTEND_EVERY,
+                START_EXTEND_BY,
+                notify_extend_timeout,
             )
-            .await?
-            .start(builder, PillarFactories::platform(), &transport, &endpoint)
-            .await
+            .await?;
+            opened
+                .start(builder, PillarFactories::platform(), &transport, &endpoint)
+                .await
         };
         let running = match started.await {
             Ok(running) => running,
@@ -113,4 +153,35 @@ pub fn run(options: RunOptions) -> anyhow::Result<StopReason> {
         running.shutdown_for(reason).await?;
         Ok(reason)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_extension_message_carries_microseconds() {
+        assert_eq!(
+            extend_timeout_message(Duration::from_secs(60)),
+            "EXTEND_TIMEOUT_USEC=60000000"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_start_is_extended_repeatedly_and_returns_its_output() {
+        let mut pushes = Vec::new();
+        let out = with_start_extension(
+            async {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                7
+            },
+            Duration::from_millis(20),
+            Duration::from_secs(60),
+            |by| pushes.push(by),
+        )
+        .await;
+        assert_eq!(out, 7);
+        assert!(pushes.len() >= 3, "{} pushes", pushes.len());
+        assert!(pushes.iter().all(|by| *by == Duration::from_secs(60)));
+    }
 }

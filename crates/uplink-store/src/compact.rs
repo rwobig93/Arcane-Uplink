@@ -171,6 +171,15 @@ impl Compactor {
                 available_bytes,
             });
         }
+        // SQLite builds the VACUUM copy in its temp directory, which is often
+        // a small RAM-backed volume apart from the database folder.
+        let temp_available = (self.free_space)(&std::env::temp_dir());
+        if temp_available.is_none_or(|available| available < bytes_before) {
+            return Ok(CompactOutcome::LowDisk {
+                needed_bytes: bytes_before,
+                available_bytes: temp_available,
+            });
+        }
 
         progress(CompactPhase::Compacting);
         let started = Instant::now();
@@ -489,6 +498,36 @@ mod tests {
             )
             .expect("count");
         assert_eq!(kept, 10);
+    }
+
+    #[tokio::test]
+    async fn a_short_temp_directory_skips_the_compaction() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("store.db");
+        legacy_store(&path);
+        let store = Store::open(StoreConfig::at_path(&path))
+            .await
+            .expect("open");
+        let temp = std::env::temp_dir();
+        let folder = path.parent().expect("parent").to_path_buf();
+        assert_ne!(temp, folder);
+        let free_space: FreeSpace =
+            Arc::new(move |p| Some(if p == folder.as_path() { PLENTY } else { 0 }));
+        let outcome = Compactor::on_demand(free_space)
+            .compact(store.writer(), &path, |_| {})
+            .await
+            .expect("checked");
+        assert!(
+            matches!(
+                outcome,
+                CompactOutcome::LowDisk {
+                    available_bytes: Some(0),
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(reader_i64(&store, "PRAGMA auto_vacuum"), 0);
     }
 
     #[tokio::test]
