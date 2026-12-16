@@ -192,12 +192,7 @@ impl TimelineState {
         self.range = self.preset.window_ending_at(now_ms);
     }
 
-    pub fn set_events(
-        &mut self,
-        mut events: Vec<EventRecord>,
-        capped: bool,
-        clock: &MotionClock,
-    ) {
+    pub fn set_events(&mut self, mut events: Vec<EventRecord>, capped: bool, clock: &MotionClock) {
         events.sort_by_key(newest_first_key);
         self.events = events;
         self.capped = capped;

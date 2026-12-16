@@ -875,7 +875,10 @@ mod tests {
         sink.flusher().flush().await.unwrap();
         let stored = temp.sample_values(&cpu().series_name());
         assert_eq!(stored.len(), MAX_PENDING_SAMPLES + MAX_HELD_SAMPLES);
-        assert!(!stored.contains(&(next as f64)), "the oldest waiting sample was dropped");
+        assert!(
+            !stored.contains(&(next as f64)),
+            "the oldest waiting sample was dropped"
+        );
         sink.record(cpu_tick(0, 1))
             .await
             .expect("a tick after the backlog committed succeeds");
@@ -889,9 +892,12 @@ mod tests {
             .with_flush_interval(NEVER)
             .with_rollup_hold(hold.clone());
         assert_eq!(hold.oldest(), None);
-        sink.record(vec![sample(&cpu(), 1.0, 5_000), sample(&disk(), 1.0, 3_000)])
-            .await
-            .unwrap();
+        sink.record(vec![
+            sample(&cpu(), 1.0, 5_000),
+            sample(&disk(), 1.0, 3_000),
+        ])
+        .await
+        .unwrap();
         assert_eq!(hold.oldest(), Some(3_000));
 
         let release = stall_writer(&temp).await;

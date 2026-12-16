@@ -822,7 +822,11 @@ mod tests {
             .rollup_row("rollup_1m", id, BASE + MINUTE_MS)
             .expect("read rollup row")
             .expect("minute rolled once its samples committed");
-        assert_eq!((row.0, row.1, row.3), (2.0, 9.0, 9.0), "the late sample counts");
+        assert_eq!(
+            (row.0, row.1, row.3),
+            (2.0, 9.0, 9.0),
+            "the late sample counts"
+        );
     }
 
     #[tokio::test]

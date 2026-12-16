@@ -1823,14 +1823,19 @@ mod tests {
             .record_batch(vec![keyed("one", 1_000), keyed("repeat in batch", 2_000)])
             .await;
         let later = hub.record(keyed("repeat later", 3_000)).await;
-        let outside = hub.record(keyed("outside window", 1_000 + window + 1)).await;
+        let outside = hub
+            .record(keyed("outside window", 1_000 + window + 1))
+            .await;
 
         assert_eq!(first.len(), 1);
         assert!(first[0].id < 0);
         assert_eq!(later, None);
         assert!(outside.is_some_and(|record| record.id < 0));
         assert_eq!(stream.recv().await.expect("streamed").title, "one");
-        assert_eq!(stream.recv().await.expect("streamed").title, "outside window");
+        assert_eq!(
+            stream.recv().await.expect("streamed").title,
+            "outside window"
+        );
         assert!(stream.try_recv().is_err(), "repeats are not streamed");
         let raised: Vec<String> = fixture
             .alerts
@@ -1904,7 +1909,10 @@ mod tests {
         assert_eq!(hub.pending_depth(), 0);
         assert_eq!(stored_titles(&fixture).len(), total);
         assert_eq!(reloads.try_recv().expect("reload"), user("unix:1"));
-        assert!(reloads.try_recv().is_err(), "one reload once the queue is empty");
+        assert!(
+            reloads.try_recv().is_err(),
+            "one reload once the queue is empty"
+        );
     }
 
     #[tokio::test]
