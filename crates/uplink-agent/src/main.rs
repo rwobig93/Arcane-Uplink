@@ -9,7 +9,6 @@ use uplink_agent::logging;
 use uplink_agent::run;
 use uplink_agent::shutdown::StopReason;
 
-
 fn main() -> ExitCode {
     if let Err(error) = uplink_core::dll_search::harden() {
         eprintln!("uplink-agent: DLL search-order hardening failed: {error}");
@@ -97,4 +96,3 @@ fn update_helper() -> anyhow::Result<()> {
 fn update_helper() -> anyhow::Result<()> {
     anyhow::bail!("update-helper is only available on Linux")
 }
-

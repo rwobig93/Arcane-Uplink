@@ -12,8 +12,7 @@ use tokio::sync::mpsc;
 use uplink_core::collector::{CollectorRegistry, PrivilegeMode};
 use uplink_proto::agent::{
     AgentStatus, CollectorStatus, Command, CompactionView, ConfigureCommand, Event, GeoIpView,
-    LocalApiToken, LogLevel, ReadCommand, Response, StorageSettings, Topic,
-    MIN_STATUS_INTERVAL_MS,
+    LocalApiToken, LogLevel, ReadCommand, Response, StorageSettings, Topic, MIN_STATUS_INTERVAL_MS,
 };
 use uplink_proto::error::{ErrorCode, RemoteError};
 

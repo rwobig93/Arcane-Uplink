@@ -266,12 +266,18 @@ impl Runtime {
         tasks.adopt("store-maintenance", maintenance);
         // Shutdown cancels this after the collectors stop, and the drain
         // joins it before the final checkpoint, so its last write is kept.
-        tasks.spawn("resource-samples", metric_flusher.run(self.shutdown.clone()));
-        tasks.spawn("events-drain", events_hub.clone().run_logging_drops(
-            event_drafts,
-            self.shutdown.clone(),
-            Some(events.drop_counter()),
-        ));
+        tasks.spawn(
+            "resource-samples",
+            metric_flusher.run(self.shutdown.clone()),
+        );
+        tasks.spawn(
+            "events-drain",
+            events_hub.clone().run_logging_drops(
+                event_drafts,
+                self.shutdown.clone(),
+                Some(events.drop_counter()),
+            ),
+        );
         service_events
             .record_start(mode, uplink_core::time::now_unix_ms())
             .await;
@@ -301,11 +307,14 @@ impl Runtime {
         );
         tasks.spawn("geoip", Arc::clone(&geoip).run(self.shutdown.clone()));
         if self.config.update_checks {
-            tasks.spawn("updates", updates.run(
-                crate::updates::tick_hooks(),
-                crate::updates::TICK_INTERVAL,
-                self.shutdown.clone(),
-            ));
+            tasks.spawn(
+                "updates",
+                updates.run(
+                    crate::updates::tick_hooks(),
+                    crate::updates::TICK_INTERVAL,
+                    self.shutdown.clone(),
+                ),
+            );
         }
         Ok(RunningRuntime {
             agent,

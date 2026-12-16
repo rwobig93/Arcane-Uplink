@@ -154,13 +154,32 @@ impl Seed {
             hour += HOUR_MS;
         }
 
-        self.seed_rollup(store, "rollup_1m", self.rollup_1m_start_ms(), DAY_MS, MINUTE_MS)
-            .await;
-        self.seed_rollup(store, "rollup_1h", self.rollup_1h_start_ms(), 30 * DAY_MS, HOUR_MS)
-            .await;
+        self.seed_rollup(
+            store,
+            "rollup_1m",
+            self.rollup_1m_start_ms(),
+            DAY_MS,
+            MINUTE_MS,
+        )
+        .await;
+        self.seed_rollup(
+            store,
+            "rollup_1h",
+            self.rollup_1h_start_ms(),
+            30 * DAY_MS,
+            HOUR_MS,
+        )
+        .await;
     }
 
-    async fn seed_rollup(&self, store: &Store, table: &'static str, from: i64, chunk: i64, step: i64) {
+    async fn seed_rollup(
+        &self,
+        store: &Store,
+        table: &'static str,
+        from: i64,
+        chunk: i64,
+        step: i64,
+    ) {
         let mut start = from;
         while start < self.end_ms {
             let chunk_end = (start + chunk).min(self.end_ms);
@@ -239,7 +258,13 @@ async fn with_probe<T>(
     (result, elapsed, cpu, stats)
 }
 
-fn report(label: &str, elapsed: Duration, cpu: common::CpuTimes, probe: &ProbeStats, db_path: &Path) {
+fn report(
+    label: &str,
+    elapsed: Duration,
+    cpu: common::CpuTimes,
+    probe: &ProbeStats,
+    db_path: &Path,
+) {
     let (live, file) = sizes(db_path);
     println!(
         "bench_maintenance: {label}: {:.2}s wall, {cpu}; probe max wait {:.3}s over {} writes; live {:.1} MiB, file {:.1} MiB",
@@ -451,11 +476,12 @@ fn print_query_plans(db_path: &Path, seed: &Seed) {
         for detail in details {
             // `sm` is `series_metadata`, one row per series, driving per-series seeks.
             let series_driver = detail == "SCAN sm" || detail.starts_with("SCAN sm ");
-            let flag = if !series_driver && (detail.starts_with("SCAN") || detail.contains(" SCAN ")) {
-                "   <-- SCAN"
-            } else {
-                ""
-            };
+            let flag =
+                if !series_driver && (detail.starts_with("SCAN") || detail.contains(" SCAN ")) {
+                    "   <-- SCAN"
+                } else {
+                    ""
+                };
             println!("    {detail}{flag}");
         }
     }

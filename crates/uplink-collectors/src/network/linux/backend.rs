@@ -30,9 +30,8 @@ use super::procfs::ProcFs;
 use super::sockets::SocketTableSource;
 use crate::network::common::{
     forward_activity, ActivityLag, DnsObserver, FlowPersistence, FlowSource, HeldRowCap,
-    PendingIdentities, PersistHealth,
-    PersistJob, PersistQueue, PersistReport, PersistTotals, PERSIST_DRAIN_TIMEOUT,
-    PERSIST_QUEUE_CAPACITY,
+    PendingIdentities, PersistHealth, PersistJob, PersistQueue, PersistReport, PersistTotals,
+    PERSIST_DRAIN_TIMEOUT, PERSIST_QUEUE_CAPACITY,
 };
 use crate::network::enrich_worker::{EnrichedBatch, EnrichmentWorker};
 use crate::service::{settings_key, BackendContext, PillarBackend, PillarBuildContext};
@@ -944,14 +943,7 @@ mod tests {
         persister.finish(vec![row("c", 4)], Vec::new()).await;
         assert_eq!(
             store.log(),
-            [
-                "id:a",
-                "rows:a",
-                "id:b",
-                "rows:b",
-                "id:c",
-                "rows:a,c,c"
-            ]
+            ["id:a", "rows:a", "id:b", "rows:b", "id:c", "rows:a,c,c"]
         );
         assert_eq!(store.rows().len(), 5);
     }

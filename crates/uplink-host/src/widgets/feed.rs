@@ -595,7 +595,10 @@ mod tests {
             receiver.recv().await,
             Some(WidgetFeed::Seed { .. })
         ));
-        assert_eq!(receiver.recv().await.as_ref().and_then(ts_of), Some(burst - 1));
+        assert_eq!(
+            receiver.recv().await.as_ref().and_then(ts_of),
+            Some(burst - 1)
+        );
     }
 
     #[tokio::test]

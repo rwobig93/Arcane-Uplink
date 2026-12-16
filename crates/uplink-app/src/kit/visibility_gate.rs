@@ -70,9 +70,11 @@ where
         limits: &layout::Limits,
     ) -> layout::Node {
         match &mut self.content {
-            Some(content) => content
-                .as_widget_mut()
-                .layout(&mut tree.children[0], renderer, limits),
+            Some(content) => {
+                content
+                    .as_widget_mut()
+                    .layout(&mut tree.children[0], renderer, limits)
+            }
             None => layout::Node::new(limits.max()),
         }
     }

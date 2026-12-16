@@ -177,7 +177,10 @@ impl ForcedTraceLimiter {
         if !(requested || all_lost) {
             return false;
         }
-        let mut last_trace = self.last_trace.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut last_trace = self
+            .last_trace
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if !requested {
             let spacing = Duration::from_secs(u64::from(target.trace_interval_secs.max(1)))
                 / Self::FORCED_TRACE_DIVISOR;
@@ -924,10 +927,16 @@ mod tests {
         let now = Instant::now();
         let after = |secs| now + Duration::from_secs(secs);
 
-        assert!(limiter.admit(&a, false, true, now), "the first forced trace runs");
+        assert!(
+            limiter.admit(&a, false, true, now),
+            "the first forced trace runs"
+        );
         assert!(!limiter.admit(&a, false, true, after(99)));
         assert!(limiter.admit(&a, false, true, after(100)));
-        assert!(!limiter.admit(&a, false, true, after(150)), "spacing counts from the last trace");
+        assert!(
+            !limiter.admit(&a, false, true, after(150)),
+            "spacing counts from the last trace"
+        );
         assert!(
             limiter.admit(&target("b", 400), false, true, after(150)),
             "targets are limited independently"

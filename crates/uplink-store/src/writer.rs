@@ -505,10 +505,9 @@ mod tests {
             .expect("count rows")
     }
 
-    fn job(op: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<()> + Send + 'static) -> (
-        WriteJob,
-        oneshot::Receiver<Result<(), StoreError>>,
-    ) {
+    fn job(
+        op: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<()> + Send + 'static,
+    ) -> (WriteJob, oneshot::Receiver<Result<(), StoreError>>) {
         let (ack, rx) = oneshot::channel();
         let job = WriteJob {
             op: Op::Write(Box::new(op)),
@@ -592,12 +591,18 @@ mod tests {
 
         WriterLoop::flush(&mut conn, &mut batch);
 
-        first_ack.try_recv().expect("acked").expect("first write commits");
+        first_ack
+            .try_recv()
+            .expect("acked")
+            .expect("first write commits");
         assert!(matches!(
             bad_ack.try_recv().expect("acked"),
             Err(StoreError::WriteFailed(message)) if message.contains("missing")
         ));
-        last_ack.try_recv().expect("acked").expect("last write commits");
+        last_ack
+            .try_recv()
+            .expect("acked")
+            .expect("last write commits");
         let kept: Vec<i64> = conn
             .prepare("SELECT v FROM t ORDER BY v")
             .expect("prepare")
@@ -623,7 +628,10 @@ mod tests {
         });
         let mut batch = vec![nested];
         WriterLoop::flush(&mut conn, &mut batch);
-        nested_ack.try_recv().expect("acked").expect("write commits");
+        nested_ack
+            .try_recv()
+            .expect("acked")
+            .expect("write commits");
         let kept: i64 = conn
             .query_row("SELECT v FROM t", [], |row| row.get(0))
             .expect("one row");
@@ -739,7 +747,10 @@ mod tests {
     async fn an_exclusive_job_error_reaches_its_caller_and_the_writer_carries_on() {
         let writer = StoreWriter::spawn(test_conn(), BatchConfig::default()).expect("spawn");
         let failed: Result<(), StoreError> = writer
-            .run_exclusive(|conn| conn.execute_batch("VACUUM missing").map_err(StoreError::from))
+            .run_exclusive(|conn| {
+                conn.execute_batch("VACUUM missing")
+                    .map_err(StoreError::from)
+            })
             .await;
         assert!(matches!(failed, Err(StoreError::Sqlite(_))), "{failed:?}");
         writer.submit(insert(1)).await.expect("writes go on");
@@ -948,10 +959,7 @@ mod tests {
         })
         .await
         .expect("queue slots are returned");
-        let stored = writer
-            .submit_returning(count_in)
-            .await
-            .expect("count");
+        let stored = writer.submit_returning(count_in).await.expect("count");
         assert_eq!(stored, total);
     }
 

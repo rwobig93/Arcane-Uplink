@@ -93,12 +93,18 @@ type StatSlot = fn(&mut RetentionStats) -> &mut i64;
 /// granularity (the 1 hour one before `rollup_1h`).
 const SIZE_CAP_TRIM_ORDER: [(TimedTable, StatSlot); 8] = [
     (SAMPLES_RAW, |s| &mut s.size_cap_samples_raw_trimmed),
-    (PROCESS_USAGE_10S, |s| &mut s.size_cap_process_usage_10s_trimmed),
+    (PROCESS_USAGE_10S, |s| {
+        &mut s.size_cap_process_usage_10s_trimmed
+    }),
     (PROBE_RUNS, |s| &mut s.size_cap_probe_runs_trimmed),
     (ROLLUP_1M, |s| &mut s.size_cap_rollup_1m_trimmed),
-    (PROCESS_USAGE_1M, |s| &mut s.size_cap_process_usage_1m_trimmed),
+    (PROCESS_USAGE_1M, |s| {
+        &mut s.size_cap_process_usage_1m_trimmed
+    }),
     (NETWORK_FLOWS_1M, |s| &mut s.size_cap_network_flows_trimmed),
-    (PROCESS_USAGE_1H, |s| &mut s.size_cap_process_usage_1h_trimmed),
+    (PROCESS_USAGE_1H, |s| {
+        &mut s.size_cap_process_usage_1h_trimmed
+    }),
     (ROLLUP_1H, |s| &mut s.size_cap_rollup_1h_trimmed),
 ];
 
@@ -421,7 +427,10 @@ enum CapChunk {
     UnderCap,
     /// The table has no rows left to trim.
     Exhausted,
-    Trimmed { rows: usize, live_after: u64 },
+    Trimmed {
+        rows: usize,
+        live_after: u64,
+    },
 }
 
 /// Scales the size cap's time step so the next write deletes about
@@ -577,7 +586,11 @@ impl TimedTable {
     /// Deletes the table's oldest `step_ms`, measured from its oldest row
     /// across every partition. Returns the rows deleted, `None` if the table
     /// is empty.
-    fn trim_oldest_step(&self, tx: &Transaction<'_>, step_ms: i64) -> rusqlite::Result<Option<usize>> {
+    fn trim_oldest_step(
+        &self,
+        tx: &Transaction<'_>,
+        step_ms: i64,
+    ) -> rusqlite::Result<Option<usize>> {
         let mut oldest = Vec::new();
         let mut from = i64::MIN;
         while let Some(partition) = self.next_partition(tx, from)? {
@@ -1483,7 +1496,13 @@ mod tests {
         let series = register_series(&store, 3, now).await;
         let old_start = to_unix_ms(now - time::Duration::hours(30));
         seed_raw(&store, &series, old_start, 500).await;
-        seed_raw(&store, &series, to_unix_ms(now - time::Duration::hours(1)), 5).await;
+        seed_raw(
+            &store,
+            &series,
+            to_unix_ms(now - time::Duration::hours(1)),
+            5,
+        )
+        .await;
         store
             .writer()
             .submit(move |tx| {
@@ -1528,7 +1547,10 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("store.db");
         let store = open_test_store_at(&db_path).await;
-        assert_eq!(reader_pragma(&store, "auto_vacuum"), AUTO_VACUUM_INCREMENTAL);
+        assert_eq!(
+            reader_pragma(&store, "auto_vacuum"),
+            AUTO_VACUUM_INCREMENTAL
+        );
 
         let now = uplink_core::time::now();
         let series = register_series(&store, 8, now).await;
@@ -1604,7 +1626,10 @@ mod tests {
             .expect("fill");
         store
             .writer()
-            .submit(|tx| tx.execute("DELETE FROM settings WHERE key LIKE 'filler%'", []).map(drop))
+            .submit(|tx| {
+                tx.execute("DELETE FROM settings WHERE key LIKE 'filler%'", [])
+                    .map(drop)
+            })
             .await
             .expect("free");
         let free_before = reader_pragma(&store, "freelist_count");
@@ -1665,8 +1690,12 @@ mod tests {
                     .collect::<rusqlite::Result<_>>()
                     .expect("plan rows");
                 assert!(
-                    details.iter().any(|d| d.starts_with(&format!("SEARCH {}", table.name)))
-                        && !details.iter().any(|d| d.starts_with(&format!("SCAN {}", table.name))),
+                    details
+                        .iter()
+                        .any(|d| d.starts_with(&format!("SEARCH {}", table.name)))
+                        && !details
+                            .iter()
+                            .any(|d| d.starts_with(&format!("SCAN {}", table.name))),
                     "{sql}: {details:?}"
                 );
             }

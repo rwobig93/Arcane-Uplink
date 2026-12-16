@@ -323,7 +323,10 @@ mod tests {
 
     #[test]
     fn a_store_that_needed_no_startup_compaction_reports_none() {
-        assert_eq!(StoreCompaction::startup_run(Ok(CompactOutcome::NotNeeded)), None);
+        assert_eq!(
+            StoreCompaction::startup_run(Ok(CompactOutcome::NotNeeded)),
+            None
+        );
         let failed = StoreCompaction::startup_run(Err(StoreError::WriterClosed))
             .expect("a failure is reported");
         assert!(matches!(failed.outcome, CompactionOutcome::Failed { .. }));

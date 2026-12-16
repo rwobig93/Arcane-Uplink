@@ -245,8 +245,7 @@ impl Track {
             if self.arc.is_some() {
                 self.width.retarget(goal, now);
             } else {
-                self.width =
-                    Tween::settled(goal, now, self.width.duration, self.width.easing);
+                self.width = Tween::settled(goal, now, self.width.duration, self.width.easing);
             }
         }
         self.marker = marker.clone();
@@ -1066,7 +1065,10 @@ mod tests {
         assert!(!frame(&with, &mut pointer, settled));
         assert_eq!(presence_of(&with, &pointer, &id), Some(1.0));
 
-        assert!(frame(&without, &mut pointer, settled), "a fade needs frames");
+        assert!(
+            frame(&without, &mut pointer, settled),
+            "a fade needs frames"
+        );
         let mid = settled + APPEAR / 2;
         assert!(frame(&without, &mut pointer, mid));
         let faded = presence_of(&without, &pointer, &id).expect("still drawn while fading");
@@ -1124,7 +1126,10 @@ mod tests {
         let end = settled + glide + Duration::from_millis(1);
         assert!(!frame(&after, &mut pointer, end));
         assert_eq!(pointer.tracks[0].radius.at(end), to);
-        assert!(!frame(&after, &mut pointer, end + glide), "idle once settled");
+        assert!(
+            !frame(&after, &mut pointer, end + glide),
+            "idle once settled"
+        );
     }
 
     #[test]
@@ -1196,7 +1201,11 @@ mod tests {
         let mut pointer = Pointer::default();
         let t0 = Instant::now();
         assert!(frame(&animated, &mut pointer, t0), "growing in");
-        assert!(!frame(&reduced, &mut pointer, t0 + Duration::from_millis(50)));
+        assert!(!frame(
+            &reduced,
+            &mut pointer,
+            t0 + Duration::from_millis(50)
+        ));
         assert!(!reduced.animating(&pointer, ROOMY));
         assert!(!pointer.tracks[0].moving(t0 + Duration::from_millis(50)));
     }

@@ -98,10 +98,9 @@ impl State {
             return Task::none();
         }
         self.polling = true;
-        Task::perform(
-            async { tokio::time::sleep(POLL_INTERVAL).await },
-            |()| Message::Poll,
-        )
+        Task::perform(async { tokio::time::sleep(POLL_INTERVAL).await }, |()| {
+            Message::Poll
+        })
     }
 
     /// The section, or nothing while the service has not told its state.
@@ -222,9 +221,7 @@ fn outcome_text(run: &CompactionRun) -> (String, bool) {
             available_bytes: None,
             ..
         } => (
-            format!(
-                "{not_compacted}: the free disk space could not be read. Try again later."
-            ),
+            format!("{not_compacted}: the free disk space could not be read. Try again later."),
             true,
         ),
         CompactionOutcome::Failed { .. } => (
@@ -271,7 +268,11 @@ mod tests {
         let mut state = State::default();
         assert!(!state.can_compact(), "nothing known yet");
 
-        let _ = state.update(Message::Loaded(Ok(CompactionView::default())), &client, &mut ctx);
+        let _ = state.update(
+            Message::Loaded(Ok(CompactionView::default())),
+            &client,
+            &mut ctx,
+        );
         assert!(state.can_compact());
         assert!(!state.polling, "nothing to follow while idle");
 
@@ -304,7 +305,11 @@ mod tests {
         assert!(state.polling, "a reload does not start a second poll");
 
         let _ = state.update(Message::Poll, &client, &mut ctx);
-        let _ = state.update(Message::Loaded(Ok(CompactionView::default())), &client, &mut ctx);
+        let _ = state.update(
+            Message::Loaded(Ok(CompactionView::default())),
+            &client,
+            &mut ctx,
+        );
         assert!(!state.polling, "polling stops once it ends");
         assert!(state.can_compact());
     }
@@ -314,13 +319,20 @@ mod tests {
         let (_rt, client, mut ctx) = fixture();
         ctx.can_request_elevation = true;
         let mut state = State::default();
-        let _ = state.update(Message::Loaded(Ok(CompactionView::default())), &client, &mut ctx);
+        let _ = state.update(
+            Message::Loaded(Ok(CompactionView::default())),
+            &client,
+            &mut ctx,
+        );
         let _ = state.update(Message::Compact, &client, &mut ctx);
         let _ = state.update(Message::Started(Err(Failure::Denied)), &client, &mut ctx);
         let toasts: Vec<_> = ctx.toasts.options().collect();
         assert_eq!(toasts.len(), 1);
         assert_eq!(toasts[0].title.as_deref(), Some(COMPACT_FAILED));
-        assert!(toasts[0].action.is_some(), "the elevation action is offered");
+        assert!(
+            toasts[0].action.is_some(),
+            "the elevation action is offered"
+        );
         assert!(state.can_compact());
     }
 
@@ -375,7 +387,10 @@ mod tests {
                 took_ms: 1,
             },
         ));
-        assert_eq!(done, "Compacted when the service started: 2.0 GiB to 1.0 GiB.");
+        assert_eq!(
+            done,
+            "Compacted when the service started: 2.0 GiB to 1.0 GiB."
+        );
         assert!(!problem);
     }
 }

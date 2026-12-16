@@ -218,7 +218,10 @@ async fn a_failed_write_fails_the_ticks_after_it_until_a_write_commits() {
     ])
     .await
     .expect("the store is not touched yet");
-    let err = flusher.flush().await.expect_err("a failed batch fails its write");
+    let err = flusher
+        .flush()
+        .await
+        .expect_err("a failed batch fails its write");
     assert!(
         err.to_string().contains(INJECTED),
         "the failure names its cause: {err}"
@@ -231,7 +234,10 @@ async fn a_failed_write_fails_the_ticks_after_it_until_a_write_commits() {
     assert!(err.to_string().contains(INJECTED), "{err}");
 
     store.restore_sample_writes();
-    flusher.flush().await.expect("the sink recovers once the store does");
+    flusher
+        .flush()
+        .await
+        .expect("the sink recovers once the store does");
     sink.record(vec![sample(&cpu(), 4.0, 4_000)])
         .await
         .expect("ticks succeed again after a write commits");
@@ -300,7 +306,10 @@ async fn live_subscribers_see_every_tick_before_it_is_written() {
         panic!("expected history");
     };
     let read: BTreeSet<i64> = history.points.iter().map(|p| p.ts_unix_ms).collect();
-    assert!(ticks.is_subset(&read), "history {read:?} misses ticks {ticks:?}");
+    assert!(
+        ticks.is_subset(&read),
+        "history {read:?} misses ticks {ticks:?}"
+    );
 
     shutdown.cancel();
     tokio::time::timeout(TIMEOUT, async {
@@ -310,7 +319,10 @@ async fn live_subscribers_see_every_tick_before_it_is_written() {
     })
     .await
     .expect("stopping the flusher writes the queued ticks");
-    parts.collectors[0].stop().await.expect("the collector stops");
+    parts.collectors[0]
+        .stop()
+        .await
+        .expect("the collector stops");
 }
 
 /// Samples instantly and always succeeds, so health reflects persistence only.

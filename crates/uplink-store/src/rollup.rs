@@ -203,11 +203,13 @@ impl RollupJob {
         // after a failed minute catch-up.
         let hours = catch_up(writer, Level::Hour, now_ms, self.max_hours_per_pass).await;
         let result = match (minutes, hours) {
-            (Ok((minutes_rolled, minutes_left)), Ok((hours_rolled, hours_left))) => Ok(RollupPass {
-                minutes_rolled,
-                hours_rolled,
-                backlog: minutes_left || hours_left,
-            }),
+            (Ok((minutes_rolled, minutes_left)), Ok((hours_rolled, hours_left))) => {
+                Ok(RollupPass {
+                    minutes_rolled,
+                    hours_rolled,
+                    backlog: minutes_left || hours_left,
+                })
+            }
             (Err(err), _) | (_, Err(err)) => Err(err),
         };
         self.record(now, started.elapsed(), &result);
@@ -655,7 +657,10 @@ mod tests {
             .run_once(store.writer(), at_minute(5))
             .await
             .expect("repeated pass");
-        assert_eq!(again.minutes_rolled, 0, "a rolled minute is not rolled again");
+        assert_eq!(
+            again.minutes_rolled, 0,
+            "a rolled minute is not rolled again"
+        );
     }
 
     /// A sample taken at the end of a minute but committed a few seconds
@@ -681,7 +686,11 @@ mod tests {
             .rollup_row("rollup_1m", id, BASE)
             .expect("read rollup row")
             .expect("minute rolled up");
-        assert_eq!((row.0, row.1, row.3), (1.0, 9.0, 9.0), "the late sample counts");
+        assert_eq!(
+            (row.0, row.1, row.3),
+            (1.0, 9.0, 9.0),
+            "the late sample counts"
+        );
     }
 
     #[tokio::test]
@@ -760,9 +769,15 @@ mod tests {
         job.run_once(store.writer(), at_minute(5)).await.unwrap();
 
         let back = job.run_once(store.writer(), at_minute(2)).await.unwrap();
-        assert_eq!(back.minutes_rolled, 1, "the last completed minute is rolled again");
+        assert_eq!(
+            back.minutes_rolled, 1,
+            "the last completed minute is rolled again"
+        );
         let forward = job.run_once(store.writer(), at_minute(4)).await.unwrap();
-        assert_eq!(forward.minutes_rolled, 2, "the mark moved back with the clock");
+        assert_eq!(
+            forward.minutes_rolled, 2,
+            "the mark moved back with the clock"
+        );
     }
 
     #[tokio::test]

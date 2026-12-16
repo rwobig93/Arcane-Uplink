@@ -368,8 +368,7 @@ mod tests {
         let gate = Arc::new(Semaphore::new(0));
         let store = Arc::new(TestStore::gated(Arc::clone(&gate)));
         let queue = PersistQueue::spawn(store.clone(), 4);
-        let identities: Vec<AppIdentity> =
-            (0..100).map(|n| identity(&format!("app{n}"))).collect();
+        let identities: Vec<AppIdentity> = (0..100).map(|n| identity(&format!("app{n}"))).collect();
         queue
             .try_push(PersistJob::Batch {
                 identities,

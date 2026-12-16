@@ -24,9 +24,9 @@ use uplink_proto::network::{
 use uplink_proto::query::UnixMs;
 
 use super::super::common::{
-    forward_activity, ActivityLag, DnsObservation, DnsObserver, FlowAggregator, FlowBucket, FlowCounters, FlowEvent,
-    FlowPersistence, FlowSource, HeldRowCap, OpenFlows, PendingIdentities, PersistHealth,
-    PersistJob, PersistQueue, PersistReport, PersistTotals, PERSIST_DRAIN_TIMEOUT,
+    forward_activity, ActivityLag, DnsObservation, DnsObserver, FlowAggregator, FlowBucket,
+    FlowCounters, FlowEvent, FlowPersistence, FlowSource, HeldRowCap, OpenFlows, PendingIdentities,
+    PersistHealth, PersistJob, PersistQueue, PersistReport, PersistTotals, PERSIST_DRAIN_TIMEOUT,
     PERSIST_QUEUE_CAPACITY,
 };
 use super::super::enrich_worker::{EnrichedBatch, EnrichmentWorker};

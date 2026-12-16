@@ -34,7 +34,8 @@ fn file_bytes(path: &Path) -> u64 {
 /// reaches `target` bytes, then deletes the oldest fifth.
 fn seed(path: &Path, target: u64) {
     let mut conn = Connection::open(path).expect("open seed connection");
-    conn.execute_batch("PRAGMA synchronous = OFF").expect("pragma");
+    conn.execute_batch("PRAGMA synchronous = OFF")
+        .expect("pragma");
     {
         let tx = conn.transaction().expect("series transaction");
         for id in 1..=SERIES {
@@ -89,10 +90,16 @@ async fn time_compaction_by_file_size() {
             conn.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE legacy_marker (x);")
                 .expect("write a store created before incremental auto-vacuum");
         }
-        drop(Store::open(StoreConfig::at_path(&path)).await.expect("migrate"));
+        drop(
+            Store::open(StoreConfig::at_path(&path))
+                .await
+                .expect("migrate"),
+        );
         seed(&path, target_mib * MIB);
 
-        let store = Store::open(StoreConfig::at_path(&path)).await.expect("open");
+        let store = Store::open(StoreConfig::at_path(&path))
+            .await
+            .expect("open");
         assert!(!store.reclaims_free_pages().expect("mode"));
         let compactor = Compactor::on_demand(Arc::new(|_: &Path| Some(u64::MAX)));
         let outcome = store.compact(&compactor, |_| {}).await.expect("compact");

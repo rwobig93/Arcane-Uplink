@@ -28,9 +28,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use ferrisetw::parser::Parser;
 use ferrisetw::provider::{EventFilter, Provider, TraceFlags};
-use ferrisetw::trace::{
-    stop_trace_by_name, LoggingMode, TraceError, TraceProperties, UserTrace,
-};
+use ferrisetw::trace::{stop_trace_by_name, LoggingMode, TraceError, TraceProperties, UserTrace};
 use ferrisetw::{EventRecord, SchemaLocator};
 use tokio::sync::mpsc;
 use uplink_core::identity::ProcessKey;
@@ -43,9 +41,9 @@ use windows::Win32::System::Diagnostics::Etw::{
 use super::super::common::{DnsObservation, DnsObserver, FlowEvent, FlowSource};
 use super::events::{
     classify, decode_dns, decode_kernel_network, decode_kernel_process, filetime_to_unix_ms,
-    kernel_network_event_ids, to_flow_event, ConnectionDirections, EventProperties, ProcessLifecycleEvent,
-    DNS_CLIENT_PROVIDER, DNS_RESULT_EVENT_IDS, KERNEL_NETWORK_PROVIDER, KERNEL_PROCESS_KEYWORD,
-    KERNEL_PROCESS_PROVIDER, PROCESS_START_EVENT_ID, PROCESS_STOP_EVENT_ID,
+    kernel_network_event_ids, to_flow_event, ConnectionDirections, EventProperties,
+    ProcessLifecycleEvent, DNS_CLIENT_PROVIDER, DNS_RESULT_EVENT_IDS, KERNEL_NETWORK_PROVIDER,
+    KERNEL_PROCESS_KEYWORD, KERNEL_PROCESS_PROVIDER, PROCESS_START_EVENT_ID, PROCESS_STOP_EVENT_ID,
 };
 use super::lifecycle::ProcessLifecycle;
 use super::process::{ProcessKeyCache, Win32ProcessInfo};

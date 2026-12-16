@@ -44,9 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Fetching DB-IP {label} ({year_month}) into {}",
             dest_dir.display()
         );
-        let installed = updater
-            .update_dbip(edition, &year_month, &dest_dir)
-            .await?;
+        let installed = updater.update_dbip(edition, &year_month, &dest_dir).await?;
         println!("Installed {}", installed.display());
     }
 

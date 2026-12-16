@@ -85,10 +85,7 @@ impl FadeBand {
 
 /// The part of the world, before shifting by `lon_shift` degrees, that `rect` shows.
 fn source_bounds(viewport: &Viewport, size: Size, rect: Rectangle, lon_shift: f64) -> GeoBounds {
-    let top_left = viewport.unproject(
-        ScreenPoint::new(f64::from(rect.x), f64::from(rect.y)),
-        size,
-    );
+    let top_left = viewport.unproject(ScreenPoint::new(f64::from(rect.x), f64::from(rect.y)), size);
     let bottom_right = viewport.unproject(
         ScreenPoint::new(
             f64::from(rect.x + rect.width),
@@ -255,10 +252,7 @@ pub fn scaled(color: Color, factor: f32) -> Color {
 }
 
 fn rectangle(left: f32, top: f32, right: f32, bottom: f32) -> Rectangle {
-    Rectangle::new(
-        Point::new(left, top),
-        Size::new(right - left, bottom - top),
-    )
+    Rectangle::new(Point::new(left, top), Size::new(right - left, bottom - top))
 }
 
 /// Cuts `rect` into cells over which the alpha `fx(x) * fy(y)` is one gradient each.
@@ -350,10 +344,7 @@ impl CanvasFade {
     pub fn runs(&self, points: &[Point]) -> Vec<FadeRun> {
         let mut runs: Vec<FadeRun> = Vec::new();
         for (index, pair) in points.windows(2).enumerate() {
-            let middle = Point::new(
-                (pair[0].x + pair[1].x) / 2.0,
-                (pair[0].y + pair[1].y) / 2.0,
-            );
+            let middle = Point::new((pair[0].x + pair[1].x) / 2.0, (pair[0].y + pair[1].y) / 2.0);
             let factor = self.factor(middle);
             if factor >= FULL_FACTOR {
                 match runs.last_mut() {
@@ -462,11 +453,7 @@ impl EdgeFade {
             return Vec::new();
         }
         let canvas = self.canvas(size);
-        cells(
-            Rectangle::new(Point::ORIGIN, size),
-            &canvas.x,
-            &canvas.y,
-        )
+        cells(Rectangle::new(Point::ORIGIN, size), &canvas.x, &canvas.y)
     }
 
     /// Every region past the world border the canvas shows.

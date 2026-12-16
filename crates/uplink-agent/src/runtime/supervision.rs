@@ -22,7 +22,11 @@ impl TaskSupervisor {
     }
 
     /// Runs `task`; returning before shutdown is logged as an error.
-    pub(crate) fn spawn(&mut self, name: &'static str, task: impl Future<Output = ()> + Send + 'static) {
+    pub(crate) fn spawn(
+        &mut self,
+        name: &'static str,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) {
         let shutdown = self.shutdown.clone();
         self.tasks.spawn(async move {
             task.await;

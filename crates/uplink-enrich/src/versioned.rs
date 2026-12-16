@@ -78,7 +78,8 @@ impl VersionedDatabase {
 
     /// `<dir>/<stem>-<version>.mmdb`.
     pub fn version_path(&self, version: u64) -> PathBuf {
-        self.dir.join(format!("{}-{version}.{EXTENSION}", self.stem))
+        self.dir
+            .join(format!("{}-{version}.{EXTENSION}", self.stem))
     }
 
     /// The version a file name of this database carries; `None` for any other
@@ -208,8 +209,8 @@ mod tests {
 
     impl Dir {
         fn new() -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("uplink-enrich-versions-{}", uuid::Uuid::new_v4()));
+            let dir = std::env::temp_dir()
+                .join(format!("uplink-enrich-versions-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
@@ -356,7 +357,11 @@ mod tests {
         assert_eq!(removal.removed.len(), 2, "{removal:?}");
         assert_eq!(
             dir.names(),
-            [".dbip-asn-lite.mmdb.tmp-3", ".hidden", "dbip-city-lite-1.mmdb"]
+            [
+                ".dbip-asn-lite.mmdb.tmp-3",
+                ".hidden",
+                "dbip-city-lite-1.mmdb"
+            ]
         );
     }
 
@@ -368,10 +373,8 @@ mod tests {
         let dir = Dir::new();
         let db = dir.db();
         let old = dir.copy_city(&format!("dbip-city-lite-{}.mmdb", db.next_version()));
-        let mapped = crate::GeoIpResolver::from_databases(
-            Some(GeoIpDatabase::open(&old).unwrap()),
-            None,
-        );
+        let mapped =
+            crate::GeoIpResolver::from_databases(Some(GeoIpDatabase::open(&old).unwrap()), None);
 
         let next = db.version_path(db.next_version());
         let staged = dir.copy_city(".dbip-city-lite.mmdb.tmp-1");

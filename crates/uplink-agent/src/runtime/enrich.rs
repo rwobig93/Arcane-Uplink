@@ -311,13 +311,7 @@ impl Enricher for EnrichmentAdapter {
 
     fn enrich_local(&self, ips: &[IpAddr]) -> Option<Vec<HopEnrichment>> {
         let service = Arc::clone(&self.service.read());
-        Some(
-            service
-                .geo_many(ips)
-                .into_iter()
-                .map(Self::hop)
-                .collect(),
-        )
+        Some(service.geo_many(ips).into_iter().map(Self::hop).collect())
     }
 
     fn generation(&self) -> u64 {
@@ -476,7 +470,11 @@ mod tests {
     async fn startup_uses_the_newest_version_and_removes_older_ones_and_staged_files() {
         let dir = tempfile::tempdir().unwrap();
         let city = DbIpEdition::City.database(dir.path());
-        for path in [city.legacy_path(), city.version_path(3), city.version_path(5)] {
+        for path in [
+            city.legacy_path(),
+            city.version_path(3),
+            city.version_path(5),
+        ] {
             std::fs::copy(city_fixture(), path).unwrap();
         }
         std::fs::write(dir.path().join(".dbip-city-lite.mmdb.tmp-1"), b"x").unwrap();
@@ -525,7 +523,10 @@ mod tests {
         adapter.reload();
 
         let held_hit = held.geo_many(&[IpAddr::from(SWEDEN)]);
-        assert!(held_hit[0].geo.as_ref().is_some_and(|geo| geo.city.is_some()));
+        assert!(held_hit[0]
+            .geo
+            .as_ref()
+            .is_some_and(|geo| geo.city.is_some()));
         drop(held);
         adapter.remove_superseded();
         assert!(!legacy.exists());
@@ -552,7 +553,10 @@ mod tests {
             adapter.database_in_use(DbIpEdition::City),
             Some(city.version_path(1))
         );
-        assert!(city.version_path(2).exists(), "newer files are never removed");
+        assert!(
+            city.version_path(2).exists(),
+            "newer files are never removed"
+        );
         let hops = adapter.enrich(&[IpAddr::from(SWEDEN)]).await;
         assert_eq!(hops[0].country.as_deref(), Some("SE"));
     }

@@ -945,9 +945,17 @@ fn a_hidden_main_window_does_not_build_its_page() {
 
     app.ctx.main_visible = true;
     drop(app.view(main));
-    assert_eq!(app.main_page_builds.get(), 1, "showing builds the page once");
+    assert_eq!(
+        app.main_page_builds.get(),
+        1,
+        "showing builds the page once"
+    );
     drop(app.view(main));
-    assert_eq!(app.main_page_builds.get(), 2, "a visible window builds per frame");
+    assert_eq!(
+        app.main_page_builds.get(),
+        2,
+        "a visible window builds per frame"
+    );
 
     app.ctx.main_visible = false;
     drop(app.view(main));

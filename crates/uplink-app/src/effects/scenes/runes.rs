@@ -153,24 +153,8 @@ impl Runes {
             let spin = Self::rotation(speed, t) * direction;
             let glyph_size = r * if outer { 0.17 } else { 0.2 };
 
-            Self::push_outline(
-                lines,
-                center,
-                r * 0.86,
-                flow,
-                palette,
-                high,
-                width * 0.6,
-            );
-            Self::push_outline(
-                lines,
-                center,
-                r * 1.14,
-                flow,
-                palette,
-                high,
-                width * 0.6,
-            );
+            Self::push_outline(lines, center, r * 0.86, flow, palette, high, width * 0.6);
+            Self::push_outline(lines, center, r * 1.14, flow, palette, high, width * 0.6);
 
             for slot in 0..count {
                 let turn = slot as f32 / count as f32;

@@ -634,7 +634,10 @@ mod tests {
     }
 
     fn values(points: Vec<SeriesPoint>) -> Vec<(i64, f64)> {
-        points.into_iter().map(|p| (p.ts_unix_ms, p.value)).collect()
+        points
+            .into_iter()
+            .map(|p| (p.ts_unix_ms, p.value))
+            .collect()
     }
 
     /// No flush interval elapses within a test unless it waits for one.
@@ -749,9 +752,12 @@ mod tests {
     async fn a_bad_timestamp_fails_its_tick_and_queues_none_of_it() {
         let temp = TempStore::open().await;
         let sink = StoreMetricSink::new(temp.store.metrics());
-        sink.record(vec![sample(&cpu(), 1.0, i64::MAX), sample(&disk(), 1.0, 1_000)])
-            .await
-            .expect_err("an unrepresentable timestamp fails the tick");
+        sink.record(vec![
+            sample(&cpu(), 1.0, i64::MAX),
+            sample(&disk(), 1.0, 1_000),
+        ])
+        .await
+        .expect_err("an unrepresentable timestamp fails the tick");
         record_flushed(&sink, vec![sample(&cpu(), 2.0, 2_000)]).await;
         assert!(temp.sample_values(&disk().series_name()).is_empty());
         assert_eq!(temp.sample_values(&cpu().series_name()), [2.0]);
@@ -770,7 +776,10 @@ mod tests {
         assert_eq!(capped.len(), 3);
         assert_eq!(capped.first(), Some(&point(1, 1.0)));
         assert_eq!(capped.last(), Some(&point(4, 4.0)));
-        assert_eq!(PendingMerge::points(stored.clone(), BTreeMap::new(), 2), stored);
+        assert_eq!(
+            PendingMerge::points(stored.clone(), BTreeMap::new(), 2),
+            stored
+        );
     }
 
     #[tokio::test]

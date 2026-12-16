@@ -184,8 +184,16 @@ async fn a_released_database_converts_at_open_and_keeps_its_rows() {
 
         let schema = db.schema();
         drop(db.open().await.expect("reopen the converted database"));
-        assert_eq!(db.schema(), schema, "{release}: a second open migrates nothing");
-        assert_eq!(db.row_counts(), after, "{release}: a second open keeps every row");
+        assert_eq!(
+            db.schema(),
+            schema,
+            "{release}: a second open migrates nothing"
+        );
+        assert_eq!(
+            db.row_counts(),
+            after,
+            "{release}: a second open keeps every row"
+        );
     }
 }
 

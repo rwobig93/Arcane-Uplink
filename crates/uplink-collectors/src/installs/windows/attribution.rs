@@ -144,8 +144,7 @@ pub fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Opti
 /// without running it; `symlink_metadata` because the app execution alias is
 /// a reparse point that `metadata` can't open.
 pub fn winget_in_path(path: &OsStr) -> bool {
-    std::env::split_paths(path)
-        .any(|dir| std::fs::symlink_metadata(dir.join("winget.exe")).is_ok())
+    std::env::split_paths(path).any(|dir| std::fs::symlink_metadata(dir.join("winget.exe")).is_ok())
 }
 
 /// [`winget_in_path`] over the process `PATH`.

@@ -1603,8 +1603,8 @@ mod tests {
     /// Titles of every stored event, oldest first; read straight from the
     /// database because `list` caps its page size.
     fn stored_titles(fixture: &Fixture) -> Vec<String> {
-        let conn = rusqlite::Connection::open(&fixture.temp.store.config().db_path)
-            .expect("open reader");
+        let conn =
+            rusqlite::Connection::open(&fixture.temp.store.config().db_path).expect("open reader");
         let mut statement = conn
             .prepare("SELECT title FROM events ORDER BY id")
             .expect("prepare");

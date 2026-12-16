@@ -156,7 +156,8 @@ mod tests {
         let queue = Arc::new(AtomicU64::new(0));
         let q = queue.clone();
         let start = Instant::now();
-        let health = EventsHealth::from_totals(start, || 0, move || q.load(Ordering::Relaxed), || 0);
+        let health =
+            EventsHealth::from_totals(start, || 0, move || q.load(Ordering::Relaxed), || 0);
         queue.fetch_add(1, Ordering::Relaxed);
         assert_eq!(
             reason(health.health_at(start + Duration::from_secs(1))).as_deref(),
@@ -184,15 +185,17 @@ mod tests {
         );
     }
 
-
     #[test]
     fn queued_events_are_listed_with_their_depth_and_clear_when_stored() {
         let depth = Arc::new(AtomicU64::new(12));
         let d = depth.clone();
         let start = Instant::now();
-        let health = EventsHealth::from_totals(start, || 0, || 0, move || {
-            d.load(Ordering::Relaxed) as usize
-        });
+        let health = EventsHealth::from_totals(
+            start,
+            || 0,
+            || 0,
+            move || d.load(Ordering::Relaxed) as usize,
+        );
         assert_eq!(
             reason(health.health_at(start + Duration::from_secs(1))).as_deref(),
             Some("events awaiting store (12)")

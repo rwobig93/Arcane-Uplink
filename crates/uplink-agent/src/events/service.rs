@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::broadcast::error::RecvError;
-use uplink_collectors::service::LagCounter;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
+use uplink_collectors::service::LagCounter;
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::events::{
     Command, ConfigureCommand, Criticality, DirectionWatch, Event, EventKind, EventSettings,

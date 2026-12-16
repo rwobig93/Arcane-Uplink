@@ -126,7 +126,11 @@ pub fn is_main_window(id: window::Id) -> bool {
 
 /// A redraw of the main window as a frame; redraws of widget and popup windows are ignored so
 /// each vsync yields one frame message however many windows are open.
-fn main_redraw(event: iced::Event, _status: iced::event::Status, id: window::Id) -> Option<Instant> {
+fn main_redraw(
+    event: iced::Event,
+    _status: iced::event::Status,
+    id: window::Id,
+) -> Option<Instant> {
     let main = *MAIN_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
     match event {
         iced::Event::Window(window::Event::RedrawRequested(at)) if main == Some(id) => Some(at),

@@ -97,12 +97,17 @@ fn compaction_frames_keep_their_bytes() {
         .filter(|(_, encoded, pinned)| hex(encoded) != *pinned)
         .map(|(name, encoded, _)| format!("{name}: {}", hex(&encoded)))
         .collect();
-    assert!(changed.is_empty(), "changed frames:\n{}", changed.join("\n"));
+    assert!(
+        changed.is_empty(),
+        "changed frames:\n{}",
+        changed.join("\n")
+    );
 }
 
 #[test]
 fn compaction_frames_decode_back() {
-    let reply: Response = FrameCodec::decode(&FrameCodec::encode(&Response::Compaction(view())).unwrap()).unwrap();
+    let reply: Response =
+        FrameCodec::decode(&FrameCodec::encode(&Response::Compaction(view())).unwrap()).unwrap();
     assert_eq!(reply, Response::Compaction(view()));
     for command in [
         Command::Read(ReadCommand::Compaction),

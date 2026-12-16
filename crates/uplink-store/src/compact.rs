@@ -58,7 +58,10 @@ pub enum CompactOutcome {
     /// nothing to do.
     NotNeeded,
     /// The file is over the limit of an automatic compaction.
-    TooLarge { file_bytes: u64, limit_bytes: u64 },
+    TooLarge {
+        file_bytes: u64,
+        limit_bytes: u64,
+    },
     /// Less free disk than [`FREE_SPACE_FACTOR`] times the file;
     /// `available_bytes` is `None` when the free space could not be read.
     LowDisk {
@@ -276,16 +279,20 @@ mod tests {
         let path = dir.path().join("store.db");
         legacy_store(&path);
         {
-            let store = Store::open(StoreConfig::at_path(&path)).await.expect("open");
+            let store = Store::open(StoreConfig::at_path(&path))
+                .await
+                .expect("open");
             assert_eq!(reader_i64(&store, "PRAGMA auto_vacuum"), 0);
             fill_and_delete(&store).await;
         }
         let before = len(&path);
 
-        let (store, outcome) =
-            Store::open_with_compaction(StoreConfig::at_path(&path), &Compactor::startup(free(Some(PLENTY))))
-                .await
-                .expect("open with compaction");
+        let (store, outcome) = Store::open_with_compaction(
+            StoreConfig::at_path(&path),
+            &Compactor::startup(free(Some(PLENTY))),
+        )
+        .await
+        .expect("open with compaction");
         let report = match outcome.expect("compaction runs") {
             CompactOutcome::Compacted(report) => report,
             other => panic!("expected a compaction, got {other:?}"),
@@ -294,7 +301,10 @@ mod tests {
         assert_eq!(report.bytes_before, before);
         assert!(report.bytes_after < before / 2, "{report:?}");
         assert_eq!(len(&path), report.bytes_after);
-        assert_eq!(reader_i64(&store, "PRAGMA auto_vacuum"), AUTO_VACUUM_INCREMENTAL);
+        assert_eq!(
+            reader_i64(&store, "PRAGMA auto_vacuum"),
+            AUTO_VACUUM_INCREMENTAL
+        );
         assert_eq!(reader_i64(&store, "PRAGMA freelist_count"), 0);
 
         fill_and_delete(&store).await;
@@ -313,11 +323,17 @@ mod tests {
     async fn a_store_that_already_reclaims_is_left_alone_at_open() {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("store.db");
-        drop(Store::open(StoreConfig::at_path(&path)).await.expect("create"));
-        let (_store, outcome) =
-            Store::open_with_compaction(StoreConfig::at_path(&path), &Compactor::startup(free(Some(PLENTY))))
+        drop(
+            Store::open(StoreConfig::at_path(&path))
                 .await
-                .expect("open");
+                .expect("create"),
+        );
+        let (_store, outcome) = Store::open_with_compaction(
+            StoreConfig::at_path(&path),
+            &Compactor::startup(free(Some(PLENTY))),
+        )
+        .await
+        .expect("open");
         assert_eq!(outcome.expect("checked"), CompactOutcome::NotNeeded);
     }
 
@@ -326,7 +342,9 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("store.db");
         legacy_store(&path);
-        let store = Store::open(StoreConfig::at_path(&path)).await.expect("migrate");
+        let store = Store::open(StoreConfig::at_path(&path))
+            .await
+            .expect("migrate");
         store.writer().checkpoint().await.expect("checkpoint");
         let size = len(&path);
         drop(store);
@@ -369,7 +387,9 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("store.db");
         legacy_store(&path);
-        let store = Store::open(StoreConfig::at_path(&path)).await.expect("open");
+        let store = Store::open(StoreConfig::at_path(&path))
+            .await
+            .expect("open");
         fill_and_delete(&store).await;
         let writer = store.writer();
 
@@ -405,7 +425,11 @@ mod tests {
             }
         });
         let queued_during = async {
-            while !phases.lock().expect("phases").contains(&CompactPhase::Compacting) {
+            while !phases
+                .lock()
+                .expect("phases")
+                .contains(&CompactPhase::Compacting)
+            {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let mut during = Vec::new();
@@ -426,9 +450,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             let stored: i64 = store
                 .reader_for_test()
-                .query_row("SELECT COUNT(*) FROM settings WHERE key LIKE 'during%'", [], |row| {
-                    row.get(0)
-                })
+                .query_row(
+                    "SELECT COUNT(*) FROM settings WHERE key LIKE 'during%'",
+                    [],
+                    |row| row.get(0),
+                )
                 .expect("count");
             assert_eq!(stored, 0, "writes wait while the compaction runs");
             release_tx.send(()).expect("release");
@@ -470,7 +496,9 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("store.db");
         legacy_store(&path);
-        let store = Store::open(StoreConfig::at_path(&path)).await.expect("open");
+        let store = Store::open(StoreConfig::at_path(&path))
+            .await
+            .expect("open");
         let phases = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&phases);
         let outcome = Compactor::on_demand(free(Some(0)))
@@ -479,7 +507,13 @@ mod tests {
             })
             .await
             .expect("checked");
-        assert!(matches!(outcome, CompactOutcome::LowDisk { available_bytes: Some(0), .. }));
+        assert!(matches!(
+            outcome,
+            CompactOutcome::LowDisk {
+                available_bytes: Some(0),
+                ..
+            }
+        ));
         assert_eq!(
             *phases.lock().expect("phases"),
             [CompactPhase::Waiting, CompactPhase::Checking]
@@ -487,7 +521,10 @@ mod tests {
         assert_eq!(reader_i64(&store, "PRAGMA auto_vacuum"), 0);
         store
             .writer()
-            .submit(|tx| tx.execute("INSERT INTO legacy_marker VALUES (1)", []).map(drop))
+            .submit(|tx| {
+                tx.execute("INSERT INTO legacy_marker VALUES (1)", [])
+                    .map(drop)
+            })
             .await
             .expect("the writer carries on");
     }

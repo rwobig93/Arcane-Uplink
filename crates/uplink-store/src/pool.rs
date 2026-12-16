@@ -106,10 +106,7 @@ mod tests {
         let target = dir.path().join("copy.db");
         pool.get()
             .expect("checkout")
-            .execute(
-                "VACUUM INTO ?1",
-                [target.to_string_lossy().into_owned()],
-            )
+            .execute("VACUUM INTO ?1", [target.to_string_lossy().into_owned()])
             .expect("vacuum into a new file");
         let copied: i64 = Connection::open(&target)
             .expect("open copy")

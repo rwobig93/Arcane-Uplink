@@ -342,7 +342,10 @@ mod tests {
     async fn a_full_read_asks_for_another_one_at_once() {
         let first = format!("journalctl -o json --no-pager --since=-30d -n 2000 {MATCHES}");
         let line = fixture("coredump.jsonl");
-        let full = monitor(FixedCommandRunner::new().with(first.clone(), format!("{}\n", line.trim_end()).repeat(2000)));
+        let full = monitor(
+            FixedCommandRunner::new()
+                .with(first.clone(), format!("{}\n", line.trim_end()).repeat(2000)),
+        );
         assert!(full.sync_journal(&MemoryStore::default()).await);
 
         let partial = monitor(FixedCommandRunner::new().with(first, line));

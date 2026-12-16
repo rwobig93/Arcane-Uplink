@@ -26,8 +26,7 @@ use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::resources::{
     Command, ConfigureCommand, CpuSensorStatus, Event, ProcessIoScope, ReadCommand,
     ResourceSettings, ResourceSnapshot, Response, SeriesHistory, SeriesKey, Topic,
-    MAX_PROCESS_LIMIT,
-    MIN_SAMPLE_INTERVAL_MS, PILLAR,
+    MAX_PROCESS_LIMIT, MIN_SAMPLE_INTERVAL_MS, PILLAR,
 };
 
 use super::common::process_usage::PROCESS_USAGE_TICK;

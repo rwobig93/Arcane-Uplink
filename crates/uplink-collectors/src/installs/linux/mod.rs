@@ -44,8 +44,8 @@ use uplink_proto::alerts::AlertInput;
 use uplink_proto::error::RemoteError;
 use uplink_proto::installs::{
     Command, ConfigureCommand, Event, InstallEvent, InstallsCapabilities, InstallsSettings,
-    PackageKey, PackageRecord, PackageSourceKind, ReadCommand, Response, SourceAvailability, SourceStatus, TimestampPrecision,
-    Topic, PILLAR,
+    PackageKey, PackageRecord, PackageSourceKind, ReadCommand, Response, SourceAvailability,
+    SourceStatus, TimestampPrecision, Topic, PILLAR,
 };
 
 use self::appimage::AppImageSource;
@@ -615,8 +615,11 @@ impl Collector for LinuxInstallsCollector {
         let mut faults = Vec::new();
         let mut limits = Vec::new();
         for source in &self.shared.sources {
-            if let SourceAvailability::Degraded { reason } =
-                self.shared.detect_cache.status(source.as_ref()).availability
+            if let SourceAvailability::Degraded { reason } = self
+                .shared
+                .detect_cache
+                .status(source.as_ref())
+                .availability
             {
                 let note = format!("{:?}: {reason}", source.kind());
                 if source.degraded_by_design() {

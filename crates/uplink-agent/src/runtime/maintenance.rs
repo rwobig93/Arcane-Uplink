@@ -434,7 +434,10 @@ mod tests {
         fail();
         match health.health() {
             CollectorHealth::Degraded { reason } => {
-                assert!(reason.contains("event retention failed 3 times"), "{reason}")
+                assert!(
+                    reason.contains("event retention failed 3 times"),
+                    "{reason}"
+                )
             }
             other => panic!("expected degraded, got {other:?}"),
         }
@@ -471,9 +474,19 @@ mod tests {
         assert_eq!(health.health(), CollectorHealth::Healthy, "while it runs");
 
         health.compaction_ended(start + slow);
-        assert_eq!(health.health(), CollectorHealth::Healthy, "the pass overlapped it");
+        assert_eq!(
+            health.health(),
+            CollectorHealth::Healthy,
+            "the pass overlapped it"
+        );
         for _ in 0..FAILURES_DEGRADED {
-            health.record(Job::Events, minute, start + slow, Duration::ZERO, Err("disk".into()));
+            health.record(
+                Job::Events,
+                minute,
+                start + slow,
+                Duration::ZERO,
+                Err("disk".into()),
+            );
         }
         assert!(matches!(health.health(), CollectorHealth::Degraded { .. }));
         health.record(Job::Events, minute, start + slow, Duration::ZERO, Ok(()));
@@ -482,7 +495,10 @@ mod tests {
         health.record(Job::Retention, minute, later, slow, Ok(()));
         match health.health() {
             CollectorHealth::Degraded { reason } => {
-                assert!(reason.contains("store retention pass took 300 s"), "{reason}")
+                assert!(
+                    reason.contains("store retention pass took 300 s"),
+                    "{reason}"
+                )
             }
             other => panic!("a slow pass after the compaction degrades, got {other:?}"),
         }

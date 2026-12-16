@@ -1015,8 +1015,16 @@ impl PillarService for AlertsService {
         _ctx: &RequestContext,
     ) -> Result<mpsc::Receiver<Event>, RemoteError> {
         Ok(match topic {
-            Topic::Lifecycle => Self::forward(self.hub.lifecycle.subscribe(), |event| event, self.lag.clone()),
-            Topic::Toasts => Self::forward(self.hub.toasts.tx.subscribe(), Event::Toast, self.lag.clone()),
+            Topic::Lifecycle => Self::forward(
+                self.hub.lifecycle.subscribe(),
+                |event| event,
+                self.lag.clone(),
+            ),
+            Topic::Toasts => Self::forward(
+                self.hub.toasts.tx.subscribe(),
+                Event::Toast,
+                self.lag.clone(),
+            ),
         })
     }
 }

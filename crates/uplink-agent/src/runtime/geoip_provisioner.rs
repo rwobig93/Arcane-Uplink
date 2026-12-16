@@ -719,7 +719,10 @@ mod tests {
     async fn an_update_while_the_old_databases_are_mapped_replaces_them_with_new_versions() {
         let s = setup(Serve::Databases, true, &[(CITY_DB, STALE), (ASN_DB, STALE)]);
         let ip = [IpAddr::from(SWEDEN)];
-        assert_eq!(s.adapter.enrich(&ip).await[0].country.as_deref(), Some("SE"));
+        assert_eq!(
+            s.adapter.enrich(&ip).await[0].country.as_deref(),
+            Some("SE")
+        );
 
         let status = s.provisioner.check_if_enabled().await.unwrap();
 
@@ -733,7 +736,10 @@ mod tests {
         assert_eq!(files.len(), 2, "{files:?}");
         assert!(!files.iter().any(|name| name == CITY_DB || name == ASN_DB));
         assert!(stray_files(s.dir.path()).is_empty());
-        assert_eq!(s.adapter.enrich(&ip).await[0].country.as_deref(), Some("SE"));
+        assert_eq!(
+            s.adapter.enrich(&ip).await[0].country.as_deref(),
+            Some("SE")
+        );
     }
 
     #[tokio::test]
