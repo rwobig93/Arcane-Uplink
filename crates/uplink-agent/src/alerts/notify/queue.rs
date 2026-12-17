@@ -4,6 +4,7 @@
 //! delivery is queued; only the delivery and its audit row are deferred.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -76,6 +77,12 @@ struct OverflowTally {
 #[derive(Default)]
 struct OverflowAudit {
     pending: Mutex<HashMap<OverflowKey, OverflowTally>>,
+    /// Held from taking pending rows until they are written, so a flush
+    /// never returns while an earlier flush still has rows in flight.
+    writing: tokio::sync::Mutex<()>,
+    /// Set once the queue is flushed for shutdown. Later drops are written
+    /// as they happen because a window timer may never fire before exit.
+    closing: AtomicBool,
 }
 
 impl OverflowAudit {
@@ -115,6 +122,7 @@ impl OverflowAudit {
 
     /// Writes and clears every pending row.
     async fn flush<A: ActionsAudit>(&self, dispatcher: &ActionDispatcher<A>) {
+        let _writing = self.writing.lock().await;
         let drained = std::mem::take(&mut *self.pending.lock());
         if drained.is_empty() {
             return;
@@ -196,6 +204,10 @@ impl<A: ActionsAudit + 'static> NotificationQueue<A> {
                 self.overflow
                     .record(rule_id, app_identity_id, action, reason, event.ts_unix_ms);
         }
+        if reason == WORKER_STOPPED || self.overflow.closing.load(Ordering::Acquire) {
+            self.overflow.flush(&self.dispatcher).await;
+            return;
+        }
         if opened_window {
             // Only the first drop of a window logs and arms the flush; later
             // drops just add to the tally.
@@ -216,8 +228,11 @@ impl<A: ActionsAudit + 'static> NotificationQueue<A> {
     }
 
     /// Writes any pending overflow audit rows, then waits until every
-    /// delivery queued before this call has finished.
+    /// delivery queued before this call has finished. Meant for shutdown:
+    /// from here on dropped deliveries are audited as they happen instead of
+    /// once per window.
     pub async fn flush(&self) {
+        self.overflow.closing.store(true, Ordering::Release);
         // Audited first so a bounded wait on a stuck worker cannot lose them.
         self.overflow.flush(&self.dispatcher).await;
         if let Some(tx) = self.tx.get() {
@@ -410,6 +425,81 @@ mod tests {
         let total: u64 = audited.iter().map(dropped_in).sum();
         assert_eq!(total, skipped);
         assert!(skipped >= 998);
+    }
+
+    /// Audit store that takes `delay` to write each row.
+    struct SlowAudit {
+        inner: InMemoryPersistence,
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl ActionsAudit for SlowAudit {
+        async fn log_action(
+            &self,
+            entry: crate::alerts::persistence::AuditedAction,
+        ) -> Result<(), crate::alerts::persistence::PersistenceError> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.log_action(entry).await
+        }
+    }
+
+    fn overflow_dropped(audited: &[crate::alerts::persistence::AuditedAction]) -> u64 {
+        audited
+            .iter()
+            .filter(|entry| matches!(entry.outcome, ActionOutcome::Failed { .. }))
+            .map(dropped_in)
+            .sum()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_flush_waits_for_window_rows_still_being_written() {
+        let registry = Arc::new(ChannelRegistry::new());
+        registry.insert("quick", Arc::new(Sleeps(Duration::from_millis(10))));
+        let audit = Arc::new(SlowAudit {
+            inner: InMemoryPersistence::default(),
+            delay: Duration::from_millis(50),
+        });
+        let queue =
+            NotificationQueue::with_capacity(ActionDispatcher::new(registry, audit.clone()), 1)
+                .with_overflow_window(Duration::from_millis(100));
+
+        for (alert_id, rule_id) in [(1, "r1"), (2, "r1"), (3, "r2"), (4, "r2")] {
+            queue
+                .enqueue(Some(rule_id), None, &event(alert_id), &notify("quick"))
+                .await;
+        }
+        let skipped = queue.recent_skipped(Instant::now());
+        assert!(skipped >= 2, "{skipped}");
+
+        // The window flush is part way through writing its rows when the
+        // shutdown flush starts.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        queue.flush().await;
+
+        let audited = audit.inner.audited_actions();
+        assert_eq!(overflow_dropped(&audited), skipped);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drops_after_the_shutdown_flush_are_audited_without_a_window() {
+        let registry = Arc::new(ChannelRegistry::new());
+        registry.insert("slow", Arc::new(Sleeps(Duration::from_secs(10))));
+        let audit = Arc::new(InMemoryPersistence::default());
+        let queue =
+            NotificationQueue::with_capacity(ActionDispatcher::new(registry, audit.clone()), 1)
+                .with_overflow_window(Duration::from_secs(3600));
+
+        queue.flush().await;
+        for alert_id in 1..=3 {
+            queue
+                .enqueue(Some("r1"), None, &event(alert_id), &notify("slow"))
+                .await;
+        }
+
+        let skipped = queue.recent_skipped(Instant::now());
+        assert!(skipped >= 1, "{skipped}");
+        assert_eq!(overflow_dropped(&audit.audited_actions()), skipped);
     }
 
     struct Sleeps(Duration);
