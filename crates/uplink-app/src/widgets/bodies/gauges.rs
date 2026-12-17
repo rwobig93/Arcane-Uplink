@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 
-use iced::widget::{container, text, Row};
+use iced::alignment::Horizontal;
+use iced::widget::{column, container, responsive, text, Column, Row};
 use iced::{Color, Element, Length, Size};
 use serde_json::Value;
 
@@ -17,12 +18,59 @@ use crate::widgets::lib::tiles::{
     GAUGE_DEFAULT_TILE_IDS,
 };
 
-/// Three 56 px rings with 8 px gaps plus chrome, with a little vertical slack for labels.
-pub const MIN_SIZE: Size = Size::new(200.0, 80.0);
-/// A ring's fixed size, in the window and in the Widgets page preview.
+/// One small ring with its title above it.
+pub const MIN_SIZE: Size = Size::new(96.0, 80.0);
+/// The ring size in the Widgets page preview; also the diameter below which the title moves
+/// above the ring because it no longer fits inside.
 pub const GAUGE_SIZE: f32 = 56.0;
-const GAUGE_THICKNESS: f32 = 6.0;
+const RING_MIN: f32 = 36.0;
+const RING_MAX: f32 = 220.0;
 const GAUGE_GAP: f32 = 8.0;
+/// Room for the title when it sits above a ring.
+const TITLE_HEIGHT: f32 = 16.0;
+
+/// How the rings are laid out in a given space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RingLayout {
+    columns: usize,
+    diameter: f32,
+    title_above: bool,
+}
+
+impl RingLayout {
+    /// Ring diameter for a cell, and whether the title has to leave the ring to fit.
+    fn fit_cell(cell_w: f32, cell_h: f32) -> (f32, bool) {
+        let inside = cell_w.min(cell_h);
+        if inside >= GAUGE_SIZE {
+            return (inside.min(RING_MAX), false);
+        }
+        let above = cell_w.min(cell_h - TITLE_HEIGHT);
+        (above.clamp(RING_MIN, RING_MAX), true)
+    }
+
+    /// The column count that gives `count` rings the largest diameter in `width` x `height`.
+    fn plan(count: usize, width: f32, height: f32) -> Self {
+        let mut best = Self {
+            columns: 1,
+            diameter: 0.0,
+            title_above: false,
+        };
+        for columns in 1..=count.max(1) {
+            let rows = count.max(1).div_ceil(columns);
+            let cell_w = (width - GAUGE_GAP * (columns - 1) as f32) / columns as f32;
+            let cell_h = (height - GAUGE_GAP * (rows - 1) as f32) / rows as f32;
+            let (diameter, title_above) = Self::fit_cell(cell_w, cell_h);
+            if diameter > best.diameter + 0.01 {
+                best = Self {
+                    columns,
+                    diameter,
+                    title_above,
+                };
+            }
+        }
+        best
+    }
+}
 
 /// Status band of a reading; no reading yet is informational.
 pub fn status_tone(value: Option<f64>) -> Tone {
@@ -102,16 +150,40 @@ impl GaugeTile {
         clock: &MotionClock,
         pace: Option<FramePace>,
     ) -> Element<'a, M> {
-        let gauge: Element<'a, M> = self
+        self.sized_view(palette, clock, pace, GAUGE_SIZE, false)
+    }
+
+    /// A ring `diameter` wide; the title sits above it when `title_above`, inside otherwise.
+    fn sized_view<'a, M: 'a>(
+        &'a self,
+        palette: &Palette,
+        clock: &MotionClock,
+        pace: Option<FramePace>,
+        diameter: f32,
+        title_above: bool,
+    ) -> Element<'a, M> {
+        let mut gauge = self
             .gauge
             .view(clock, palette)
             .paced(pace)
-            .size(GAUGE_SIZE)
-            .thickness(GAUGE_THICKNESS)
-            .label(self.value.label.clone())
-            .loading(self.value.raw.is_none())
-            .into();
-        container(gauge).width(GAUGE_SIZE).height(GAUGE_SIZE).into()
+            .size(diameter)
+            .thickness((diameter * 0.11).clamp(4.0, 14.0))
+            .loading(self.value.raw.is_none());
+        if !title_above {
+            gauge = gauge.label(self.value.label.clone());
+        }
+        let ring: Element<'a, M> = container(gauge).width(diameter).height(diameter).into();
+        if !title_above {
+            return ring;
+        }
+        column![
+            text(self.value.label.clone())
+                .size(11)
+                .color(palette.text_muted),
+            ring
+        ]
+        .align_x(Horizontal::Center)
+        .into()
     }
 }
 
@@ -184,11 +256,26 @@ impl GaugesBody {
             .center(Length::Fill)
             .into();
         }
-        let rings = self.gauges.iter().map(|g| g.view(palette, clock, pace));
-        container(Row::with_children(rings).spacing(GAUGE_GAP).wrap())
+        let p = *palette;
+        let clock = *clock;
+        responsive(move |space| {
+            let layout = RingLayout::plan(self.gauges.len(), space.width, space.height);
+            let rows = self.gauges.chunks(layout.columns).map(|chunk| {
+                let rings = chunk
+                    .iter()
+                    .map(|g| g.sized_view(&p, &clock, pace, layout.diameter, layout.title_above));
+                Row::with_children(rings).spacing(GAUGE_GAP)
+            });
+            container(
+                Column::with_children(rows.map(Element::from))
+                    .spacing(GAUGE_GAP)
+                    .align_x(Horizontal::Center),
+            )
             .center(Length::Fill)
             .clip(true)
             .into()
+        })
+        .into()
     }
 }
 
@@ -215,6 +302,27 @@ mod tests {
         assert_eq!(status_tone(Some(90.0)), Tone::Danger);
         assert_eq!(status_tone(Some(70.0)), Tone::Warning);
         assert_eq!(status_tone(Some(10.0)), Tone::Success);
+    }
+
+    #[test]
+    fn rings_grow_with_the_space_and_reflow_to_the_shape() {
+        let wide = RingLayout::plan(3, 600.0, 100.0);
+        assert_eq!(wide.columns, 3);
+        assert!(!wide.title_above);
+        let tall = RingLayout::plan(3, 100.0, 600.0);
+        assert_eq!(tall.columns, 1);
+        let big = RingLayout::plan(3, 900.0, 900.0);
+        assert!(big.diameter > GAUGE_SIZE);
+        assert!(big.diameter <= RING_MAX);
+    }
+
+    #[test]
+    fn a_small_ring_moves_its_title_above_and_never_drops_below_the_floor() {
+        let tight = RingLayout::plan(1, 80.0, 50.0);
+        assert!(tight.title_above);
+        assert_eq!(tight.diameter, RING_MIN);
+        let roomy = RingLayout::plan(1, 80.0, 80.0);
+        assert!(!roomy.title_above);
     }
 
     #[test]

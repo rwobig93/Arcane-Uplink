@@ -8,16 +8,26 @@ use crate::motion::{Animate, Easing, FramePace, MotionClock, MotionDuration};
 use crate::theme::Palette;
 use crate::widgets::lib::feed::FeedState;
 
-/// Sized for a readable 8-16 core grid; more cores scroll.
-pub const MIN_SIZE: Size = Size::new(360.0, 80.0);
+/// Two rows of four readable cells; larger grids stretch to the space or scroll.
+pub const MIN_SIZE: Size = Size::new(200.0, 72.0);
 const CELL_MIN_WIDTH: f32 = 40.0;
+/// The shortest cell, used when the grid has to scroll.
 const CELL_HEIGHT: f32 = 28.0;
+const CELL_MAX_HEIGHT: f32 = 72.0;
 /// The kit grid's own cell gap.
 const CELL_GAP: f32 = 4.0;
 
 /// Columns that fit `width` at the cell floor.
 pub fn columns_for_width(width: f32) -> usize {
     (((width + CELL_GAP) / (CELL_MIN_WIDTH + CELL_GAP)).floor() as usize).max(1)
+}
+
+/// Cell height that fills `height` with `rows` rows, kept between the floor and the cap. A grid
+/// that cannot fit at the floor keeps the floor and scrolls.
+pub fn cell_height_for(height: f32, rows: usize) -> f32 {
+    let rows = rows.max(1) as f32;
+    let fill = (height + CELL_GAP) / rows - CELL_GAP;
+    fill.clamp(CELL_HEIGHT, CELL_MAX_HEIGHT)
 }
 
 #[derive(Debug)]
@@ -73,11 +83,13 @@ impl PerCoreBody {
             .into();
         }
         responsive(move |space| {
+            let columns = columns_for_width(space.width);
+            let rows = self.grid.len().div_ceil(columns);
             let grid = self
                 .grid
                 .view(&clock, &p)
-                .columns(columns_for_width(space.width))
-                .cell_height(CELL_HEIGHT)
+                .columns(columns)
+                .cell_height(cell_height_for(space.height, rows))
                 .paced(pace);
             scrollable(grid)
                 .direction(scrollable::Direction::Vertical(
@@ -107,5 +119,13 @@ mod tests {
         assert_eq!(columns_for_width(10.0), 1);
         assert_eq!(columns_for_width(348.0), 8);
         assert_eq!(columns_for_width(347.0), 7);
+    }
+
+    #[test]
+    fn cells_stretch_to_the_height_then_scroll_at_the_floor() {
+        assert_eq!(cell_height_for(300.0, 2), CELL_MAX_HEIGHT);
+        assert!((cell_height_for(100.0, 2) - 48.0).abs() < 0.01);
+        assert_eq!(cell_height_for(60.0, 8), CELL_HEIGHT);
+        assert_eq!(cell_height_for(60.0, 0), 60.0);
     }
 }
