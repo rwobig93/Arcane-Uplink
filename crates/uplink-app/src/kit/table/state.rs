@@ -118,6 +118,7 @@ pub struct TableState {
     pending_scroll: Option<f32>,
     resize: Option<ResizeDrag>,
     row_context: bool,
+    sorts_run: usize,
 }
 
 impl Default for TableState {
@@ -140,6 +141,7 @@ impl TableState {
             pending_scroll: None,
             resize: None,
             row_context: false,
+            sorts_run: 0,
         }
     }
 
@@ -185,6 +187,11 @@ impl TableState {
         &self.scroll_id
     }
 
+    /// Number of full sorts [`Self::apply`] has performed; refreshes that keep the order skip it.
+    pub fn sorts_run(&self) -> usize {
+        self.sorts_run
+    }
+
     /// Source row indices in display order.
     pub fn order(&self) -> &[usize] {
         &self.order
@@ -227,14 +234,12 @@ impl TableState {
     /// Recomputes the display order after the rows or the sort changed. The sort is stable and
     /// descending order reverses the comparison, so equal rows keep their source order either way.
     pub fn apply<R, M>(&mut self, rows: &[R], columns: &[Column<R, M>]) {
-        self.order.clear();
-        self.order.extend(0..rows.len());
         let sorting = self.sort.and_then(|(id, dir)| {
             let column = columns.iter().find(|c| c.id == id)?;
             Some((column.sort?, column.unknown, dir))
         });
         if let Some((compare, unknown, dir)) = sorting {
-            self.order.sort_by(|&a, &b| {
+            let cmp = |a: usize, b: usize| {
                 let (a, b) = (&rows[a], &rows[b]);
                 if let Some(is_unknown) = unknown {
                     match (is_unknown(a), is_unknown(b)) {
@@ -249,7 +254,25 @@ impl TableState {
                     SortDirection::Ascending => ord,
                     SortDirection::Descending => ord.reverse(),
                 }
-            });
+            };
+            // The stable-sort result is unique, so a previous order of the same length that is
+            // still strictly ordered (or equal with ascending source index) at every adjacent
+            // pair is exactly what a fresh sort would produce; an O(n) check replaces the sort.
+            let still_sorted = self.order.len() == rows.len()
+                && self.order.windows(2).all(|w| match cmp(w[0], w[1]) {
+                    Ordering::Less => true,
+                    Ordering::Equal => w[0] < w[1],
+                    Ordering::Greater => false,
+                });
+            if !still_sorted {
+                self.order.clear();
+                self.order.extend(0..rows.len());
+                self.order.sort_by(|&a, &b| cmp(a, b));
+                self.sorts_run += 1;
+            }
+        } else {
+            self.order.clear();
+            self.order.extend(0..rows.len());
         }
         if self.selected.is_some_and(|s| s >= rows.len()) {
             self.selected = None;
@@ -538,6 +561,51 @@ mod tests {
 
         state.update(TableMessage::Sort("group"), &rows, &cols);
         assert_eq!(state.order(), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn refresh_skips_the_sort_when_only_unsorted_values_change() {
+        let mut rows = vec![(2, 0), (1, 1), (2, 2), (1, 3)];
+        let cols = columns();
+        let mut state = TableState::default();
+        state.update(TableMessage::Sort("group"), &rows, &cols);
+        assert_eq!(state.sorts_run(), 1);
+        let order = state.order().to_vec();
+
+        for row in &mut rows {
+            row.1 += 10;
+        }
+        state.apply(&rows, &cols);
+        assert_eq!(state.sorts_run(), 1);
+        assert_eq!(state.order(), order);
+    }
+
+    #[test]
+    fn refresh_sorts_when_keys_rows_or_sort_change() {
+        let mut rows = vec![(2, 0), (1, 1), (2, 2), (1, 3)];
+        let cols = columns();
+        let mut state = TableState::default();
+        state.update(TableMessage::Sort("group"), &rows, &cols);
+        assert_eq!(state.order(), [1, 3, 0, 2]);
+
+        rows[1].0 = 3;
+        state.apply(&rows, &cols);
+        assert_eq!(state.sorts_run(), 2);
+        assert_eq!(state.order(), [3, 0, 2, 1]);
+
+        rows.push((0, 4));
+        state.apply(&rows, &cols);
+        assert_eq!(state.sorts_run(), 3);
+        assert_eq!(state.order(), [4, 3, 0, 2, 1]);
+
+        rows.remove(0);
+        state.apply(&rows, &cols);
+        assert_eq!(state.sorts_run(), 4);
+        assert_eq!(state.order(), [3, 2, 1, 0]);
+
+        state.update(TableMessage::Sort("group"), &rows, &cols);
+        assert_eq!(state.sorts_run(), 5);
+        assert_eq!(state.order(), [0, 1, 2, 3]);
     }
 
     #[test]
