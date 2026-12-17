@@ -224,6 +224,9 @@ pub struct TileEditor {
     /// Every interface a pill is offered for: the reported ones, then saved ones no longer
     /// reported so the saved choice stays visible.
     pub interfaces: Vec<String>,
+    /// How many leading `interfaces` came from a live snapshot; `None` without one, when the
+    /// list is only the saved choice and cannot tell which adapters exist.
+    reported: Option<usize>,
     /// The interfaces the aggregate network tiles sum; `None` is every interface.
     pub network_interfaces: Option<Vec<String>>,
     /// Network graphs run from zero to the link maximum instead of scaling automatically.
@@ -250,6 +253,7 @@ impl TileEditor {
         let mut interfaces: Vec<String> = snapshot
             .map(|s| s.interfaces.iter().map(|i| i.name.clone()).collect())
             .unwrap_or_default();
+        let reported = snapshot.map(|_| interfaces.len());
         for name in saved.iter().flatten() {
             if !interfaces.contains(name) {
                 interfaces.push(name.clone());
@@ -263,6 +267,7 @@ impl TileEditor {
             temp_range: config.temp_range,
             colors: resolve_item_colors(settings),
             interfaces,
+            reported,
             network_interfaces: saved,
             network_absolute: config.network_absolute,
         })
@@ -317,7 +322,10 @@ impl TileEditor {
             .filter(|n| (n.as_str() == name) != self.interface_on(n))
             .cloned()
             .collect();
-        self.network_interfaces = (next.len() < self.interfaces.len()).then_some(next);
+        let every_reported_on = self
+            .reported
+            .is_some_and(|count| self.interfaces[..count].iter().all(|n| next.contains(n)));
+        self.network_interfaces = (!every_reported_on).then_some(next);
     }
 
     pub fn set_network_absolute(&mut self, absolute: bool) {
@@ -821,6 +829,19 @@ mod tests {
         editor.toggle_interface("VPN");
         assert_eq!(editor.network_interfaces, None);
         assert_eq!(editor.settings(), json!({ "tiles": ["network-in"] }));
+    }
+
+    #[test]
+    fn without_a_snapshot_the_saved_selection_is_never_widened_to_all() {
+        let settings = json!({
+            "tiles": ["network-in"], "networkInterfaces": ["A", "B"]
+        });
+        let mut editor = TileEditor::new(WidgetKind::Full, &settings, None).unwrap();
+        assert_eq!(editor.interfaces, ids(&["A", "B"]));
+        editor.toggle_interface("A");
+        assert_eq!(editor.network_interfaces, Some(ids(&["B"])));
+        editor.toggle_interface("A");
+        assert_eq!(editor.network_interfaces, Some(ids(&["A", "B"])));
     }
 
     #[test]
