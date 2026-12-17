@@ -264,6 +264,48 @@ pub async fn build_notifier(
     }
 }
 
+/// Failure reason of an aggregated overflow row: the drop count and the span
+/// of the dropped deliveries (unix ms) are part of the text because
+/// `actions_log` rows carry only an outcome and one timestamp.
+pub(crate) fn dropped_reason(
+    reason: &str,
+    dropped: u64,
+    first_unix_ms: i64,
+    last_unix_ms: i64,
+) -> String {
+    format!("{reason} (dropped {dropped}, first {first_unix_ms}, last {last_unix_ms} unix ms)")
+}
+
+type JoinFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// Polls every future on the current task until all complete, returning the
+/// outputs in input order.
+async fn join_all<T>(futures: Vec<JoinFuture<'_, T>>) -> Vec<T> {
+    let mut pending: Vec<Option<JoinFuture<'_, T>>> = futures.into_iter().map(Some).collect();
+    let mut results: Vec<Option<T>> = pending.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut waiting = false;
+        for (slot, result) in pending.iter_mut().zip(results.iter_mut()) {
+            if let Some(future) = slot {
+                match future.as_mut().poll(cx) {
+                    std::task::Poll::Ready(value) => {
+                        *result = Some(value);
+                        *slot = None;
+                    }
+                    std::task::Poll::Pending => waiting = true,
+                }
+            }
+        }
+        if waiting {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    results.into_iter().flatten().collect()
+}
+
 /// Routes `Vec<Action>` (produced by one lifecycle transition) to registered
 /// `ActionHandler`s and audits every attempt to `actions_log`, regardless of
 /// outcome (step 13a's "every dispatched action produces an audit row").
@@ -298,42 +340,91 @@ impl<A: ActionsAudit> ActionDispatcher<A> {
         event: &AlertEvent,
         actions: &[Action],
     ) -> Vec<ActionOutcome> {
-        let mut outcomes = Vec::with_capacity(actions.len());
-        for action in actions {
-            let handler: Arc<dyn ActionHandler> = match action {
-                Action::Notify { channel_id } => match self.channels.get(channel_id) {
-                    Some(notifier) => Arc::new(NotifyActionHandler::new(notifier, event.clone())),
-                    None => Arc::new(UnknownChannelHandler),
-                },
-            };
-            let outcome = tokio::time::timeout(self.action_timeout, handler.handle(action))
-                .await
-                .unwrap_or_else(|_| ActionOutcome::Failed {
-                    reason: "notification timed out".to_string(),
-                });
-            self.audit(rule_id, app_identity_id, event, action, &outcome)
-                .await;
-            outcomes.push(outcome);
+        // Actions for different channels run concurrently, each under its own
+        // timeout, so one slow channel cannot hold up the rest. Actions for the
+        // same channel keep their relative order.
+        let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
+        for (index, action) in actions.iter().enumerate() {
+            let key = Self::channel_key(action);
+            match groups.iter_mut().find(|(existing, _)| *existing == key) {
+                Some((_, indices)) => indices.push(index),
+                None => groups.push((key, vec![index])),
+            }
         }
-        outcomes
+        let futures: Vec<JoinFuture<'_, Vec<(usize, ActionOutcome)>>> = groups
+            .into_iter()
+            .map(|(_, indices)| -> JoinFuture<'_, _> {
+                Box::pin(async move {
+                    let mut done = Vec::with_capacity(indices.len());
+                    for index in indices {
+                        let outcome = self
+                            .run_action(rule_id, app_identity_id, event, &actions[index])
+                            .await;
+                        done.push((index, outcome));
+                    }
+                    done
+                })
+            })
+            .collect();
+        let mut indexed: Vec<(usize, ActionOutcome)> =
+            join_all(futures).await.into_iter().flatten().collect();
+        indexed.sort_by_key(|(index, _)| *index);
+        indexed.into_iter().map(|(_, outcome)| outcome).collect()
     }
 
-    /// Audits every action in `actions` as failed with `reason` without
-    /// running it, so a skipped delivery still leaves an `actions_log` row.
-    pub async fn audit_skipped(
+    fn channel_key(action: &Action) -> &str {
+        match action {
+            Action::Notify { channel_id } => channel_id,
+        }
+    }
+
+    async fn run_action(
         &self,
         rule_id: Option<&str>,
         app_identity_id: Option<&str>,
         event: &AlertEvent,
-        actions: &[Action],
-        reason: &str,
-    ) {
-        let outcome = ActionOutcome::Failed {
-            reason: reason.to_string(),
+        action: &Action,
+    ) -> ActionOutcome {
+        let handler: Arc<dyn ActionHandler> = match action {
+            Action::Notify { channel_id } => match self.channels.get(channel_id) {
+                Some(notifier) => Arc::new(NotifyActionHandler::new(notifier, event.clone())),
+                None => Arc::new(UnknownChannelHandler),
+            },
         };
-        for action in actions {
-            self.audit(rule_id, app_identity_id, event, action, &outcome)
-                .await;
+        let outcome = tokio::time::timeout(self.action_timeout, handler.handle(action))
+            .await
+            .unwrap_or_else(|_| ActionOutcome::Failed {
+                reason: "notification timed out".to_string(),
+            });
+        self.audit(rule_id, app_identity_id, event, action, &outcome)
+            .await;
+        outcome
+    }
+
+    /// Writes one failed `actions_log` row standing for `dropped` deliveries
+    /// of `action` that were refused for `reason` between `first_unix_ms` and
+    /// `last_unix_ms`. The row's timestamp is the first drop; the count and
+    /// span are carried in the failure reason.
+    pub async fn audit_dropped(
+        &self,
+        rule_id: Option<&str>,
+        app_identity_id: Option<&str>,
+        action: &Action,
+        reason: &str,
+        dropped: u64,
+        (first_unix_ms, last_unix_ms): (i64, i64),
+    ) {
+        let entry = AuditedAction {
+            rule_id: rule_id.map(str::to_string),
+            app_identity_id: app_identity_id.map(str::to_string),
+            action: action.clone(),
+            outcome: ActionOutcome::Failed {
+                reason: dropped_reason(reason, dropped, first_unix_ms, last_unix_ms),
+            },
+            dispatched_unix_ms: first_unix_ms,
+        };
+        if let Err(err) = self.audit.log_action(entry).await {
+            tracing::warn!(error = %err, "failed to write actions_log audit row");
         }
     }
 

@@ -3,9 +3,11 @@
 //! evaluation. Lifecycle rows are still written by the caller before a
 //! delivery is queued; only the delivery and its audit row are deferred.
 
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 use uplink_collectors::health_window::WindowedTally;
@@ -45,6 +47,99 @@ pub struct NotificationQueue<A> {
     tx: OnceLock<mpsc::Sender<Job>>,
     /// Deliveries refused because the queue was full or the worker stopped.
     skipped: WindowedTally,
+    /// Refused deliveries awaiting their aggregated audit rows.
+    overflow: Arc<OverflowAudit>,
+    overflow_window: Duration,
+}
+
+/// Longest dropped deliveries wait before their aggregated audit rows are
+/// written.
+const OVERFLOW_AUDIT_WINDOW: Duration = Duration::from_secs(30);
+
+#[derive(Hash, PartialEq, Eq)]
+struct OverflowKey {
+    rule_id: Option<String>,
+    app_identity_id: Option<String>,
+    channel_id: String,
+    reason: &'static str,
+}
+
+struct OverflowTally {
+    dropped: u64,
+    first_unix_ms: i64,
+    last_unix_ms: i64,
+}
+
+/// Counts refused deliveries per rule, action and reason so the fan-in
+/// consumer never writes per overflow. Every dropped action is counted
+/// exactly once and reaches `actions_log` in one row per key and window.
+#[derive(Default)]
+struct OverflowAudit {
+    pending: Mutex<HashMap<OverflowKey, OverflowTally>>,
+}
+
+impl OverflowAudit {
+    fn channel_id(action: &Action) -> &str {
+        match action {
+            Action::Notify { channel_id } => channel_id,
+        }
+    }
+
+    /// Adds one dropped action; returns true when it opened a new window.
+    fn record(
+        &self,
+        rule_id: Option<&str>,
+        app_identity_id: Option<&str>,
+        action: &Action,
+        reason: &'static str,
+        ts_unix_ms: i64,
+    ) -> bool {
+        let mut pending = self.pending.lock();
+        let opened = pending.is_empty();
+        let key = OverflowKey {
+            rule_id: rule_id.map(str::to_string),
+            app_identity_id: app_identity_id.map(str::to_string),
+            channel_id: Self::channel_id(action).to_string(),
+            reason,
+        };
+        let tally = pending.entry(key).or_insert(OverflowTally {
+            dropped: 0,
+            first_unix_ms: ts_unix_ms,
+            last_unix_ms: ts_unix_ms,
+        });
+        tally.dropped += 1;
+        tally.first_unix_ms = tally.first_unix_ms.min(ts_unix_ms);
+        tally.last_unix_ms = tally.last_unix_ms.max(ts_unix_ms);
+        opened
+    }
+
+    /// Writes and clears every pending row.
+    async fn flush<A: ActionsAudit>(&self, dispatcher: &ActionDispatcher<A>) {
+        let drained = std::mem::take(&mut *self.pending.lock());
+        if drained.is_empty() {
+            return;
+        }
+        let total: u64 = drained.values().map(|tally| tally.dropped).sum();
+        tracing::warn!(
+            dropped = total,
+            rows = drained.len(),
+            "alert notifications were dropped while the queue was full"
+        );
+        for (key, tally) in drained {
+            dispatcher
+                .audit_dropped(
+                    key.rule_id.as_deref(),
+                    key.app_identity_id.as_deref(),
+                    &Action::Notify {
+                        channel_id: key.channel_id.clone(),
+                    },
+                    key.reason,
+                    tally.dropped,
+                    (tally.first_unix_ms, tally.last_unix_ms),
+                )
+                .await;
+        }
+    }
 }
 
 impl<A: ActionsAudit + 'static> NotificationQueue<A> {
@@ -58,7 +153,16 @@ impl<A: ActionsAudit + 'static> NotificationQueue<A> {
             capacity: capacity.max(1),
             tx: OnceLock::new(),
             skipped: WindowedTally::new(),
+            overflow: Arc::new(OverflowAudit::default()),
+            overflow_window: OVERFLOW_AUDIT_WINDOW,
         }
+    }
+
+    /// Overrides how long dropped deliveries are aggregated before their
+    /// audit rows are written.
+    pub fn with_overflow_window(mut self, window: Duration) -> Self {
+        self.overflow_window = window;
+        self
     }
 
     /// Queues `actions` for delivery without waiting for them. When the queue
@@ -86,26 +190,43 @@ impl<A: ActionsAudit + 'static> NotificationQueue<A> {
             Err(TrySendError::Closed(_)) => WORKER_STOPPED,
         };
         self.skipped.record();
-        tracing::warn!(
-            rule_id = rule_id.unwrap_or_default(),
-            alert_id = event.alert_id,
-            reason,
-            "alert notification not delivered"
-        );
-        self.dispatcher
-            .audit_skipped(rule_id, app_identity_id, event, actions, reason)
-            .await;
+        let mut opened_window = false;
+        for action in actions {
+            opened_window |=
+                self.overflow
+                    .record(rule_id, app_identity_id, action, reason, event.ts_unix_ms);
+        }
+        if opened_window {
+            // Only the first drop of a window logs and arms the flush; later
+            // drops just add to the tally.
+            tracing::warn!(
+                rule_id = rule_id.unwrap_or_default(),
+                alert_id = event.alert_id,
+                reason,
+                "alert notifications are not being delivered; drops are audited once per window"
+            );
+            let dispatcher = self.dispatcher.clone();
+            let overflow = self.overflow.clone();
+            let window = self.overflow_window;
+            tokio::spawn(async move {
+                tokio::time::sleep(window).await;
+                overflow.flush(&dispatcher).await;
+            });
+        }
     }
 
-    /// Waits until every delivery queued before this call has finished.
+    /// Writes any pending overflow audit rows, then waits until every
+    /// delivery queued before this call has finished.
     pub async fn flush(&self) {
-        let Some(tx) = self.tx.get() else {
-            return;
-        };
-        let (done, finished) = oneshot::channel();
-        if tx.send(Job::Flush(done)).await.is_ok() {
-            let _ = finished.await;
+        // Audited first so a bounded wait on a stuck worker cannot lose them.
+        self.overflow.flush(&self.dispatcher).await;
+        if let Some(tx) = self.tx.get() {
+            let (done, finished) = oneshot::channel();
+            if tx.send(Job::Flush(done)).await.is_ok() {
+                let _ = finished.await;
+            }
         }
+        self.overflow.flush(&self.dispatcher).await;
     }
 
     /// Deliveries refused within the health window ending at `now`. Reading
@@ -209,16 +330,33 @@ mod tests {
         assert_eq!(audit.audited_actions().len(), 3);
     }
 
-    #[tokio::test]
-    async fn a_full_queue_audits_the_overflow_as_failed_without_waiting() {
+    /// Drop count carried by an aggregated overflow row.
+    fn dropped_in(entry: &crate::alerts::persistence::AuditedAction) -> u64 {
+        let ActionOutcome::Failed { reason } = &entry.outcome else {
+            panic!("overflow rows are failed rows");
+        };
+        assert!(reason.starts_with(QUEUE_FULL), "{reason}");
+        reason
+            .split("dropped ")
+            .nth(1)
+            .and_then(|rest| rest.split(',').next())
+            .and_then(|count| count.parse().ok())
+            .expect("reason carries the drop count")
+    }
+
+    fn stuck_queue(audit: &Arc<InMemoryPersistence>) -> NotificationQueue<InMemoryPersistence> {
         let registry = Arc::new(ChannelRegistry::new());
         registry.insert("stuck", Arc::new(NeverCompletes));
+        NotificationQueue::with_capacity(ActionDispatcher::new(registry, audit.clone()), 1)
+    }
+
+    #[tokio::test]
+    async fn overflows_are_counted_without_a_write_per_drop_and_flushed_at_shutdown() {
         let audit = Arc::new(InMemoryPersistence::default());
-        let queue =
-            NotificationQueue::with_capacity(ActionDispatcher::new(registry, audit.clone()), 1);
+        let queue = stuck_queue(&audit).with_overflow_window(Duration::from_secs(3600));
 
         tokio::time::timeout(Duration::from_secs(5), async {
-            for alert_id in 1..=3 {
+            for alert_id in 1..=1000 {
                 queue
                     .enqueue(Some("r1"), None, &event(alert_id), &notify("stuck"))
                     .await;
@@ -227,17 +365,95 @@ mod tests {
         .await
         .expect("enqueue never waits on a stuck channel");
 
-        let audited = audit.audited_actions();
-        assert!(!audited.is_empty());
-        assert!(audited.iter().all(|entry| matches!(
-            &entry.outcome,
-            ActionOutcome::Failed { reason } if reason == QUEUE_FULL
-        )));
-        let skipped = audited.len() as u64;
         let now = Instant::now();
-        assert_eq!(queue.recent_skipped(now), skipped);
+        let skipped = queue.recent_skipped(now);
+        assert!(skipped >= 998);
         assert_eq!(queue.recent_skipped(now), skipped, "reading never resets");
         assert_eq!(queue.recent_skipped(now + HEALTH_WINDOW), 0);
+        assert!(
+            audit.audited_actions().is_empty(),
+            "the consumer must not write per overflow"
+        );
+
+        // The stuck worker keeps the queue flush waiting; the overflow rows
+        // are still written before it.
+        let _ = tokio::time::timeout(Duration::from_millis(100), queue.flush()).await;
+
+        let audited = audit.audited_actions();
+        assert_eq!(audited.len(), 1, "one row per rule and channel");
+        assert_eq!(dropped_in(&audited[0]), skipped);
+        assert_eq!(audited[0].rule_id.as_deref(), Some("r1"));
+        let ActionOutcome::Failed { reason } = &audited[0].outcome else {
+            unreachable!()
+        };
+        assert!(reason.contains("last 1000"), "{reason}");
+        assert_eq!(audited[0].dispatched_unix_ms, 1_000);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overflow_rows_close_with_each_window_and_their_counts_stay_exact() {
+        let audit = Arc::new(InMemoryPersistence::default());
+        let queue = stuck_queue(&audit).with_overflow_window(Duration::from_millis(100));
+
+        for alert_id in 1..=1000 {
+            queue
+                .enqueue(Some("r1"), None, &event(alert_id), &notify("stuck"))
+                .await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let skipped = queue.recent_skipped(Instant::now());
+        let audited = audit.audited_actions();
+        assert!(audited.len() > 1, "windows close while drops continue");
+        assert!(audited.len() < 50, "{} rows", audited.len());
+        let total: u64 = audited.iter().map(dropped_in).sum();
+        assert_eq!(total, skipped);
+        assert!(skipped >= 998);
+    }
+
+    struct Sleeps(Duration);
+
+    #[async_trait]
+    impl Notifier for Sleeps {
+        async fn notify(&self, _event: &AlertEvent) -> Result<(), NotifierError> {
+            tokio::time::sleep(self.0).await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_channel_does_not_delay_a_fast_one() {
+        let registry = Arc::new(ChannelRegistry::new());
+        registry.insert("slow", Arc::new(Sleeps(Duration::from_millis(500))));
+        registry.insert("fast", Arc::new(Sleeps(Duration::from_millis(300))));
+        let audit = Arc::new(InMemoryPersistence::default());
+        let dispatcher = ActionDispatcher::new(registry, audit.clone());
+        let actions = [
+            Action::Notify {
+                channel_id: "slow".into(),
+            },
+            Action::Notify {
+                channel_id: "fast".into(),
+            },
+        ];
+
+        let started = tokio::time::Instant::now();
+        let outcomes = dispatcher
+            .dispatch(Some("r1"), None, &sample_event(), &actions)
+            .await;
+
+        assert_eq!(outcomes, vec![ActionOutcome::Succeeded; 2]);
+        assert!(started.elapsed() < Duration::from_millis(600));
+        let audited = audit.audited_actions();
+        assert_eq!(
+            audited[0].action,
+            Action::Notify {
+                channel_id: "fast".into()
+            },
+            "the fast channel is audited before the slow one finishes"
+        );
+        assert_eq!(audited.len(), 2);
     }
 
     #[tokio::test]
