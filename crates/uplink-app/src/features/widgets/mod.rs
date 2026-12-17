@@ -52,6 +52,10 @@ pub enum TileEdit {
     TempBound(bool, i32),
     /// An item's colour; `None` returns it to its group colour.
     Color(String, Option<Color>),
+    /// Switches one interface pill of the aggregate network tiles; the last one on stays on.
+    NetworkInterface(String),
+    /// Switches network graphs between automatic and zero-to-link-maximum scaling.
+    NetworkAbsolute(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -441,6 +445,8 @@ impl State {
             TileEdit::Scale(scale) => editor.set_chart_scale(*scale),
             TileEdit::TempBound(upper, delta) => editor.step_temp_bound(*upper, f64::from(*delta)),
             TileEdit::Color(tile, color) => editor.set_color(tile, *color),
+            TileEdit::NetworkInterface(name) => editor.toggle_interface(name),
+            TileEdit::NetworkAbsolute(absolute) => editor.set_network_absolute(*absolute),
         }
         self.save_tiles(id, &editor, ctx);
     }

@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 use iced::Color;
 use serde_json::Value;
 use uplink_proto::resources::{
-    PressureSource, PressureStats, ResourceSnapshot, TemperatureKind, TemperatureReading,
+    InterfaceStats, PressureSource, PressureStats, ResourceSnapshot, TemperatureKind,
+    TemperatureReading, DEFAULT_LINK_SPEED_BPS,
 };
 
 use crate::config::NetworkRateUnit;
@@ -25,6 +26,11 @@ const DISK_PREFIX: &str = "disk:";
 /// Disk I/O utilisation tiles keep their own prefix so saved `disk:` (used-space) ids keep
 /// their original meaning.
 const DISK_BUSY_PREFIX: &str = "disk-busy:";
+const NETWORK_IN_ID: &str = "network-in";
+const NETWORK_OUT_ID: &str = "network-out";
+/// Separates the direction from the adapter name in a per-interface network tile id, e.g.
+/// `network-in@Ethernet`. The name is the same key `link_speed_overrides` uses.
+const NETWORK_INTERFACE_SEPARATOR: char = '@';
 
 /// Colour family of a tile: one accent per metric group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -49,6 +55,9 @@ impl TileGroup {
 
     /// The group a tile id belongs to; `None` for ids this build does not know.
     pub fn of(id: &str) -> Option<Self> {
+        if network_tile_parts(id).is_some() {
+            return Some(Self::Network);
+        }
         if disk_name_from_tile_id(id).is_some() || disk_busy_name_from_tile_id(id).is_some() {
             return Some(Self::Disk);
         }
@@ -57,7 +66,6 @@ impl TileGroup {
             "memory" | "waiting-memory" => Self::Memory,
             "waiting-disk" => Self::Disk,
             "gpu-load" | "gpu-vram" | "gpu-temp" => Self::Gpu,
-            "network-in" | "network-out" => Self::Network,
             _ => return None,
         })
     }
@@ -104,6 +112,9 @@ pub struct TileValue {
     /// Whether `raw` is a bounded 0-100 percentage (always [`is_percent_tile_id`]); memory and
     /// VRAM are percent-shaped even though `value` reads "used / total GiB".
     pub is_percent: bool,
+    /// Bytes per second the link can carry, for network tiles whose interface is reported; the
+    /// top of an absolute-scale sparkline. `None` falls back to automatic scaling.
+    pub link_max_bytes_per_sec: Option<f64>,
 }
 
 /// Sparkline y-axis for percent-shaped tiles. Unset behaves like `Absolute`.
@@ -161,22 +172,55 @@ impl Default for TempRange {
     }
 }
 
-/// How a tile widget draws its sparklines: the percent scale choice and the temperature bounds.
+/// How a tile widget draws its sparklines: the percent scale choice, the temperature bounds and
+/// whether network graphs run from zero to the link maximum.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ChartConfig {
     pub scale: Option<ChartScale>,
     pub temp_range: TempRange,
+    pub network_absolute: bool,
+}
+
+/// Which interfaces the aggregate `network-in` / `network-out` tiles sum. Per-interface tiles
+/// ignore it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NetworkSelection(Option<Vec<String>>);
+
+impl NetworkSelection {
+    /// Every interface, including ones that appear later.
+    pub fn all() -> Self {
+        Self(None)
+    }
+
+    /// Only `names`; an empty list means every interface, since at least one must stay on.
+    pub fn only(names: Vec<String>) -> Self {
+        if names.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(names))
+        }
+    }
+
+    pub fn includes(&self, name: &str) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|names| names.iter().any(|n| n == name))
+    }
 }
 
 /// Every tile-based kind's settings:
 /// `{ "tiles": string[] | null, "chartScale"?: .., "tempMin"?: number, "tempMax"?: number,
-/// "colors"?: { [tile id]: "#rrggbb" } }`. `tiles: None` means the kind's own default set.
+/// "colors"?: { [tile id]: "#rrggbb" }, "networkInterfaces"?: string[], "networkAbsolute"?: bool }`.
+/// `tiles: None` means the kind's own default set; an absent `networkInterfaces` means every
+/// interface.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TileSettings {
     pub tiles: Option<Vec<String>>,
     pub chart_scale: Option<ChartScale>,
     pub temp_range: TempRange,
     pub colors: ItemColors,
+    pub network_interfaces: Option<Vec<String>>,
+    pub network_absolute: bool,
 }
 
 impl TileSettings {
@@ -216,11 +260,27 @@ impl TileSettings {
                     .collect()
             })
             .unwrap_or_default();
+        let network_interfaces = object
+            .get("networkInterfaces")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items
+                    .iter()
+                    .map(|item| item.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .filter(|names| !names.is_empty());
+        let network_absolute = object
+            .get("networkAbsolute")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         Some(Self {
             tiles,
             chart_scale,
             temp_range,
             colors,
+            network_interfaces,
+            network_absolute,
         })
     }
 
@@ -246,6 +306,12 @@ impl TileSettings {
                 .map(|(id, color)| (id.clone(), Value::from(color.to_hex())))
                 .collect();
             object.insert("colors".into(), Value::Object(colors));
+        }
+        if let Some(names) = self.network_interfaces.as_ref().filter(|n| !n.is_empty()) {
+            object.insert("networkInterfaces".into(), Value::from(names.clone()));
+        }
+        if self.network_absolute {
+            object.insert("networkAbsolute".into(), Value::from(true));
         }
         Value::Object(object)
     }
@@ -284,6 +350,50 @@ pub const COMPACT_DEFAULT_TILE_IDS: [&str; 4] = ["cpu-load", "memory", "gpu-load
 
 /// Default selection of the gauges kind.
 pub const GAUGE_DEFAULT_TILE_IDS: [&str; 3] = ["cpu-load", "memory", "gpu-load"];
+
+/// Which way a network tile reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkDirection {
+    In,
+    Out,
+}
+
+impl NetworkDirection {
+    fn word(self) -> &'static str {
+        match self {
+            Self::In => "In",
+            Self::Out => "Out",
+        }
+    }
+}
+
+/// The direction and, for a per-interface tile, the adapter of a network tile id; `None` for any
+/// other id. The aggregate ids `network-in` / `network-out` carry no adapter.
+pub fn network_tile_parts(id: &str) -> Option<(NetworkDirection, Option<&str>)> {
+    let (direction, rest) = if let Some(rest) = id.strip_prefix(NETWORK_IN_ID) {
+        (NetworkDirection::In, rest)
+    } else {
+        (NetworkDirection::Out, id.strip_prefix(NETWORK_OUT_ID)?)
+    };
+    if rest.is_empty() {
+        return Some((direction, None));
+    }
+    let name = rest.strip_prefix(NETWORK_INTERFACE_SEPARATOR)?;
+    (!name.is_empty()).then_some((direction, Some(name)))
+}
+
+pub fn network_interface_tile_id(direction: NetworkDirection, adapter: &str) -> String {
+    let base = match direction {
+        NetworkDirection::In => NETWORK_IN_ID,
+        NetworkDirection::Out => NETWORK_OUT_ID,
+    };
+    format!("{base}{NETWORK_INTERFACE_SEPARATOR}{adapter}")
+}
+
+/// Whether a tile reads network traffic, aggregate or per interface.
+pub fn is_network_tile_id(id: &str) -> bool {
+    network_tile_parts(id).is_some()
+}
 
 fn static_label(id: &str) -> Option<&'static str> {
     Some(match id {
@@ -346,7 +456,15 @@ pub fn resolve_chart_config(settings: &Value) -> ChartConfig {
     TileSettings::parse(settings).map_or_else(ChartConfig::default, |s| ChartConfig {
         scale: s.chart_scale,
         temp_range: s.temp_range,
+        network_absolute: s.network_absolute,
     })
+}
+
+/// The interfaces the widget's aggregate network tiles sum; every interface when unset.
+pub fn resolve_network_selection(settings: &Value) -> NetworkSelection {
+    TileSettings::parse(settings)
+        .and_then(|s| s.network_interfaces)
+        .map_or_else(NetworkSelection::all, NetworkSelection::only)
 }
 
 /// The widget's item colours; empty when unset or the settings are malformed.
@@ -361,13 +479,20 @@ pub fn is_temperature_tile_id(id: &str) -> bool {
     matches!(id, "cpu-temp" | "gpu-temp")
 }
 
-/// Every tile id the picker offers: the static ids, then the I/O and used-space tile of each
-/// reported drive.
+/// Every tile id the picker offers: the static ids, the in and out tile of each reported
+/// interface, then the I/O and used-space tile of each reported drive.
 pub fn available_tile_ids(snapshot: Option<&ResourceSnapshot>) -> Vec<String> {
     let disks = snapshot.map(|s| s.disks.as_slice()).unwrap_or_default();
+    let interfaces = snapshot
+        .map(|s| s.interfaces.as_slice())
+        .unwrap_or_default();
     STATIC_TILE_IDS
         .iter()
         .map(|id| (*id).to_owned())
+        .chain(interfaces.iter().flat_map(|i| {
+            [NetworkDirection::In, NetworkDirection::Out]
+                .map(|direction| network_interface_tile_id(direction, &i.name))
+        }))
         .chain(disks.iter().map(|d| disk_busy_tile_id(&d.name)))
         .chain(disks.iter().map(|d| disk_tile_id(&d.name)))
         .collect()
@@ -383,6 +508,9 @@ fn disk_display_name<'a>(snapshot: Option<&'a ResourceSnapshot>, name: &'a str) 
 /// tile has no room for; drive tiles use the current mount point (or the raw drive name
 /// once it is no longer reported) with the same "(space)"/"(I/O)" suffix as the live tile.
 pub fn tile_label(id: &str, snapshot: Option<&ResourceSnapshot>) -> String {
+    if let Some((direction, Some(adapter))) = network_tile_parts(id) {
+        return format!("{adapter} {}", direction.word());
+    }
     if let Some(name) = disk_busy_name_from_tile_id(id) {
         return format!("{} (I/O)", disk_display_name(snapshot, name));
     }
@@ -484,6 +612,7 @@ fn tile(id: &str, group: TileGroup, label: String, value: String, raw: Option<f6
         value,
         raw: finite(raw),
         is_percent: is_percent_tile_id(id),
+        link_max_bytes_per_sec: None,
     }
 }
 
@@ -552,27 +681,66 @@ fn gpu_tile(snapshot: Option<&ResourceSnapshot>, id: &str) -> Option<TileValue> 
     })
 }
 
-fn network_tile(snapshot: Option<&ResourceSnapshot>, id: &str, unit: NetworkRateUnit) -> TileValue {
-    let inbound = id == "network-in";
-    let rates = snapshot
+/// Bytes per second an interface can carry, measured against the same effective speed link
+/// utilisation uses.
+fn link_bytes_per_sec(interface: &InterfaceStats) -> f64 {
+    let bps = interface
+        .effective_link_speed
+        .map_or(DEFAULT_LINK_SPEED_BPS, |speed| speed.bps);
+    bps as f64 / 8.0
+}
+
+/// A per-interface tile reads one adapter and a missing adapter reads as unknown; an aggregate
+/// tile sums the `selection`. The link maximum is the matching sum of effective link speeds.
+fn network_tile(
+    snapshot: Option<&ResourceSnapshot>,
+    id: &str,
+    direction: NetworkDirection,
+    adapter: Option<&str>,
+    unit: NetworkRateUnit,
+    selection: &NetworkSelection,
+) -> TileValue {
+    let interfaces: Vec<&InterfaceStats> = snapshot
         .map(|s| s.interfaces.as_slice())
         .unwrap_or_default()
         .iter()
-        .filter_map(|i| if inbound { i.rx_bps } else { i.tx_bps })
-        .filter(|v| v.is_finite());
-    let total = rates.fold(None, |sum: Option<f64>, v| Some(sum.unwrap_or(0.0) + v));
-    let label = if inbound { "Network In" } else { "Network Out" };
-    tile(
-        id,
-        TileGroup::Network,
-        label.to_owned(),
-        if total.is_some() {
-            format_network_rate(total, unit)
-        } else {
-            UNKNOWN_VALUE.to_owned()
-        },
-        total,
-    )
+        .filter(|i| match adapter {
+            Some(name) => i.name == name,
+            None => selection.includes(&i.name),
+        })
+        .collect();
+    let total = interfaces
+        .iter()
+        .filter_map(|i| match direction {
+            NetworkDirection::In => i.rx_bps,
+            NetworkDirection::Out => i.tx_bps,
+        })
+        .filter(|v| v.is_finite())
+        .fold(None, |sum: Option<f64>, v| Some(sum.unwrap_or(0.0) + v));
+    let link_max = (!interfaces.is_empty()).then(|| {
+        interfaces
+            .iter()
+            .map(|i| link_bytes_per_sec(i))
+            .sum::<f64>()
+    });
+    let label = match adapter {
+        Some(name) => format!("{name} {}", direction.word()),
+        None => format!("Network {}", direction.word()),
+    };
+    TileValue {
+        link_max_bytes_per_sec: link_max,
+        ..tile(
+            id,
+            TileGroup::Network,
+            label,
+            if total.is_some() {
+                format_network_rate(total, unit)
+            } else {
+                UNKNOWN_VALUE.to_owned()
+            },
+            total,
+        )
+    }
 }
 
 /// Used-space percent of a drive; hidden once the drive is no longer reported.
@@ -624,7 +792,13 @@ fn compute_tile(
     id: &str,
     snapshot: Option<&ResourceSnapshot>,
     unit: NetworkRateUnit,
+    selection: &NetworkSelection,
 ) -> Option<TileValue> {
+    if let Some((direction, adapter)) = network_tile_parts(id) {
+        return Some(network_tile(
+            snapshot, id, direction, adapter, unit, selection,
+        ));
+    }
     if let Some(name) = disk_busy_name_from_tile_id(id) {
         return disk_busy_tile(snapshot, id, name);
     }
@@ -636,7 +810,6 @@ fn compute_tile(
         "cpu-temp" => Some(cpu_temp_tile(snapshot)),
         "memory" => Some(memory_tile(snapshot)),
         "gpu-load" | "gpu-vram" | "gpu-temp" => gpu_tile(snapshot, id),
-        "network-in" | "network-out" => Some(network_tile(snapshot, id, unit)),
         "waiting-cpu" | "waiting-memory" | "waiting-disk" => waiting_tile(snapshot, id),
         _ => None,
     }
@@ -649,8 +822,18 @@ pub fn build_tiles(
     ids: &[String],
     unit: NetworkRateUnit,
 ) -> Vec<TileValue> {
+    build_tiles_with(snapshot, ids, unit, &NetworkSelection::all())
+}
+
+/// [`build_tiles`] with the interfaces the aggregate network tiles sum.
+pub fn build_tiles_with(
+    snapshot: Option<&ResourceSnapshot>,
+    ids: &[String],
+    unit: NetworkRateUnit,
+    selection: &NetworkSelection,
+) -> Vec<TileValue> {
     ids.iter()
-        .filter_map(|id| compute_tile(id, snapshot, unit))
+        .filter_map(|id| compute_tile(id, snapshot, unit, selection))
         .collect()
 }
 
@@ -984,7 +1167,14 @@ mod tests {
             chart_scale: Some(ChartScale::Dynamic),
             temp_range: TempRange::new(20.0, 90.0),
             colors: [("memory".to_owned(), ItemColor::parse("#ff8800").unwrap())].into(),
+            network_interfaces: Some(ids(&["Ethernet", "Wi-Fi"])),
+            network_absolute: true,
         };
+        assert_eq!(
+            settings.to_value()["networkInterfaces"],
+            json!(["Ethernet", "Wi-Fi"])
+        );
+        assert_eq!(settings.to_value()["networkAbsolute"], json!(true));
         assert_eq!(
             settings.to_value()["colors"],
             json!({ "memory": "#ff8800" })
@@ -1113,6 +1303,133 @@ mod tests {
         assert_eq!(tile_label("disk-busy:C:", Some(&snap)), "C:\\ (I/O)");
         assert_eq!(tile_label("disk-busy:C:", None), "C: (I/O)");
         assert_eq!(tile_label("cpu-load", None), "CPU");
+    }
+
+    fn two_adapters() -> ResourceSnapshot {
+        let mut snap = snapshot();
+        let mut eth = interface("Ethernet", Some(1000.0), Some(10.0));
+        eth.effective_link_speed = Some(uplink_proto::resources::EffectiveLinkSpeed::resolve(
+            None,
+            Some(2_000_000_000),
+        ));
+        snap.interfaces = vec![eth, interface("Wi-Fi", Some(500.0), Some(20.0))];
+        snap
+    }
+
+    #[test]
+    fn network_ids_split_into_direction_and_adapter() {
+        assert_eq!(
+            network_tile_parts("network-in"),
+            Some((NetworkDirection::In, None))
+        );
+        assert_eq!(
+            network_tile_parts("network-out@Wi-Fi"),
+            Some((NetworkDirection::Out, Some("Wi-Fi")))
+        );
+        assert_eq!(
+            network_tile_parts("network-in@eth0@vlan"),
+            Some((NetworkDirection::In, Some("eth0@vlan")))
+        );
+        for bad in ["network-in@", "network-inx", "network", "cpu-load"] {
+            assert_eq!(network_tile_parts(bad), None, "{bad}");
+        }
+        assert_eq!(
+            network_interface_tile_id(NetworkDirection::Out, "Wi-Fi"),
+            "network-out@Wi-Fi"
+        );
+        assert_eq!(
+            TileGroup::of("network-in@Ethernet"),
+            Some(TileGroup::Network)
+        );
+        assert!(!is_percent_tile_id("network-in@Ethernet"));
+    }
+
+    #[test]
+    fn every_interface_gets_an_in_and_out_tile_in_the_picker() {
+        let available = available_tile_ids(Some(&two_adapters()));
+        for id in [
+            "network-in@Ethernet",
+            "network-out@Ethernet",
+            "network-in@Wi-Fi",
+            "network-out@Wi-Fi",
+        ] {
+            assert!(available.contains(&id.to_owned()), "{id}");
+        }
+        assert!(!available_tile_ids(None).iter().any(|id| id.contains('@')));
+        assert_eq!(tile_label("network-out@Wi-Fi", None), "Wi-Fi Out");
+    }
+
+    #[test]
+    fn a_per_interface_tile_reads_one_adapter_and_its_own_link_speed() {
+        let snap = two_adapters();
+        let tiles = build_tiles(
+            Some(&snap),
+            &ids(&["network-in@Ethernet", "network-out@Wi-Fi"]),
+            BITS,
+        );
+        assert_eq!(tiles[0].raw, Some(1000.0));
+        assert_eq!(tiles[0].label, "Ethernet In");
+        assert_eq!(tiles[0].link_max_bytes_per_sec, Some(250_000_000.0));
+        assert_eq!(tiles[1].raw, Some(20.0));
+        assert_eq!(tiles[1].link_max_bytes_per_sec, Some(125_000_000.0));
+    }
+
+    #[test]
+    fn a_missing_interface_keeps_its_tile_as_unknown_without_a_link_max() {
+        let tiles = build_tiles(Some(&two_adapters()), &ids(&["network-in@Unplugged"]), BITS);
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].value, UNKNOWN_VALUE);
+        assert_eq!(tiles[0].raw, None);
+        assert_eq!(tiles[0].link_max_bytes_per_sec, None);
+    }
+
+    #[test]
+    fn the_aggregate_sums_only_the_selected_interfaces() {
+        let snap = two_adapters();
+        let wanted = ids(&["network-in"]);
+        let all = build_tiles(Some(&snap), &wanted, BITS);
+        assert_eq!(all[0].raw, Some(1500.0));
+        assert_eq!(all[0].link_max_bytes_per_sec, Some(375_000_000.0));
+        let wifi = build_tiles_with(
+            Some(&snap),
+            &wanted,
+            BITS,
+            &NetworkSelection::only(ids(&["Wi-Fi"])),
+        );
+        assert_eq!(wifi[0].raw, Some(500.0));
+        assert_eq!(wifi[0].link_max_bytes_per_sec, Some(125_000_000.0));
+        let none_present = build_tiles_with(
+            Some(&snap),
+            &wanted,
+            BITS,
+            &NetworkSelection::only(ids(&["gone"])),
+        );
+        assert_eq!(none_present[0].raw, None);
+        assert_eq!(none_present[0].link_max_bytes_per_sec, None);
+    }
+
+    #[test]
+    fn network_settings_default_to_every_interface_and_automatic_scale() {
+        let parsed = TileSettings::parse(&json!({ "tiles": null })).unwrap();
+        assert_eq!(parsed.network_interfaces, None);
+        assert!(!parsed.network_absolute);
+        assert_eq!(parsed.to_value(), json!({ "tiles": null }));
+        let settings = json!({
+            "tiles": null, "networkInterfaces": ["Ethernet"], "networkAbsolute": true
+        });
+        assert!(resolve_chart_config(&settings).network_absolute);
+        assert!(resolve_network_selection(&settings).includes("Ethernet"));
+        assert!(!resolve_network_selection(&settings).includes("Wi-Fi"));
+        for malformed in [
+            json!({ "tiles": null, "networkInterfaces": [] }),
+            json!({ "tiles": null, "networkInterfaces": [1] }),
+            json!({ "tiles": null, "networkInterfaces": "Ethernet" }),
+        ] {
+            assert_eq!(
+                resolve_network_selection(&malformed),
+                NetworkSelection::all()
+            );
+        }
     }
 
     #[test]

@@ -13,9 +13,9 @@ use crate::theme::Palette;
 use crate::widgets::kind::{TilePicker, WidgetKind};
 use crate::widgets::lib::budget::WidgetBudget;
 use crate::widgets::lib::tiles::{
-    available_tile_ids, is_percent_tile_id, is_temperature_tile_id, resolve_chart_config,
-    resolve_item_colors, resolve_tile_ids, ChartConfig, ChartScale, ItemColor, ItemColors,
-    TempRange, TileGroup, TileSettings, GAUGE_DEFAULT_TILE_IDS,
+    available_tile_ids, is_network_tile_id, is_percent_tile_id, is_temperature_tile_id,
+    resolve_chart_config, resolve_item_colors, resolve_tile_ids, ChartConfig, ChartScale,
+    ItemColor, ItemColors, TempRange, TileGroup, TileSettings, GAUGE_DEFAULT_TILE_IDS,
 };
 
 /// Furthest a temperature bound can be stepped from zero, in degrees Celsius.
@@ -221,6 +221,13 @@ pub struct TileEditor {
     pub chart_scale: Option<ChartScale>,
     pub temp_range: TempRange,
     pub colors: ItemColors,
+    /// Every interface a pill is offered for: the reported ones, then saved ones no longer
+    /// reported so the saved choice stays visible.
+    pub interfaces: Vec<String>,
+    /// The interfaces the aggregate network tiles sum; `None` is every interface.
+    pub network_interfaces: Option<Vec<String>>,
+    /// Network graphs run from zero to the link maximum instead of scaling automatically.
+    pub network_absolute: bool,
 }
 
 impl TileEditor {
@@ -239,6 +246,15 @@ impl TileEditor {
             .filter(|id| !selected.contains(id))
             .collect();
         let config = resolve_chart_config(settings);
+        let saved = TileSettings::parse(settings).and_then(|s| s.network_interfaces);
+        let mut interfaces: Vec<String> = snapshot
+            .map(|s| s.interfaces.iter().map(|i| i.name.clone()).collect())
+            .unwrap_or_default();
+        for name in saved.iter().flatten() {
+            if !interfaces.contains(name) {
+                interfaces.push(name.clone());
+            }
+        }
         Some(Self {
             picker,
             selected,
@@ -246,6 +262,9 @@ impl TileEditor {
             chart_scale: config.scale,
             temp_range: config.temp_range,
             colors: resolve_item_colors(settings),
+            interfaces,
+            network_interfaces: saved,
+            network_absolute: config.network_absolute,
         })
     }
 
@@ -254,7 +273,55 @@ impl TileEditor {
         ChartConfig {
             scale: self.chart_scale,
             temp_range: self.temp_range,
+            network_absolute: self.network_absolute,
         }
+    }
+
+    /// Whether any selected tile reads network traffic, so the interface pills and the network
+    /// scale apply.
+    pub fn has_network_tile(&self) -> bool {
+        self.selected.iter().any(|id| is_network_tile_id(id))
+    }
+
+    /// Whether `name` feeds the aggregate network tiles.
+    pub fn interface_on(&self, name: &str) -> bool {
+        self.network_interfaces
+            .as_ref()
+            .is_none_or(|names| names.iter().any(|n| n == name))
+    }
+
+    /// Whether the pill of `name` may be switched off: the last one on stays on.
+    pub fn can_turn_off_interface(&self, name: &str) -> bool {
+        !self.interface_on(name)
+            || self
+                .interfaces
+                .iter()
+                .filter(|n| self.interface_on(n))
+                .count()
+                > 1
+    }
+
+    /// Switches an interface pill; turning off the last one on changes nothing. Having every
+    /// pill on is stored as no selection, so later interfaces join automatically.
+    pub fn toggle_interface(&mut self, name: &str) {
+        if !self.interfaces.iter().any(|n| n == name) {
+            return;
+        }
+        let on = self.interface_on(name);
+        if on && !self.can_turn_off_interface(name) {
+            return;
+        }
+        let next: Vec<String> = self
+            .interfaces
+            .iter()
+            .filter(|n| (n.as_str() == name) != self.interface_on(n))
+            .cloned()
+            .collect();
+        self.network_interfaces = (next.len() < self.interfaces.len()).then_some(next);
+    }
+
+    pub fn set_network_absolute(&mut self, absolute: bool) {
+        self.network_absolute = absolute;
     }
 
     /// Whether any selected tile reads degrees, so the temperature range applies.
@@ -350,6 +417,8 @@ impl TileEditor {
                 .filter(|(id, _)| self.selected.contains(id))
                 .map(|(id, color)| (id.clone(), *color))
                 .collect(),
+            network_interfaces: self.network_interfaces.clone(),
+            network_absolute: self.network_absolute,
         }
         .to_value()
     }
@@ -361,6 +430,7 @@ mod tests {
 
     use super::*;
     use crate::widgets::lib::example_snapshot::example_snapshot;
+    use crate::widgets::lib::tiles::resolve_network_selection;
 
     fn info(
         mode: WidgetMode,
@@ -707,6 +777,83 @@ mod tests {
         assert_eq!(editor.temp_range, TempRange::new(20.0, 90.0));
         editor.step_temp_bound(true, -100.0);
         assert_eq!(editor.temp_range, TempRange::new(20.0, 90.0));
+    }
+
+    fn network_editor(settings: &Value) -> TileEditor {
+        let mut snapshot = example_snapshot();
+        snapshot.interfaces = ["Ethernet", "Wi-Fi", "VPN"]
+            .map(|name| crate::widgets::lib::fixtures::interface(name, None, None))
+            .to_vec();
+        TileEditor::new(WidgetKind::Full, settings, Some(&snapshot)).unwrap()
+    }
+
+    #[test]
+    fn every_interface_is_offered_as_an_in_and_out_tile_and_a_pill() {
+        let editor = network_editor(&json!({ "tiles": ["cpu-load", "network-in"] }));
+        assert_eq!(editor.interfaces, ids(&["Ethernet", "Wi-Fi", "VPN"]));
+        assert!(editor.has_network_tile());
+        assert!(editor.addable.contains(&"network-in@Wi-Fi".to_owned()));
+        assert!(editor.addable.contains(&"network-out@VPN".to_owned()));
+        assert!(!network_editor(&json!({ "tiles": ["cpu-load"] })).has_network_tile());
+        assert!(network_editor(&json!({ "tiles": ["network-out@VPN"] })).has_network_tile());
+    }
+
+    #[test]
+    fn pills_start_on_and_the_last_one_cannot_be_turned_off() {
+        let mut editor = network_editor(&json!({ "tiles": ["network-in"] }));
+        assert!(editor.interfaces.iter().all(|n| editor.interface_on(n)));
+        editor.toggle_interface("Ethernet");
+        editor.toggle_interface("VPN");
+        assert_eq!(editor.network_interfaces, Some(ids(&["Wi-Fi"])));
+        assert!(!editor.can_turn_off_interface("Wi-Fi"));
+        editor.toggle_interface("Wi-Fi");
+        assert_eq!(editor.network_interfaces, Some(ids(&["Wi-Fi"])));
+        assert!(editor.can_turn_off_interface("Ethernet"));
+        editor.toggle_interface("missing");
+        assert_eq!(editor.network_interfaces, Some(ids(&["Wi-Fi"])));
+    }
+
+    #[test]
+    fn turning_every_pill_back_on_stores_no_selection() {
+        let mut editor = network_editor(&json!({ "tiles": ["network-in"] }));
+        editor.toggle_interface("VPN");
+        assert_eq!(editor.network_interfaces, Some(ids(&["Ethernet", "Wi-Fi"])));
+        editor.toggle_interface("VPN");
+        assert_eq!(editor.network_interfaces, None);
+        assert_eq!(editor.settings(), json!({ "tiles": ["network-in"] }));
+    }
+
+    #[test]
+    fn network_choices_round_trip_through_the_settings() {
+        let mut editor = network_editor(&json!({ "tiles": ["network-in@Ethernet"] }));
+        editor.toggle_interface("Wi-Fi");
+        editor.set_network_absolute(true);
+        assert_eq!(
+            editor.settings(),
+            json!({
+                "tiles": ["network-in@Ethernet"],
+                "networkInterfaces": ["Ethernet", "VPN"],
+                "networkAbsolute": true
+            })
+        );
+        let reread = network_editor(&editor.settings());
+        assert_eq!(reread, editor);
+        assert!(reread.chart_config().network_absolute);
+        let selection = resolve_network_selection(&editor.settings());
+        assert!(!selection.includes("Wi-Fi"));
+        assert!(selection.includes("VPN"));
+    }
+
+    #[test]
+    fn a_saved_interface_that_is_gone_keeps_its_pill() {
+        let editor = network_editor(&json!({
+            "tiles": ["network-in"], "networkInterfaces": ["Old dock"]
+        }));
+        assert_eq!(
+            editor.interfaces,
+            ids(&["Ethernet", "Wi-Fi", "VPN", "Old dock"])
+        );
+        assert!(editor.interface_on("Old dock") && !editor.interface_on("Ethernet"));
     }
 }
 

@@ -347,6 +347,7 @@ mod tests {
             value: format!("{raw}%"),
             raw: Some(raw),
             is_percent: true,
+            link_max_bytes_per_sec: None,
         }
     }
 

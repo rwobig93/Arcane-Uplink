@@ -50,9 +50,19 @@ impl TileSize {
 }
 
 /// Percent tiles stay pinned to 0-100 and temperature tiles to the widget's temperature range
-/// unless the widget asks for a dynamic scale; everything else auto-scales from zero.
+/// unless the widget asks for a dynamic scale; everything else auto-scales from zero. Network
+/// tiles run from zero to their link maximum when the widget asks for an absolute network scale
+/// and the maximum is known, whatever the percent scale choice.
 pub fn spark_range(tile: &TileValue, config: ChartConfig) -> SparkRange {
-    if config.scale == Some(ChartScale::Dynamic) {
+    let link_max = tile
+        .link_max_bytes_per_sec
+        .filter(|max| config.network_absolute && max.is_finite() && *max > 0.0);
+    if let Some(max) = link_max {
+        SparkRange::Fixed {
+            min: 0.0,
+            max: max as f32,
+        }
+    } else if config.scale == Some(ChartScale::Dynamic) {
         SparkRange::AutoFromZero
     } else if tile.is_percent {
         PERCENT_RANGE
@@ -253,6 +263,19 @@ mod tests {
             value: "x".into(),
             raw,
             is_percent,
+            link_max_bytes_per_sec: None,
+        }
+    }
+
+    fn network(link_max: Option<f64>) -> TileValue {
+        TileValue {
+            id: "network-in@Ethernet".into(),
+            group: TileGroup::Network,
+            label: "Ethernet In".into(),
+            value: "x".into(),
+            raw: None,
+            is_percent: false,
+            link_max_bytes_per_sec: link_max,
         }
     }
 
@@ -264,6 +287,7 @@ mod tests {
             value: "x".into(),
             raw: None,
             is_percent: false,
+            link_max_bytes_per_sec: None,
         }
     }
 
@@ -293,6 +317,48 @@ mod tests {
     }
 
     #[test]
+    fn an_absolute_network_scale_runs_from_zero_to_the_link_maximum() {
+        let absolute = ChartConfig {
+            network_absolute: true,
+            ..ChartConfig::default()
+        };
+        let gigabit = 125_000_000.0;
+        assert_eq!(
+            spark_range(&network(Some(gigabit)), absolute),
+            SparkRange::Fixed {
+                min: 0.0,
+                max: gigabit as f32
+            }
+        );
+        let dynamic = ChartConfig {
+            scale: Some(ChartScale::Dynamic),
+            ..absolute
+        };
+        assert_eq!(
+            spark_range(&network(Some(gigabit)), dynamic),
+            spark_range(&network(Some(gigabit)), absolute)
+        );
+    }
+
+    #[test]
+    fn network_tiles_scale_automatically_without_the_setting_or_a_link_maximum() {
+        let absolute = ChartConfig {
+            network_absolute: true,
+            ..ChartConfig::default()
+        };
+        assert_eq!(
+            spark_range(&network(Some(1.0e8)), ChartConfig::default()),
+            SparkRange::AutoFromZero
+        );
+        for unknown in [None, Some(0.0), Some(f64::NAN)] {
+            assert_eq!(
+                spark_range(&network(unknown), absolute),
+                SparkRange::AutoFromZero
+            );
+        }
+    }
+
+    #[test]
     fn temperature_tiles_default_to_zero_through_one_hundred() {
         assert_eq!(
             spark_range(&temp("gpu-temp"), ChartConfig::default()),
@@ -309,6 +375,7 @@ mod tests {
         let custom = ChartConfig {
             scale: None,
             temp_range: TempRange::new(20.0, 90.0),
+            ..ChartConfig::default()
         };
         assert_eq!(
             spark_range(&temp("gpu-temp"), custom),
@@ -332,6 +399,7 @@ mod tests {
         let bad = ChartConfig {
             scale: None,
             temp_range: TempRange::new(90.0, 20.0),
+            ..ChartConfig::default()
         };
         assert_eq!(spark_range(&temp("cpu-temp"), bad), PERCENT_RANGE);
     }

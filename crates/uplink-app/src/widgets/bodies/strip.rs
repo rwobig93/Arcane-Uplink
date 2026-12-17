@@ -17,8 +17,8 @@ use crate::widgets::layout::{Orientation, Overflow, TileFlow, TILE_GAP};
 use crate::widgets::lib::feed::FeedState;
 use crate::widgets::lib::tile_seed::TileSeeds;
 use crate::widgets::lib::tiles::{
-    build_tiles, resolve_chart_config, resolve_item_colors, resolve_tile_ids, ChartConfig,
-    ItemColors,
+    build_tiles_with, resolve_chart_config, resolve_item_colors, resolve_network_selection,
+    resolve_tile_ids, ChartConfig, ItemColors,
 };
 
 /// The label and value line plus the tile's vertical padding: the part of a tile's height its
@@ -103,7 +103,8 @@ impl StripBody {
             snapshot,
             self.spec.include_disks,
         );
-        let values = build_tiles(snapshot, &ids, unit);
+        let selection = resolve_network_selection(&self.settings);
+        let values = build_tiles_with(snapshot, &ids, unit, &selection);
         let ts = snapshot.map(|s| s.ts_unix_ms);
         let mut previous: HashMap<String, TileState> = self
             .tiles
@@ -125,7 +126,7 @@ impl StripBody {
                 ids: ids.clone(),
             };
             if self.seeded.as_ref() != Some(&mark) {
-                let seeds = TileSeeds::build(series, snapshot, &ids);
+                let seeds = TileSeeds::build_with(series, snapshot, &ids, &selection);
                 for tile in &mut self.tiles {
                     if let Some(points) = seeds.points_for(&tile.value().id) {
                         tile.merge_seed(points, clock);
@@ -190,5 +191,50 @@ impl StripBody {
 impl Animate for StripBody {
     fn is_animating(&self, clock: &MotionClock) -> bool {
         self.tiles.iter().any(|tile| tile.is_animating(clock))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::widgets::lib::fixtures::{interface, snapshot};
+
+    fn aggregate_in(settings: Value) -> Option<f64> {
+        let mut snap = snapshot();
+        snap.interfaces = vec![
+            interface("eth0", Some(1000.0), Some(10.0)),
+            interface("wlan0", Some(500.0), Some(5.0)),
+        ];
+        let feed = FeedState {
+            snapshot: Some(Arc::new(snap)),
+            ..FeedState::default()
+        };
+        let spec = StripSpec {
+            defaults: &["network-in"],
+            include_disks: false,
+            orientation: Orientation::Row,
+            size: TileSize::Compact,
+        };
+        let clock = MotionClock::new(Instant::now(), true);
+        let mut body = StripBody::new(spec, &settings);
+        body.apply(&feed, NetworkRateUnit::Bits, &clock);
+        body.tiles()[0].value().raw
+    }
+
+    #[test]
+    fn the_aggregate_honours_the_widgets_interface_selection() {
+        assert_eq!(
+            aggregate_in(json!({ "tiles": ["network-in"] })),
+            Some(1500.0)
+        );
+        assert_eq!(
+            aggregate_in(json!({ "tiles": ["network-in"], "networkInterfaces": ["eth0"] })),
+            Some(1000.0)
+        );
     }
 }

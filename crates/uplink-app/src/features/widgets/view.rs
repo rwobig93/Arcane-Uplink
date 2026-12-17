@@ -4,7 +4,7 @@ use std::fmt;
 
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    column, container, mouse_area, pick_list, row, scrollable, text, toggler, Column,
+    column, container, mouse_area, pick_list, row, scrollable, text, toggler, Column, Row,
 };
 use iced::{Alignment, Element, Length, Padding};
 use uplink_host::widgets::manager::WIDGET_NAME_MAX_CHARS;
@@ -467,6 +467,10 @@ fn tile_editor<'a>(
         }
     }
 
+    if editor.has_network_tile() {
+        body = body.push(network_options(&id, &editor, p));
+    }
+
     let drag = state.drag.as_ref().filter(|drag| drag.widget == widget.id);
     let previews = state.previews.get(&widget.id);
     let last = editor.selected.len().saturating_sub(1);
@@ -578,6 +582,68 @@ fn tile_editor<'a>(
     }
 
     Some(Disclosure::new("Items to show", open, Message::ToggleTiles(id), body).view(p))
+}
+
+const LAST_INTERFACE_TIP: &str = "At least one interface must stay on";
+
+/// The network scale choice and one pill per interface for the aggregate network items; the
+/// last pill that is on cannot be switched off.
+fn network_options<'a>(widget: &str, editor: &TileEditor, p: Palette) -> Element<'a, Message> {
+    let scale_button = |label: &str, absolute: bool| {
+        small_button(
+            label,
+            Some(Message::Tiles(
+                widget.to_owned(),
+                TileEdit::NetworkAbsolute(absolute),
+            )),
+            if editor.network_absolute == absolute {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::Ghost
+            },
+            p,
+        )
+    };
+    let scale_row = row![
+        text("Network scale").size(13).color(p.text_secondary),
+        scale_button("Automatic", false),
+        scale_button("Absolute (0 to link maximum)", true),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    let mut options = column![scale_row].spacing(8);
+    if !editor.interfaces.is_empty() {
+        let mut pills = Row::new().spacing(6).align_y(Alignment::Center);
+        for name in &editor.interfaces {
+            let on = editor.interface_on(name);
+            let locked = on && !editor.can_turn_off_interface(name);
+            let pill = small_button(
+                name,
+                (!locked).then(|| {
+                    Message::Tiles(widget.to_owned(), TileEdit::NetworkInterface(name.clone()))
+                }),
+                if on {
+                    ButtonKind::Primary
+                } else {
+                    ButtonKind::Ghost
+                },
+                p,
+            );
+            pills = pills.push(if locked {
+                Tooltip::new(pill, LAST_INTERFACE_TIP).view(p)
+            } else {
+                pill
+            });
+        }
+        options = options
+            .push(
+                text("Interfaces added together by Network In and Network Out")
+                    .size(13)
+                    .color(p.text_secondary),
+            )
+            .push(pills.wrap());
+    }
+    options.into()
 }
 
 /// The theme colours offered as quick picks.

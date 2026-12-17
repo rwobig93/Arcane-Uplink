@@ -10,7 +10,7 @@ use uplink_proto::resources::{
     ResourceCapabilities, ResourceSnapshot, SystemStats, TemperatureKind, TemperatureReading,
 };
 
-use super::tiles::{disk_busy_name_from_tile_id, disk_name_from_tile_id};
+use super::tiles::{disk_busy_name_from_tile_id, disk_name_from_tile_id, network_tile_parts};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -93,6 +93,9 @@ pub fn example_snapshot_for_tile(id: &str) -> ResourceSnapshot {
     let mut snapshot = example_snapshot();
     if let Some(name) = disk_name_from_tile_id(id).or_else(|| disk_busy_name_from_tile_id(id)) {
         snapshot.disks = vec![example_disk(name)];
+    }
+    if let Some((_, Some(adapter))) = network_tile_parts(id) {
+        snapshot.interfaces[0].name = adapter.to_owned();
     }
     snapshot
 }

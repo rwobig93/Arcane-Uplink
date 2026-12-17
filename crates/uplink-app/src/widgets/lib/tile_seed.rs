@@ -11,7 +11,10 @@ use uplink_host::widgets::seed::SeedSeries;
 use uplink_proto::resources::{ResourceMetric, ResourceSnapshot};
 
 use super::sparkline::SparklineSeed;
-use super::tiles::{cpu_temp_reading, disk_busy_name_from_tile_id, disk_name_from_tile_id};
+use super::tiles::{
+    cpu_temp_reading, disk_busy_name_from_tile_id, disk_name_from_tile_id, network_tile_parts,
+    NetworkDirection, NetworkSelection,
+};
 
 /// Where a tile's plotted value comes from in the stored series.
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +61,14 @@ pub fn tile_source(id: &str, snapshot: &ResourceSnapshot) -> Option<TileSource> 
             Some(name.to_owned()),
             100.0 / disk.total_bytes as f64,
         ));
+    }
+    if let Some((direction, Some(adapter))) = network_tile_parts(id) {
+        snapshot.interfaces.iter().find(|i| i.name == adapter)?;
+        let metric = match direction {
+            NetworkDirection::In => ResourceMetric::NetRxBps,
+            NetworkDirection::Out => ResourceMetric::NetTxBps,
+        };
+        return Some(TileSource::single(metric, Some(adapter.to_owned()), 1.0));
     }
     let gpu = snapshot.gpus.first();
     match id {
@@ -121,12 +132,22 @@ pub struct TileSeeds {
 
 impl TileSeeds {
     pub fn build(series: &[SeedSeries], snapshot: &ResourceSnapshot, ids: &[String]) -> Self {
+        Self::build_with(series, snapshot, ids, &NetworkSelection::all())
+    }
+
+    /// [`TileSeeds::build`] with the interfaces the aggregate network tiles sum.
+    pub fn build_with(
+        series: &[SeedSeries],
+        snapshot: &ResourceSnapshot,
+        ids: &[String],
+        selection: &NetworkSelection,
+    ) -> Self {
         let by_tile = ids
             .iter()
             .filter_map(|id| {
                 let source = tile_source(id, snapshot)?;
                 let seed = if source.sum {
-                    summed(series, &source)
+                    summed(series, &source, selection)
                 } else {
                     single(series, &source)
                 }?;
@@ -158,10 +179,25 @@ fn single(series: &[SeedSeries], source: &TileSource) -> Option<SparklineSeed> {
 
 /// Every instance summed per timestamp; only instances reporting at a timestamp contribute,
 /// exactly like the live network tile.
-fn summed(series: &[SeedSeries], source: &TileSource) -> Option<SparklineSeed> {
+fn summed(
+    series: &[SeedSeries],
+    source: &TileSource,
+    selection: &NetworkSelection,
+) -> Option<SparklineSeed> {
     let mut totals: BTreeMap<i64, f64> = BTreeMap::new();
     let mut any = false;
-    for entry in series.iter().filter(|s| s.key.metric == source.metric) {
+    let selected = |entry: &&SeedSeries| {
+        entry
+            .key
+            .instance
+            .as_deref()
+            .is_none_or(|name| selection.includes(name))
+    };
+    for entry in series
+        .iter()
+        .filter(|s| s.key.metric == source.metric)
+        .filter(selected)
+    {
         any = true;
         for (ts, value) in entry.ts.iter().zip(&entry.values) {
             *totals.entry(*ts).or_default() += value * source.scale;
@@ -358,6 +394,31 @@ mod tests {
                 ts: vec![1_000],
                 values: vec![7.0]
             })
+        );
+    }
+
+    #[test]
+    fn network_seeds_follow_the_interface_selection_and_per_interface_ids() {
+        let mut s = snap();
+        s.interfaces = vec![
+            crate::widgets::lib::fixtures::interface("eth0", None, None),
+            crate::widgets::lib::fixtures::interface("wlan0", None, None),
+        ];
+        let data = [
+            series(ResourceMetric::NetRxBps, Some("eth0"), &[1_000], &[10.0]),
+            series(ResourceMetric::NetRxBps, Some("wlan0"), &[1_000], &[5.0]),
+        ];
+        let wanted = ids(&["network-in", "network-in@wlan0", "network-in@gone"]);
+        let seeds =
+            TileSeeds::build_with(&data, &s, &wanted, &NetworkSelection::only(ids(&["wlan0"])));
+        let values = |id| seeds.points_for(id).map(|p| p.values.clone());
+        assert_eq!(values("network-in"), Some(vec![5.0]));
+        assert_eq!(values("network-in@wlan0"), Some(vec![5.0]));
+        assert_eq!(values("network-in@gone"), None);
+        let all = TileSeeds::build(&data, &s, &ids(&["network-in"]));
+        assert_eq!(
+            all.points_for("network-in").map(|p| p.values.clone()),
+            Some(vec![15.0])
         );
     }
 
