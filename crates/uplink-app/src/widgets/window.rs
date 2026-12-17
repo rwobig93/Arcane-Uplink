@@ -71,15 +71,15 @@ pub fn level_for(mode: WidgetMode, stacking: DesktopStacking) -> Level {
 }
 
 /// The minimum a window of `config` starts with: the stored minimum when there is one (the
-/// live minimum follows once a snapshot names the hardware), else the kind's minimum for its
-/// settings. Unknown kinds keep their stored minimum.
+/// kind's minimum replaces it as the window opens, see [`WidgetWindow::wanted_min_size`]),
+/// else the kind's minimum. Unknown kinds keep their stored minimum.
 pub fn min_size_for(config: &WidgetConfig) -> Size {
     let stored = || {
         let (width, height) = WidgetGeometry::effective_min(config.min_size);
         Size::new(width as f32, height as f32)
     };
     match WidgetKind::from_id(&config.kind) {
-        Some(kind) if config.min_size.is_none() => kind.min_size_for_settings(&config.settings),
+        Some(kind) if config.min_size.is_none() => kind.min_size(),
         _ => stored(),
     }
 }
@@ -949,13 +949,21 @@ impl WidgetWindow {
         self.body.apply(&self.feed, unit, &self.clock(clock));
     }
 
-    /// The minimum the shown tiles need, when it differs from the current one. Waits for a
-    /// snapshot, which is what decides how many drive and GPU tiles there are.
+    /// The kind's minimum, when it differs from the current one. Persisting it also lowers a
+    /// larger minimum stored by a build whose strips grew with their tile count, which would
+    /// otherwise keep clamping the saved geometry up to it.
     pub fn wanted_min_size(&self) -> Option<Size> {
-        self.feed.snapshot.as_ref()?;
-        let kind = self.kind?;
-        let wanted = kind.live_min_size(self.body.tile_count().unwrap_or(0));
+        let wanted = self.kind?.min_size();
         (wanted != self.min_size).then_some(wanted)
+    }
+
+    /// The narrowest width the shown tiles fit at the current height without scrolling, never
+    /// below the minimum.
+    pub fn collapsed_width(&self) -> f32 {
+        let tiles = self.body.tile_count().unwrap_or(0);
+        self.kind
+            .map_or(0.0, |kind| kind.fit_width(tiles, self.size.height))
+            .max(self.min_size.width)
     }
 
     /// New settings pushed from the Widgets page.
@@ -1044,7 +1052,8 @@ impl WidgetWindow {
     /// Expands to the display width the work-area lookup found, keeping the height. Does
     /// nothing when the window's position could not be read, as the result would land wherever
     /// the compositor puts it. A window already that wide (expanded in an earlier session, so
-    /// there is nothing to return to) collapses to its live minimum width instead.
+    /// there is nothing to return to) collapses to the narrowest width its tiles fit at this
+    /// height instead.
     pub fn expand(&mut self, position: Option<Point>, area: Option<WorkArea>) -> Task<Message> {
         let (Some(position), Some(area)) = (position, area) else {
             return Task::none();
@@ -1053,7 +1062,7 @@ impl WidgetWindow {
             self.pin.set_fitted(None);
             return window::resize(
                 self.window,
-                Size::new(self.min_size.width, self.size.height),
+                Size::new(self.collapsed_width(), self.size.height),
             );
         }
         self.expanded_from = Some((position, self.size));

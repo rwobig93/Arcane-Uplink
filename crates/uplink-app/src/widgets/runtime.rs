@@ -310,8 +310,6 @@ impl Runtime {
         } = open;
         let desktop = Arc::clone(self.handle.desktop());
         let level = level_for(layer, desktop.stacking());
-        // The replayed snapshot already decides how many tiles show, so the window is created
-        // with the minimum they need.
         let mut min_size = min_size_for(&config);
         let mut entry = WidgetWindow::new(
             &config,

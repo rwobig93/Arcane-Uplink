@@ -8,10 +8,8 @@ use serde_json::{json, Value};
 use super::bodies::strip::StripSpec;
 use super::bodies::{compact_horizontal, compact_vertical, full, gauges, network_map, per_core};
 use super::layout::floored;
-use super::lib::tiles::resolve_tile_ids;
 
-/// Width of a strip tile preview in the picker: the label and value take the left half and the
-/// sparkline the right half.
+/// Width of a strip tile preview in the picker: room for the label and value over a sparkline.
 const STRIP_PREVIEW_WIDTH: f32 = 150.0;
 
 /// Tile picker affordances of a tile-based kind.
@@ -101,43 +99,37 @@ impl WidgetKind {
         }
     }
 
-    /// The smallest usable size.
+    /// The smallest usable size, never below the absolute floor. Tile strips reflow and scroll
+    /// what no longer fits, so their minimum is one tile whatever the tile count.
     pub fn min_size(self) -> Size {
-        match self {
+        floored(match self {
             Self::Full => full::MIN_SIZE,
             Self::CompactHorizontal => compact_horizontal::MIN_SIZE,
             Self::CompactVertical => compact_vertical::MIN_SIZE,
             Self::Gauges => gauges::MIN_SIZE,
             Self::PerCore => per_core::MIN_SIZE,
             Self::NetworkMap => network_map::MIN_SIZE,
-        }
+        })
     }
 
     /// The size a new widget is created at.
     pub fn default_size(self) -> Size {
         match self {
+            Self::Full => full::DEFAULT_SIZE,
+            Self::CompactHorizontal => compact_horizontal::DEFAULT_SIZE,
+            Self::CompactVertical => compact_vertical::DEFAULT_SIZE,
             Self::NetworkMap => network_map::DEFAULT_SIZE,
-            _ => self.min_size(),
+            Self::Gauges | Self::PerCore => self.min_size(),
         }
     }
 
-    /// The minimum while `tile_count` tiles are shown: tile rows grow with their tile count,
-    /// every other kind keeps its static minimum. Never below the absolute floor.
-    pub fn live_min_size(self, tile_count: usize) -> Size {
-        match self {
-            Self::Full => full::live_min_size(tile_count),
-            Self::CompactHorizontal => compact_horizontal::live_min_size(tile_count),
-            _ => floored(self.min_size()),
-        }
-    }
-
-    /// The minimum for a widget's settings before any snapshot names its drives and GPU:
-    /// every configured tile counts, the untouched default without drives.
-    pub fn min_size_for_settings(self, settings: &Value) -> Size {
-        let count = self.strip().map_or(0, |spec| {
-            resolve_tile_ids(spec.defaults, settings, None, spec.include_disks).len()
-        });
-        self.live_min_size(count)
+    /// The narrowest window `height` tall that shows `tile_count` tiles without scrolling;
+    /// the minimum width for kinds without tiles.
+    pub fn fit_width(self, tile_count: usize, height: f32) -> f32 {
+        let fitted = self
+            .strip()
+            .map_or(0.0, |spec| spec.flow().fit_width(tile_count, height));
+        fitted.max(self.min_size().width)
     }
 
     /// Settings of a new widget of this kind.
@@ -152,7 +144,7 @@ impl WidgetKind {
         let strip_picker = || TilePicker {
             percent_tiles_only: false,
             chart_scale_applies: true,
-            preview_size: Size::new(STRIP_PREVIEW_WIDTH, 36.0),
+            preview_size: Size::new(STRIP_PREVIEW_WIDTH, full::TILE_MIN_HEIGHT),
         };
         let tile_picker = match self {
             Self::Full => Some(strip_picker()),
@@ -219,15 +211,26 @@ mod tests {
     }
 
     #[test]
-    fn static_kinds_keep_their_minimum_live() {
+    fn minimums_come_from_the_kinds_and_respect_the_floor() {
+        assert_eq!(WidgetKind::Gauges.min_size(), gauges::MIN_SIZE);
+        assert_eq!(WidgetKind::Full.min_size(), full::MIN_SIZE);
         assert_eq!(
-            WidgetKind::Gauges.min_size_for_settings(&Value::Null),
-            gauges::MIN_SIZE
-        );
-        assert_eq!(
-            WidgetKind::CompactVertical.live_min_size(4),
+            WidgetKind::CompactVertical.min_size(),
             compact_vertical::MIN_SIZE
         );
+        for kind in WidgetKind::ALL {
+            assert_eq!(kind.min_size(), floored(kind.min_size()), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_fit_width_follows_the_tile_count_and_height() {
+        let full = WidgetKind::Full;
+        assert_eq!(full.fit_width(10, 48.0), 852.0);
+        assert_eq!(full.fit_width(10, 88.0), 432.0);
+        assert_eq!(full.fit_width(0, 48.0), full.min_size().width);
+        let gauges = WidgetKind::Gauges;
+        assert_eq!(gauges.fit_width(3, 80.0), gauges.min_size().width);
     }
 
     #[test]
@@ -253,10 +256,6 @@ mod tests {
         assert!(map.capabilities().tile_picker.is_none());
         assert!(map.strip().is_none());
         assert!(!map.expands_to_display_width());
-        assert_eq!(
-            map.min_size_for_settings(&Value::Null),
-            floored(map.min_size())
-        );
         assert_eq!(WidgetKind::ALL.last(), Some(&map));
     }
 

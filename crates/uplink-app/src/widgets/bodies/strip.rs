@@ -1,18 +1,19 @@
 //! Shared body of every tile-strip kind: resolves the configured tile ids against the feed and
-//! lays out one [`TileState`] per tile as a row (full, compact horizontal) or a column
-//! (compact vertical).
+//! reflows one [`TileState`] per tile into whatever grid suits the window's shape. The kinds
+//! differ in their defaults, tile density and which way a tie between grids leans.
 
 use std::collections::HashMap;
 
 use iced::widget::{container, responsive, scrollable, text, Column, Row};
-use iced::{Element, Length};
+use iced::{Element, Length, Size};
 use serde_json::Value;
 
 use super::tile::{TileSize, TileState};
+use super::{compact_horizontal, full};
 use crate::config::NetworkRateUnit;
 use crate::motion::{Animate, FramePace, MotionClock};
 use crate::theme::Palette;
-use crate::widgets::layout::{RowLayout, TILE_GAP};
+use crate::widgets::layout::{Orientation, Overflow, TileFlow, TILE_GAP};
 use crate::widgets::lib::feed::FeedState;
 use crate::widgets::lib::tile_seed::TileSeeds;
 use crate::widgets::lib::tiles::{
@@ -20,11 +21,11 @@ use crate::widgets::lib::tiles::{
     ItemColors,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StripDirection {
-    Row,
-    Column,
-}
+/// The label and value line plus the tile's vertical padding: the part of a tile's height its
+/// sparkline does not get.
+const TILE_HEADER: f32 = 20.0;
+/// Sparkline width over height the reflow aims for; five minutes of history reads best wide.
+const CHART_ASPECT: f32 = 2.0;
 
 /// What distinguishes one tile-strip kind from another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,8 +33,26 @@ pub struct StripSpec {
     pub defaults: &'static [&'static str],
     /// Whether the default set also gets one I/O tile per reported drive.
     pub include_disks: bool,
-    pub direction: StripDirection,
+    /// Which grid wins when a row and a column suit the window equally well.
+    pub orientation: Orientation,
     pub size: TileSize,
+}
+
+impl StripSpec {
+    /// How this kind's tiles reflow.
+    pub fn flow(&self) -> TileFlow {
+        let min_height = match self.size {
+            TileSize::Full => full::TILE_MIN_HEIGHT,
+            TileSize::Compact => compact_horizontal::TILE_MIN_HEIGHT,
+        };
+        TileFlow {
+            min_tile: Size::new(self.size.min_width(), min_height),
+            header: TILE_HEADER,
+            aspect: CHART_ASPECT,
+            gap: TILE_GAP,
+            orientation: self.orientation,
+        }
+    }
 }
 
 /// Which seed has been merged for which tile list, so a seed is merged once.
@@ -135,53 +154,36 @@ impl StripBody {
             .into();
         }
         let size = self.spec.size;
-        match self.spec.direction {
-            StripDirection::Row => responsive(move |space| {
-                let layout =
-                    RowLayout::compute(space.width, self.tiles.len(), size.min_width(), TILE_GAP);
-                let width = if layout.scrolls {
-                    Length::Fixed(layout.tile_width)
-                } else {
-                    Length::Fill
-                };
-                let tiles = self.tiles.iter().map(|tile| {
-                    container(tile.view(size, &p, &clock, pace))
-                        .width(width)
-                        .height(Length::Fill)
-                        .into()
-                });
-                let strip = Row::with_children(tiles)
-                    .spacing(TILE_GAP)
-                    .height(Length::Fill);
-                if layout.scrolls {
-                    scrollable(strip.width(Length::Fixed(layout.content_width)))
-                        .direction(scrollable::Direction::Horizontal(
-                            scrollable::Scrollbar::new().width(3).scroller_width(3),
-                        ))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .style(p.scrollable())
-                        .into()
-                } else {
-                    strip.width(Length::Fill).into()
-                }
-            })
-            .into(),
-            StripDirection::Column => responsive(move |_| {
-                let tiles = self.tiles.iter().map(|tile| {
-                    container(tile.view(size, &p, &clock, pace))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .into()
-                });
-                Column::with_children(tiles)
+        let flow = self.spec.flow();
+        responsive(move |space| {
+            let layout = flow.layout(space, self.tiles.len());
+            let lines = self.tiles.chunks(layout.columns.max(1)).map(|line| {
+                Row::with_children(line.iter().map(|tile| tile.view(size, &p, &clock, pace)))
                     .spacing(TILE_GAP)
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into()
-            })
-            .into(),
-        }
+            });
+            let grid = Column::with_children(lines).spacing(TILE_GAP);
+            let bar = || scrollable::Scrollbar::new().width(3).scroller_width(3);
+            let direction = match layout.overflow {
+                Overflow::None => {
+                    return grid.width(Length::Fill).height(Length::Fill).into();
+                }
+                Overflow::Horizontal => scrollable::Direction::Horizontal(bar()),
+                Overflow::Vertical => scrollable::Direction::Vertical(bar()),
+            };
+            scrollable(
+                grid.width(Length::Fixed(layout.content.width))
+                    .height(Length::Fixed(layout.content.height)),
+            )
+            .direction(direction)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(p.scrollable())
+            .into()
+        })
+        .into()
     }
 }
 

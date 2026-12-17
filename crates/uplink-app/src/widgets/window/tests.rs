@@ -146,7 +146,22 @@ fn unknown_kinds_keep_their_stored_minimum() {
         min_size: None,
         ..full
     };
-    assert_eq!(min_size_for(&unsized_full), Size::new(204.0, 48.0));
+    assert_eq!(min_size_for(&unsized_full), Size::new(96.0, 48.0));
+}
+
+#[test]
+fn a_minimum_stored_by_an_older_build_is_lowered_to_the_kind_minimum() {
+    let mut window = strip();
+    window.min_size = Size::new(940.0, 48.0);
+    assert_eq!(window.wanted_min_size(), Some(Size::new(96.0, 48.0)));
+    window.min_size = Size::new(96.0, 48.0);
+    assert_eq!(window.wanted_min_size(), None);
+}
+
+#[test]
+fn a_strip_without_tiles_collapses_to_its_minimum_width() {
+    let window = strip();
+    assert_eq!(window.collapsed_width(), 96.0);
 }
 
 #[test]
@@ -184,7 +199,7 @@ fn strip() -> WidgetWindow {
         WidgetMode::Window,
         true,
         Size::new(940.0, 48.0),
-        Size::new(204.0, 48.0),
+        Size::new(96.0, 48.0),
     )
 }
 
