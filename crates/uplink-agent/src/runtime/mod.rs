@@ -35,6 +35,7 @@ use anyhow::Context;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uplink_collectors::service::{settings_key, Enricher, PillarBuildContext, SettingsStore};
+use uplink_core::collector::RestartBackoff;
 use uplink_proto::transport::{Endpoint, Transport};
 use uplink_store::compact::Compactor;
 use uplink_store::rollup::RollupHold;
@@ -287,37 +288,57 @@ impl Runtime {
             .await;
         // Its own token: shutdown stops it before the collectors stop.
         let health_monitor = self.shutdown.child_token();
-        tasks.spawn(
+        let state = agent.state().clone();
+        let health_sources: [Arc<dyn HealthSource>; 3] = [
+            Arc::clone(&geoip) as Arc<dyn HealthSource>,
+            store_health as Arc<dyn HealthSource>,
+            Arc::new(EventsHealth::new(events_hub.clone(), events.drop_counter())),
+        ];
+        let health_events = service_events.clone();
+        tasks.spawn_critical(
             "service-health",
-            ServiceHealthMonitor::new(agent.state().clone(), service_events.clone())
-                .with_source(Arc::clone(&geoip) as Arc<dyn HealthSource>)
-                .with_source(store_health as Arc<dyn HealthSource>)
-                .with_source(Arc::new(EventsHealth::new(
-                    events_hub.clone(),
-                    events.drop_counter(),
-                )))
-                .run(health_monitor.clone()),
+            health_monitor.clone(),
+            RestartBackoff::default(),
+            move |stop| {
+                health_sources
+                    .iter()
+                    .fold(
+                        ServiceHealthMonitor::new(state.clone(), health_events.clone()),
+                        |monitor, source| monitor.with_source(Arc::clone(source)),
+                    )
+                    .run(stop)
+            },
         );
         tasks.spawn(
             "agent-version-events",
             AgentVersionEvents::new(self.settings.clone(), events.clone())
                 .run(updates.clone(), self.shutdown.clone()),
         );
-        tasks.spawn(
+        let clock = self.clock.clone();
+        let clock_refresh = self.config.clock_refresh_interval;
+        tasks.spawn_critical(
             "local-clock",
-            self.clock
-                .clone()
-                .refresh_every(self.config.clock_refresh_interval, self.shutdown.clone()),
+            self.shutdown.clone(),
+            RestartBackoff::default(),
+            move |stop| clock.clone().refresh_every(clock_refresh, stop),
         );
-        tasks.spawn("geoip", Arc::clone(&geoip).run(self.shutdown.clone()));
+        let geoip_task = Arc::clone(&geoip);
+        tasks.spawn_critical(
+            "geoip",
+            self.shutdown.clone(),
+            RestartBackoff::default(),
+            move |stop| Arc::clone(&geoip_task).run(stop),
+        );
         if self.config.update_checks {
-            tasks.spawn(
+            let updates = updates.clone();
+            let hooks = crate::updates::tick_hooks();
+            tasks.spawn_critical(
                 "updates",
-                updates.run(
-                    crate::updates::tick_hooks(),
-                    crate::updates::TICK_INTERVAL,
-                    self.shutdown.clone(),
-                ),
+                self.shutdown.clone(),
+                RestartBackoff::default(),
+                move |stop| {
+                    Arc::clone(&updates).run(hooks.clone(), crate::updates::TICK_INTERVAL, stop)
+                },
             );
         }
         Ok(RunningRuntime {

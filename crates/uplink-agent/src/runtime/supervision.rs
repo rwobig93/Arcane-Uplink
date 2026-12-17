@@ -1,11 +1,12 @@
 //! Background task supervision: a task that ends while the runtime is still
-//! running is logged with its name, and shutdown joins every task even when
-//! some of them failed.
+//! running is logged with its name, a critical one is restarted with
+//! backoff, and shutdown joins every task even when some of them failed.
 
 use std::future::Future;
 
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use uplink_core::collector::RestartBackoff;
 use uplink_store::StoreWriter;
 
 pub(crate) struct TaskSupervisor {
@@ -31,6 +32,84 @@ impl TaskSupervisor {
         self.tasks.spawn(async move {
             task.await;
             Self::report_if_early(name, &shutdown);
+        });
+    }
+
+    /// Runs `task(stop)` and, whenever it returns or panics before `stop` is
+    /// cancelled, runs it again after `backoff`. The first early end of a
+    /// streak is logged as an error, and the end of the streak once the task
+    /// has stayed up for [`RestartBackoff::stable_after`]; retries in between
+    /// are silent. Cancelling `stop` (or the supervisor's shutdown, when
+    /// `stop` is its child) cancels a pending restart; a panic after that is
+    /// re-raised so [`Self::drain`] counts it.
+    pub(crate) fn spawn_critical<F, Fut>(
+        &mut self,
+        name: &'static str,
+        stop: CancellationToken,
+        mut backoff: RestartBackoff,
+        mut task: F,
+    ) where
+        F: FnMut(CancellationToken) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.tasks.spawn(async move {
+            let mut failing = false;
+            loop {
+                // Its own set so a panic is caught here, and so aborting the
+                // supervisor aborts the attempt too.
+                let mut attempt = JoinSet::new();
+                attempt.spawn(task(stop.clone()));
+                let stable = tokio::time::sleep(backoff.stable_after());
+                tokio::pin!(stable);
+                let mut stable_reached = false;
+                let joined = loop {
+                    tokio::select! {
+                        joined = attempt.join_next() => break joined,
+                        () = &mut stable, if !stable_reached => {
+                            stable_reached = true;
+                            backoff.reset();
+                            if std::mem::take(&mut failing) {
+                                tracing::info!(
+                                    task = name,
+                                    "restarted background task is running again"
+                                );
+                            }
+                        }
+                    }
+                };
+                let failed = joined.and_then(Result::err);
+                if stop.is_cancelled() {
+                    if let Some(err) = failed {
+                        match err.try_into_panic() {
+                            Ok(panic) => std::panic::resume_unwind(panic),
+                            Err(err) => {
+                                tracing::error!(task = name, %err, "background task failed")
+                            }
+                        }
+                    }
+                    return;
+                }
+                let delay = backoff.next_delay();
+                if !std::mem::replace(&mut failing, true) {
+                    match failed {
+                        Some(err) => tracing::error!(
+                            task = name,
+                            %err,
+                            ?delay,
+                            "background task failed; restarting with backoff"
+                        ),
+                        None => tracing::error!(
+                            task = name,
+                            ?delay,
+                            "background task ended before shutdown; restarting with backoff"
+                        ),
+                    }
+                }
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = tokio::time::sleep(delay) => {}
+                }
+            }
         });
     }
 
@@ -74,8 +153,9 @@ impl TaskSupervisor {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use tracing_subscriber::fmt::MakeWriter;
 
@@ -142,6 +222,80 @@ mod tests {
         shutdown.cancel();
         supervisor.drain(store.store.writer()).await;
         assert!(!logs.text().contains("clean-exit"), "{}", logs.text());
+    }
+
+    fn backoff() -> RestartBackoff {
+        RestartBackoff::new(
+            Duration::from_secs(1),
+            Duration::from_secs(4),
+            Duration::from_secs(60),
+        )
+    }
+
+    /// Ends early `failures` times (the last one by panicking), then runs
+    /// until `stop`.
+    fn flaky(
+        runs: &Arc<AtomicU32>,
+        failures: u32,
+    ) -> impl FnMut(CancellationToken) -> BoxFuture + Send + 'static {
+        let runs = runs.clone();
+        move |stop: CancellationToken| {
+            let run = runs.fetch_add(1, Ordering::SeqCst) + 1;
+            Box::pin(async move {
+                if run == failures {
+                    panic!("critical task blew up");
+                }
+                if run < failures {
+                    return;
+                }
+                stop.cancelled().await;
+            })
+        }
+    }
+
+    type BoxFuture = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_critical_task_is_restarted_with_backoff_and_logged_once_per_streak() {
+        let (logs, _guard) = capture_logs();
+        let store = TempStore::open().await;
+        let shutdown = CancellationToken::new();
+        let mut supervisor = TaskSupervisor::new(shutdown.clone());
+        let runs = Arc::new(AtomicU32::new(0));
+        supervisor.spawn_critical("critical", shutdown.clone(), backoff(), flaky(&runs, 3));
+
+        // Ends at 0 s, restarts at 1 s (ends), at 3 s (panics), at 7 s.
+        tokio::time::sleep(Duration::from_millis(6_500)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 4);
+        let text = logs.text();
+        assert_eq!(text.matches("restarting with backoff").count(), 1, "{text}");
+        assert!(!text.contains("running again"), "{text}");
+
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert_eq!(logs.text().matches("running again").count(), 1);
+        assert_eq!(runs.load(Ordering::SeqCst), 4);
+
+        shutdown.cancel();
+        assert_eq!(supervisor.drain(store.store.writer()).await, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_cancels_a_pending_restart() {
+        let (_logs, _guard) = capture_logs();
+        let store = TempStore::open().await;
+        let shutdown = CancellationToken::new();
+        let mut supervisor = TaskSupervisor::new(shutdown.clone());
+        let runs = Arc::new(AtomicU32::new(0));
+        supervisor.spawn_critical("critical", shutdown.clone(), backoff(), flaky(&runs, 100));
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        shutdown.cancel();
+        assert_eq!(supervisor.drain(store.store.writer()).await, 0);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

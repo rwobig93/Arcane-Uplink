@@ -1,12 +1,14 @@
 //! The [`Collector`] trait every resource/install/network/reachability
 //! collector implements, plus the [`CollectorRegistry`] the agent uses to
-//! start, stop and report health for all of them uniformly.
+//! start, stop, restart and report health for all of them uniformly.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::time::Instant;
 
 /// Whether a collector is running with elevated OS privileges (agent,
 /// Windows service / systemd daemon with capabilities) or in the UI's
@@ -113,19 +115,227 @@ pub trait Collector: Send + Sync {
     fn health(&self) -> CollectorHealth;
 }
 
+/// Delay between restart attempts: doubles from `initial` up to `max`, and
+/// starts over from `initial` once the restarted component has stayed up
+/// for `stable_after`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartBackoff {
+    initial: Duration,
+    max: Duration,
+    stable_after: Duration,
+    next: Duration,
+}
+
+impl RestartBackoff {
+    pub const fn new(initial: Duration, max: Duration, stable_after: Duration) -> Self {
+        Self {
+            initial,
+            max,
+            stable_after,
+            next: initial,
+        }
+    }
+
+    /// The delay before the next attempt; each call doubles the one after.
+    pub fn next_delay(&mut self) -> Duration {
+        let delay = self.next.min(self.max);
+        self.next = delay.saturating_mul(2).min(self.max);
+        delay
+    }
+
+    pub fn reset(&mut self) {
+        self.next = self.initial;
+    }
+
+    /// How long a restarted component must stay up before [`Self::reset`].
+    pub fn stable_after(&self) -> Duration {
+        self.stable_after
+    }
+}
+
+impl Default for RestartBackoff {
+    /// 1 s doubling to 5 min, reset after 5 min up.
+    fn default() -> Self {
+        Self::new(
+            Duration::from_secs(1),
+            Duration::from_secs(300),
+            Duration::from_secs(300),
+        )
+    }
+}
+
+/// A restart state change from [`CollectorRegistry::supervise`]. Failed
+/// retries in between are silent, so each streak reports once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CollectorRestart {
+    /// A collector that failed to start is running again, after `attempts`
+    /// restart attempts.
+    Recovered { name: String, attempts: u32 },
+}
+
+/// The outcome of one [`CollectorRegistry::supervise`] pass.
+#[derive(Debug, Default)]
+pub struct SupervisionPass {
+    pub restarts: Vec<CollectorRestart>,
+    /// When the earliest pending restart is due.
+    pub next_retry: Option<Instant>,
+}
+
 /// Owns the set of active collectors and provides bulk start/stop/health
 /// operations. The agent holds one `CollectorRegistry`; the degraded-mode UI
 /// holds a smaller one populated only with unprivileged collectors.
+///
+/// Every start and stop goes through one lifecycle lock that tracks each
+/// collector's state, so a collector is only started again after it was
+/// stopped (the double-start rule on [`Collector::start`]), including when
+/// [`Self::supervise`] restarts it.
 #[derive(Default)]
 pub struct CollectorRegistry {
     collectors: RwLock<Vec<Arc<dyn Collector>>>,
+    lifecycle: tokio::sync::Mutex<Lifecycle>,
+}
+
+#[derive(Default)]
+struct Lifecycle {
+    /// Set by `start_all`, cleared by `stop_all`; restarts only happen
+    /// while set, so a paused or stopping agent is never restarted.
+    wanted: bool,
+    /// Index-aligned with `collectors`, grown as collectors are registered.
+    slots: Vec<Slot>,
+}
+
+impl Lifecycle {
+    fn fit(&mut self, len: usize) {
+        if self.slots.len() < len {
+            self.slots.resize_with(len, Slot::default);
+        }
+    }
+}
+
+#[derive(Default)]
+enum SlotState {
+    #[default]
+    Stopped,
+    Running {
+        up_since: Instant,
+    },
+    /// Waiting to be started again. `stopped` is false when the collector
+    /// may be half-started and must be stopped before the next start.
+    Failed {
+        retry_at: Instant,
+        stopped: bool,
+    },
+}
+
+#[derive(Default)]
+struct Slot {
+    state: SlotState,
+    backoff: RestartBackoff,
+    /// In a failure streak that was already reported.
+    failing: bool,
+    attempts: u32,
+}
+
+impl Slot {
+    async fn start(&mut self, collector: &Arc<dyn Collector>) -> Result<(), CollectorError> {
+        if let SlotState::Failed { stopped: false, .. } = self.state {
+            if let Err(err) = isolated(collector, Op::Stop).await {
+                self.fail(false);
+                return Err(err);
+            }
+        }
+        match isolated(collector, Op::Start).await {
+            Ok(()) => {
+                self.state = SlotState::Running {
+                    up_since: Instant::now(),
+                };
+                Ok(())
+            }
+            Err(err) => {
+                self.fail(false);
+                Err(err)
+            }
+        }
+    }
+
+    /// Schedules the next start and returns its delay.
+    fn fail(&mut self, stopped: bool) -> Duration {
+        self.failing = true;
+        let retry_in = self.backoff.next_delay();
+        self.state = SlotState::Failed {
+            retry_at: Instant::now() + retry_in,
+            stopped,
+        };
+        retry_in
+    }
+
+    async fn supervise(&mut self, collector: &Arc<dyn Collector>, out: &mut SupervisionPass) {
+        match self.state {
+            SlotState::Stopped => {}
+            SlotState::Failed { retry_at, .. } if Instant::now() < retry_at => {}
+            SlotState::Failed { .. } => {
+                self.attempts += 1;
+                if self.start(collector).await.is_ok() {
+                    self.observe(collector, out);
+                }
+            }
+            SlotState::Running { .. } => self.observe(collector, out),
+        }
+        if let SlotState::Failed { retry_at, .. } = self.state {
+            out.next_retry = Some(out.next_retry.map_or(retry_at, |at| at.min(retry_at)));
+        }
+    }
+
+    /// Resets the backoff once the collector has stayed up long enough and
+    /// ends a failure streak.
+    fn observe(&mut self, collector: &Arc<dyn Collector>, out: &mut SupervisionPass) {
+        let SlotState::Running { up_since } = self.state else {
+            return;
+        };
+        if up_since.elapsed() >= self.backoff.stable_after() {
+            self.backoff.reset();
+        }
+        if self.failing {
+            self.failing = false;
+            out.restarts.push(CollectorRestart::Recovered {
+                name: collector.name().to_string(),
+                attempts: std::mem::take(&mut self.attempts),
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Op {
+    Start,
+    Stop,
+}
+
+/// Runs `start` or `stop` on its own task, so a panic inside it fails that
+/// collector instead of unwinding through the registry. Release builds abort
+/// on panic, so this only matters where panics unwind (debug and tests).
+async fn isolated(collector: &Arc<dyn Collector>, op: Op) -> Result<(), CollectorError> {
+    let task = Arc::clone(collector);
+    let joined = tokio::spawn(async move {
+        match op {
+            Op::Start => task.start().await,
+            Op::Stop => task.stop().await,
+        }
+    })
+    .await;
+    joined.unwrap_or_else(|err| {
+        let name = collector.name().to_string();
+        let reason = err.to_string();
+        Err(match op {
+            Op::Start => CollectorError::StartFailed { name, reason },
+            Op::Stop => CollectorError::StopFailed { name, reason },
+        })
+    })
 }
 
 impl CollectorRegistry {
     pub fn new() -> Self {
-        Self {
-            collectors: RwLock::new(Vec::new()),
-        }
+        Self::default()
     }
 
     /// Registers a collector. Does not start it - call [`Self::start_all`]
@@ -143,13 +353,44 @@ impl CollectorRegistry {
         self.len() == 0
     }
 
-    /// Starts every registered collector, returning the first error
-    /// encountered (subsequent collectors are still attempted).
-    pub async fn start_all(&self) -> Result<(), CollectorError> {
+    /// Starts every registered collector that is not already running and
+    /// returns every start failure. A collector that failed is restarted
+    /// with backoff by [`Self::supervise`].
+    pub async fn start_all(&self) -> Vec<CollectorError> {
         let collectors = self.collectors.read().clone();
+        let mut lifecycle = self.lifecycle.lock().await;
+        lifecycle.wanted = true;
+        lifecycle.fit(collectors.len());
+        let mut failures = Vec::new();
+        for (collector, slot) in collectors.iter().zip(lifecycle.slots.iter_mut()) {
+            if matches!(slot.state, SlotState::Running { .. }) {
+                continue;
+            }
+            if let Err(err) = slot.start(collector).await {
+                failures.push(err);
+            }
+        }
+        failures
+    }
+
+    /// Stops every registered collector and any pending restart, returning
+    /// the first error encountered (subsequent collectors are still
+    /// attempted).
+    pub async fn stop_all(&self) -> Result<(), CollectorError> {
+        let collectors = self.collectors.read().clone();
+        let mut lifecycle = self.lifecycle.lock().await;
+        lifecycle.wanted = false;
+        lifecycle.fit(collectors.len());
         let mut first_error = None;
-        for collector in collectors {
-            if let Err(err) = collector.start().await {
+        for (collector, slot) in collectors.iter().zip(lifecycle.slots.iter_mut()) {
+            let stopped = isolated(collector, Op::Stop).await;
+            *slot = Slot::default();
+            if let Err(err) = stopped {
+                // Not known to be stopped, so the next start stops it first.
+                slot.state = SlotState::Failed {
+                    retry_at: Instant::now(),
+                    stopped: false,
+                };
                 first_error.get_or_insert(err);
             }
         }
@@ -159,20 +400,23 @@ impl CollectorRegistry {
         }
     }
 
-    /// Stops every registered collector, returning the first error
-    /// encountered (subsequent collectors are still attempted).
-    pub async fn stop_all(&self) -> Result<(), CollectorError> {
+    /// Restarts every collector whose start failed, once its backoff delay
+    /// has passed, and reports each streak's recovery.
+    /// Does nothing between [`Self::stop_all`] and the next
+    /// [`Self::start_all`]. Call it periodically and at
+    /// [`SupervisionPass::next_retry`].
+    pub async fn supervise(&self) -> SupervisionPass {
         let collectors = self.collectors.read().clone();
-        let mut first_error = None;
-        for collector in collectors {
-            if let Err(err) = collector.stop().await {
-                first_error.get_or_insert(err);
-            }
+        let mut lifecycle = self.lifecycle.lock().await;
+        let mut pass = SupervisionPass::default();
+        if !lifecycle.wanted {
+            return pass;
         }
-        match first_error {
-            Some(err) => Err(err),
-            None => Ok(()),
+        lifecycle.fit(collectors.len());
+        for (collector, slot) in collectors.iter().zip(lifecycle.slots.iter_mut()) {
+            slot.supervise(collector, &mut pass).await;
         }
+        pass
     }
 
     /// Health of every registered collector, keyed by [`Collector::name`].
@@ -188,7 +432,7 @@ impl CollectorRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     struct MockCollector {
         name: &'static str,
@@ -239,10 +483,7 @@ mod tests {
         }));
 
         assert_eq!(registry.len(), 2);
-        registry
-            .start_all()
-            .await
-            .expect("start_all should succeed");
+        assert!(registry.start_all().await.is_empty());
 
         let snapshot = registry.health_snapshot();
         assert_eq!(snapshot.len(), 2);
@@ -255,6 +496,174 @@ mod tests {
         assert!(snapshot
             .iter()
             .all(|(_, health)| matches!(health, CollectorHealth::Unavailable { .. })));
+    }
+
+    /// Starts half-way before failing or panicking, the way a real collector
+    /// that sets its running flag first does, and counts any start that
+    /// arrives without a stop since the last one.
+    #[derive(Default)]
+    struct Flaky {
+        failures: AtomicU32,
+        panics: AtomicU32,
+        running: AtomicBool,
+        starts: AtomicU32,
+        double_starts: AtomicU32,
+    }
+
+    impl Flaky {
+        fn failing(failures: u32) -> Arc<Self> {
+            let flaky = Self::default();
+            flaky.failures.store(failures, Ordering::SeqCst);
+            Arc::new(flaky)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Collector for Flaky {
+        fn name(&self) -> &str {
+            "mock.flaky"
+        }
+
+        fn privilege_mode(&self) -> PrivilegeMode {
+            PrivilegeMode::Degraded
+        }
+
+        async fn start(&self) -> Result<(), CollectorError> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            if self.running.swap(true, Ordering::SeqCst) {
+                self.double_starts.fetch_add(1, Ordering::SeqCst);
+                return Err(CollectorError::StartFailed {
+                    name: self.name().into(),
+                    reason: "already running".into(),
+                });
+            }
+            if take_one(&self.panics) {
+                panic!("start blew up");
+            }
+            if take_one(&self.failures) {
+                return Err(CollectorError::StartFailed {
+                    name: self.name().into(),
+                    reason: "source not ready".into(),
+                });
+            }
+            Ok(())
+        }
+
+        async fn stop(&self) -> Result<(), CollectorError> {
+            self.running.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn health(&self) -> CollectorHealth {
+            CollectorHealth::Healthy
+        }
+    }
+
+    fn take_one(counter: &AtomicU32) -> bool {
+        counter
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+    }
+
+    fn registry_with(collector: Arc<Flaky>) -> CollectorRegistry {
+        let registry = CollectorRegistry::new();
+        registry.register(collector);
+        registry
+    }
+
+    async fn advance(secs: u64) {
+        tokio::time::advance(Duration::from_secs(secs)).await;
+    }
+
+    #[test]
+    fn backoff_doubles_up_to_its_cap_and_resets() {
+        let mut backoff = RestartBackoff::default();
+        let delays: Vec<u64> = (0..12).map(|_| backoff.next_delay().as_secs()).collect();
+        assert_eq!(delays, [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 300]);
+        backoff.reset();
+        assert_eq!(backoff.next_delay(), Duration::from_secs(1));
+        assert_eq!(backoff.stable_after(), Duration::from_secs(300));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_collector_failing_twice_is_restarted_with_backoff_until_it_starts() {
+        let flaky = Flaky::failing(2);
+        let registry = registry_with(flaky.clone());
+
+        let failures = registry.start_all().await;
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].to_string().contains("source not ready"));
+
+        let pass = registry.supervise().await;
+        assert!(pass.restarts.is_empty());
+        assert_eq!(flaky.starts.load(Ordering::SeqCst), 1, "retried too early");
+        let first_retry = pass.next_retry.expect("a retry is pending");
+
+        advance(1).await;
+        assert!(Instant::now() >= first_retry);
+        let pass = registry.supervise().await;
+        assert!(pass.restarts.is_empty(), "a failed retry is silent");
+        assert_eq!(flaky.starts.load(Ordering::SeqCst), 2);
+
+        advance(1).await;
+        registry.supervise().await;
+        assert_eq!(flaky.starts.load(Ordering::SeqCst), 2, "the delay doubled");
+
+        advance(1).await;
+        let pass = registry.supervise().await;
+        assert_eq!(
+            pass.restarts,
+            [CollectorRestart::Recovered {
+                name: "mock.flaky".into(),
+                attempts: 2
+            }]
+        );
+        assert_eq!(pass.next_retry, None);
+        assert_eq!(flaky.starts.load(Ordering::SeqCst), 3);
+        assert_eq!(flaky.double_starts.load(Ordering::SeqCst), 0);
+        assert_eq!(registry.health_snapshot()[0].1, CollectorHealth::Healthy);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_collector_panicking_in_start_is_stopped_and_restarted() {
+        let flaky = Arc::new(Flaky::default());
+        flaky.panics.store(1, Ordering::SeqCst);
+        let registry = registry_with(flaky.clone());
+
+        let failures = registry.start_all().await;
+        assert_eq!(failures.len(), 1);
+        let CollectorError::StartFailed { reason, .. } = &failures[0] else {
+            panic!("{failures:?}");
+        };
+        assert!(reason.contains("panic"), "{reason}");
+
+        advance(1).await;
+        let pass = registry.supervise().await;
+        assert!(matches!(
+            pass.restarts[..],
+            [CollectorRestart::Recovered { attempts: 1, .. }]
+        ));
+        assert_eq!(flaky.double_starts.load(Ordering::SeqCst), 0);
+        assert!(flaky.running.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_all_cancels_pending_restarts_and_start_all_skips_running_collectors() {
+        let flaky = Flaky::failing(1);
+        let registry = registry_with(flaky.clone());
+        assert_eq!(registry.start_all().await.len(), 1);
+
+        registry.stop_all().await.expect("stop_all");
+        advance(600).await;
+        let pass = registry.supervise().await;
+        assert!(pass.restarts.is_empty());
+        assert_eq!(pass.next_retry, None);
+        assert_eq!(flaky.starts.load(Ordering::SeqCst), 1);
+
+        assert!(registry.start_all().await.is_empty());
+        assert!(registry.start_all().await.is_empty());
+        assert_eq!(flaky.starts.load(Ordering::SeqCst), 2);
+        assert_eq!(flaky.double_starts.load(Ordering::SeqCst), 0);
     }
 
     /// Adding `Starting` must not change how the three original

@@ -13,11 +13,14 @@
 //! ```
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use uplink_core::collector::{Collector, CollectorRegistry, PrivilegeMode};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use uplink_core::collector::{Collector, CollectorRegistry, CollectorRestart, PrivilegeMode};
 use uplink_proto::transport::{Endpoint, Transport};
 
 use crate::agent_pillar::{
@@ -177,8 +180,8 @@ impl AgentHost {
     }
 
     /// Binds the endpoint, starts all collectors and begins serving. A
-    /// collector that fails to start is logged and reported via its health;
-    /// it does not stop the agent.
+    /// collector that fails to start is logged, reported via its health and
+    /// restarted with backoff; it does not stop the agent.
     pub async fn start<T: Transport>(
         self,
         transport: &T,
@@ -187,9 +190,10 @@ impl AgentHost {
         let listener = transport
             .bind(endpoint)
             .with_context(|| format!("binding ipc endpoint {endpoint}"))?;
-        if let Err(err) = self.state.registry().start_all().await {
-            tracing::warn!(%err, "a collector failed to start");
+        for err in self.state.registry().start_all().await {
+            tracing::warn!(%err, "collector failed to start; retrying with backoff");
         }
+        let watchdog = CollectorWatchdog::spawn(Arc::clone(self.state.registry()));
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let server = self.server;
         let task = tokio::spawn(async move {
@@ -204,7 +208,52 @@ impl AgentHost {
             state: self.state,
             shutdown: shutdown_tx,
             task,
+            watchdog,
         })
+    }
+}
+
+/// Drives [`CollectorRegistry::supervise`]: restarts collectors whose start
+/// failed, and logs each recovered restart streak once.
+struct CollectorWatchdog {
+    stop: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl CollectorWatchdog {
+    /// How often restarted collectors are checked for having stayed up long
+    /// enough to reset their backoff.
+    const POLL: Duration = Duration::from_secs(15);
+
+    fn spawn(registry: Arc<CollectorRegistry>) -> Self {
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(Self::run(registry, stop.clone()));
+        Self { stop, task }
+    }
+
+    async fn run(registry: Arc<CollectorRegistry>, stop: CancellationToken) {
+        loop {
+            let pass = registry.supervise().await;
+            for restart in pass.restarts {
+                let CollectorRestart::Recovered { name, attempts } = restart;
+                tracing::info!(collector = name, attempts, "collector restarted");
+            }
+            let poll = Instant::now() + Self::POLL;
+            let wake = pass.next_retry.map_or(poll, |retry| retry.min(poll));
+            tokio::select! {
+                () = stop.cancelled() => break,
+                () = tokio::time::sleep_until(wake) => {}
+            }
+        }
+    }
+
+    /// Cancels pending restarts and waits for one in progress to finish, so
+    /// nothing starts a collector after this returns.
+    async fn stop(self) {
+        self.stop.cancel();
+        if let Err(err) = self.task.await {
+            tracing::error!(%err, "collector watchdog failed");
+        }
     }
 }
 
@@ -212,6 +261,7 @@ pub struct RunningAgent {
     state: Arc<AgentState>,
     shutdown: oneshot::Sender<()>,
     task: JoinHandle<()>,
+    watchdog: CollectorWatchdog,
 }
 
 impl RunningAgent {
@@ -228,14 +278,16 @@ impl RunningAgent {
     }
 
     pub async fn resume(&self) {
-        if let Err(err) = self.state.registry().start_all().await {
-            tracing::warn!(%err, "a collector failed to restart on resume");
+        for err in self.state.registry().start_all().await {
+            tracing::warn!(%err, "collector failed to start on resume; retrying with backoff");
         }
         self.state.set_paused(false);
     }
 
-    /// Stops accepting, closes connections and stops collectors.
+    /// Stops collector restarts, stops accepting, closes connections and
+    /// stops collectors.
     pub async fn shutdown(self) -> anyhow::Result<()> {
+        self.watchdog.stop().await;
         let _ = self.shutdown.send(());
         let served = self.task.await.context("ipc server task panicked");
         if let Err(err) = self.state.registry().stop_all().await {
