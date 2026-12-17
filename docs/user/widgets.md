@@ -35,6 +35,23 @@ Window behavior:
 
 Widgets use the active [theme](themes.md).
 
+## Resize a widget
+
+Each tile has a header row on top with its title on the left and its current value on the right, so the chart gets the rest of the tile.
+
+Drag a widget's edge to resize it. The tiles rearrange to suit the new shape:
+
+- A wide widget lays its tiles out in a row
+- A tall widget stacks them in a column
+- A square or large widget arranges them in a grid
+
+Tiles stretch to fill their cells. The widget scrolls only when no grid fits. The smallest size is one tile.
+
+- **Gauges:** the rings resize with the widget. In a small widget the title moves above a small ring
+- **Per-core load:** the cells stretch to fill the widget
+
+Full, Compact (horizontal) and Compact (vertical) set the widget's default size and density when you add it. You can resize it freely afterwards.
+
 ## Network map widget
 
 The Network map widget shows the same world map as the Map tab on the **Network** page: one dot per remote server, or per region when there are many, and arcs from your home location. It shows live traffic only, even while the Map tab shows an earlier time.
@@ -51,14 +68,36 @@ The Network map widget shows the same world map as the Map tab on the **Network*
 The "Your widgets" list shows each widget as Open or Closed and the mode it runs as. Each row starts collapsed, showing only its header. **Open** or **Close** and **Remove** are on the header, so you can use them without expanding the row. Expand a row for the rest. For each widget you can:
 
 - Open or close it, or remove it
+- Rename it; see [Rename a widget](#rename-a-widget)
 - Change its window behavior
 - Choose the display a docked widget spans
 - Turn on "Let clicks pass through to windows below" (click-through)
 - Choose which items it shows under "Items to show": switch items on or off, reorder them with the arrow buttons or by dragging, and pick a chart scale (Fixed 0-100% or Automatic) where it applies
 - Give each item its own color; see [Item colors](#item-colors)
+- Choose network scale and interfaces for network items; see [Network items](#network-items)
 - Turn "Smooth animations" on or off; see [Smooth animations](#smooth-animations)
 
 The Resource budget panel shows a plain estimate of what your open widgets cost.
+
+## Rename a widget
+
+Expand the widget's row. The **Name** field is at the top.
+
+1. Type a name of up to 48 characters
+2. Press Enter or select **Save**
+
+**Reset** restores the default label, which is the layout name and a number. A widget with a name shows that name in its window title.
+
+## Network items
+
+Under "Items to show", every network interface has its own two items, "<adapter> In" and "<adapter> Out", for example "Ethernet In". "Network In" and "Network Out" add the traffic of several interfaces together.
+
+While a network item is selected, these options appear under Chart scale, next to Temperature range:
+
+- **Network scale:** "Automatic" fits the chart to the traffic shown. "Absolute (0 to link maximum)" draws the chart from no traffic up to the link speed, so the chart shows how full the link is. An interface's own items use that adapter's link speed. "Network In" and "Network Out" use the sum of the interfaces they count
+- **Interface pills:** one pill per interface, under "Interfaces added together by Network In and Network Out". Turn a pill on or off to choose which adapters those two items count. At least one pill stays on, so the last one is disabled
+
+Link speeds come from **Settings > Network > Network adapter speed**. An adapter without a setting uses 1 Gbps.
 
 ## Smooth animations
 

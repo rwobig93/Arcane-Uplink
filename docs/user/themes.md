@@ -18,7 +18,7 @@ Built-in themes cannot be changed. To get an editable copy:
 
 1. On a theme card choose **Duplicate**.
 2. On the copy (marked "Custom") choose **Edit**. The theme editor opens as a dialog over the settings page, and the app behind it shows your changes as you make them. Duplicating a theme opens the same dialog.
-3. Change the name and the colors. The editor groups colors by role: Background, Border, Text, Accent, Status, Glow and Focus. Under Effects, "Effect strength" sets how strong glows and background animations are, and "Glass tint" sets how strongly the theme tints the blurred background.
+3. Change the name and the colors. The editor groups colors by role: Background, Border, Text, Accent, Status, Glow and Focus. Under Effects, "Effect strength" sets how strong every glow and the background animations are (focus rings keep a visible minimum), and "Glass tint" sets how strongly the theme tints the blurred background.
 4. Choose **Save**. The editor shows "You have unsaved changes" until you do, and **Revert** drops them. Closing the dialog (the X, Escape or a click outside it) with unsaved changes asks whether to discard them first. The buttons at the bottom stay in view while the colors scroll.
 
 Glass tint is not available unless the blur effect can run, which needs graphics-card rendering (see [Graphics mode](#window-frame-and-graphics-mode)).

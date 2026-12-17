@@ -134,7 +134,7 @@ Open the **Event types** tab to change each type. See [Event types settings](#ev
 
 For each type you can switch it on or off and choose Log, Event, Notify or Alert. "Default: ..." shows the shipped value and **Reset to default** restores it. **Reset all to defaults** restores every type.
 
-Each group is a section you can collapse or expand with its + or - button, and each setting inside a group expands on its own. **Expand all** and **Collapse all** next to the search do every section at once, and the choice is remembered. While you search, the sections with matches stay open.
+Each group is a section you can collapse or expand with its + or - button, and each setting inside a group expands on its own. **Expand all** and **Collapse all** next to the search do every section at once, including the option panels inside each setting, and the choice is remembered. While you search, the sections with matches stay open.
 
 Extra options:
 

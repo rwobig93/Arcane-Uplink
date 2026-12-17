@@ -57,6 +57,8 @@ What a scan counts:
 - Network drives are slow and use the network, so the tab says so before scanning them
 - Folders the scan could not read are listed under "Folders the scan could not read", and the space they use is "Not accounted for"
 
+NTFS bad-cluster metadata (`$BadClus`) is not listed and does not count toward totals. The first scan after you update the app runs again, because older saved scans are discarded once.
+
 The last scan of each drive is saved so the tab opens quickly; **Scan again** and **Rescan** refresh it. Scans run as an administrator are never saved ("Results from administrator scans are not saved"). See [Where it is stored](privacy-and-permissions.md#where-it-is-stored).
 
 #### Fast scan (Windows)
