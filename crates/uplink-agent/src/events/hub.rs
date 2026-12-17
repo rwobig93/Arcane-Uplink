@@ -24,6 +24,15 @@
 //! rows still waiting. Past [`PENDING_CAPACITY`] the oldest queued rows are
 //! dropped and counted.
 //!
+//! Ordering: rows are stored, and records are published on
+//! `Topic::Stream`, in the order their drafts were drained. Routing runs on
+//! per-kind lanes ([`route_lanes`]): records of one kind are routed in that
+//! same order, kinds do not wait on each other, and the drain loop waits on
+//! routing only while a kind's lane is full, so a slow route does not stall
+//! storing and streaming. [`EventsHub::record`] and
+//! [`EventsHub::record_batch`] return once their records are routed; the
+//! drain loop does not wait, and on shutdown waits for every lane to empty.
+//!
 //! Unread counts are per user, so the hub never publishes a count. It bumps
 //! a generation counter whenever any user's count may have changed (an
 //! unread-tracking append, or a mark command) and each `Topic::UnreadCount`
@@ -49,6 +58,9 @@ use uplink_proto::events::{
 use uplink_store::repos::events::{EventCriticality, EventFilter, EventRow, EventsRepo, NewEvent};
 use uplink_store::{StoreError, TimeRange};
 
+mod route_lanes;
+
+use self::route_lanes::RouteLanes;
 use super::names::EventNames;
 use super::routing::{BuiltinAlerts, EventRouter};
 use super::sink::{DropLog, EventDraft};
@@ -105,7 +117,7 @@ pub struct EventsHub {
     config_lock: AsyncMutex<()>,
     system_files: watch::Sender<SystemFileWatch>,
     throughput: ThroughputWatchFeed,
-    router: EventRouter,
+    routes: RouteLanes,
     dedup_window_ms: i64,
     stream: broadcast::Sender<EventRecord>,
     read_changes: broadcast::Sender<UserKey>,
@@ -117,6 +129,15 @@ pub struct EventsHub {
     pending: Mutex<PendingQueue>,
     pending_depth: AtomicUsize,
     unpersisted_ids: AtomicI64,
+}
+
+/// Whether recording waits for its records to be routed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteWait {
+    /// Return once every record is routed.
+    Routed,
+    /// Return once every record is queued on its lane.
+    Queued,
 }
 
 /// What became of one row handed to [`EventsHub::persist`].
@@ -233,7 +254,7 @@ impl EventsHub {
             throughput: ThroughputWatchFeed::new(&settings),
             settings: RwLock::new(settings),
             config_lock: AsyncMutex::new(()),
-            router: EventRouter::new(deps.alerts),
+            routes: RouteLanes::new(EventRouter::new(deps.alerts)),
             dedup_window_ms,
             stream: broadcast::channel(STREAM_BUFFER).0,
             read_changes: broadcast::channel(STREAM_BUFFER).0,
@@ -250,7 +271,7 @@ impl EventsHub {
     /// Records drafts from `drafts` until every sink is dropped or
     /// `shutdown` fires. Queued drafts are taken in batches so a burst costs
     /// one store write, not one per draft; on shutdown what is still queued
-    /// is written before this returns.
+    /// is written, and every recorded event routed, before this returns.
     pub async fn run(
         self: Arc<Self>,
         drafts: mpsc::Receiver<EventDraft>,
@@ -292,10 +313,11 @@ impl EventsHub {
                     if received == 0 {
                         break;
                     }
-                    self.record_drained(&mut batch).await;
+                    self.record_drained(&mut batch, RouteWait::Queued).await;
                 }
             }
         }
+        self.routes.drain().await;
     }
 
     /// Sleeps until `at`; never wakes when there is nothing to wait for.
@@ -316,11 +338,11 @@ impl EventsHub {
         while let Ok(draft) = drafts.try_recv() {
             batch.push(draft);
             if batch.len() == DRAIN_BATCH {
-                self.record_drained(batch).await;
+                self.record_drained(batch, RouteWait::Queued).await;
             }
         }
         if !batch.is_empty() {
-            self.record_drained(batch).await;
+            self.record_drained(batch, RouteWait::Queued).await;
         }
     }
 
@@ -329,15 +351,20 @@ impl EventsHub {
         self.record_batch(vec![draft]).await.pop()
     }
 
-    /// Records `drafts` in order and returns what was stored.
+    /// Records `drafts` in order and returns what was stored once it is
+    /// routed.
     pub async fn record_batch(&self, mut drafts: Vec<EventDraft>) -> Vec<EventRecord> {
-        self.record_drained(&mut drafts).await
+        self.record_drained(&mut drafts, RouteWait::Routed).await
     }
 
     /// [`Self::record_batch`] that empties `drafts` but keeps its capacity.
     /// A draft [`DraftFilter`] refuses is not kept, so turning an ignore
     /// option off or removing an exclusion later does not bring it back.
-    async fn record_drained(&self, drafts: &mut Vec<EventDraft>) -> Vec<EventRecord> {
+    async fn record_drained(
+        &self,
+        drafts: &mut Vec<EventDraft>,
+        wait: RouteWait,
+    ) -> Vec<EventRecord> {
         let accepted: Vec<(EventDraft, Criticality)> = {
             let settings = self.settings.read();
             let filter = DraftFilter::new(&settings);
@@ -381,9 +408,16 @@ impl EventsHub {
         {
             self.bump_generation();
         }
+        let mut routing = Vec::new();
         for record in &records {
             let _ = self.stream.send(record.clone());
-            self.router.route(record).await;
+            let routed = self.routes.dispatch(record.clone()).await;
+            if wait == RouteWait::Routed {
+                routing.push(routed);
+            }
+        }
+        for routed in routing {
+            let _ = routed.await;
         }
         records
     }
@@ -1980,5 +2014,78 @@ mod tests {
         );
         shutdown.cancel();
         run.await.expect("no panic");
+    }
+
+    #[tokio::test]
+    async fn a_slow_route_neither_stalls_draining_nor_is_lost_at_shutdown() {
+        use super::route_lanes::test_support::GatedAlerts;
+
+        const FAILED_RULE: &str = "builtin:events:install_failed";
+        const ADDED_RULE: &str = "builtin:events:install_added";
+        let temp = crate::runtime::test_support::TempStore::open().await;
+        let settings: Arc<dyn SettingsStore> =
+            Arc::new(uplink_collectors::service::MemorySettingsStore::default());
+        let alerts = Arc::new(GatedAlerts::holding(FAILED_RULE));
+        let hub = EventsHub::load(EventsHubDeps::new(
+            temp.store.events(),
+            settings,
+            alerts.clone(),
+        ))
+        .await
+        .expect("load hub");
+        hub.set_settings({
+            let mut settings = hub.settings();
+            for kind in [EventKind::InstallFailed, EventKind::InstallAdded] {
+                settings
+                    .kinds
+                    .insert(kind, KindSetting::new(true, Criticality::Alert));
+            }
+            settings
+        })
+        .await
+        .expect("settings");
+        let mut stream = hub.subscribe_stream();
+        let (sink, drafts) = EventSink::channel(DRAIN_BATCH);
+        let shutdown = CancellationToken::new();
+        let run = tokio::spawn(hub.clone().run(drafts, shutdown.clone()));
+
+        let held = 3;
+        let added = 20;
+        for index in 0..held {
+            assert!(sink.emit(titled(EventKind::InstallFailed, &format!("f{index}"))));
+        }
+        for index in 0..added {
+            assert!(sink.emit(titled(EventKind::InstallAdded, &format!("a{index}"))));
+        }
+        for _ in 0..held + added {
+            tokio::time::timeout(Duration::from_secs(5), stream.recv())
+                .await
+                .expect("streamed while a route is held")
+                .expect("open");
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while alerts.raised_for(ADDED_RULE) < added {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("other kinds route while one is held");
+        assert_eq!(alerts.raised_for(FAILED_RULE), 0);
+
+        shutdown.cancel();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!run.is_finished(), "shutdown waits for the held routes");
+        alerts.release(held);
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("stops once routed")
+            .expect("no panic");
+        let failed: Vec<String> = alerts
+            .raised()
+            .into_iter()
+            .filter(|alert| alert.rule_id == FAILED_RULE)
+            .map(|alert| alert.name)
+            .collect();
+        assert_eq!(failed, ["f0", "f1", "f2"]);
     }
 }
