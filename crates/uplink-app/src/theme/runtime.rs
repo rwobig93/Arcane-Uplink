@@ -7,6 +7,7 @@ use iced::Theme;
 use super::palette::Palette;
 use super::registry::ThemeRegistry;
 use super::spec::ThemeSpec;
+use super::style::set_glow_intensity;
 
 /// Symmetric ease so the halfway point of the fade is the halfway colour.
 fn smoothstep(t: f32) -> f32 {
@@ -27,6 +28,7 @@ pub struct ThemeRuntime {
 impl ThemeRuntime {
     pub fn new(registry: ThemeRegistry, id: &str, now: Instant) -> Self {
         let current = registry.get(id).clone();
+        set_glow_intensity(current.effects.intensity);
         Self {
             from: current.palette,
             registry,
@@ -75,6 +77,7 @@ impl ThemeRuntime {
         } else {
             Duration::from_millis(u64::from(next.motion.transition_ms))
         };
+        set_glow_intensity(next.effects.intensity);
         self.current = next;
         self.started = now;
     }

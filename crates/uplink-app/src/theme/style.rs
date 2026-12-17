@@ -1,6 +1,8 @@
 //! Widget style closures derived from a [`Palette`]. Each method returns an owned closure so a
 //! view can hand the palette's current (possibly mid-fade) value straight to a widget.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use iced::widget::{
     button, container, pick_list, progress_bar, scrollable, slider, text_input, toggler,
 };
@@ -75,20 +77,57 @@ fn border(color: Color, width: f32, radius: f32) -> Border {
     }
 }
 
+/// Share of every requested glow alpha that is drawn, so all callers stay soft in one place.
+const GLOW_ALPHA_SCALE: f32 = 0.55;
+/// Share of every requested glow blur radius that is drawn.
+const GLOW_BLUR_SCALE: f32 = 0.75;
+/// Effect strength applied to focus rings at minimum, so keyboard focus stays visible at 0.
+const FOCUS_MIN_INTENSITY: f32 = 0.6;
+/// Upper bound matching the Effect strength slider.
+const MAX_INTENSITY: f32 = 2.0;
+
+/// Active theme's Effect strength as `f32` bits; every glow is multiplied by it.
+static GLOW_INTENSITY: AtomicU32 = AtomicU32::new(0x3f80_0000);
+
+/// Records the active theme's Effect strength for all glows drawn afterwards.
+pub fn set_glow_intensity(intensity: f32) {
+    let value = if intensity.is_finite() {
+        intensity.clamp(0.0, MAX_INTENSITY)
+    } else {
+        1.0
+    };
+    GLOW_INTENSITY.store(value.to_bits(), Ordering::Relaxed);
+}
+
+/// Active theme's Effect strength, 0 to 2.
+pub fn glow_intensity() -> f32 {
+    f32::from_bits(GLOW_INTENSITY.load(Ordering::Relaxed))
+}
+
 /// Blurred glow shadow, or no shadow on the software renderer. tiny-skia damage tracking only
 /// diffs quad bounds, so the blur outside a quad that moves or disappears is never repainted
-/// and leaves ghost halos.
+/// and leaves ghost halos. Alpha is scaled by the active Effect strength.
 pub fn glow_shadow(color: Color, alpha: f32, blur_radius: f32) -> Shadow {
-    glow_shadow_for(RendererInfo::current().backend, color, alpha, blur_radius)
+    glow_shadow_with(color, alpha, blur_radius, glow_intensity())
+}
+
+/// [`glow_shadow`] with an explicit Effect strength, for callers that carry their own.
+pub fn glow_shadow_with(color: Color, alpha: f32, blur_radius: f32, intensity: f32) -> Shadow {
+    glow_shadow_for(
+        RendererInfo::current().backend,
+        color,
+        alpha * intensity.clamp(0.0, MAX_INTENSITY),
+        blur_radius,
+    )
 }
 
 fn glow_shadow_for(backend: Backend, color: Color, alpha: f32, blur_radius: f32) -> Shadow {
     match backend {
         Backend::TinySkia => Shadow::default(),
         Backend::Wgpu { .. } => Shadow {
-            color: with_alpha(color, alpha),
+            color: with_alpha(color, (alpha * GLOW_ALPHA_SCALE).min(1.0)),
             offset: Vector::ZERO,
-            blur_radius,
+            blur_radius: blur_radius * GLOW_BLUR_SCALE,
         },
     }
 }
@@ -334,7 +373,7 @@ impl Palette {
         move |_| container::Style {
             background: Some(Background::Color(color)),
             border: border(Color::TRANSPARENT, 0.0, radius),
-            shadow: glow(color, 0.5),
+            shadow: glow(color, 0.35),
             ..Default::default()
         }
     }
@@ -343,7 +382,12 @@ impl Palette {
     pub fn focus_ring(self, radius: f32) -> impl Fn(&Theme) -> container::Style {
         move |_| container::Style {
             border: border(self.focus_ring, 2.0, radius),
-            shadow: glow(self.focus_ring, 0.45),
+            shadow: glow_shadow_with(
+                self.focus_ring,
+                0.45,
+                16.0,
+                glow_intensity().max(FOCUS_MIN_INTENSITY),
+            ),
             ..Default::default()
         }
     }
@@ -368,7 +412,7 @@ impl Palette {
                         _ => with_alpha(edge, 0.2),
                     },
                     edge,
-                    glow(edge, 0.55),
+                    glow(edge, 0.4),
                 ),
                 button::Status::Pressed => (with_alpha(edge, 0.45), edge, Shadow::default()),
                 button::Status::Disabled => (
@@ -422,9 +466,9 @@ impl Palette {
         move |_, status| {
             let hovered = status == button::Status::Hovered;
             let strength = if active {
-                0.8
+                0.55
             } else if hovered {
-                0.5
+                0.35
             } else {
                 0.0
             };
@@ -677,8 +721,27 @@ mod tests {
         let soft = glow_shadow_for(Backend::TinySkia, c, 0.5, 16.0);
         assert_eq!(soft, Shadow::default());
         let gpu = glow_shadow_for(Backend::Wgpu { low_power: false }, c, 0.5, 16.0);
-        assert_eq!(gpu.blur_radius, 16.0);
-        assert!((gpu.color.a - 0.5).abs() < 1e-6);
+        assert!((gpu.blur_radius - 16.0 * GLOW_BLUR_SCALE).abs() < 1e-6);
+        assert!((gpu.color.a - 0.5 * GLOW_ALPHA_SCALE).abs() < 1e-6);
+    }
+
+    #[test]
+    fn intensity_is_clamped_and_scales_alpha() {
+        set_glow_intensity(9.0);
+        assert_eq!(glow_intensity(), MAX_INTENSITY);
+        set_glow_intensity(f32::NAN);
+        assert_eq!(glow_intensity(), 1.0);
+        set_glow_intensity(1.0);
+    }
+
+    #[test]
+    fn focus_ring_keeps_a_minimum_at_zero_strength() {
+        let c = Color::from_rgb(0.2, 0.8, 0.9);
+        let wgpu = Backend::Wgpu { low_power: false };
+        let at = |i: f32| glow_shadow_for(wgpu, c, 0.45 * i, 16.0).color.a;
+        assert_eq!(at(0.0), 0.0);
+        assert!(at(FOCUS_MIN_INTENSITY) > 0.1);
+        assert!(at(2.0) > at(1.0));
     }
 
     #[test]

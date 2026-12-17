@@ -4,7 +4,7 @@ use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Shadow, Theme};
 
 use crate::theme::color::with_alpha;
-use crate::theme::style::{alpha, glow_shadow};
+use crate::theme::style::{alpha, glow_shadow_with};
 use crate::theme::Palette;
 
 pub struct Panel<'a, M> {
@@ -79,7 +79,7 @@ impl<'a, M: 'a> Panel<'a, M> {
             body = body.push(footer);
         }
         let shadow = match self.glow {
-            Some(color) => glow_shadow(color, 0.18 * self.intensity, 16.0),
+            Some(color) => glow_shadow_with(color, 0.18, 16.0, self.intensity),
             None => Shadow::default(),
         };
         container(body)

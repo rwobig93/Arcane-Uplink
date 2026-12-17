@@ -40,6 +40,7 @@ use crate::motion::{
     Animate, Animated, Easing, FramePace, MotionClock, MotionDuration, PacedFrame, ScrollGate,
 };
 use crate::theme::color::with_alpha;
+use crate::theme::style::glow_intensity;
 use crate::theme::Palette;
 
 const NODE_W: f32 = 176.0;
@@ -661,7 +662,10 @@ impl<M> GraphProgram<'_, M> {
             };
             let point = bezier_at(self.edge_points(vp, source, target), t);
             let glow = Path::circle(point, 5.0 * vp.scale.max(0.6));
-            frame.fill(&glow, with_alpha(self.palette.danger, 0.25));
+            frame.fill(
+                &glow,
+                with_alpha(self.palette.danger, 0.12 * glow_intensity()),
+            );
             frame.fill(
                 &Path::circle(point, 2.5 * vp.scale.max(0.6)),
                 self.palette.danger,
