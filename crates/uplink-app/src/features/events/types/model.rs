@@ -80,6 +80,23 @@ impl TypeGroup {
             .is_some_and(Self::default_open)
     }
 
+    /// Every collapsible on the page with its default open state: the group sections and the
+    /// option bodies of the kinds that render one.
+    pub fn collapsibles() -> Vec<(String, bool)> {
+        let sections = TypeGroup::ALL
+            .into_iter()
+            .map(|group| (group.section_key().to_owned(), group.section_default_open()));
+        let options = EventKind::known()
+            .into_iter()
+            .filter(kind_has_options)
+            .map(|kind| {
+                let key = Self::option_key(&kind);
+                let default_open = Self::option_default_open(&key);
+                (key, default_open)
+            });
+        sections.chain(options).collect()
+    }
+
     /// Sections are open before the user has collapsed them.
     pub fn section_default_open(self) -> bool {
         true

@@ -230,22 +230,29 @@ fn save_status(state: &TypesState, p: Palette) -> Element<'_, Message> {
     }
 }
 
-fn toolbar<'a>(state: &'a TypesState, config: &UiConfig, p: Palette) -> Element<'a, Message> {
-    let open = TypeGroup::ALL
-        .into_iter()
-        .filter(|group| config.ui_state_bool(group.section_key(), group.section_default_open()))
+/// Whether Expand all and Collapse all have anything to do, counting sections and nested options.
+fn bulk_toggle_enabled(config: &UiConfig) -> (bool, bool) {
+    let collapsibles = TypeGroup::collapsibles();
+    let open = collapsibles
+        .iter()
+        .filter(|(key, default_open)| config.ui_state_bool(key, *default_open))
         .count();
+    (open < collapsibles.len(), open > 0)
+}
+
+fn toolbar<'a>(state: &'a TypesState, config: &UiConfig, p: Palette) -> Element<'a, Message> {
+    let (can_expand, can_collapse) = bulk_toggle_enabled(config);
     let expand = small_button(
         p,
         "Expand all",
         ButtonKind::Ghost,
-        (open < TypeGroup::ALL.len()).then_some(Message::ExpandAll),
+        can_expand.then_some(Message::ExpandAll),
     );
     let collapse = small_button(
         p,
         "Collapse all",
         ButtonKind::Ghost,
-        (open > 0).then_some(Message::CollapseAll),
+        can_collapse.then_some(Message::CollapseAll),
     );
     let search = SearchField::new("Search event types", &state.search, Message::Search).view(p);
     let reset = small_button(
@@ -573,6 +580,21 @@ mod tests {
         let _ = tab(&state, p, &config);
         assert_eq!(group_sections(&state, &UiConfig::default(), p).len(), 6);
         let _ = toolbar(&state, &UiConfig::default(), p);
+    }
+
+    #[test]
+    fn expand_all_stays_enabled_while_only_a_nested_option_is_closed() {
+        let mut config = UiConfig::default();
+        let (can_expand, _) = bulk_toggle_enabled(&config);
+        // Option bodies of Network and System files start closed by default.
+        assert!(can_expand);
+        for (key, default_open) in TypeGroup::collapsibles() {
+            config.set_ui_state_bool(&key, true, default_open);
+        }
+        assert_eq!(bulk_toggle_enabled(&config), (false, true));
+        let option = TypeGroup::option_key(&EventKind::NetworkFirstSeen);
+        config.set_ui_state_bool(&option, false, TypeGroup::option_default_open(&option));
+        assert_eq!(bulk_toggle_enabled(&config), (true, true));
     }
 
     #[test]

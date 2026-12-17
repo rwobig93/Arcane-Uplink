@@ -916,14 +916,11 @@ async fn exclude(client: EventsClient, target: ExclusionTarget) -> Result<EventS
         .await
 }
 
-/// Opens or closes every group section on the Event types page.
+/// Opens or closes every group section and nested option body on the Event types page.
 fn set_all_sections(ctx: &mut AppCtx, open: bool) {
-    for group in types::TypeGroup::ALL {
-        let toggle = UiStateToggle {
-            key: group.section_key().to_owned(),
-            open,
-        };
-        UiStateToggle::apply(ctx, &toggle, group.section_default_open());
+    for (key, default_open) in types::TypeGroup::collapsibles() {
+        let toggle = UiStateToggle { key, open };
+        UiStateToggle::apply(ctx, &toggle, default_open);
     }
 }
 
@@ -1491,6 +1488,28 @@ mod tests {
         for group in types::TypeGroup::ALL {
             assert!(section_open(&ctx, group));
             assert!(ctx.ui.ui_state::<bool>(group.section_key()).is_none());
+        }
+    }
+
+    #[test]
+    fn collapse_all_and_expand_all_reach_the_nested_option_bodies() {
+        let (_rt, mut ctx, mut state) = state_with(Vec::new());
+        let options: Vec<(String, bool)> = types::TypeGroup::collapsibles()
+            .into_iter()
+            .filter(|(key, _)| types::TypeGroup::is_option_key(key))
+            .collect();
+        assert!(!options.is_empty());
+        let _ = state.update(Message::Types(types::Message::ExpandAll), &mut ctx);
+        for (key, default_open) in &options {
+            assert!(ctx.ui.ui_state_bool(key, *default_open));
+        }
+        let _ = state.update(Message::Types(types::Message::CollapseAll), &mut ctx);
+        for (key, default_open) in &options {
+            assert!(!ctx.ui.ui_state_bool(key, *default_open));
+        }
+        let _ = state.update(Message::Types(types::Message::ExpandAll), &mut ctx);
+        for (key, default_open) in &options {
+            assert!(ctx.ui.ui_state_bool(key, *default_open));
         }
     }
 
