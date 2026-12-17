@@ -184,6 +184,45 @@ struct DrawKey {
     quality: Quality,
 }
 
+/// Everything besides the canvas size that changes a static layer's pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StaticKey {
+    palette: Palette,
+    opacity: f32,
+    quality: Quality,
+}
+
+/// Cached geometry that does not depend on scene time. It is rebuilt only when
+/// the canvas size or the [`StaticKey`] changes, or after [`Self::invalidate`].
+struct StaticLayer {
+    cache: canvas::Cache,
+    drawn: Cell<Option<(Size, StaticKey)>>,
+}
+
+impl StaticLayer {
+    fn new() -> Self {
+        Self {
+            cache: canvas::Cache::new(),
+            drawn: Cell::new(None),
+        }
+    }
+
+    fn invalidate(&self) {
+        self.cache.clear();
+        self.drawn.set(None);
+    }
+
+    /// Clears the cache when `size` or `key` differ from the last draw; true if it did.
+    fn sync(&self, size: Size, key: StaticKey) -> bool {
+        if self.drawn.get() == Some((size, key)) {
+            return false;
+        }
+        self.cache.clear();
+        self.drawn.set(Some((size, key)));
+        true
+    }
+}
+
 struct SceneLayer {
     id: SceneId,
     scene: Rc<dyn AmbientScene>,
@@ -191,6 +230,7 @@ struct SceneLayer {
     clock: SceneClock,
     cache: canvas::Cache,
     drawn: Cell<Option<DrawKey>>,
+    static_layer: StaticLayer,
 }
 
 impl SceneLayer {
@@ -208,6 +248,7 @@ impl SceneLayer {
             clock: SceneClock::new(speed, now),
             cache: canvas::Cache::new(),
             drawn: Cell::new(None),
+            static_layer: StaticLayer::new(),
         }
     }
 
@@ -221,6 +262,7 @@ impl SceneLayer {
         if self.params.values() != &effects.params || self.params.intensity != effects.intensity {
             self.params = SceneParams::new(effects.params.clone(), effects.intensity);
             self.drawn.set(None);
+            self.static_layer.invalidate();
         }
         self.clock.set_speed(speed, now);
     }
@@ -233,8 +275,26 @@ impl SceneLayer {
         at: Option<Instant>,
         opacity: f32,
         quality: Quality,
-    ) -> Geometry {
+    ) -> Vec<Geometry> {
         let at = at.filter(|_| self.animated());
+        let mut layers = Vec::with_capacity(2);
+        // The static layer goes first so the animated one paints over it.
+        if at.is_some() && self.scene.has_static_layer() {
+            self.static_layer.sync(
+                size,
+                StaticKey {
+                    palette,
+                    opacity,
+                    quality,
+                },
+            );
+            layers.push(self.static_layer.cache.draw(renderer, size, |frame| {
+                let mut params = self.params.clone();
+                params.opacity = opacity;
+                params.quality = quality;
+                self.scene.draw_static(frame, &palette, &params);
+            }));
+        }
         let key = DrawKey {
             at,
             palette,
@@ -245,7 +305,7 @@ impl SceneLayer {
             self.cache.clear();
             self.drawn.set(Some(key));
         }
-        self.cache.draw(renderer, size, |frame| {
+        layers.push(self.cache.draw(renderer, size, |frame| {
             let mut params = self.params.clone();
             params.opacity = opacity;
             params.quality = quality;
@@ -253,7 +313,8 @@ impl SceneLayer {
                 Some(at) => self.scene.draw(frame, self.clock.at(at), &palette, &params),
                 None => self.scene.static_frame(frame, &palette, &params),
             }
-        })
+        }));
+        layers
     }
 }
 
@@ -738,10 +799,10 @@ impl EffectsHost {
         };
         let mut geometry = Vec::with_capacity(2);
         if let Some(layer) = self.leaving.as_ref().filter(|_| leaving > 0.0) {
-            geometry.push(layer.draw(renderer, size, palette, at, leaving, quality));
+            geometry.extend(layer.draw(renderer, size, palette, at, leaving, quality));
         }
         if let Some(layer) = self.current.as_ref().filter(|_| current > 0.0) {
-            geometry.push(layer.draw(renderer, size, palette, at, current, quality));
+            geometry.extend(layer.draw(renderer, size, palette, at, current, quality));
         }
         geometry
     }
@@ -1396,6 +1457,65 @@ mod tests {
             let pace = scene.pace();
             assert!(pace.is_finite() && pace > 0.0, "{id}: {pace}");
         }
+    }
+
+    #[test]
+    fn static_layer_is_rebuilt_only_when_its_inputs_change() {
+        let layer = StaticLayer::new();
+        let palette = Palette::default();
+        let size = Size::new(800.0, 600.0);
+        let key = StaticKey {
+            palette,
+            opacity: 1.0,
+            quality: Quality::High,
+        };
+        assert!(layer.sync(size, key), "first draw builds the layer");
+        assert!(!layer.sync(size, key), "an unchanged frame reuses it");
+        assert!(layer.sync(Size::new(801.0, 600.0), key), "resize");
+        let mut other = palette;
+        other.accent = iced::Color::from_rgb(0.9, 0.1, 0.2);
+        assert!(layer.sync(
+            Size::new(801.0, 600.0),
+            StaticKey {
+                palette: other,
+                ..key
+            }
+        ));
+        assert!(layer.sync(
+            Size::new(801.0, 600.0),
+            StaticKey {
+                palette: other,
+                quality: Quality::Low,
+                ..key
+            }
+        ));
+        assert!(layer.sync(
+            Size::new(801.0, 600.0),
+            StaticKey {
+                palette: other,
+                quality: Quality::Low,
+                opacity: 0.5
+            }
+        ));
+        layer.invalidate();
+        assert!(
+            layer.sync(Size::new(801.0, 600.0), key),
+            "param edits invalidate"
+        );
+    }
+
+    #[test]
+    fn only_the_grid_scene_has_a_static_layer() {
+        let registry = SceneRegistry::builtin();
+        let with_static: Vec<&str> = registry
+            .ids()
+            .filter(|id| {
+                registry
+                    .get(&SceneId((*id).into()))
+                    .is_some_and(|s| s.has_static_layer())
+            })
+            .collect();
+        assert_eq!(with_static, ["grid"]);
     }
 
     #[test]

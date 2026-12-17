@@ -39,6 +39,16 @@ pub trait AmbientScene {
     /// [`SceneParams::fade`] so cross-fades work.
     fn draw(&self, frame: &mut Frame, t: f32, palette: &Palette, params: &SceneParams);
 
+    /// True when the scene splits out geometry that does not change between
+    /// frames. The host then caches [`Self::draw_static`] and calls [`Self::draw`]
+    /// for the animated part only, painted over the cached layer.
+    fn has_static_layer(&self) -> bool {
+        false
+    }
+
+    /// The time-independent geometry of a scene with a static layer.
+    fn draw_static(&self, _frame: &mut Frame, _palette: &Palette, _params: &SceneParams) {}
+
     /// The single frame shown when motion is reduced, effects are off or the
     /// scene is paused. Must be cheap: it is re-rendered with every window redraw.
     fn static_frame(&self, frame: &mut Frame, palette: &Palette, params: &SceneParams) {

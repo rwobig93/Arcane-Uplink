@@ -9,6 +9,7 @@ use crate::theme::Palette;
 
 /// A floor grid receding to a glowing horizon. Rows advance with depth so they
 /// bunch up near the horizon; the loop period divides the scene time wrap.
+/// Rails and the horizon never move, so they form the cached static layer.
 #[derive(Debug, Default)]
 pub struct Grid;
 
@@ -19,17 +20,20 @@ const HORIZON: f32 = 0.40;
 impl Grid {
     pub const ID: &'static str = "grid";
 
-    fn render(&self, frame: &mut Frame, t: f32, palette: &Palette, params: &SceneParams) {
+    fn gain(params: &SceneParams) -> f32 {
+        (params.intensity * 0.8).clamp(0.0, 2.0)
+    }
+
+    /// Rows advancing toward the viewer; the only part that depends on `t`.
+    fn draw_rows(frame: &mut Frame, t: f32, palette: &Palette, params: &SceneParams) {
         let size = frame.size();
         let low = params.quality == Quality::Low;
         let density = params.get_clamped("density", 1.0, 0.4, 2.0);
-        let gain = (params.intensity * 0.8).clamp(0.0, 2.0);
+        let gain = Self::gain(params);
         let horizon_y = size.height * HORIZON;
         let depth = size.height - horizon_y;
-        let center_x = size.width * 0.5;
 
         let rows = ((if low { 9.0 } else { 14.0 }) * density).round().max(3.0) as u32;
-        let rail_count = ((if low { 12.0 } else { 20.0 }) * density).round().max(4.0) as i32;
         let advance = (t / PERIOD).fract();
 
         for i in 0..rows {
@@ -46,6 +50,17 @@ impl Grid {
                     })),
             );
         }
+    }
+
+    /// Rails, horizon line and horizon glow: identical in every frame.
+    fn draw_fixed(frame: &mut Frame, palette: &Palette, params: &SceneParams) {
+        let size = frame.size();
+        let low = params.quality == Quality::Low;
+        let density = params.get_clamped("density", 1.0, 0.4, 2.0);
+        let gain = Self::gain(params);
+        let horizon_y = size.height * HORIZON;
+        let center_x = size.width * 0.5;
+        let rail_count = ((if low { 12.0 } else { 20.0 }) * density).round().max(4.0) as i32;
 
         let spread = size.width * 1.6 / rail_count as f32;
         let rails = Path::new(|b| {
@@ -99,11 +114,21 @@ impl AmbientScene for Grid {
         Self::ID
     }
 
+    fn has_static_layer(&self) -> bool {
+        true
+    }
+
+    fn draw_static(&self, frame: &mut Frame, palette: &Palette, params: &SceneParams) {
+        Self::draw_fixed(frame, palette, params);
+    }
+
     fn draw(&self, frame: &mut Frame, t: f32, palette: &Palette, params: &SceneParams) {
-        self.render(frame, t, palette, params);
+        Self::draw_rows(frame, t, palette, params);
     }
 
     fn static_frame(&self, frame: &mut Frame, palette: &Palette, params: &SceneParams) {
-        self.render(frame, 0.0, palette, &params.with_quality(Quality::Low));
+        let low = params.with_quality(Quality::Low);
+        Self::draw_fixed(frame, palette, &low);
+        Self::draw_rows(frame, 0.0, palette, &low);
     }
 }
