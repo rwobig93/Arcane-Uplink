@@ -296,8 +296,17 @@ impl InfoClass {
     }
 }
 
+fn is_bad_clus_name(name: &[u16]) -> bool {
+    name.len() == "$BadClus".len()
+        && name
+            .iter()
+            .zip("$BadClus".bytes())
+            .all(|(unit, byte)| *unit == u16::from(byte))
+}
+
 fn parse_batch(class: InfoClass, bytes: &[u8], dir: &Path, out: &mut RawListing) {
     let layout = class.layout();
+    let at_volume_root = dir.parent().is_none();
     let u32_at = |at: usize| {
         bytes
             .get(at..at + 4)
@@ -329,7 +338,9 @@ fn parse_batch(class: InfoClass, bytes: &[u8], dir: &Path, out: &mut RawListing)
                 .map(|c| u16::from_le_bytes([c[0], c[1]])),
         );
         let is_dot = name == [b'.' as u16] || name == [b'.' as u16, b'.' as u16];
-        if !is_dot {
+        // `$BadClus` is NTFS bookkeeping whose stream spans the whole volume.
+        let is_bad_clus = at_volume_root && is_bad_clus_name(&name);
+        if !is_dot && !is_bad_clus {
             let logical = u64_at(offset + layout.end_of_file).unwrap_or(0);
             let alloc = u64_at(offset + layout.allocation).unwrap_or(0);
             let identity = layout.id.and_then(|(at, len)| {

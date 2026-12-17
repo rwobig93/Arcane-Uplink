@@ -294,6 +294,42 @@ mod tests {
     }
 
     #[test]
+    fn unflagged_all_sparse_stream_uses_no_space() {
+        let g = Geometry::new(1024);
+        let volume = 1u64 << 40;
+        // One sparse run of 0x1000 clusters, then the terminator.
+        let mut record = RecordBuilder::new(1024, 8)
+            .file_name(5, 5, 1, "$BadClus")
+            .non_resident(
+                attr::DATA,
+                Some("$Bad"),
+                0,
+                volume,
+                volume,
+                None,
+                &[0x02, 0x00, 0x10],
+            )
+            .build();
+        let fact = fact_from_record(8, &mut record, g).unwrap().unwrap();
+        assert_eq!(fact.named_alloc, 0);
+
+        let mut real = RecordBuilder::new(1024, 9)
+            .file_name(5, 5, 1, "stream.bin")
+            .non_resident(
+                attr::DATA,
+                Some("s"),
+                0,
+                4096,
+                4096,
+                None,
+                &[0x11, 0x01, 0x10],
+            )
+            .build();
+        let fact = fact_from_record(9, &mut real, g).unwrap().unwrap();
+        assert_eq!(fact.named_alloc, 4096);
+    }
+
+    #[test]
     fn free_records_and_bitmap_gaps_are_skipped() {
         let g = Geometry::new(1024);
         let mut chunk = Vec::new();

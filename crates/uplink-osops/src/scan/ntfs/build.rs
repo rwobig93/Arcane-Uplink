@@ -20,6 +20,8 @@ pub const ROOT_RECORD: u64 = 5;
 pub const EXTEND_RECORD: u64 = 11;
 /// Records below this are reserved for the file system.
 pub const FIRST_USER_RECORD: u64 = 24;
+/// `$BadClus`: its `$Bad` stream spans the volume without using space.
+const BAD_CLUS_RECORD: u64 = 8;
 /// Volumes with more records than this are refused.
 pub const MAX_RECORDS: u64 = 64 * 1024 * 1024;
 
@@ -494,6 +496,9 @@ impl Placer {
                 continue;
             }
             let is_dir = slot.state & DIR != 0;
+            if record as u64 == BAD_CLUS_RECORD {
+                continue;
+            }
             if is_metadata_record(record as u64) {
                 if is_dir {
                     continue;
@@ -790,9 +795,9 @@ mod tests {
         let mut mft = file(0, 5, "$MFT", 1 << 20, 1 << 20);
         mft.si_attrs = Some(0x6);
         let mut bad_clus = file(8, 5, "$BadClus", 0, 0);
-        bad_clus.named_alloc = 0;
+        bad_clus.named_alloc = 1 << 40;
         bad_clus.unnamed = Some(Sizes {
-            alloc: 0,
+            alloc: 1 << 40,
             logical: 1 << 40,
         });
         let extend = dir(11, 5, "$Extend");
@@ -812,6 +817,7 @@ mod tests {
         assert_eq!(meta.flags, DirFlags::SYSTEM_METADATA.bits());
         assert_eq!(meta.alloc, (1 << 20) + (32 << 20));
         assert_eq!(meta.logical, meta.alloc);
+        assert!(!snapshot.files.iter().any(|f| f.path.ends_with("$BadClus")));
         assert_eq!(report.metadata_bytes, Some(meta.alloc));
         assert_eq!(report.alternate_stream_bytes, Some(0));
         assert_eq!(tree.totals().alloc, meta.alloc + 4096);

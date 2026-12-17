@@ -94,10 +94,26 @@ pub fn data_sizes(attribute: &RawAttribute<'_>) -> Result<DataSizes, RecordError
     let packed = attribute.flags & (FLAG_COMPRESSED | FLAG_SPARSE) != 0;
     let alloc = if packed {
         u64_at(bytes, 0x40).ok_or(RecordError::BadAttribute)?
+    } else if all_runs_sparse(attribute) {
+        // `$BadClus:$Bad` is one sparse run across the volume without the
+        // sparse flag, so 0x28 would claim the whole volume.
+        0
     } else {
         allocated
     };
     Ok(DataSizes::Known(StreamSizes { alloc, logical }))
+}
+
+/// True when the attribute's run list is non-empty and holds only sparse
+/// runs; an unreadable list counts as not sparse.
+fn all_runs_sparse(attribute: &RawAttribute<'_>) -> bool {
+    let Ok(bytes) = run_list(attribute) else {
+        return false;
+    };
+    match super::runlist::decode(bytes, 0) {
+        Ok(runs) => !runs.is_empty() && runs.iter().all(|run| run.lcn.is_none()),
+        Err(_) => false,
+    }
 }
 
 /// Offset and bytes of a non-resident attribute's run list.

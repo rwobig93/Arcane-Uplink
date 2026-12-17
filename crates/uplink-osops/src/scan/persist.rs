@@ -15,7 +15,7 @@ use super::model::ScanTree;
 use super::progress::ScanReport;
 
 pub const MAGIC: [u8; 4] = *b"AUSC";
-pub const FORMAT: u16 = 1;
+pub const FORMAT: u16 = 2;
 /// Trees that encode larger than this are not saved.
 pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
