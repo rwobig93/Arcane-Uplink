@@ -233,7 +233,12 @@ impl CollectorWatchdog {
 
     async fn run(registry: Arc<CollectorRegistry>, stop: CancellationToken) {
         loop {
-            let pass = registry.supervise().await;
+            // A restart cut short here is aborted and its collector is
+            // stopped by the `stop_all` that follows.
+            let pass = tokio::select! {
+                () = stop.cancelled() => break,
+                pass = registry.supervise() => pass,
+            };
             for restart in pass.restarts {
                 let CollectorRestart::Recovered { name, attempts } = restart;
                 tracing::info!(collector = name, attempts, "collector restarted");
@@ -247,8 +252,8 @@ impl CollectorWatchdog {
         }
     }
 
-    /// Cancels pending restarts and waits for one in progress to finish, so
-    /// nothing starts a collector after this returns.
+    /// Cancels pending restarts and aborts one in progress rather than
+    /// waiting for a slow start; a later `stop_all` stops its collector.
     async fn stop(self) {
         self.stop.cancel();
         if let Err(err) = self.task.await {
@@ -295,5 +300,94 @@ impl RunningAgent {
         }
         tracing::info!("agent stopped");
         served
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use uplink_core::collector::{CollectorError, CollectorHealth};
+
+    /// Fails its first start, then hangs on every later one.
+    #[derive(Default)]
+    struct HangsOnRestart {
+        starts: AtomicU32,
+        running: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Collector for HangsOnRestart {
+        fn name(&self) -> &str {
+            "mock.hangs"
+        }
+
+        fn privilege_mode(&self) -> PrivilegeMode {
+            PrivilegeMode::Degraded
+        }
+
+        async fn start(&self) -> Result<(), CollectorError> {
+            self.running.store(true, Ordering::SeqCst);
+            if self.starts.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(CollectorError::StartFailed {
+                    name: self.name().into(),
+                    reason: "source not ready".into(),
+                });
+            }
+            std::future::pending().await
+        }
+
+        async fn stop(&self) -> Result<(), CollectorError> {
+            self.running.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn health(&self) -> CollectorHealth {
+            CollectorHealth::Healthy
+        }
+    }
+
+    async fn hanging_retry() -> (
+        Arc<CollectorRegistry>,
+        Arc<HangsOnRestart>,
+        CollectorWatchdog,
+    ) {
+        let collector = Arc::new(HangsOnRestart::default());
+        let registry = Arc::new(CollectorRegistry::new());
+        registry.register(collector.clone());
+        assert_eq!(registry.start_all().await.len(), 1);
+        let watchdog = CollectorWatchdog::spawn(Arc::clone(&registry));
+        while collector.starts.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        (registry, collector, watchdog)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watchdog_stops_without_waiting_for_a_hanging_restart() {
+        let (registry, collector, watchdog) = hanging_retry().await;
+
+        let began = Instant::now();
+        watchdog.stop().await;
+        registry.stop_all().await.expect("stop_all");
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "waited for the retry"
+        );
+        assert!(!collector.running.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pausing_does_not_wait_for_a_hanging_restart() {
+        let (registry, collector, watchdog) = hanging_retry().await;
+
+        let began = Instant::now();
+        registry.stop_all().await.expect("stop_all");
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "waited for the retry"
+        );
+        assert!(!collector.running.load(Ordering::SeqCst));
+        watchdog.stop().await;
     }
 }

@@ -2,12 +2,15 @@
 //! collector implements, plus the [`CollectorRegistry`] the agent uses to
 //! start, stop, restart and report health for all of them uniformly.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 /// Whether a collector is running with elevated OS privileges (agent,
@@ -164,6 +167,12 @@ impl Default for RestartBackoff {
     }
 }
 
+/// How long one start or stop in a [`CollectorRegistry::supervise`] restart
+/// may take before it counts as failed. Generous, because a collector that
+/// legitimately needs this long at initial startup (which is not bounded)
+/// must still be able to recover on a restart.
+pub const RESTART_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// A restart state change from [`CollectorRegistry::supervise`]. Failed
 /// retries in between are silent, so each streak reports once.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +202,10 @@ pub struct SupervisionPass {
 pub struct CollectorRegistry {
     collectors: RwLock<Vec<Arc<dyn Collector>>>,
     lifecycle: tokio::sync::Mutex<Lifecycle>,
+    /// Counts [`CollectorRegistry::stop_all`] calls; with `stopping`, lets
+    /// `stop_all` cut short a restart in progress instead of waiting for it.
+    stop_requests: AtomicU64,
+    stopping: Notify,
 }
 
 #[derive(Default)]
@@ -237,14 +250,34 @@ struct Slot {
 }
 
 impl Slot {
-    async fn start(&mut self, collector: &Arc<dyn Collector>) -> Result<(), CollectorError> {
-        if let SlotState::Failed { stopped: false, .. } = self.state {
-            if let Err(err) = isolated(collector, Op::Stop).await {
-                self.fail(false);
-                return Err(err);
+    /// Stops a possibly half-started collector first, then starts it, each
+    /// step bounded by `limit` when given.
+    async fn start(
+        &mut self,
+        collector: &Arc<dyn Collector>,
+        limit: Option<Duration>,
+    ) -> Result<(), CollectorError> {
+        let retry_at = match self.state {
+            SlotState::Failed {
+                retry_at,
+                stopped: false,
+            } => {
+                if let Err(err) = bounded(collector, Op::Stop, limit).await {
+                    self.fail(false);
+                    return Err(err);
+                }
+                retry_at
             }
-        }
-        match isolated(collector, Op::Start).await {
+            SlotState::Failed { retry_at, .. } => retry_at,
+            SlotState::Stopped | SlotState::Running { .. } => Instant::now(),
+        };
+        // Until `start` returns the collector may be half-started, so an
+        // attempt cancelled midway leaves it to be stopped first.
+        self.state = SlotState::Failed {
+            retry_at,
+            stopped: false,
+        };
+        match bounded(collector, Op::Start, limit).await {
             Ok(()) => {
                 self.state = SlotState::Running {
                     up_since: Instant::now(),
@@ -275,7 +308,11 @@ impl Slot {
             SlotState::Failed { retry_at, .. } if Instant::now() < retry_at => {}
             SlotState::Failed { .. } => {
                 self.attempts += 1;
-                if self.start(collector).await.is_ok() {
+                if self
+                    .start(collector, Some(RESTART_ATTEMPT_TIMEOUT))
+                    .await
+                    .is_ok()
+                {
                     self.observe(collector, out);
                 }
             }
@@ -316,21 +353,48 @@ enum Op {
 /// on panic, so this only matters where panics unwind (debug and tests).
 async fn isolated(collector: &Arc<dyn Collector>, op: Op) -> Result<(), CollectorError> {
     let task = Arc::clone(collector);
-    let joined = tokio::spawn(async move {
+    let mut handle = AbortOnDrop(tokio::spawn(async move {
         match op {
             Op::Start => task.start().await,
             Op::Stop => task.stop().await,
         }
-    })
-    .await;
-    joined.unwrap_or_else(|err| {
+    }));
+    let joined = (&mut handle.0).await;
+    joined.unwrap_or_else(|err| Err(op.error(collector, err.to_string())))
+}
+
+/// [`isolated`], failing with a timeout once `limit` has passed.
+async fn bounded(
+    collector: &Arc<dyn Collector>,
+    op: Op,
+    limit: Option<Duration>,
+) -> Result<(), CollectorError> {
+    let Some(limit) = limit else {
+        return isolated(collector, op).await;
+    };
+    tokio::time::timeout(limit, isolated(collector, op))
+        .await
+        .unwrap_or_else(|_| Err(op.error(collector, format!("timed out after {limit:?}"))))
+}
+
+impl Op {
+    fn error(self, collector: &Arc<dyn Collector>, reason: String) -> CollectorError {
         let name = collector.name().to_string();
-        let reason = err.to_string();
-        Err(match op {
+        match self {
             Op::Start => CollectorError::StartFailed { name, reason },
             Op::Stop => CollectorError::StopFailed { name, reason },
-        })
-    })
+        }
+    }
+}
+
+/// Aborts the task when dropped, so a timed-out or cancelled `start` or
+/// `stop` does not keep running alongside the next one.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl CollectorRegistry {
@@ -366,7 +430,7 @@ impl CollectorRegistry {
             if matches!(slot.state, SlotState::Running { .. }) {
                 continue;
             }
-            if let Err(err) = slot.start(collector).await {
+            if let Err(err) = slot.start(collector, None).await {
                 failures.push(err);
             }
         }
@@ -375,8 +439,11 @@ impl CollectorRegistry {
 
     /// Stops every registered collector and any pending restart, returning
     /// the first error encountered (subsequent collectors are still
-    /// attempted).
+    /// attempted). A restart in progress is cut short rather than waited
+    /// for; its collector is stopped here like the rest.
     pub async fn stop_all(&self) -> Result<(), CollectorError> {
+        self.stop_requests.fetch_add(1, Ordering::SeqCst);
+        self.stopping.notify_waiters();
         let collectors = self.collectors.read().clone();
         let mut lifecycle = self.lifecycle.lock().await;
         lifecycle.wanted = false;
@@ -405,16 +472,31 @@ impl CollectorRegistry {
     /// Does nothing between [`Self::stop_all`] and the next
     /// [`Self::start_all`]. Call it periodically and at
     /// [`SupervisionPass::next_retry`].
+    ///
+    /// Each restart step is bounded by [`RESTART_ATTEMPT_TIMEOUT`], and
+    /// [`Self::stop_all`] interrupts the pass. Dropping the future midway is
+    /// safe: an interrupted start is aborted and its collector is stopped
+    /// before the next start, or by `stop_all`.
     pub async fn supervise(&self) -> SupervisionPass {
+        // Created before the counter is read, so a racing `stop_all` is seen
+        // either by the counter check or by this notification.
+        let stopping = self.stopping.notified();
+        let stop_requests = self.stop_requests.load(Ordering::SeqCst);
         let collectors = self.collectors.read().clone();
         let mut lifecycle = self.lifecycle.lock().await;
         let mut pass = SupervisionPass::default();
-        if !lifecycle.wanted {
+        if !lifecycle.wanted || self.stop_requests.load(Ordering::SeqCst) != stop_requests {
             return pass;
         }
         lifecycle.fit(collectors.len());
-        for (collector, slot) in collectors.iter().zip(lifecycle.slots.iter_mut()) {
-            slot.supervise(collector, &mut pass).await;
+        let restarts = async {
+            for (collector, slot) in collectors.iter().zip(lifecycle.slots.iter_mut()) {
+                slot.supervise(collector, &mut pass).await;
+            }
+        };
+        tokio::select! {
+            () = restarts => {}
+            () = stopping => {}
         }
         pass
     }
@@ -505,6 +587,7 @@ mod tests {
     struct Flaky {
         failures: AtomicU32,
         panics: AtomicU32,
+        hangs: AtomicU32,
         running: AtomicBool,
         starts: AtomicU32,
         double_starts: AtomicU32,
@@ -545,6 +628,9 @@ mod tests {
                     name: self.name().into(),
                     reason: "source not ready".into(),
                 });
+            }
+            if take_one(&self.hangs) {
+                std::future::pending::<()>().await;
             }
             Ok(())
         }
@@ -663,6 +749,80 @@ mod tests {
         assert!(registry.start_all().await.is_empty());
         assert!(registry.start_all().await.is_empty());
         assert_eq!(flaky.starts.load(Ordering::SeqCst), 2);
+        assert_eq!(flaky.double_starts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_restart_times_out_and_is_stopped_before_the_next_one() {
+        let flaky = Flaky::failing(1);
+        flaky.hangs.store(1, Ordering::SeqCst);
+        let registry = registry_with(flaky.clone());
+        assert_eq!(registry.start_all().await.len(), 1);
+
+        advance(1).await;
+        let began = Instant::now();
+        let pass = registry.supervise().await;
+        assert!(began.elapsed() >= RESTART_ATTEMPT_TIMEOUT);
+        assert!(pass.restarts.is_empty());
+        assert_eq!(flaky.starts.load(Ordering::SeqCst), 2);
+        let retry_at = pass.next_retry.expect("the timed-out start is retried");
+
+        tokio::time::sleep_until(retry_at).await;
+        let pass = registry.supervise().await;
+        assert!(matches!(
+            pass.restarts[..],
+            [CollectorRestart::Recovered { attempts: 2, .. }]
+        ));
+        assert_eq!(flaky.starts.load(Ordering::SeqCst), 3);
+        assert_eq!(flaky.double_starts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_all_cuts_short_a_hanging_restart_and_stops_its_collector() {
+        let flaky = Flaky::failing(1);
+        flaky.hangs.store(1, Ordering::SeqCst);
+        let registry = Arc::new(registry_with(flaky.clone()));
+        assert_eq!(registry.start_all().await.len(), 1);
+
+        advance(1).await;
+        let supervising = tokio::spawn({
+            let registry = Arc::clone(&registry);
+            async move { registry.supervise().await }
+        });
+        while flaky.starts.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+
+        let began = Instant::now();
+        registry.stop_all().await.expect("stop_all");
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "waited for the retry"
+        );
+        supervising.await.expect("supervise");
+        assert!(!flaky.running.load(Ordering::SeqCst));
+
+        assert!(registry.start_all().await.is_empty());
+        assert_eq!(flaky.double_starts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_restart_leaves_its_collector_to_be_stopped_first() {
+        let flaky = Flaky::failing(1);
+        flaky.hangs.store(1, Ordering::SeqCst);
+        let registry = registry_with(flaky.clone());
+        assert_eq!(registry.start_all().await.len(), 1);
+
+        advance(1).await;
+        let cut_short = tokio::time::timeout(Duration::from_secs(1), registry.supervise()).await;
+        assert!(cut_short.is_err());
+        assert_eq!(flaky.starts.load(Ordering::SeqCst), 2);
+
+        let pass = registry.supervise().await;
+        assert!(matches!(
+            pass.restarts[..],
+            [CollectorRestart::Recovered { attempts: 2, .. }]
+        ));
         assert_eq!(flaky.double_starts.load(Ordering::SeqCst), 0);
     }
 
