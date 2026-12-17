@@ -111,6 +111,27 @@ Findings:
 - Harness gaps closed for this run: `Measure-WidgetPerf.ps1 -Kind` accepts `network-map` (360 x 180), and `-Page` of `Measure-FramePacing.ps1` and `-Route` of `Measure-UiPerf.ps1` accept `network/map`
 - Not run: frame pacing detached pass (stopping the service needs elevation), the 24-4 manual edge and fade check on opaque and glass themes, and the elevated runs in `temp/human-review/perf-human-runs.md`
 
+## Widget reflow and effects verification (2026-12-17)
+
+Release builds of the branch `feat/widgets-reflow-network-interfaces` (rebuilt for this run) and of `main` for the grid before column. Machine: the same Xeon Platinum 8168 virtual machine (8 logical cores, RDP session), software rendering only (`Microsoft Basic Render Driver`), installed `ArcaneUplinkAgent` service as the widget feed. One harness ran at a time with no build running; unrelated load was 8-17% of one core throughout (editor, assistant, Docker). Widget runs: `Measure-WidgetPerf.ps1 -Kind full -Counts 0,1 -Repeats 3 -WindowSeconds 20`, renderer chosen with `ICED_BACKEND`. Grid runs: `UPLINK_EFFECTS_SCENE=grid`, `Measure-UiPerf.ps1 -Route resources -Seconds 30 -SettleSeconds 10 -Repeats 2`, theme `glass`, backend tiny-skia (`glass_capable=false`).
+
+| Metric | Budget | Previous (23-24 run) | Now | Verdict |
+|---|---|---|---|---|
+| Widget `full`, tiny-skia, N=1 CPU / private per widget | <=1% / <=80 MB | 1.23% / 6.7 MB | 2.16% / 6.7 MB (windows 2.47, 2.16, 2.01) | CPU fail, memory pass, 0.9 points above the previous run |
+| Widget `full`, wgpu (WARP), N=1 CPU / private per widget | <=1% / <=80 MB | 2.38% / 29.9 MB | 2.94% / 30.1 MB (windows 2.94, 3.79, 2.78) | CPU fail, memory pass, 0.6 points above the previous run |
+| Grid scene, `high` tier, visible CPU / peak working set, `main` then branch | <=15% / <=400 MB | n/a | 0.36% / 42.1 MB then 0.21% / 41.3 MB | Pass, no measurable change |
+| Grid scene, `high` tier, hidden to the tray, `main` then branch | <=1% | n/a | 0.10% then 0.15% | Pass |
+| Grid scene, `low` tier, visible CPU / peak working set, `main` then branch | <=15% / <=400 MB | n/a | 0.26% / 41.5 MB then 0.36% / 42.2 MB | Pass, no measurable change |
+| Grid scene, `low` tier, hidden to the tray, `main` then branch | <=1% | n/a | 0.21% then 0.31% | Pass |
+| 100k-row table route | no budget | n/a | not run | No harness exists for it |
+
+Findings:
+
+- Widget `full` N=1 rose against the 23-24 run on both renderers (tiny-skia 1.23% to 2.16%, wgpu 2.38% to 2.94%). The run-to-run noise at N=1 is about 0.4 points and the three tiny-skia windows were 2.0-2.5%, so the rise is larger than noise, but the previous run had a different load profile and the header row, reflow layout and per-widget extras landed in between, so the cause is not isolated. N=1 carries the first widget's one-time feed and surface cost; N=4 was not re-measured
+- The grid scene numbers on tiny-skia sit at 0.2-0.4% for both builds, which is inside the 0.15 point spread between the two launches of each build. The software adapter is not `glass_capable`, so this run does not show the static-layer cache's effect on a GPU; a hardware wgpu run is still needed to see it
+- The widget wgpu rows use the Basic Render Driver (WARP), a software adapter, so they are not a hardware GPU number
+- Not run: a 100k-row table route (no harness or route for it exists in `scripts/perf/`), N=4 widget counts, the `gauges` and `network-map` kinds
+
 ## Findings that still apply
 
 - Store writer cost is dominated by WAL checkpoint frequency, not per-row overhead. Raising the checkpoint threshold lowers CPU and widens the window of data lost on power failure; the 1,000-page default was chosen on purpose
