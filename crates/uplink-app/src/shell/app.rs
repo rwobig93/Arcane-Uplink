@@ -490,7 +490,19 @@ impl App {
 
     fn title(&self, id: window::Id) -> String {
         match self.windows.get(&id) {
-            Some(WindowKind::Widget(_)) => format!("{APP_TITLE} widget"),
+            Some(WindowKind::Widget(widget)) => {
+                match self
+                    .ctx
+                    .widgets
+                    .manager()
+                    .view(widget)
+                    .ok()
+                    .and_then(|view| view.name)
+                {
+                    Some(name) => format!("{name} - {APP_TITLE} widget"),
+                    None => format!("{APP_TITLE} widget"),
+                }
+            }
             Some(WindowKind::Popup) => format!("{APP_TITLE} menu"),
             _ => APP_TITLE.to_owned(),
         }

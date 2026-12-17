@@ -186,8 +186,16 @@ pub fn new_widget(kind: WidgetKind, mode: WidgetMode) -> NewWidget {
     }
 }
 
-/// The list label of the widget at `index`.
+/// The list label of the widget at `index`: its custom name, else "Kind N".
 pub fn widget_label(widget: &WidgetView, index: usize) -> String {
+    match &widget.name {
+        Some(name) => name.clone(),
+        None => default_label(widget, index),
+    }
+}
+
+/// The label a widget shows while it has no custom name.
+pub fn default_label(widget: &WidgetView, index: usize) -> String {
     match WidgetKind::from_id(&widget.kind) {
         Some(kind) => format!("{} {}", kind.label(), index + 1),
         None => format!("Unknown type \"{}\"", widget.kind),

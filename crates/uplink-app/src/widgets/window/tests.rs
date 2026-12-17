@@ -133,6 +133,7 @@ fn unknown_kinds_keep_their_stored_minimum() {
         click_through: false,
         monitor: None,
         smooth_animations: true,
+        name: None,
     };
     assert_eq!(min_size_for(&config), Size::new(300.0, 90.0));
     let full = WidgetConfig {
@@ -175,6 +176,7 @@ fn strip() -> WidgetWindow {
         click_through: false,
         monitor: None,
         smooth_animations: true,
+        name: None,
     };
     WidgetWindow::new(
         &config,

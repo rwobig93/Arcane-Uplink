@@ -772,6 +772,7 @@ mod tests {
             click_through: false,
             monitor: monitor.map(str::to_owned),
             smooth_animations: true,
+            name: None,
         };
         let unpinned = view(WidgetMode::Dock, None);
         assert!(restores_to_current_display(WidgetMode::Dock, &unpinned));

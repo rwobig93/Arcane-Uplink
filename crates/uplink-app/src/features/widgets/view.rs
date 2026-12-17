@@ -7,10 +7,12 @@ use iced::widget::{
     column, container, mouse_area, pick_list, row, scrollable, text, toggler, Column,
 };
 use iced::{Alignment, Element, Length, Padding};
+use uplink_host::widgets::manager::WIDGET_NAME_MAX_CHARS;
 use uplink_host::widgets::{WidgetMode, WidgetView};
 
 use super::model::{
-    mode_label, widget_label, BudgetText, DisplayChoice, ModeChoices, TileEditor, XWaylandOffer,
+    default_label, mode_label, widget_label, BudgetText, DisplayChoice, ModeChoices, TileEditor,
+    XWaylandOffer,
 };
 use super::{row_key, Message, State, TileEdit, ROW_DEFAULT_OPEN};
 use crate::format::text::truncate_chars;
@@ -21,6 +23,7 @@ use crate::kit::color_picker::{swatch_button, ColorPicker, ColorPickerState};
 use crate::kit::disclosure::Disclosure;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::focus_button::focus_button;
+use crate::kit::form;
 use crate::kit::panel::Panel;
 use crate::kit::tooltip::Tooltip;
 use crate::shell::ctx::ViewCtx;
@@ -182,7 +185,7 @@ pub(super) fn widget_item<'a>(
     .spacing(10)
     .align_y(Alignment::Center);
 
-    let mut body = column![].spacing(8);
+    let mut body = column![name_field(state, widget, index, p)].spacing(8);
     if let Some(effective) = widget.effective_mode.filter(|mode| *mode != widget.mode) {
         body = body.push(
             Badge::new(format!("Running as {}", mode_label(effective)))
@@ -223,6 +226,56 @@ pub(super) fn widget_item<'a>(
     let key = row_key(&widget.id);
     let open = ctx.config.ui_state_bool(&key, ROW_DEFAULT_OPEN);
     Collapsible::new(key, open, header, body).view(p, Message::Row)
+}
+
+/// The error for a rename draft that cannot be saved.
+pub(super) fn name_error(draft: &str) -> Option<String> {
+    (draft.trim().chars().count() > WIDGET_NAME_MAX_CHARS)
+        .then(|| format!("Use {WIDGET_NAME_MAX_CHARS} characters or fewer"))
+}
+
+/// The rename field at the top of a row: Enter or Save keeps the name, Reset restores the
+/// default label.
+fn name_field<'a>(
+    state: &State,
+    widget: &WidgetView,
+    index: usize,
+    p: Palette,
+) -> Element<'a, Message> {
+    let draft = state.name_drafts.get(&widget.id);
+    let current = widget.name.as_deref().unwrap_or_default();
+    let value = draft.map_or(current, String::as_str);
+    let error = name_error(value);
+    let changed = draft.is_some_and(|d| d.trim() != current);
+    let can_save = changed && error.is_none();
+    let id = widget.id.clone();
+    let input = form::input(p, &default_label(widget, index), value, {
+        let id = id.clone();
+        move |text| Message::NameInput(id.clone(), text)
+    })
+    .on_submit_maybe(can_save.then(|| Message::SaveName(id.clone())));
+    column![
+        row![
+            text("Name").size(13).color(p.text_secondary),
+            input,
+            small_button(
+                "Save",
+                can_save.then(|| Message::SaveName(id.clone())),
+                ButtonKind::Primary,
+                p,
+            ),
+            small_button(
+                "Reset",
+                (widget.name.is_some() || draft.is_some()).then_some(Message::ResetName(id)),
+                ButtonKind::Ghost,
+                p,
+            ),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+        form::error_slot(p, error),
+    ]
+    .into()
 }
 
 /// Where a docked widget goes. A display that is no longer connected stays listed, and the

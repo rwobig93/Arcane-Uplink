@@ -66,6 +66,12 @@ pub enum Message {
     SetSmoothAnimations(String, bool),
     /// The display a docked widget spans; `None` for the main display.
     SetMonitor(String, Option<String>),
+    /// Edits the draft name of a widget's rename field.
+    NameInput(String, String),
+    /// Saves the draft name; a blank draft restores the default label.
+    SaveName(String),
+    /// Drops the custom name and the draft.
+    ResetName(String),
     Remove(String),
     /// Expands or collapses a widget's row.
     Row(UiStateToggle),
@@ -117,6 +123,8 @@ pub struct State {
     expanded: HashSet<String>,
     drag: Option<Drag>,
     color_picker: Option<OpenColorPicker>,
+    /// Unsaved text of each widget's rename field.
+    name_drafts: HashMap<String, String>,
     feed: FeedState,
     frames: Receiver<WidgetFeed>,
     /// Per widget, one preview per selected tile (`None` where the example data has no such
@@ -141,6 +149,7 @@ impl State {
             expanded: HashSet::new(),
             drag: None,
             color_picker: None,
+            name_drafts: HashMap::new(),
             feed,
             frames,
             previews: HashMap::new(),
@@ -199,6 +208,33 @@ impl State {
             }
             Message::SetMonitor(id, monitor) => {
                 let result = ctx.widgets.manager().set_monitor(&id, monitor).map(|_| ());
+                self.finish(result, ctx);
+            }
+            Message::NameInput(id, text) => {
+                self.name_drafts.insert(id, text);
+            }
+            Message::SaveName(id) => {
+                let Some(draft) = self.name_drafts.get(&id) else {
+                    return Task::none();
+                };
+                if view::name_error(draft).is_some() {
+                    return Task::none();
+                }
+                let result = ctx
+                    .widgets
+                    .manager()
+                    .set_name(&id, Some(draft.clone()))
+                    .map(|_| ());
+                if result.is_ok() {
+                    self.name_drafts.remove(&id);
+                }
+                self.finish(result, ctx);
+            }
+            Message::ResetName(id) => {
+                let result = ctx.widgets.manager().set_name(&id, None).map(|_| ());
+                if result.is_ok() {
+                    self.name_drafts.remove(&id);
+                }
                 self.finish(result, ctx);
             }
             Message::Remove(id) => {
@@ -375,6 +411,8 @@ impl State {
         self.displays = ctx.widgets.desktop().displays();
         self.expanded
             .retain(|id| self.overview.widgets.iter().any(|w| &w.id == id));
+        self.name_drafts
+            .retain(|id, _| self.overview.widgets.iter().any(|w| &w.id == id));
         let picker_gone = self.color_picker.as_ref().is_some_and(|open| {
             !self
                 .editor_for(&open.widget)
@@ -492,6 +530,7 @@ mod tests {
     use super::*;
     use crate::kit::toast::ToastOptions;
     use crate::widgets::lib::tiles::TileSettings;
+    use uplink_host::widgets::manager::WIDGET_NAME_MAX_CHARS;
 
     fn page(runtime: &tokio::runtime::Runtime, name: &str) -> (AppCtx, State) {
         let _guard = runtime.enter();
@@ -574,6 +613,45 @@ mod tests {
         ));
         let view_ctx = ViewCtx::new(&ctx);
         let _ = view::widget_item(&state, widget, 0, &view_ctx);
+    }
+
+    #[test]
+    fn a_widget_label_is_its_name_or_the_numbered_default() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut ctx, mut state) = page(&runtime, "label");
+        let _ = state.update(Message::PickMode(WidgetMode::Window), &mut ctx);
+        let _ = state.update(Message::Add, &mut ctx);
+        let mut widget = state.overview.widgets[0].clone();
+        let default = model::widget_label(&widget, 1);
+        assert!(default.ends_with(" 2"));
+        widget.name = Some("Rack".to_owned());
+        assert_eq!(model::widget_label(&widget, 1), "Rack");
+        assert_eq!(model::default_label(&widget, 1), default);
+    }
+
+    #[test]
+    fn renaming_saves_the_draft_and_resetting_restores_the_default() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut ctx, mut state) = page(&runtime, "rename");
+        let _ = state.update(Message::PickMode(WidgetMode::Window), &mut ctx);
+        let _ = state.update(Message::Add, &mut ctx);
+        let id = state.overview.widgets[0].id.clone();
+
+        let _ = state.update(Message::NameInput(id.clone(), "  Rack  ".into()), &mut ctx);
+        assert_eq!(state.overview.widgets[0].name, None);
+        let _ = state.update(Message::SaveName(id.clone()), &mut ctx);
+        assert_eq!(state.overview.widgets[0].name.as_deref(), Some("Rack"));
+        assert!(state.name_drafts.is_empty());
+
+        let too_long = "x".repeat(WIDGET_NAME_MAX_CHARS + 1);
+        let _ = state.update(Message::NameInput(id.clone(), too_long), &mut ctx);
+        let _ = state.update(Message::SaveName(id.clone()), &mut ctx);
+        assert_eq!(state.overview.widgets[0].name.as_deref(), Some("Rack"));
+        assert!(view::name_error(&state.name_drafts[&id]).is_some());
+
+        let _ = state.update(Message::ResetName(id), &mut ctx);
+        assert_eq!(state.overview.widgets[0].name, None);
+        assert!(state.name_drafts.is_empty());
     }
 
     #[test]

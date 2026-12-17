@@ -79,6 +79,9 @@ pub fn resolve_mode(requested: WidgetMode, layers: &LayerAvailability) -> Effect
     }
 }
 
+/// Longest widget name kept, in characters.
+pub const WIDGET_NAME_MAX_CHARS: usize = 48;
+
 /// One widget as the UI sees it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -100,6 +103,8 @@ pub struct WidgetView {
     pub monitor: Option<String>,
     /// Rings and charts ease; off snaps them to their values.
     pub smooth_animations: bool,
+    /// The user's name for the widget; `None` shows the default label.
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -165,6 +170,7 @@ impl ManagerState {
             click_through: widget.click_through,
             monitor: widget.monitor.clone(),
             smooth_animations: widget.smooth_animations,
+            name: widget.name.clone(),
         }
     }
 
@@ -405,6 +411,7 @@ impl WidgetManager {
                 click_through: false,
                 monitor: None,
                 smooth_animations: true,
+                name: None,
             };
             state.file.widgets.push(widget.clone());
             let saved = self.save(&mut state);
@@ -587,6 +594,33 @@ impl WidgetManager {
                 return state.view_of(id);
             }
             widget.monitor = monitor;
+            let saved = self.save(&mut state);
+            (state.view_of(id)?, saved)
+        };
+        self.host.push_config(&view);
+        self.changed();
+        saved.map(|()| view)
+    }
+
+    /// Names the widget. The name is trimmed and capped at [`WIDGET_NAME_MAX_CHARS`]; a
+    /// blank name clears it back to the default label.
+    pub fn set_name(&self, id: &str, name: Option<String>) -> Result<WidgetView, String> {
+        let name = name
+            .map(|n| {
+                n.trim()
+                    .chars()
+                    .take(WIDGET_NAME_MAX_CHARS)
+                    .collect::<String>()
+            })
+            .map(|n| n.trim_end().to_string())
+            .filter(|n| !n.is_empty());
+        let (view, saved) = {
+            let mut state = self.lock();
+            let widget = state.file.get_mut(id).ok_or_else(|| unknown(id))?;
+            if widget.name == name {
+                return state.view_of(id);
+            }
+            widget.name = name;
             let saved = self.save(&mut state);
             (state.view_of(id)?, saved)
         };
@@ -1295,6 +1329,57 @@ mod tests {
             Some("HDMI-1")
         );
         assert!(h.manager.set_monitor("missing", None).is_err());
+    }
+
+    #[test]
+    fn set_name_trims_clears_caps_and_skips_unchanged_names() {
+        let h = harness("set-name", FakeHost::default(), None);
+        let view = h.manager.add(new_widget(WidgetMode::Window)).unwrap();
+        assert_eq!(view.name, None);
+        let pushes = || {
+            h.host
+                .log()
+                .iter()
+                .filter(|e| **e == format!("config:{}", view.id))
+                .count()
+        };
+        let before = pushes();
+
+        let named = h
+            .manager
+            .set_name(&view.id, Some("  Rack  ".to_string()))
+            .unwrap();
+        assert_eq!(named.name.as_deref(), Some("Rack"));
+        assert_eq!(pushes(), before + 1);
+        h.manager
+            .set_name(&view.id, Some("Rack".to_string()))
+            .unwrap();
+        assert_eq!(
+            pushes(),
+            before + 1,
+            "the same name neither saves nor pushes"
+        );
+        assert_eq!(
+            h.store.load().get(&view.id).unwrap().name.as_deref(),
+            Some("Rack")
+        );
+
+        let long = h
+            .manager
+            .set_name(&view.id, Some("x".repeat(WIDGET_NAME_MAX_CHARS + 10)))
+            .unwrap();
+        assert_eq!(
+            long.name.map(|n| n.chars().count()),
+            Some(WIDGET_NAME_MAX_CHARS)
+        );
+
+        let cleared = h
+            .manager
+            .set_name(&view.id, Some("   ".to_string()))
+            .unwrap();
+        assert_eq!(cleared.name, None);
+        assert_eq!(h.store.load().get(&view.id).unwrap().name, None);
+        assert!(h.manager.set_name("missing", None).is_err());
     }
 
     #[test]

@@ -163,6 +163,10 @@ pub struct WidgetConfig {
     /// Eased rings and scrolling charts; off snaps values. Left out of the file while on.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub smooth_animations: bool,
+    /// A name the user gave the widget; `None` shows the default "Kind N" label.
+    /// Left out of the file while unset, so files without it stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 fn is_true(value: &bool) -> bool {
@@ -315,6 +319,7 @@ pub(crate) mod tests {
             click_through: false,
             monitor: None,
             smooth_animations: true,
+            name: None,
         }
     }
 
@@ -330,6 +335,7 @@ pub(crate) mod tests {
         assert!(on.get("smoothAnimations").is_none());
         let off = WidgetConfig {
             smooth_animations: false,
+            name: None,
             ..sample_widget("w1", WidgetMode::Window)
         };
         let value = serde_json::to_value(&off).unwrap();
@@ -455,6 +461,7 @@ pub(crate) mod tests {
         assert_eq!(file.widgets[0].min_size, None);
         assert!(!file.widgets[0].click_through);
         assert_eq!(file.widgets[0].monitor, None);
+        assert_eq!(file.widgets[0].name, None);
     }
 
     #[test]
@@ -532,6 +539,21 @@ pub(crate) mod tests {
         assert_eq!(value["monitor"], json!(r"\\.\DISPLAY2"));
         let back: WidgetConfig = serde_json::from_value(value).unwrap();
         assert_eq!(back, docked);
+    }
+
+    #[test]
+    fn a_name_is_written_only_while_set_and_survives_a_round_trip() {
+        let unnamed = serde_json::to_value(sample_widget("a", WidgetMode::Window)).unwrap();
+        assert!(unnamed.get("name").is_none());
+
+        let named = WidgetConfig {
+            name: Some("Server rack".to_string()),
+            ..sample_widget("a", WidgetMode::Window)
+        };
+        let value = serde_json::to_value(&named).unwrap();
+        assert_eq!(value["name"], json!("Server rack"));
+        let back: WidgetConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(back, named);
     }
 
     #[test]

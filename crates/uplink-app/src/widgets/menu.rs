@@ -189,6 +189,7 @@ mod tests {
             click_through,
             monitor: None,
             smooth_animations: true,
+            name: None,
         }
     }
 
