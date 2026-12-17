@@ -12,7 +12,7 @@ use super::tile::{TileSize, TileState};
 use crate::config::NetworkRateUnit;
 use crate::motion::{Animate, FramePace, MotionClock};
 use crate::theme::Palette;
-use crate::widgets::layout::{column_tile_height, RowLayout, TileArrangement, TILE_GAP};
+use crate::widgets::layout::{RowLayout, TILE_GAP};
 use crate::widgets::lib::feed::FeedState;
 use crate::widgets::lib::tile_seed::TileSeeds;
 use crate::widgets::lib::tiles::{
@@ -137,7 +137,6 @@ impl StripBody {
         let size = self.spec.size;
         match self.spec.direction {
             StripDirection::Row => responsive(move |space| {
-                let arrangement = TileArrangement::for_height(space.height);
                 let layout =
                     RowLayout::compute(space.width, self.tiles.len(), size.min_width(), TILE_GAP);
                 let width = if layout.scrolls {
@@ -146,7 +145,7 @@ impl StripBody {
                     Length::Fill
                 };
                 let tiles = self.tiles.iter().map(|tile| {
-                    container(tile.view(size, arrangement, &p, &clock, pace))
+                    container(tile.view(size, &p, &clock, pace))
                         .width(width)
                         .height(Length::Fill)
                         .into()
@@ -168,11 +167,9 @@ impl StripBody {
                 }
             })
             .into(),
-            StripDirection::Column => responsive(move |space| {
-                let height = column_tile_height(space.height, self.tiles.len(), TILE_GAP);
-                let arrangement = TileArrangement::for_height(height);
+            StripDirection::Column => responsive(move |_| {
                 let tiles = self.tiles.iter().map(|tile| {
-                    container(tile.view(size, arrangement, &p, &clock, pace))
+                    container(tile.view(size, &p, &clock, pace))
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .into()

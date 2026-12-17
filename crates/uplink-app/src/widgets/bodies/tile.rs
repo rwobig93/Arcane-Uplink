@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use iced::widget::{column, container, row, space, text};
+use iced::widget::{column, container, row, text};
 use iced::{Background, Border, Color, Element, Length};
 
 use crate::kit::sparkline::{SparkRange, SparklineState};
@@ -11,7 +11,6 @@ use crate::motion::{Animate, FramePace, MotionClock};
 use crate::platform::renderer::{Backend, RendererInfo};
 use crate::theme::color::with_alpha;
 use crate::theme::Palette;
-use crate::widgets::layout::TileArrangement;
 use crate::widgets::lib::sparkline::{
     SparklineSample, SparklineSeed, TileHistory, SPARKLINE_WINDOW_MS,
 };
@@ -46,14 +45,6 @@ impl TileSize {
         match self {
             Self::Full => [2.0, 4.0],
             Self::Compact => [1.0, 3.0],
-        }
-    }
-
-    /// Sparkline height in the stacked arrangement when the tile has no spare height.
-    fn chart_height(self) -> f32 {
-        match self {
-            Self::Full => 32.0,
-            Self::Compact => 18.0,
         }
     }
 }
@@ -196,7 +187,6 @@ impl TileState {
     pub fn view<'a, M: 'a>(
         &'a self,
         size: TileSize,
-        arrangement: TileArrangement,
         palette: &Palette,
         clock: &MotionClock,
         pace: Option<FramePace>,
@@ -212,29 +202,17 @@ impl TileState {
             .color(p.text)
             .wrapping(text::Wrapping::None);
         let spark = self.spark.view(clock, color).paced(pace);
-        let content: Element<'a, M> = match arrangement {
-            TileArrangement::SideBySide => row![
-                column![label, space().height(Length::Fill), value]
-                    .width(Length::FillPortion(1))
-                    .height(Length::Fill)
-                    .clip(true),
-                container(spark.height(Length::Fill))
-                    .width(Length::FillPortion(1))
-                    .height(Length::Fill),
-            ]
-            .spacing(4)
-            .into(),
-            TileArrangement::Stacked => column![
-                label,
-                container(spark.height(Length::Fill))
-                    .height(Length::Fill)
-                    .max_height(size.chart_height() * 4.0),
-                value,
-            ]
+        // The label clips first so the value is never cut off.
+        let header = row![
+            container(label).width(Length::Fill).clip(true),
+            container(value).width(Length::Shrink),
+        ]
+        .spacing(4)
+        .width(Length::Fill);
+        let content: Element<'a, M> = column![header, spark.height(Length::Fill)]
             .spacing(1)
             .clip(true)
-            .into(),
-        };
+            .into();
         container(content)
             .padding(size.padding())
             .width(Length::Fill)

@@ -20,7 +20,6 @@ use self::per_core::PerCoreBody;
 use self::strip::StripBody;
 use self::tile::{TileSize, TileState};
 use super::kind::WidgetKind;
-use super::layout::TileArrangement;
 use crate::config::{HomeLocation, NetworkRateUnit};
 use crate::features::network::LiveSnapshot;
 use crate::motion::{Animate, FramePace, MotionClock};
@@ -188,9 +187,7 @@ impl TilePreview {
     /// Eases on the Widgets page's own frames.
     pub fn view<'a, M: 'a>(&'a self, palette: &Palette, clock: &MotionClock) -> Element<'a, M> {
         match self {
-            Self::Strip { tile, size } => {
-                tile.view(*size, TileArrangement::SideBySide, palette, clock, None)
-            }
+            Self::Strip { tile, size } => tile.view(*size, palette, clock, None),
             Self::Gauge(gauge) => gauge.view(palette, clock, None),
         }
     }

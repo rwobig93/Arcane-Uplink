@@ -11,10 +11,6 @@ pub const CHROME_WIDTH: f32 = 16.0;
 pub const CHROME_HEIGHT: f32 = 12.0;
 /// Frame border width; the padding is the rest of the chrome.
 pub const FRAME_BORDER: f32 = 1.0;
-/// Tallest tile that still lays out name and value on the left with the sparkline on the right.
-/// Above it, a tile stacks name, sparkline and value.
-pub const SIDE_BY_SIDE_MAX_HEIGHT: f32 = 68.0;
-
 /// The frame padding that, with [`FRAME_BORDER`], adds up to the chrome constants.
 pub fn frame_padding() -> iced::Padding {
     iced::Padding {
@@ -22,25 +18,6 @@ pub fn frame_padding() -> iced::Padding {
         bottom: CHROME_HEIGHT / 2.0 - FRAME_BORDER,
         left: CHROME_WIDTH / 2.0 - FRAME_BORDER,
         right: CHROME_WIDTH / 2.0 - FRAME_BORDER,
-    }
-}
-
-/// How a tile arranges its label, value and sparkline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TileArrangement {
-    /// Label above the sparkline, value below.
-    Stacked,
-    /// Label and value on the left half, sparkline on the right half.
-    SideBySide,
-}
-
-impl TileArrangement {
-    pub fn for_height(height: f32) -> Self {
-        if height <= SIDE_BY_SIDE_MAX_HEIGHT {
-            Self::SideBySide
-        } else {
-            Self::Stacked
-        }
     }
 }
 
@@ -136,20 +113,6 @@ mod tests {
             RowLayout::compute(500.0, 0, 88.0, TILE_GAP).content_width,
             0.0
         );
-    }
-
-    #[test]
-    fn tiles_switch_to_side_by_side_at_68_px() {
-        assert_eq!(
-            TileArrangement::for_height(36.0),
-            TileArrangement::SideBySide
-        );
-        assert_eq!(
-            TileArrangement::for_height(68.0),
-            TileArrangement::SideBySide
-        );
-        assert_eq!(TileArrangement::for_height(68.5), TileArrangement::Stacked);
-        assert_eq!(TileArrangement::for_height(120.0), TileArrangement::Stacked);
     }
 
     #[test]
