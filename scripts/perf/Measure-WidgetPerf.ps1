@@ -1020,7 +1020,7 @@ class WidgetFeedPlan {
 			}
 			elseif (-not $debugBuild) {
 				$plan.canRun = $false
-				$plan.reason = "-Feed Agent needs a privileged agent for a release UI (the installed service, or an elevated `uplink-agent console --privileged`) and none is running; a scratch console agent is refused by a release UI, so the run would silently measure the fallback route"
+				$plan.reason = "-Feed Agent needs a privileged agent for a release UI (the installed service, or an elevated uplink-agent console --privileged) and none is running; a scratch console agent is refused by a release UI, so the run would silently measure the fallback route"
 			}
 			else {
 				$plan.startScratchAgent = $true
