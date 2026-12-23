@@ -8,11 +8,13 @@ use time::UtcOffset;
 use uplink_core::{DisplayPath, LookupKind, SafeUrl};
 use uplink_host::shell_actions::UrlBuilder;
 use uplink_proto::events::{
-    field, EntityExclusion, EventKind, EventRecord, ExclusionKey, ExclusionSubject,
+    field, EntityExclusion, EventKind, EventRecord, EventSettings, ExclusionKey, ExclusionList,
+    ExclusionMatcher, ExclusionSubject, WatchGuard,
 };
 
 use super::fields;
 use super::lib::{is_unread, GoToTarget};
+use super::types::pattern_problem;
 use super::view::criticality_tone;
 use super::Message;
 use crate::copy::{event_kind_label, CriticalityLabels};
@@ -76,30 +78,114 @@ pub enum ExclusionState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExclusionTarget {
     pub kind: EventKind,
+    pub key: ExclusionKey,
+    /// The entry that excludes the entity by its key alone.
     pub entry: EntityExclusion,
 }
 
+/// A stored exclusion and the settings the service holds after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExclusionSaved {
+    pub settings: EventSettings,
+    pub entry: EntityExclusion,
+}
+
+/// The request that stores one exclusion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExclusionChange {
+    /// `SetSettings` with the stored settings and the new entry.
+    Settings(EventSettings, EntityExclusion),
+    /// `SetWatchPaths` with the System file changed list; the service refuses those
+    /// exclusions in `SetSettings` and asks for administrator approval here.
+    Privileged(WatchGuard, EntityExclusion),
+}
+
 impl ExclusionTarget {
-    /// `None` unless the kind supports exclusions and the record names an app that may be excluded.
+    /// `None` unless the kind supports exclusions and the record names an entity that may be
+    /// excluded.
     pub fn from_record(record: &EventRecord) -> Option<Self> {
-        let entry = ExclusionKey::of(
+        let key = ExclusionKey::of(
             &record.kind,
             record.source_ref.as_ref(),
             &record.fields,
             record.path.as_deref(),
-        )?
-        .into_exclusion();
+        )?;
+        let entry = key.clone().into_exclusion();
         entry.problem().is_none().then(|| Self {
             kind: record.kind.clone(),
+            key,
             entry,
         })
+    }
+
+    /// The text the pattern is matched against, when the event has one.
+    pub fn subject(&self) -> Option<&str> {
+        self.key.subject.as_deref()
+    }
+
+    /// The generated pattern for the subject, which the dialog starts with.
+    pub fn default_pattern(&self) -> Option<&str> {
+        self.key.pattern.as_deref()
+    }
+
+    /// Whether the settings exclude this event, by key or by any pattern.
+    pub fn is_excluded_by(&self, settings: &EventSettings) -> bool {
+        ExclusionMatcher::compile(settings)
+            .0
+            .excludes(&self.kind, &self.key)
+    }
+
+    /// The entry for `pattern`: keyed by the entity when it has its own key, else by a fresh
+    /// pattern key. `None` excludes by key alone.
+    fn entry_for(&self, list: &ExclusionList, pattern: Option<&str>) -> EntityExclusion {
+        let Some(pattern) = pattern else {
+            return self.entry.clone();
+        };
+        let keyed_by_pattern = self
+            .default_pattern()
+            .is_some_and(|default| self.key.key == ExclusionList::pattern_key(default));
+        let key = if keyed_by_pattern {
+            list.fresh_pattern_key(pattern)
+        } else {
+            self.key.key.clone()
+        };
+        EntityExclusion::new(key, self.entry.label.clone(), self.entry.detail.clone())
+            .with_pattern(pattern)
+    }
+
+    /// The request that adds the exclusion to `current`, or why `pattern` cannot be used.
+    pub fn plan(
+        &self,
+        current: &EventSettings,
+        pattern: Option<&str>,
+    ) -> Result<ExclusionChange, String> {
+        let list = current.exclusions_for(&self.kind);
+        if let Some(pattern) = pattern {
+            if let Some(problem) = pattern_problem(list, None, pattern) {
+                return Err(problem);
+            }
+        }
+        let entry = self.entry_for(list, pattern);
+        if self.kind == EventKind::SystemFileChanged {
+            let mut list = list.clone();
+            list.add(entry.clone());
+            let guard = WatchGuard {
+                system_file_exclusions: Some(list),
+                ..WatchGuard::default()
+            };
+            return Ok(ExclusionChange::Privileged(guard, entry));
+        }
+        Ok(ExclusionChange::Settings(
+            current.with_exclusion(&self.kind, entry.clone()),
+            entry,
+        ))
     }
 
     pub fn label(&self) -> &str {
         &self.entry.label
     }
 
-    fn noun(&self) -> &'static str {
+    pub(super) fn noun(&self) -> &'static str {
         self.kind
             .exclusion_subject()
             .map_or("entity", ExclusionSubject::noun)
@@ -544,13 +630,104 @@ mod tests {
             button_for(EventKind::AgentServiceChanged, None, &lifecycle),
             None
         );
-        for kind in [
-            EventKind::AgentUpdateAvailable,
-            EventKind::SystemFileChanged,
-            EventKind::Other("x".into()),
-        ] {
-            assert_eq!(button_for(kind, None, &app), None);
-        }
+        assert_eq!(
+            button_for(EventKind::AgentUpdateAvailable, None, &app).as_deref(),
+            Some("Exclude release arcane-uplink")
+        );
+        assert_eq!(
+            button_for(EventKind::Other("x".into()), None, &app).as_deref(),
+            Some("Exclude source x")
+        );
+        // A file change names its file; one without a path has nothing to exclude.
+        assert_eq!(button_for(EventKind::SystemFileChanged, None, &app), None);
+        assert_eq!(
+            button_for(
+                EventKind::SystemFileChanged,
+                None,
+                &[(field::FILE_PATH, "/etc/hosts")]
+            )
+            .as_deref(),
+            Some("Exclude path hosts")
+        );
+    }
+
+    fn file_record(path: &str) -> EventRecord {
+        let mut record = throughput(&[]);
+        record.kind = EventKind::SystemFileChanged;
+        record.path = Some(path.into());
+        record
+    }
+
+    #[test]
+    fn a_system_file_exclusion_is_planned_as_a_privileged_change_with_the_stored_list() {
+        let target = ExclusionTarget::from_record(&file_record("/etc/hosts")).unwrap();
+        let other = EntityExclusion::new("pattern:other", "other", None).with_pattern("^/etc/x$");
+        let current = EventSettings::default().with_exclusion(&EventKind::SystemFileChanged, other);
+        let pattern = target.default_pattern().unwrap();
+        let Ok(ExclusionChange::Privileged(guard, entry)) = target.plan(&current, Some(pattern))
+        else {
+            panic!("expected SetWatchPaths");
+        };
+        assert_eq!(entry.pattern.as_deref(), Some(pattern));
+        assert_eq!(entry.key, ExclusionList::pattern_key(pattern));
+        let list = guard.system_file_exclusions.expect("the list");
+        assert_eq!(list.len(), 2);
+        assert!(list.contains("pattern:other") && list.contains(&entry.key));
+        assert_eq!(guard.system_files, None);
+        assert_eq!(guard.excluded_mode, None);
+    }
+
+    #[test]
+    fn another_kind_is_planned_as_a_settings_change_keyed_by_its_entity() {
+        let record = throughput(&[(field::APP_ID, "app-1"), (field::EXE_PATH, "/usr/bin/curl")]);
+        let target = ExclusionTarget::from_record(&record).unwrap();
+        let Ok(ExclusionChange::Settings(settings, entry)) =
+            target.plan(&EventSettings::default(), Some("^/usr/bin/curl$"))
+        else {
+            panic!("expected SetSettings");
+        };
+        assert_eq!(entry.key, "app-1");
+        assert_eq!(entry.pattern.as_deref(), Some("^/usr/bin/curl$"));
+        assert!(settings.is_excluded(&EventKind::NetworkThroughput, "app-1"));
+        let Ok(ExclusionChange::Settings(_, plain)) = target.plan(&EventSettings::default(), None)
+        else {
+            panic!("expected SetSettings");
+        };
+        assert_eq!(plain, target.entry);
+    }
+
+    #[test]
+    fn a_pattern_that_cannot_be_stored_is_refused_before_any_request() {
+        let target = ExclusionTarget::from_record(&file_record("/etc/hosts")).unwrap();
+        let current = EventSettings::default();
+        assert!(target.plan(&current, Some("(")).is_err());
+        assert!(target.plan(&current, Some("")).is_err());
+        assert!(target.plan(&current, Some(&"a".repeat(513))).is_err());
+        let taken = target.plan(&current, target.default_pattern());
+        let Ok(ExclusionChange::Privileged(guard, _)) = taken else {
+            panic!("expected SetWatchPaths");
+        };
+        let stored = EventSettings {
+            exclusions: [(
+                EventKind::SystemFileChanged,
+                guard.system_file_exclusions.unwrap(),
+            )]
+            .into(),
+            ..EventSettings::default()
+        };
+        assert!(target.plan(&stored, target.default_pattern()).is_err());
+    }
+
+    #[test]
+    fn a_pattern_covering_the_record_counts_as_excluded() {
+        let target = ExclusionTarget::from_record(&file_record("/etc/hosts")).unwrap();
+        assert!(!target.is_excluded_by(&EventSettings::default()));
+        let covering = EntityExclusion::new("pattern:a", "a", None).with_pattern("^/etc/");
+        let settings = EventSettings::default().with_exclusion(&target.kind, covering);
+        assert!(target.is_excluded_by(&settings));
+        let elsewhere = EntityExclusion::new("pattern:b", "b", None).with_pattern("^/var/");
+        let settings = EventSettings::default().with_exclusion(&target.kind, elsewhere);
+        assert!(!target.is_excluded_by(&settings));
     }
 
     #[test]

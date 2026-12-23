@@ -2,6 +2,7 @@
 
 mod client;
 mod detail;
+mod exclude;
 mod fields;
 mod lib;
 mod menu;
@@ -15,15 +16,20 @@ use std::collections::HashMap;
 use iced::futures::{stream, Stream, StreamExt};
 use iced::{keyboard, Element, Subscription, Task};
 use uplink_host::shell_actions::{Outcome, ShellActionError, ShellActions};
+use uplink_proto::client::ConnectionStatus;
 use uplink_proto::events::{Criticality, Event, EventListQuery, EventRecord, EventSettings};
 use uplink_proto::query::TimeRange;
 
 pub use self::client::{EventsClient, Failure, StreamMessage};
-use self::detail::{Detail, ExclusionState, ExclusionTarget, FieldAction};
+use self::detail::{
+    Detail, ExclusionChange, ExclusionSaved, ExclusionState, ExclusionTarget, FieldAction,
+};
+use self::exclude::ExcludeDialog;
 use self::lib::VisibleRows;
 pub use self::lib::{EventFilter, EventLog, GoToTarget, KindGroup};
 use self::timeline::TimelineState;
 use crate::copy::event_kind_label;
+use crate::features::settings::exclusion_patterns_supported;
 use crate::features::Route;
 use crate::format::ExportFormat;
 use crate::kit::collapsible::UiStateToggle;
@@ -75,6 +81,8 @@ pub struct State {
     timeline_availability: Availability,
     timeline_generation: u64,
     detail: Option<Detail>,
+    /// The pattern dialog of an exclusion, opened from the detail or a row menu.
+    exclude: Option<ExcludeDialog>,
     highlights: HashMap<i64, Animated>,
 }
 
@@ -121,11 +129,15 @@ pub enum Message {
         id: i64,
         result: Result<EventSettings, Failure>,
     },
+    /// The detail's exclude button: opens the pattern dialog.
     ExcludeEntity,
     Excluded {
         target: ExclusionTarget,
-        result: Result<EventSettings, Failure>,
+        result: Result<ExclusionSaved, Failure>,
     },
+    ExcludeInput(String),
+    ExcludeSave,
+    ExcludeCancel,
     GoTo(GoToTarget),
     /// Opens the context menu of one event row.
     Menu(i64, ContextTrigger),
@@ -133,7 +145,7 @@ pub enum Message {
     CopyText(String),
     /// Shows a path of a menu item in the file manager.
     RevealPath(String),
-    /// Excludes the entity of a menu item; the same save as the dialog button.
+    /// Opens the pattern dialog for the entity of a menu item.
     ExcludeTarget(ExclusionTarget),
     MarkAll,
     /// Flips one event between read and unread.
@@ -179,6 +191,7 @@ impl State {
             timeline_availability: Availability::Loading,
             timeline_generation: 0,
             detail: None,
+            exclude: None,
             highlights: HashMap::new(),
         }
     }
@@ -275,8 +288,15 @@ impl State {
             }
             Message::LoadMore => self.load_more(),
             Message::Open(id) => self.open_detail(id),
-            Message::CloseDetail | Message::Escape => {
+            Message::CloseDetail => {
                 self.detail = None;
+                self.exclude = None;
+                Task::none()
+            }
+            Message::Escape => {
+                if self.exclude.take().is_none() {
+                    self.detail = None;
+                }
                 Task::none()
             }
             Message::PathChecked {
@@ -345,8 +365,19 @@ impl State {
                 self.on_exclusion_checked(id, result);
                 Task::none()
             }
-            Message::ExcludeEntity => self.exclude_open_entity(),
+            Message::ExcludeEntity => self.exclude_open_entity(ctx),
             Message::Excluded { target, result } => self.on_excluded(target, result, ctx),
+            Message::ExcludeInput(text) => {
+                if let Some(dialog) = self.exclude.as_mut().filter(|dialog| !dialog.saving) {
+                    dialog.text = text;
+                }
+                Task::none()
+            }
+            Message::ExcludeSave => self.save_exclusion(),
+            Message::ExcludeCancel => {
+                self.exclude = None;
+                Task::none()
+            }
             Message::GoTo(target) => {
                 self.detail = None;
                 target.go(ctx);
@@ -360,14 +391,7 @@ impl State {
             Message::RevealPath(path) => {
                 Task::perform(ShellActions::reveal_async(path), Message::DirectoryOpened)
             }
-            Message::ExcludeTarget(target) => {
-                let client = self.client.clone();
-                let sent = target.clone();
-                Task::perform(exclude(client, sent), move |result| Message::Excluded {
-                    target: target.clone(),
-                    result,
-                })
-            }
+            Message::ExcludeTarget(target) => self.request_exclusion(target, ctx),
             Message::MarkAll => self.mark_all(),
             Message::ToggleRead(id) => self.toggle_read(id),
             Message::Marked(Ok(())) => {
@@ -517,7 +541,7 @@ impl State {
             ctx.connection,
             uplink_proto::client::ConnectionStatus::Connected { .. }
         );
-        let escape = if self.detail.is_some() {
+        let escape = if self.detail.is_some() || self.exclude.is_some() {
             iced::event::listen_with(escape_pressed)
         } else {
             Subscription::none()
@@ -806,7 +830,7 @@ impl State {
         open.unavailable_reason = None;
         open.exclusion = match (open.target(), result) {
             (Some(target), Ok(settings)) => {
-                if settings.is_excluded(&target.kind, &target.entry.key) {
+                if target.is_excluded_by(&settings) {
                     ExclusionState::Excluded
                 } else {
                     ExclusionState::Available
@@ -820,8 +844,9 @@ impl State {
         };
     }
 
-    fn exclude_open_entity(&mut self) -> Task<Message> {
-        let Some(open) = self.detail.as_mut() else {
+    /// The detail's exclude button.
+    fn exclude_open_entity(&mut self, ctx: &mut AppCtx) -> Task<Message> {
+        let Some(open) = self.detail.as_ref() else {
             return Task::none();
         };
         let Some(target) = open.target() else {
@@ -830,24 +855,75 @@ impl State {
         if open.exclusion != ExclusionState::Available {
             return Task::none();
         }
-        open.exclusion = ExclusionState::Saving;
+        self.request_exclusion(target, ctx)
+    }
+
+    /// Opens the pattern dialog for `target`, or says the service is too old. An entity without
+    /// a subject has nothing to write a pattern for and is excluded by its key at once.
+    fn request_exclusion(&mut self, target: ExclusionTarget, ctx: &mut AppCtx) -> Task<Message> {
+        if !Self::patterns_supported(ctx) {
+            ctx.toast(ToastOptions::info(crate::copy::feature_unsupported(
+                "exclusion patterns",
+            )));
+            return Task::none();
+        }
+        if target.default_pattern().is_none() {
+            return self.send_exclusion(target, None);
+        }
+        self.exclude = Some(ExcludeDialog::new(target));
+        Task::none()
+    }
+
+    fn patterns_supported(ctx: &AppCtx) -> bool {
+        matches!(
+            &ctx.connection,
+            ConnectionStatus::Connected { agent_version, .. }
+                if exclusion_patterns_supported(agent_version)
+        )
+    }
+
+    fn save_exclusion(&mut self) -> Task<Message> {
+        let Some(dialog) = self.exclude.as_mut().filter(|dialog| dialog.can_save()) else {
+            return Task::none();
+        };
+        dialog.saving = true;
+        let target = dialog.target.clone();
+        let pattern = dialog.text.clone();
+        self.send_exclusion(target, Some(pattern))
+    }
+
+    fn send_exclusion(
+        &mut self,
+        target: ExclusionTarget,
+        pattern: Option<String>,
+    ) -> Task<Message> {
+        if let Some(open) = self
+            .detail
+            .as_mut()
+            .filter(|open| open.target().as_ref() == Some(&target))
+        {
+            open.exclusion = ExclusionState::Saving;
+        }
         let client = self.client.clone();
         let sent = target.clone();
-        Task::perform(exclude(client, sent), move |result| Message::Excluded {
-            target: target.clone(),
-            result,
+        Task::perform(exclude(client, sent, pattern), move |result| {
+            Message::Excluded {
+                target: target.clone(),
+                result,
+            }
         })
     }
 
     fn on_excluded(
         &mut self,
         target: ExclusionTarget,
-        result: Result<EventSettings, Failure>,
+        result: Result<ExclusionSaved, Failure>,
         ctx: &mut AppCtx,
     ) -> Task<Message> {
         let same_entity = |open: &Detail| open.target().as_ref() == Some(&target);
         match result {
-            Ok(stored) => {
+            Ok(saved) => {
+                self.exclude = None;
                 if let Some(open) = self.detail.as_mut().filter(|open| same_entity(open)) {
                     open.exclusion = ExclusionState::Excluded;
                 }
@@ -857,10 +933,13 @@ impl State {
                     event_kind_label(&target.kind)
                 )));
                 self.types
-                    .on_external_exclusion(stored, &target.kind, target.entry)
+                    .on_external_exclusion(saved.settings, &target.kind, saved.entry)
                     .map(Message::Types)
             }
             Err(failure) => {
+                if let Some(dialog) = self.exclude.as_mut() {
+                    dialog.saving = false;
+                }
                 if let Some(open) = self.detail.as_mut().filter(|open| same_entity(open)) {
                     open.exclusion = ExclusionState::Available;
                 }
@@ -912,12 +991,25 @@ impl State {
     }
 }
 
-/// Adds `target` to the stored settings, which are read again first so other changes survive.
-async fn exclude(client: EventsClient, target: ExclusionTarget) -> Result<EventSettings, Failure> {
+/// Adds the exclusion of `target` to the stored settings, which are read again first so other
+/// changes survive. System file changed exclusions take the privileged route.
+async fn exclude(
+    client: EventsClient,
+    target: ExclusionTarget,
+    pattern: Option<String>,
+) -> Result<ExclusionSaved, Failure> {
     let current = client.clone().settings().await?;
-    client
-        .set_settings(current.with_exclusion(&target.kind, target.entry))
-        .await
+    let change = target
+        .plan(&current, pattern.as_deref())
+        .map_err(|message| Failure::Rejected {
+            code: "invalid_pattern".to_owned(),
+            message,
+        })?;
+    let (settings, entry) = match change {
+        ExclusionChange::Settings(settings, entry) => (client.set_settings(settings).await?, entry),
+        ExclusionChange::Privileged(guard, entry) => (client.set_watch_paths(guard).await?, entry),
+    };
+    Ok(ExclusionSaved { settings, entry })
 }
 
 /// Opens or closes every group section and nested option body on the Event types page.
@@ -1211,20 +1303,213 @@ mod tests {
         assert!(!state.log.get(1).unwrap().read);
     }
 
+    fn connect(ctx: &mut AppCtx, version: &str) {
+        ctx.connection = ConnectionStatus::Connected {
+            protocol_version: 3,
+            agent_version: version.into(),
+        };
+    }
+
+    fn file_record(id: i64, path: &str) -> EventRecord {
+        let mut record = record(id, Criticality::Log, None);
+        record.kind = EventKind::SystemFileChanged;
+        record.path = Some(path.into());
+        record
+    }
+
+    fn dialog_of(state: &State) -> &ExcludeDialog {
+        state.exclude.as_ref().expect("the exclusion dialog")
+    }
+
     #[test]
-    fn a_menu_exclusion_saves_like_the_dialog_button() {
-        let (_rt, mut ctx, mut state) = state_with(vec![throughput_record(1)]);
-        let target = detail::ExclusionTarget::from_record(state.log.get(1).unwrap()).unwrap();
-        let _ = state.update(Message::ExcludeTarget(target.clone()), &mut ctx);
-        let stored = EventSettings::default().with_exclusion(&target.kind, target.entry.clone());
+    fn the_menu_of_a_system_file_record_offers_exclusion() {
+        let row = file_record(1, "/etc/hosts");
+        let offered = menu::EventMenu::items(&row).into_iter().any(|entry| {
+            matches!(
+                entry,
+                crate::kit::context_menu::MenuEntry::Item(item)
+                    if matches!(item.action, Message::ExcludeTarget(_))
+            )
+        });
+        assert!(offered);
+    }
+
+    #[test]
+    fn a_menu_exclusion_opens_the_dialog_with_the_generated_pattern_and_sends_nothing() {
+        let (_rt, mut ctx, mut state) = state_with(vec![file_record(1, "/opt/app/1.2.3/bin/app")]);
+        connect(&mut ctx, env!("CARGO_PKG_VERSION"));
+        let target = ExclusionTarget::from_record(state.log.get(1).unwrap()).unwrap();
+        let task = state.update(Message::ExcludeTarget(target), &mut ctx);
+        assert_eq!(task.units(), 0);
+        assert_eq!(dialog_of(&state).text, r"^/opt/app/[^\\/]+/bin/app$");
+        assert_eq!(dialog_of(&state).matches_event(), Some(true));
+        assert_eq!(ctx.toasts.options().count(), 0);
+    }
+
+    #[test]
+    fn a_service_record_opens_with_the_program_and_service_pattern() {
+        let mut row = record(1, Criticality::Event, None);
+        row.kind = EventKind::NetworkServiceFirstSeen;
+        row.fields = vec![
+            uplink_proto::events::EventField::new(uplink_proto::events::field::APP_ID, "svc-1"),
+            uplink_proto::events::EventField::new(
+                uplink_proto::events::field::EXE_PATH,
+                "/usr/sbin/host",
+            ),
+            uplink_proto::events::EventField::new(uplink_proto::events::field::SERVICES, "dns"),
+        ];
+        let (_rt, mut ctx, mut state) = state_with(vec![row]);
+        connect(&mut ctx, env!("CARGO_PKG_VERSION"));
+        let target = ExclusionTarget::from_record(state.log.get(1).unwrap()).unwrap();
+        assert_eq!(target.subject(), Some("/usr/sbin/host|dns"));
+        let _ = state.update(Message::ExcludeTarget(target), &mut ctx);
+        assert_eq!(
+            dialog_of(&state).text,
+            uplink_proto::events::ExclusionPattern::for_service("/usr/sbin/host", "dns")
+        );
+        assert_eq!(dialog_of(&state).matches_event(), Some(true));
+    }
+
+    #[test]
+    fn saving_sends_one_request_and_an_invalid_pattern_blocks_it() {
+        let (_rt, mut ctx, mut state) = state_with(vec![file_record(1, "/etc/hosts")]);
+        connect(&mut ctx, env!("CARGO_PKG_VERSION"));
+        let target = ExclusionTarget::from_record(state.log.get(1).unwrap()).unwrap();
+        let _ = state.update(Message::ExcludeTarget(target), &mut ctx);
+
+        let _ = state.update(Message::ExcludeInput("(".into()), &mut ctx);
+        assert!(dialog_of(&state).problem().is_some());
+        assert_eq!(state.update(Message::ExcludeSave, &mut ctx).units(), 0);
+        assert!(!dialog_of(&state).saving);
+
+        let _ = state.update(Message::ExcludeInput("^/etc/".into()), &mut ctx);
+        assert_eq!(dialog_of(&state).matches_event(), Some(true));
+        assert!(state.update(Message::ExcludeSave, &mut ctx).units() > 0);
+        assert!(dialog_of(&state).saving);
+        // A second press while the save is in flight sends nothing.
+        assert_eq!(state.update(Message::ExcludeSave, &mut ctx).units(), 0);
+    }
+
+    #[test]
+    fn a_stored_exclusion_closes_the_dialog_and_marks_the_open_event_excluded() {
+        let (_rt, mut ctx, mut state) = state_with(vec![file_record(1, "/etc/hosts")]);
+        connect(&mut ctx, env!("CARGO_PKG_VERSION"));
+        let _ = state.update(Message::Open(1), &mut ctx);
+        let target = state.detail.as_ref().unwrap().target().unwrap();
         let _ = state.update(
-            Message::Excluded {
-                target,
-                result: Ok(stored),
+            Message::ExclusionChecked {
+                id: 1,
+                result: Ok(EventSettings::default()),
             },
             &mut ctx,
         );
+        let _ = state.update(Message::ExcludeEntity, &mut ctx);
+        assert_eq!(dialog_of(&state).text, "^/etc/hosts$");
+        assert_eq!(exclusion_of(&state), ExclusionState::Available);
+        let _ = state.update(Message::ExcludeSave, &mut ctx);
+        assert_eq!(exclusion_of(&state), ExclusionState::Saving);
+
+        let entry = target
+            .entry
+            .clone()
+            .with_pattern(target.default_pattern().unwrap());
+        let settings = EventSettings::default().with_exclusion(&target.kind, entry.clone());
+        let _ = state.update(
+            Message::Excluded {
+                target,
+                result: Ok(ExclusionSaved { settings, entry }),
+            },
+            &mut ctx,
+        );
+        assert!(state.exclude.is_none());
+        assert_eq!(exclusion_of(&state), ExclusionState::Excluded);
         assert_eq!(ctx.toasts.options().count(), 1);
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_dialog_open_for_another_try() {
+        let (_rt, mut ctx, mut state) = state_with(vec![file_record(1, "/etc/hosts")]);
+        connect(&mut ctx, env!("CARGO_PKG_VERSION"));
+        let target = ExclusionTarget::from_record(state.log.get(1).unwrap()).unwrap();
+        let _ = state.update(Message::ExcludeTarget(target.clone()), &mut ctx);
+        let _ = state.update(Message::ExcludeSave, &mut ctx);
+        assert!(dialog_of(&state).saving);
+        let _ = state.update(
+            Message::Excluded {
+                target,
+                result: Err(Failure::Denied),
+            },
+            &mut ctx,
+        );
+        assert!(!dialog_of(&state).saving);
+        assert_eq!(ctx.toasts.options().count(), 1);
+    }
+
+    #[test]
+    fn cancel_and_escape_close_the_dialog_before_the_detail() {
+        let (_rt, mut ctx, mut state) = state_with(vec![file_record(1, "/etc/hosts")]);
+        connect(&mut ctx, env!("CARGO_PKG_VERSION"));
+        let _ = state.update(Message::Open(1), &mut ctx);
+        let target = state.detail.as_ref().unwrap().target().unwrap();
+        let _ = state.update(Message::ExcludeTarget(target.clone()), &mut ctx);
+        let _ = state.update(Message::Escape, &mut ctx);
+        assert!(state.exclude.is_none() && state.detail.is_some());
+        let _ = state.update(Message::ExcludeTarget(target), &mut ctx);
+        let _ = state.update(Message::ExcludeCancel, &mut ctx);
+        assert!(state.exclude.is_none() && state.detail.is_some());
+        let _ = state.update(Message::Escape, &mut ctx);
+        assert!(state.detail.is_none());
+    }
+
+    #[test]
+    fn an_older_service_shows_the_unsupported_note_and_sends_nothing() {
+        let (_rt, mut ctx, mut state) = state_with(vec![file_record(1, "/etc/hosts")]);
+        connect(&mut ctx, "1.2.9");
+        let target = ExclusionTarget::from_record(state.log.get(1).unwrap()).unwrap();
+        let task = state.update(Message::ExcludeTarget(target), &mut ctx);
+        assert_eq!(task.units(), 0);
+        assert!(state.exclude.is_none());
+        let toasts: Vec<_> = ctx.toasts.options().map(|t| t.message.clone()).collect();
+        assert_eq!(
+            toasts,
+            [crate::copy::feature_unsupported("exclusion patterns")]
+        );
+    }
+
+    #[test]
+    fn the_detail_button_on_an_older_service_does_not_open_the_dialog() {
+        let (_rt, mut ctx, mut state) = state_with(vec![file_record(1, "/etc/hosts")]);
+        connect(&mut ctx, "1.2.9");
+        let _ = state.update(Message::Open(1), &mut ctx);
+        let _ = state.update(
+            Message::ExclusionChecked {
+                id: 1,
+                result: Ok(EventSettings::default()),
+            },
+            &mut ctx,
+        );
+        let task = state.update(Message::ExcludeEntity, &mut ctx);
+        assert_eq!(task.units(), 0);
+        assert!(state.exclude.is_none());
+        assert_eq!(ctx.toasts.options().count(), 1);
+    }
+
+    #[test]
+    fn a_record_covered_by_a_stored_pattern_shows_as_excluded() {
+        let (_rt, mut ctx, mut state) = state_with(vec![file_record(1, "/etc/hosts")]);
+        let _ = state.update(Message::Open(1), &mut ctx);
+        let covering = uplink_proto::events::EntityExclusion::new("pattern:a", "a", None)
+            .with_pattern("^/etc/");
+        let settings =
+            EventSettings::default().with_exclusion(&EventKind::SystemFileChanged, covering);
+        let _ = state.update(
+            Message::ExclusionChecked {
+                id: 1,
+                result: Ok(settings),
+            },
+            &mut ctx,
+        );
+        assert_eq!(exclusion_of(&state), ExclusionState::Excluded);
     }
 
     fn feed(message: StreamMessage) -> Message {
@@ -1623,8 +1908,9 @@ mod tests {
     }
 
     #[test]
-    fn excluding_saves_toasts_and_refreshes_the_types_page() {
+    fn an_entity_without_a_subject_is_excluded_by_key_without_a_dialog() {
         let (_rt, mut ctx, mut state) = state_with(vec![throughput_record(1)]);
+        connect(&mut ctx, env!("CARGO_PKG_VERSION"));
         let _ = state.update(Message::Open(1), &mut ctx);
         let _ = state.update(Message::ExcludeEntity, &mut ctx);
         assert_eq!(exclusion_of(&state), ExclusionState::Unknown);
@@ -1635,10 +1921,11 @@ mod tests {
             },
             &mut ctx,
         );
-        let _ = state.update(Message::ExcludeEntity, &mut ctx);
+        assert!(state.update(Message::ExcludeEntity, &mut ctx).units() > 0);
+        assert!(state.exclude.is_none());
         assert_eq!(exclusion_of(&state), ExclusionState::Saving);
         // A second press while saving does nothing.
-        let _ = state.update(Message::ExcludeEntity, &mut ctx);
+        assert_eq!(state.update(Message::ExcludeEntity, &mut ctx).units(), 0);
         assert_eq!(exclusion_of(&state), ExclusionState::Saving);
 
         state.types.load = types::Load::Ready;
@@ -1647,7 +1934,10 @@ mod tests {
         let _ = state.update(
             Message::Excluded {
                 target: target.clone(),
-                result: Ok(stored.clone()),
+                result: Ok(ExclusionSaved {
+                    settings: stored.clone(),
+                    entry: target.entry.clone(),
+                }),
             },
             &mut ctx,
         );

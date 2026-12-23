@@ -14,8 +14,10 @@ use uplink_proto::events::{
     MAX_EXCLUSIONS,
 };
 
-pub use self::model::{curated_paths, effective_rows, Draft, Row, TypeGroup, DIRECTIONS};
-use self::model::{pattern_label, pattern_problem, SavePlan};
+pub use self::model::{
+    curated_paths, effective_rows, pattern_problem, Draft, Row, TypeGroup, DIRECTIONS,
+};
+use self::model::{pattern_label, SavePlan};
 use super::client::{EventsClient, Failure};
 use crate::config::UiConfig;
 use crate::features::settings::exclusion_patterns_supported;

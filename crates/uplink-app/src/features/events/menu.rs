@@ -143,7 +143,7 @@ mod tests {
     }
 
     #[test]
-    fn a_log_row_has_no_read_toggle_and_a_path_adds_the_file_manager() {
+    fn a_log_row_has_no_read_toggle_and_a_path_adds_exclusion_and_file_manager() {
         let mut row = record(EventKind::SystemFileChanged, Criticality::Log);
         row.path = Some("/etc/hosts".into());
         let labels = labels(&row);
@@ -151,6 +151,7 @@ mod tests {
             labels,
             [
                 "Open details",
+                "Exclude path hosts",
                 "Copy summary",
                 "Copy all",
                 "Show in file manager"
@@ -159,9 +160,23 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_kind_only_opens_and_copies() {
-        let row = record(EventKind::Other("future".into()), Criticality::Log);
+    fn a_system_file_row_without_a_path_cannot_be_excluded() {
+        let row = record(EventKind::SystemFileChanged, Criticality::Log);
         assert_eq!(labels(&row), ["Open details", "Copy summary", "Copy all"]);
+    }
+
+    #[test]
+    fn an_unknown_kind_can_be_excluded_by_its_source() {
+        let row = record(EventKind::Other("future".into()), Criticality::Log);
+        assert_eq!(
+            labels(&row),
+            [
+                "Open details",
+                "Exclude source future",
+                "Copy summary",
+                "Copy all"
+            ]
+        );
     }
 
     #[test]

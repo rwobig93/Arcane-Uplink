@@ -47,13 +47,17 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     .width(Length::Fill)
     .height(Length::Fill);
 
-    match state.detail.as_ref() {
+    let screen: Element<'_, Message> = match state.detail.as_ref() {
         Some(open) => {
             let record = state.log.get(open.id).unwrap_or(&open.record);
             let links = uplink_host::shell_actions::UrlBuilder::new(&ctx.config.lookup_providers);
             detail::view(page.into(), record, open, &links, p)
         }
         None => page.into(),
+    };
+    match state.exclude.as_ref() {
+        Some(dialog) => dialog.view(screen, p),
+        None => screen,
     }
 }
 
