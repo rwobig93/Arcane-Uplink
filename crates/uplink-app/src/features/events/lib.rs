@@ -791,7 +791,12 @@ mod tests {
     #[test]
     fn mark_all_target_needs_a_stored_id() {
         let mut log = EventLog::default();
-        assert!(log.prepend(record(-1, EventKind::NetworkFirstSeen, Criticality::Event, false)));
+        assert!(log.prepend(record(
+            -1,
+            EventKind::NetworkFirstSeen,
+            Criticality::Event,
+            false
+        )));
         assert_eq!(log.unread(), 1);
         assert_eq!(log.mark_all_target(), None);
     }

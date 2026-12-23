@@ -18,6 +18,9 @@ use crate::theme::color::with_alpha;
 /// slide and the new point's growth are not eased.
 const DENSE_SLOT_WIDTH: f32 = 1.0;
 
+/// Pixels the continuous scroll advances between two rasters.
+const SCROLL_STEP: f32 = 0.25;
+
 /// Vertical range of a sparkline.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SparkRange {
@@ -33,6 +36,8 @@ pub enum SparkRange {
 struct SparkKey {
     revision: u64,
     moving: Option<Instant>,
+    /// The continuous scroll's remaining offset in [`SCROLL_STEP`]s; zero when not scrolling.
+    scroll_step: u32,
     color: Color,
 }
 
@@ -215,6 +220,27 @@ impl Sparkline<'_> {
         (1.0 - elapsed.as_secs_f32() / interval.as_secs_f32()).clamp(0.0, 1.0)
     }
 
+    /// The cache key for a draw at `clock` and the scroll offset to paint with. While only the
+    /// continuous scroll moves, the offset snaps to [`SCROLL_STEP`] pixels so redraws between two
+    /// steps reuse the cached raster; eased values still rebuild on every frame.
+    fn frame_key(&self, clock: &MotionClock, gate: ScrollGate, width: f32) -> (SparkKey, f32) {
+        let scroll_left = self.scroll_left(clock, gate);
+        let dx = width / (self.state.capacity - 1) as f32;
+        let (scroll_step, scroll_left) = if scroll_left > 0.0 && dx > 0.0 {
+            let step = (scroll_left * dx / SCROLL_STEP).round();
+            (step as u32, step * SCROLL_STEP / dx)
+        } else {
+            (0, scroll_left)
+        };
+        let key = SparkKey {
+            revision: self.state.revision,
+            moving: self.state.is_animating(clock).then(|| clock.now()),
+            scroll_step,
+            color: self.color,
+        };
+        (key, scroll_left)
+    }
+
     /// Whether the window needs another redraw: eased values move or the scroll is under way.
     fn wants_redraw(&self, clock: &MotionClock, gate: ScrollGate) -> bool {
         self.state.is_animating(clock) || self.scroll_left(clock, gate) > 0.0
@@ -326,12 +352,7 @@ impl<M> canvas::Program<M> for Sparkline<'_> {
     ) -> Vec<Geometry> {
         let clock = state.clock(&self.clock);
         self.state.drawn_width.set(bounds.width);
-        let scroll_left = self.scroll_left(&clock, ScrollGate::current());
-        let key = SparkKey {
-            revision: self.state.revision,
-            moving: (self.state.is_animating(&clock) || scroll_left > 0.0).then(|| clock.now()),
-            color: self.color,
-        };
+        let (key, scroll_left) = self.frame_key(&clock, ScrollGate::current(), bounds.width);
         vec![self.state.cache.draw(renderer, bounds.size(), key, |f| {
             self.paint(f, &clock, scroll_left)
         })]
@@ -571,6 +592,102 @@ mod tests {
         assert!(s.is_animating(&at(t0, 100)));
         let end = at(t0, CHART_DURATION.as_duration().as_millis() as u64);
         assert_eq!(s.shown(&end), vec![Some(10.0), Some(60.0)]);
+    }
+
+    fn settled_key(spark: &Sparkline<'_>, t0: Instant, ms: u64, width: f32) -> (SparkKey, f32) {
+        spark.frame_key(&at(t0, ms), OPEN, width)
+    }
+
+    #[test]
+    fn redraws_inside_one_scroll_step_reuse_the_raster() {
+        let t0 = Instant::now();
+        let s = scrolling_state(t0);
+        let spark = s
+            .view(&at(t0, 0), Color::WHITE)
+            .paced(Some(FramePace::for_chart()));
+        // Capacity 4 over 90 px: 30 px per sample, so one 0.25 px step is 1/120 of the interval.
+        let eased = CHART_DURATION.as_duration().as_millis() as u64;
+        let base = eased + 100;
+        let (a, scroll_a) = settled_key(&spark, t0, base, 90.0);
+        let (b, scroll_b) = settled_key(&spark, t0, base + 2, 90.0);
+        assert_eq!(a, b);
+        assert_eq!(scroll_a, scroll_b);
+        let (c, scroll_c) = settled_key(&spark, t0, base + 300, 90.0);
+        assert_ne!(a, c, "a visible scroll must rebuild");
+        assert!(scroll_c < scroll_a);
+    }
+
+    #[test]
+    fn a_narrow_tile_rasters_far_less_than_a_frame_per_redraw() {
+        let t0 = Instant::now();
+        let c0 = MotionClock::new(t0, false);
+        let mut s =
+            SparklineState::new(300, SparkRange::AutoFromZero).scrolling(Duration::from_secs(1));
+        s.push(Some(10.0), &c0);
+        s.push(Some(60.0), &c0);
+        let spark = s
+            .view(&c0, Color::WHITE)
+            .paced(Some(FramePace::for_chart()));
+        let start = CHART_DURATION.as_duration().as_millis() as u64;
+        let mut rasters = 0;
+        let mut last = None;
+        for ms in (start..1_000).step_by(66) {
+            let (key, _) = settled_key(&spark, t0, ms, 90.0);
+            if last != Some(key) {
+                rasters += 1;
+                last = Some(key);
+            }
+        }
+        let frames = (1_000 - start).div_ceil(66);
+        assert!(
+            rasters * 2 < frames,
+            "{rasters} rasters for {frames} frames"
+        );
+    }
+
+    #[test]
+    fn a_new_sample_a_colour_change_or_easing_rebuilds() {
+        let t0 = Instant::now();
+        let mut s = scrolling_state(t0);
+        let eased = CHART_DURATION.as_duration().as_millis() as u64 + 100;
+        let before = {
+            let spark = s.view(&at(t0, 0), Color::WHITE);
+            settled_key(&spark, t0, eased, 90.0).0
+        };
+        let recolored = {
+            let spark = s.view(&at(t0, 0), Color::BLACK);
+            settled_key(&spark, t0, eased, 90.0).0
+        };
+        assert_ne!(before, recolored);
+        let easing = {
+            let spark = s.view(&at(t0, 0), Color::WHITE);
+            let (first, _) = settled_key(&spark, t0, 10, 90.0);
+            let (second, _) = settled_key(&spark, t0, 20, 90.0);
+            (first, second)
+        };
+        assert_ne!(easing.0, easing.1, "easing frames are never reused");
+        s.push(Some(30.0), &at(t0, eased));
+        let spark = s.view(&at(t0, eased), Color::WHITE);
+        let after = spark.frame_key(&at(t0, eased + 1_500), OPEN, 90.0).0;
+        assert_ne!(before.revision, after.revision);
+    }
+
+    #[test]
+    fn a_settled_unscrolled_sparkline_has_a_constant_key() {
+        let t0 = Instant::now();
+        let c0 = MotionClock::new(t0, false);
+        let mut s = SparklineState::new(
+            4,
+            SparkRange::Fixed {
+                min: 0.0,
+                max: 100.0,
+            },
+        );
+        s.push(Some(10.0), &c0);
+        let spark = s.view(&c0, Color::WHITE);
+        let a = settled_key(&spark, t0, 5_000, 90.0);
+        let b = settled_key(&spark, t0, 9_000, 90.0);
+        assert_eq!(a, b);
     }
 
     #[test]
