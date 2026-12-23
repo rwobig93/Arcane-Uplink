@@ -1,0 +1,27 @@
+name: Other report
+description: Report a documentation, packaging or performance problem
+labels: ["report"]
+body:
+  - type: dropdown
+    id: type
+    attributes:
+      label: Type
+      options:
+        - Documentation
+        - Packaging
+        - Performance
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Arcane Uplink version
+      description: Shown on the About page.
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: What is wrong, where you saw it and what you would expect instead.
+    validations:
+      required: true

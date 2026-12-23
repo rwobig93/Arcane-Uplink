@@ -60,4 +60,4 @@ Settings > Updates, or the update button in the sidebar. See [Updates](updates.m
 
 ## Where do I report a problem?
 
-Open an issue on the [Arcane Uplink issue tracker](https://gitlab.wobig.tech/applications/arcane-uplink/-/issues). You need a free account on that GitLab site. Attach the app log ([Troubleshooting](troubleshooting.md#where-files-are)).
+Open an issue on the [Arcane Uplink issue tracker](https://github.com/rwobig93/Arcane-Uplink/issues/new/choose). You need a free GitHub account. Attach the app log ([Troubleshooting](troubleshooting.md#where-files-are)).

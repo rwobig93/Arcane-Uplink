@@ -277,10 +277,10 @@ To reset by hand, close the app, then rename or delete `ui.json`, `tray.json` or
 
 ## Report a problem
 
-If nothing here fixes it, open an issue on the [Arcane Uplink issue tracker](https://gitlab.wobig.tech/applications/arcane-uplink/-/issues) (you need a free account on that GitLab site). Describe what you did and what happened, give your Arcane Uplink version (shown on the About page) and operating system, and attach the app log from [Where files are](#where-files-are).
+If nothing here fixes it, open an issue on the [Arcane Uplink issue tracker](https://github.com/rwobig93/Arcane-Uplink/issues/new/choose) (you need a free GitHub account). Describe what you did and what happened, give your Arcane Uplink version (shown on the About page) and operating system, and attach the app log from [Where files are](#where-files-are).
 
 ## Next steps
 
-- [Report a problem](https://gitlab.wobig.tech/applications/arcane-uplink/-/issues)
+- [Report a problem](https://github.com/rwobig93/Arcane-Uplink/issues/new/choose)
 - [FAQ](faq.md)
 - [Privacy and permissions](privacy-and-permissions.md)

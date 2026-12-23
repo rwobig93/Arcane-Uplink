@@ -1,0 +1,62 @@
+name: Bug report
+description: Something in Arcane Uplink does not work as expected
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report security problems here. Email security@wobigtech.net instead (see the security policy).
+  - type: input
+    id: version
+    attributes:
+      label: Arcane Uplink version
+      description: Shown on the About page.
+      placeholder: "1.2.3"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and version
+      placeholder: "Windows 11 23H2, Ubuntu 24.04"
+    validations:
+      required: true
+  - type: dropdown
+    id: install_type
+    attributes:
+      label: Install type
+      options:
+        - MSI
+        - NSIS
+        - deb
+        - rpm
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected to happen
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Attach the app log and the agent log. See [Where files are](https://github.com/rwobig93/Arcane-Uplink/blob/main/docs/user/troubleshooting.md#where-files-are). Remove anything private first.
+      render: text

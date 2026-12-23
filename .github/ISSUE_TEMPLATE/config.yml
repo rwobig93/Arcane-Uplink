@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/rwobig93/Arcane-Uplink/blob/main/SECURITY.md
+    about: Do not open a public issue. Email security@wobigtech.net as described in the security policy.
+  - name: Source code, merge requests and pipelines
+    url: https://gitlab.wobig.tech/applications/arcane-uplink
+    about: Development, merge requests and CI pipelines live on GitLab.
