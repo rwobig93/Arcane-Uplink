@@ -70,6 +70,22 @@ impl ServiceVersion {
     pub fn at_least(self, minimum: Self) -> bool {
         self >= minimum
     }
+
+    /// Whether a service reporting `agent_version` offers a feature first shipped in `minimum`.
+    /// A service of this app's own build (same version string) always counts, so local builds
+    /// whose workspace version predates the release keep the feature.
+    pub fn supports(agent_version: &str, minimum: Self) -> bool {
+        Self::supports_with(agent_version, minimum, env!("CARGO_PKG_VERSION"))
+    }
+
+    fn supports_with(agent_version: &str, minimum: Self, own_version: &str) -> bool {
+        agent_version == own_version || Self::parse(agent_version).at_least(minimum)
+    }
+}
+
+/// Whether the service offers exclusion patterns and the excluded events mode.
+pub fn exclusion_patterns_supported(agent_version: &str) -> bool {
+    ServiceVersion::supports(agent_version, EXCLUSION_PATTERNS_MIN_VERSION)
 }
 
 /// What the app currently sees of the restarting service.
@@ -889,6 +905,21 @@ mod tests {
         assert!(ServiceVersion::parse("1.3.0-rc.1+build").at_least(ServiceVersion::new(1, 3, 0)));
         assert!(!ServiceVersion::parse("1.2.9").at_least(ServiceVersion::new(1, 3, 0)));
         assert!(ServiceVersion::parse("2").at_least(ServiceVersion::new(1, 3, 0)));
+    }
+
+    #[test]
+    fn a_service_of_the_same_build_passes_a_gate_above_its_version() {
+        let minimum = ServiceVersion::new(1, 3, 0);
+        assert!(!ServiceVersion::supports_with("0.5.0", minimum, "0.6.0"));
+        assert!(ServiceVersion::supports_with("0.5.0", minimum, "0.5.0"));
+        assert!(ServiceVersion::supports_with("1.3.0", minimum, "0.5.0"));
+        assert!(!ServiceVersion::supports_with("1.2.9", minimum, "0.5.0"));
+        assert!(ServiceVersion::supports(env!("CARGO_PKG_VERSION"), minimum));
+        assert!(exclusion_patterns_supported(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn restart_version_gate_follows_the_minimum() {
         assert!(RestartPhase::version_supported("1.2.3-beta+5"));
         assert!(!RestartPhase::version_supported("0.0.9"));
     }

@@ -9,7 +9,7 @@ use iced::{Element, Task};
 use uplink_proto::client::ConnectionStatus;
 use uplink_proto::events::{EventSettings, ExcludedMode};
 
-use super::agent::{ServiceVersion, EXCLUSION_PATTERNS_MIN_VERSION};
+use super::agent::exclusion_patterns_supported;
 use super::form::{choices, error_line, hint, panel};
 use crate::copy;
 use crate::features::events::{EventsClient, Failure};
@@ -52,7 +52,7 @@ impl Availability {
     pub fn of(connection: &ConnectionStatus) -> Self {
         match connection {
             ConnectionStatus::Connected { agent_version, .. } => {
-                if ServiceVersion::parse(agent_version).at_least(EXCLUSION_PATTERNS_MIN_VERSION) {
+                if exclusion_patterns_supported(agent_version) {
                     Self::Ready
                 } else {
                     Self::Unsupported
@@ -301,6 +301,18 @@ mod tests {
             state.note(Availability::Unsupported),
             Some(Note::Error(text)) if text == copy::feature_unsupported(FEATURE)
         ));
+    }
+
+    #[test]
+    fn a_service_of_the_same_build_counts_as_supporting_the_setting() {
+        assert_eq!(
+            Availability::of(&connected(env!("CARGO_PKG_VERSION"))),
+            Availability::Ready
+        );
+        assert_eq!(
+            Availability::of(&connected("0.0.1-other")),
+            Availability::Unsupported
+        );
     }
 
     #[test]

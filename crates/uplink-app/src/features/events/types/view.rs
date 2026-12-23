@@ -3,9 +3,9 @@
 use iced::widget::{column, container, row, space, text, text_input, toggler};
 use iced::{Alignment, Element, Length};
 use uplink_proto::events::{
-    Criticality, EventKind, NetworkFirstSeenOptions, ThroughputDirection, WatchList,
-    DEFAULT_COMBINED_THROUGHPUT_MBPS, DEFAULT_THROUGHPUT_MBPS, MAX_THROUGHPUT_MBPS,
-    MIN_THROUGHPUT_MBPS,
+    Criticality, EntityExclusion, EventKind, ExclusionPattern, ExclusionSubject,
+    NetworkFirstSeenOptions, ThroughputDirection, WatchList, DEFAULT_COMBINED_THROUGHPUT_MBPS,
+    DEFAULT_THROUGHPUT_MBPS, MAX_THROUGHPUT_MBPS, MIN_THROUGHPUT_MBPS,
 };
 
 use super::super::view::criticality_tone as tone;
@@ -15,11 +15,11 @@ use super::model::{
 };
 use super::{direction_slot, slot, Browse, Load, Message, Save, TypesState};
 use crate::config::UiConfig;
-use crate::copy::{event_kind_label, CriticalityLabels, ExclusionCopy};
+use crate::copy::{self, event_kind_label, CriticalityLabels, ExclusionCopy};
 use crate::kit::badge::Badge;
 use crate::kit::collapsible::Collapsible;
 use crate::kit::empty_state::EmptyState;
-use crate::kit::exclusion_list::{ExclusionItem, ExclusionList as ExclusionListView};
+use crate::kit::exclusion_list::{ExclusionItem, ExclusionList as ExclusionListView, PatternField};
 use crate::kit::form::small_button;
 use crate::kit::panel::{Panel, Section};
 use crate::kit::scroll::ScrollPage;
@@ -372,50 +372,121 @@ fn throughput_threshold(state: &TypesState, editable: bool, p: Palette) -> Eleme
     block.into()
 }
 
-/// The entities excluded from `kind`, each with an X that removes it, or `None` for a kind
-/// without excludable entities. Entities are added from an event's details, since their keys
-/// are opaque.
+/// Entries created from a pattern alone carry this key prefix.
+const PATTERN_KEY_PREFIX: &str = "pattern:";
+
+const EXCLUSION_PATTERNS_FEATURE: &str = "editable exclusion patterns";
+
+/// What an empty pattern input suggests: the generated pattern of the stored path when there
+/// is one (a service's name is not stored, so it is a placeholder).
+fn pattern_placeholder(subject: ExclusionSubject, entry: &EntityExclusion) -> String {
+    match (subject, entry.detail.as_deref()) {
+        (ExclusionSubject::Service, Some(path)) => {
+            ExclusionPattern::for_service(path, "<service name>")
+        }
+        (ExclusionSubject::App | ExclusionSubject::Path, Some(path)) => {
+            ExclusionPattern::for_path(path)
+        }
+        _ => "Regular expression".to_owned(),
+    }
+}
+
+fn exclusion_item(
+    state: &TypesState,
+    kind: &EventKind,
+    subject: ExclusionSubject,
+    entry: &EntityExclusion,
+    with_editor: bool,
+) -> ExclusionItem {
+    let copy = ExclusionCopy(subject);
+    let pattern_only = entry.key.starts_with(PATTERN_KEY_PREFIX);
+    let title = if pattern_only {
+        "Pattern".to_owned()
+    } else {
+        entry.label.clone()
+    };
+    let subtitle = match (&entry.detail, copy.shows_key(), &entry.pattern) {
+        (Some(detail), _, _) => detail.clone(),
+        (None, _, Some(pattern)) if pattern_only && !with_editor => pattern.clone(),
+        (None, _, _) if pattern_only => String::new(),
+        (None, true, _) => entry.key.clone(),
+        (None, false, _) => String::new(),
+    };
+    let item = ExclusionItem::new(title, subtitle);
+    if !with_editor {
+        return item;
+    }
+    let input = state.pattern_input(kind, entry);
+    let item = if entry.pattern.is_none() {
+        item.tag("Exact match")
+    } else {
+        item
+    };
+    item.pattern(
+        PatternField::new(input.text, pattern_placeholder(subject, entry)).error(input.error),
+    )
+}
+
+/// The entities excluded from `kind`, each with an X that removes it and, when the service
+/// supports patterns, a pattern input, or `None` for a kind without excludable entities.
+/// Entities are also added from an event's details, since their keys are opaque.
 fn exclusions_block<'a>(
     state: &'a TypesState,
     kind: &EventKind,
     editable: bool,
     p: Palette,
 ) -> Option<Element<'a, Message>> {
-    let copy = ExclusionCopy(kind.exclusion_subject()?);
-    let items = state
+    let subject = kind.exclusion_subject()?;
+    let copy = ExclusionCopy(subject);
+    let with_editor = state.patterns_supported;
+    let mut items: Vec<ExclusionItem> = state
         .draft
         .exclusions(kind)
         .iter()
-        .map(|entry| {
-            let subtitle = match (&entry.detail, copy.shows_key()) {
-                (Some(detail), _) => detail.clone(),
-                (None, true) => entry.key.clone(),
-                (None, false) => String::new(),
-            };
-            ExclusionItem::new(entry.label.clone(), subtitle)
-        })
+        .map(|entry| exclusion_item(state, kind, subject, entry, with_editor))
         .collect();
+    if with_editor {
+        items.extend(state.blank_rows_of(kind).map(|input| {
+            ExclusionItem::new("New pattern", "").pattern(
+                PatternField::new(input.text.clone(), "Regular expression")
+                    .error(input.error.clone()),
+            )
+        }));
+    }
     let remove_kind = kind.clone();
-    let list = ExclusionListView::new(items, move |index| {
+    let mut list = ExclusionListView::new(items, move |index| {
         Message::RemoveExclusion(remove_kind.clone(), index)
     })
     .editable(editable)
-    .empty_text(copy.empty())
-    .view(p);
-    Some(
-        column![
-            text(copy.title()).size(13).color(p.text),
-            text(copy.description(kind))
-                .size(12)
-                .color(p.text_secondary),
-            list,
-            text("Add from an event's details")
-                .size(12)
-                .color(p.text_muted),
-        ]
-        .spacing(6)
-        .into(),
-    )
+    .empty_text(copy.empty());
+    if with_editor {
+        let edit_kind = kind.clone();
+        list = list.editor(
+            move |index, text| Message::EditPattern(edit_kind.clone(), index, text),
+            Message::AddExclusion(kind.clone()),
+        );
+    }
+    let mut block = column![
+        text(copy.title()).size(13).color(p.text),
+        text(copy.description(kind))
+            .size(12)
+            .color(p.text_secondary),
+        list.view(p),
+    ]
+    .spacing(6);
+    if let Some(refusal) = state.refusal(kind) {
+        block = block.push(text(refusal).size(12).color(p.danger));
+    }
+    block = block.push(if with_editor {
+        text("Patterns are regular expressions. Add one here, or from an event's details.")
+            .size(12)
+            .color(p.text_muted)
+    } else {
+        text(copy::feature_unsupported(EXCLUSION_PATTERNS_FEATURE))
+            .size(12)
+            .color(p.warning)
+    });
+    Some(block.into())
 }
 
 fn direction_row(
@@ -466,7 +537,7 @@ fn system_files(state: &TypesState, editable: bool, p: Palette) -> Element<'_, M
     for name in curated_paths() {
         curated = curated.push(text(*name).size(12).color(p.text_secondary));
     }
-    column![
+    let mut body = column![
         curated,
         path_list(
             state,
@@ -484,8 +555,11 @@ fn system_files(state: &TypesState, editable: bool, p: Palette) -> Element<'_, M
             p,
         ),
     ]
-    .spacing(14)
-    .into()
+    .spacing(14);
+    if let Some(block) = exclusions_block(state, &EventKind::SystemFileChanged, editable, p) {
+        body = body.push(block);
+    }
+    body.into()
 }
 
 fn path_list<'a>(
@@ -636,16 +710,87 @@ mod tests {
             .filter(|row| options_body(&state, &row.kind, true, p).is_some())
             .map(|row| row.kind)
             .collect();
-        let expected: Vec<_> = state
-            .draft
-            .rows()
-            .into_iter()
-            .map(|row| row.kind)
-            .filter(|kind| kind.supports_exclusions() || *kind == EventKind::SystemFileChanged)
-            .collect();
-        assert_eq!(with_body, expected);
+        let expected: Vec<_> = state.draft.rows().into_iter().map(|row| row.kind).collect();
+        assert_eq!(with_body, expected, "every known kind takes exclusions");
         assert!(with_body.contains(&EventKind::InstallAdded));
-        assert!(!with_body.contains(&EventKind::AgentUpdateAvailable));
+        assert!(with_body.contains(&EventKind::AgentUpdateAvailable));
+        assert!(with_body.contains(&EventKind::SystemFileChanged));
+    }
+
+    #[test]
+    fn a_kind_from_a_newer_service_is_excludable_by_its_source() {
+        let state = ready();
+        let other = EventKind::Other("future".into());
+        let p = Palette::default();
+        assert!(exclusions_block(&state, &other, true, p).is_some());
+        assert!(options_body(&state, &other, true, p).is_some());
+    }
+
+    fn app_entry() -> EntityExclusion {
+        EntityExclusion::new("app-1", "one.exe", Some("/opt/Tool/1.2/bin/one".into()))
+    }
+
+    #[test]
+    fn a_legacy_row_shows_as_an_exact_match_with_the_generated_pattern_as_placeholder() {
+        let kind = EventKind::NetworkFirstSeen;
+        let state = ready();
+        let item = exclusion_item(&state, &kind, ExclusionSubject::App, &app_entry(), true);
+        assert_eq!(item.title, "one.exe");
+        assert_eq!(item.subtitle, "/opt/Tool/1.2/bin/one");
+        assert_eq!(item.tag.as_deref(), Some("Exact match"));
+        let field = item.pattern.expect("an input");
+        assert_eq!(field.value, "");
+        assert_eq!(
+            field.placeholder,
+            ExclusionPattern::for_path("/opt/Tool/1.2/bin/one")
+        );
+        assert!(field.error.is_none());
+    }
+
+    #[test]
+    fn a_service_placeholder_holds_the_program_pattern_and_a_service_name_slot() {
+        let state = ready();
+        let item = exclusion_item(
+            &state,
+            &EventKind::NetworkServiceFirstSeen,
+            ExclusionSubject::Service,
+            &app_entry(),
+            true,
+        );
+        let placeholder = item.pattern.unwrap().placeholder;
+        assert!(placeholder.contains(r"\|<service name>$"), "{placeholder}");
+    }
+
+    #[test]
+    fn a_pattern_row_shows_its_pattern_in_the_input_or_as_text_when_read_only() {
+        let kind = EventKind::SystemFileChanged;
+        let entry =
+            EntityExclusion::new("pattern:1", "^/etc/hosts$", None).with_pattern("^/etc/hosts$");
+        let mut state = ready();
+        state.patterns_supported = true;
+        let editable = exclusion_item(&state, &kind, ExclusionSubject::Path, &entry, true);
+        assert_eq!(editable.title, "Pattern");
+        assert_eq!(editable.subtitle, "");
+        assert!(editable.tag.is_none());
+        assert_eq!(editable.pattern.unwrap().value, "^/etc/hosts$");
+        let read_only = exclusion_item(&state, &kind, ExclusionSubject::Path, &entry, false);
+        assert_eq!(read_only.subtitle, "^/etc/hosts$");
+        assert!(read_only.pattern.is_none());
+    }
+
+    #[test]
+    fn the_block_offers_the_editor_only_when_the_service_supports_patterns() {
+        let p = Palette::default();
+        let mut state = ready();
+        let kind = EventKind::NetworkFirstSeen;
+        state.draft.add_exclusion(&kind, app_entry());
+        for supported in [false, true] {
+            state.patterns_supported = supported;
+            for editable in [false, true] {
+                let _ = exclusions_block(&state, &kind, editable, p).expect("a block");
+            }
+        }
+        let _ = options_body(&state, &EventKind::SystemFileChanged, true, p).expect("a body");
     }
 
     #[test]
@@ -677,7 +822,7 @@ mod tests {
         for kind in &kinds {
             assert!(exclusions_block(&state, kind, true, p).is_some());
         }
-        assert!(exclusions_block(&state, &EventKind::AgentUpdateAvailable, true, p).is_none());
+        assert!(exclusions_block(&state, &EventKind::AgentUpdateAvailable, true, p).is_some());
         for count in [1, 3] {
             let mut settings = EventSettings::default();
             for kind in &kinds {

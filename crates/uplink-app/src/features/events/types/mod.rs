@@ -4,17 +4,21 @@
 mod model;
 mod view;
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use iced::{Element, Task};
+use uplink_proto::client::ConnectionStatus;
 use uplink_proto::events::{
     Criticality, EntityExclusion, EventKind, EventSettings, ThroughputDirection, WatchList,
+    MAX_EXCLUSIONS,
 };
 
-use self::model::SavePlan;
 pub use self::model::{curated_paths, effective_rows, Draft, Row, TypeGroup, DIRECTIONS};
+use self::model::{pattern_label, pattern_problem, SavePlan};
 use super::client::{EventsClient, Failure};
 use crate::config::UiConfig;
+use crate::features::settings::exclusion_patterns_supported;
 use crate::kit::collapsible::UiStateToggle;
 use crate::kit::toast::ToastOptions;
 use crate::shell::ctx::AppCtx;
@@ -78,6 +82,10 @@ pub enum Message {
     IgnoreSystem(EventKind, bool),
     /// The X of the excluded app at this index of the kind's list.
     RemoveExclusion(EventKind, usize),
+    /// The text of the pattern input of the exclusion at this index of the kind's rows.
+    EditPattern(EventKind, usize, String),
+    /// The Add pattern button of a kind's exclusions.
+    AddExclusion(EventKind),
     /// A section chevron was pressed; the events screen persists the state.
     Section(UiStateToggle),
     /// Open every group section; the events screen persists the state.
@@ -107,6 +115,22 @@ pub struct TypesState {
     pub(super) thresholds: [ThresholdInput; 3],
     /// The event type filter; the view narrows the rows, the draft is untouched.
     search: String,
+    /// What the user typed into the pattern input of each exclusion, by kind and entry key; a
+    /// row without an entry shows its stored pattern.
+    pattern_inputs: BTreeMap<(EventKind, String), PatternInput>,
+    /// Rows added with Add pattern that hold no valid pattern yet, so are not in the draft.
+    blank_rows: Vec<(EventKind, PatternInput)>,
+    /// The service's refusal of a kind's last save, shown with its exclusions.
+    refusals: BTreeMap<EventKind, String>,
+    /// Whether the connected service understands exclusion patterns.
+    pub(super) patterns_supported: bool,
+}
+
+/// The text field of one exclusion pattern.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct PatternInput {
+    pub(super) text: String,
+    pub(super) error: Option<String>,
 }
 
 /// The text field of one throughput direction.
@@ -149,6 +173,10 @@ impl TypesState {
             input_errors: Default::default(),
             thresholds: Default::default(),
             search: String::new(),
+            pattern_inputs: BTreeMap::new(),
+            blank_rows: Vec::new(),
+            refusals: BTreeMap::new(),
+            patterns_supported: false,
         };
         state.sync_threshold_input();
         state
@@ -180,6 +208,7 @@ impl TypesState {
             }
         }
         if matches!(self.save, Save::Idle | Save::Saved) {
+            self.clear_pattern_state(None);
             self.draft = Draft::new(stored.clone());
             self.stored = stored;
             for direction in DIRECTIONS {
@@ -200,6 +229,11 @@ impl TypesState {
         client: &EventsClient,
         ctx: &mut AppCtx,
     ) -> Task<Message> {
+        self.patterns_supported = matches!(
+            &ctx.connection,
+            ConnectionStatus::Connected { agent_version, .. }
+                if exclusion_patterns_supported(agent_version)
+        );
         match message {
             Message::Loaded(result) => {
                 self.on_loaded(result);
@@ -234,6 +268,8 @@ impl TypesState {
                 self.search = query;
                 Task::none()
             }
+            Message::EditPattern(kind, index, text) => self.edit_pattern(kind, index, text),
+            Message::AddExclusion(kind) => self.add_blank_row(kind),
             // Persisted by the events screen, which owns the UI state.
             Message::Section(_) | Message::ExpandAll | Message::CollapseAll => Task::none(),
             edit => self.apply_edit(edit),
@@ -248,11 +284,169 @@ impl TypesState {
         self.load == Load::Ready
     }
 
+    /// Whether the exclusion patterns can be edited and added: the page is loaded and the
+    /// service understands them.
+    pub(super) fn patterns_editable(&self) -> bool {
+        self.editable() && self.patterns_supported
+    }
+
+    /// The text and error of the pattern input of `entry`.
+    pub(super) fn pattern_input(&self, kind: &EventKind, entry: &EntityExclusion) -> PatternInput {
+        self.pattern_inputs
+            .get(&(kind.clone(), entry.key.clone()))
+            .cloned()
+            .unwrap_or_else(|| PatternInput {
+                text: entry.pattern.clone().unwrap_or_default(),
+                error: None,
+            })
+    }
+
+    /// The rows added to `kind` that hold no valid pattern yet, in order.
+    pub(super) fn blank_rows_of<'a>(
+        &'a self,
+        kind: &'a EventKind,
+    ) -> impl Iterator<Item = &'a PatternInput> {
+        self.blank_rows
+            .iter()
+            .filter(move |(row_kind, _)| row_kind == kind)
+            .map(|(_, input)| input)
+    }
+
+    /// The service's refusal of the last save of `kind`'s exclusions.
+    pub(super) fn refusal(&self, kind: &EventKind) -> Option<&str> {
+        self.refusals.get(kind).map(String::as_str)
+    }
+
+    fn clear_system_file_inputs(&mut self) {
+        self.pattern_inputs
+            .retain(|(kind, _), _| *kind != EventKind::SystemFileChanged);
+    }
+
+    fn clear_pattern_state(&mut self, kind: Option<&EventKind>) {
+        match kind {
+            Some(kind) => {
+                self.pattern_inputs.retain(|(k, _), _| k != kind);
+                self.blank_rows.retain(|(k, _)| k != kind);
+                self.refusals.remove(kind);
+            }
+            None => {
+                self.pattern_inputs.clear();
+                self.blank_rows.clear();
+                self.refusals.clear();
+            }
+        }
+    }
+
+    fn edit_pattern(&mut self, kind: EventKind, index: usize, text: String) -> Task<Message> {
+        if !self.patterns_editable() {
+            return Task::none();
+        }
+        self.refusals.remove(&kind);
+        let stored_rows = self.draft.exclusions(&kind).len();
+        if index >= stored_rows {
+            return self.edit_blank_row(kind, index - stored_rows, text);
+        }
+        let Some(entry) = self.draft.exclusions(&kind).get(index).cloned() else {
+            return Task::none();
+        };
+        // A legacy entry matches by key until a pattern is entered, so clearing the input
+        // is not an error for it.
+        let error = if text.is_empty() && entry.pattern.is_none() {
+            None
+        } else {
+            pattern_problem(self.draft.exclusions(&kind), Some(&entry.key), &text)
+        };
+        let usable = error.is_none() && !text.is_empty();
+        self.pattern_inputs.insert(
+            (kind.clone(), entry.key.clone()),
+            PatternInput {
+                text: text.clone(),
+                error,
+            },
+        );
+        // An invalid or empty text stays in the input only; the draft keeps the last usable
+        // pattern, so it is never sent.
+        if usable && self.draft.set_pattern(&kind, &entry.key, &text) {
+            return self.changed();
+        }
+        Task::none()
+    }
+
+    fn edit_blank_row(&mut self, kind: EventKind, nth: usize, text: String) -> Task<Message> {
+        let Some(at) = self
+            .blank_rows
+            .iter()
+            .enumerate()
+            .filter(|(_, (row_kind, _))| *row_kind == kind)
+            .map(|(at, _)| at)
+            .nth(nth)
+        else {
+            return Task::none();
+        };
+        let error = if text.is_empty() {
+            None
+        } else {
+            pattern_problem(self.draft.exclusions(&kind), None, &text)
+        };
+        if error.is_some() || text.is_empty() {
+            self.blank_rows[at].1 = PatternInput { text, error };
+            return Task::none();
+        }
+        self.blank_rows.remove(at);
+        let key = self.draft.exclusions(&kind).fresh_pattern_key(&text);
+        let entry = EntityExclusion::new(key.clone(), pattern_label(&text), None)
+            .with_pattern(text.clone());
+        self.draft.add_exclusion(&kind, entry);
+        self.pattern_inputs
+            .insert((kind, key), PatternInput { text, error: None });
+        self.changed()
+    }
+
+    /// Appends an empty row; nothing is saved until it holds a valid pattern.
+    fn add_blank_row(&mut self, kind: EventKind) -> Task<Message> {
+        if !self.patterns_editable() {
+            return Task::none();
+        }
+        let rows = self.draft.exclusions(&kind).len() + self.blank_rows_of(&kind).count();
+        if rows >= MAX_EXCLUSIONS || self.blank_rows_of(&kind).any(|row| row.text.is_empty()) {
+            return Task::none();
+        }
+        self.refusals.remove(&kind);
+        self.blank_rows.push((kind, PatternInput::default()));
+        Task::none()
+    }
+
+    /// Removes the row at `index` of `kind`'s rows, a stored exclusion or an unsaved blank row.
+    fn remove_row(&mut self, kind: &EventKind, index: usize) -> Task<Message> {
+        self.refusals.remove(kind);
+        let stored_rows = self.draft.exclusions(kind).len();
+        if index >= stored_rows {
+            let at = self
+                .blank_rows
+                .iter()
+                .enumerate()
+                .filter(|(_, (row_kind, _))| row_kind == kind)
+                .map(|(at, _)| at)
+                .nth(index - stored_rows);
+            if let Some(at) = at {
+                self.blank_rows.remove(at);
+            }
+            return Task::none();
+        }
+        if let Some(entry) = self.draft.exclusions(kind).get(index) {
+            self.pattern_inputs
+                .remove(&(kind.clone(), entry.key.clone()));
+        }
+        self.draft.remove_exclusion(kind, index);
+        self.changed()
+    }
+
     fn on_loaded(&mut self, result: Result<EventSettings, Failure>) {
         // An edit made while loading would be lost by replacing the draft.
         if self.load != Load::Loading {
             return;
         }
+        self.clear_pattern_state(None);
         match result {
             Ok(settings) => {
                 self.stored = settings.clone();
@@ -348,12 +542,26 @@ impl TypesState {
             return failures;
         }
         self.save = Save::Idle;
+        // A refusal of the content shows against the kinds whose exclusions differ from the
+        // stored ones, since the service does not say which row it means.
+        if let Some(refusal) = failures.iter().find_map(|f| match &f.failure {
+            Failure::Rejected { .. } => Some(f.failure.message()),
+            _ => None,
+        }) {
+            for kind in EventKind::known() {
+                if self.draft.exclusions(&kind) != self.stored.exclusions_for(&kind) {
+                    self.refusals.insert(kind, refusal.clone());
+                }
+            }
+        }
         // Keeping a refused change in the draft would show it as if it were in effect.
         if denied_settings {
             self.draft = Draft::new(self.stored.clone());
+            self.pattern_inputs.clear();
             self.sync_threshold_input();
         } else if denied_watch {
             self.draft.revert_watch_to(&self.stored);
+            self.clear_system_file_inputs();
         }
         failures
     }
@@ -366,15 +574,14 @@ impl TypesState {
             Message::Toggle(kind, enabled) => self.draft.set_enabled(&kind, enabled),
             Message::Level(kind, level) => self.draft.set_criticality(&kind, level),
             Message::IgnoreSystem(kind, ignore) => self.draft.set_ignore_system(&kind, ignore),
-            Message::RemoveExclusion(kind, index) => {
-                if self.draft.exclusions(&kind).get(index).is_none() {
-                    return Task::none();
-                }
-                self.draft.remove_exclusion(&kind, index);
+            Message::RemoveExclusion(kind, index) => return self.remove_row(&kind, index),
+            Message::ResetKind(kind) => {
+                self.draft.reset_kind(&kind);
+                self.clear_pattern_state(Some(&kind));
             }
-            Message::ResetKind(kind) => self.draft.reset_kind(&kind),
             Message::ResetAll => {
                 self.draft.reset_all();
+                self.clear_pattern_state(None);
                 self.sync_threshold_input();
             }
             Message::ResetThreshold(direction) => {
@@ -940,5 +1147,251 @@ mod tests {
         assert_eq!(state.save, save);
         assert_eq!(state.revision, revision);
         assert_eq!(state.draft, draft);
+    }
+
+    const APP: &str = "^/opt/one$";
+
+    /// A loaded page over a service that understands patterns, with one legacy app exclusion and
+    /// one pattern exclusion of the kind.
+    fn pattern_state(kind: &EventKind) -> (TypesState, EventSettings) {
+        let stored = EventSettings::default()
+            .with_exclusion(
+                kind,
+                EntityExclusion::new("app-1", "one.exe", Some("/opt/one".into())),
+            )
+            .with_exclusion(
+                kind,
+                EntityExclusion::new("pattern:2", "two", None).with_pattern("^two$"),
+            );
+        let mut state = TypesState::new();
+        state.load = Load::Loading;
+        state.on_loaded(Ok(stored.clone()));
+        state.patterns_supported = true;
+        (state, stored)
+    }
+
+    fn pattern_of(state: &TypesState, kind: &EventKind, key: &str) -> Option<String> {
+        state.draft.exclusions(kind).find(key)?.pattern.clone()
+    }
+
+    #[test]
+    fn editing_a_pattern_updates_the_draft_keeps_the_key_and_schedules_a_save() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let kind = EventKind::NetworkFirstSeen;
+        let (mut state, stored) = pattern_state(&kind);
+        let _ = state.edit_pattern(kind.clone(), 1, "^deux$".into());
+        assert_eq!(
+            pattern_of(&state, &kind, "pattern:2").as_deref(),
+            Some("^deux$")
+        );
+        assert_eq!(state.draft.exclusions(&kind).len(), 2);
+        assert_eq!(state.revision, 1);
+        assert_eq!(state.save, Save::Pending);
+        let sent = state.draft.plan(&stored).unwrap().settings.expect("a save");
+        assert!(sent.exclusions_for(&kind).find("pattern:2").is_some());
+        assert!(state.refusal(&kind).is_none());
+    }
+
+    #[test]
+    fn an_invalid_pattern_sets_a_row_error_and_is_not_sent() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let kind = EventKind::NetworkFirstSeen;
+        let (mut state, stored) = pattern_state(&kind);
+        for bad in ["(", "", "^one$"] {
+            let text = if bad == "^one$" { "^two$" } else { bad };
+            let index = if bad == "^one$" { 0 } else { 1 };
+            let _ = state.edit_pattern(kind.clone(), index, text.to_owned());
+            let entry = state.draft.exclusions(&kind).get(index).unwrap().clone();
+            let input = state.pattern_input(&kind, &entry);
+            assert_eq!(input.text, text);
+            assert!(input.error.is_some(), "{bad:?}");
+            assert_eq!(state.revision, 0, "{bad:?} is not saved");
+            assert_eq!(state.draft.settings(), &stored);
+        }
+    }
+
+    #[test]
+    fn a_valid_edit_clears_the_row_error() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let kind = EventKind::NetworkFirstSeen;
+        let (mut state, _) = pattern_state(&kind);
+        let _ = state.edit_pattern(kind.clone(), 1, "(".into());
+        let _ = state.edit_pattern(kind.clone(), 1, "^ok$".into());
+        let entry = state.draft.exclusions(&kind).get(1).unwrap().clone();
+        assert!(state.pattern_input(&kind, &entry).error.is_none());
+        assert_eq!(state.revision, 1);
+    }
+
+    #[test]
+    fn a_legacy_row_stays_unchanged_until_a_valid_pattern_is_entered() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let kind = EventKind::NetworkFirstSeen;
+        let (mut state, stored) = pattern_state(&kind);
+        assert_eq!(pattern_of(&state, &kind, "app-1"), None);
+        let _ = state.edit_pattern(kind.clone(), 0, String::new());
+        let _ = state.edit_pattern(kind.clone(), 0, "(".into());
+        assert_eq!(state.draft.settings(), &stored);
+        assert_eq!(state.revision, 0);
+        let _ = state.edit_pattern(kind.clone(), 0, APP.into());
+        assert_eq!(pattern_of(&state, &kind, "app-1").as_deref(), Some(APP));
+        assert_eq!(state.revision, 1);
+        let entry = state.draft.exclusions(&kind).get(0).unwrap();
+        assert_eq!(
+            (entry.key.as_str(), entry.label.as_str()),
+            ("app-1", "one.exe")
+        );
+    }
+
+    #[test]
+    fn an_added_row_is_not_sent_until_it_holds_a_valid_pattern_and_then_gets_a_pattern_key() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let kind = EventKind::InstallAdded;
+        let (mut state, stored) = pattern_state(&EventKind::NetworkFirstSeen);
+        let _ = state.add_blank_row(kind.clone());
+        let _ = state.add_blank_row(kind.clone());
+        assert_eq!(
+            state.blank_rows_of(&kind).count(),
+            1,
+            "one empty row at a time"
+        );
+        assert_eq!(state.revision, 0);
+        assert_eq!(state.draft.settings(), &stored);
+
+        let _ = state.edit_pattern(kind.clone(), 0, "(".into());
+        assert!(state.blank_rows_of(&kind).next().unwrap().error.is_some());
+        assert_eq!(state.revision, 0);
+
+        let _ = state.edit_pattern(kind.clone(), 0, "^pkg$".into());
+        assert_eq!(state.blank_rows_of(&kind).count(), 0);
+        assert_eq!(state.revision, 1);
+        let entry = state
+            .draft
+            .exclusions(&kind)
+            .get(0)
+            .expect("an entry")
+            .clone();
+        assert!(entry.key.starts_with("pattern:"), "{}", entry.key);
+        assert_eq!(entry.pattern.as_deref(), Some("^pkg$"));
+        let _ = state.edit_pattern(kind.clone(), 0, "^pkg2$".into());
+        assert_eq!(state.draft.exclusions(&kind).get(0).unwrap().key, entry.key);
+    }
+
+    #[test]
+    fn removing_an_unsaved_row_sends_nothing() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let kind = EventKind::NetworkFirstSeen;
+        let (mut state, _) = pattern_state(&kind);
+        let _ = state.add_blank_row(kind.clone());
+        let _ = state.remove_row(&kind, 2);
+        assert_eq!(state.blank_rows_of(&kind).count(), 0);
+        assert_eq!(state.revision, 0);
+        let _ = state.remove_row(&kind, 0);
+        assert_eq!(state.revision, 1);
+    }
+
+    #[test]
+    fn a_system_file_pattern_edit_is_planned_as_a_privileged_change() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let kind = EventKind::SystemFileChanged;
+        let (mut state, stored) = pattern_state(&kind);
+        let _ = state.edit_pattern(kind.clone(), 1, "^/etc/new$".into());
+        let plan = state.draft.plan(&stored).unwrap();
+        let guard = plan.watch.expect("the privileged call");
+        let sent = guard.system_file_exclusions.expect("the list");
+        assert_eq!(
+            sent.find("pattern:2").unwrap().pattern.as_deref(),
+            Some("^/etc/new$")
+        );
+        assert!(plan.settings.is_none(), "the stored list is kept");
+
+        state.save = Save::Saving;
+        let failures = state.on_saved(
+            state.revision,
+            SaveOutcome {
+                settings: None,
+                watch: Some(Err(Failure::Denied)),
+            },
+        );
+        assert_eq!(failures.len(), 1);
+        assert_eq!(state.draft.exclusions(&kind), stored.exclusions_for(&kind));
+        let entry = state.draft.exclusions(&kind).get(1).unwrap().clone();
+        assert_eq!(state.pattern_input(&kind, &entry).text, "^two$");
+    }
+
+    #[test]
+    fn a_rejected_save_shows_the_reason_against_the_changed_kind_only() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let kind = EventKind::NetworkFirstSeen;
+        let (mut state, _) = pattern_state(&kind);
+        let _ = state.edit_pattern(kind.clone(), 1, "^deux$".into());
+        state.save = Save::Saving;
+        let failures = state.on_saved(
+            state.revision,
+            settings_reply(Err(Failure::rejected("BadRequest", "Pattern refused"))),
+        );
+        assert_eq!(failures.len(), 1);
+        assert_eq!(state.refusal(&kind), Some("Pattern refused"));
+        assert_eq!(state.refusal(&EventKind::InstallAdded), None);
+        let _ = state.edit_pattern(kind.clone(), 1, "^trois$".into());
+        assert_eq!(state.refusal(&kind), None, "the next edit clears it");
+    }
+
+    #[test]
+    fn an_older_service_cannot_edit_or_add_but_can_still_remove() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let kind = EventKind::NetworkFirstSeen;
+        let (mut state, stored) = pattern_state(&kind);
+        state.patterns_supported = false;
+        assert!(!state.patterns_editable());
+        let _ = state.edit_pattern(kind.clone(), 1, "^x$".into());
+        let _ = state.add_blank_row(kind.clone());
+        assert_eq!(state.draft.settings(), &stored);
+        assert_eq!(state.blank_rows_of(&kind).count(), 0);
+        assert_eq!(state.revision, 0);
+        let _ = state.apply_edit(Message::RemoveExclusion(kind.clone(), 0));
+        assert_eq!(state.revision, 1);
+
+        state.patterns_supported = true;
+        assert!(state.patterns_editable());
+        let _ = state.edit_pattern(kind.clone(), 0, "^x$".into());
+        assert_eq!(state.revision, 2);
+    }
+
+    #[test]
+    fn the_connected_version_decides_whether_patterns_are_supported() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut ctx = AppCtx::detached(rt.handle().clone());
+        let _guard = rt.enter();
+        let client = EventsClient::new(ctx.host.clone());
+        let mut state = state();
+        let connected = |version: &str| ConnectionStatus::Connected {
+            protocol_version: 3,
+            agent_version: version.into(),
+        };
+        for (version, supported) in [
+            ("1.2.9", false),
+            ("1.3.0", true),
+            (env!("CARGO_PKG_VERSION"), true),
+        ] {
+            ctx.connection = connected(version);
+            let _ = state.update(Message::Search(String::new()), &client, &mut ctx);
+            assert_eq!(state.patterns_supported, supported, "{version}");
+        }
+        ctx.connection = ConnectionStatus::Disconnected {
+            last_error: None,
+            access_denied: false,
+            retry_in_ms: 100,
+        };
+        let _ = state.update(Message::Search(String::new()), &client, &mut ctx);
+        assert!(!state.patterns_supported);
     }
 }

@@ -2,9 +2,10 @@
 
 use uplink_proto::events::{
     Criticality, DirectionWatch, EntityExclusion, EventKind, EventSettings, EventSettingsError,
-    ExclusionList, KindSetting, NetworkFirstSeenOptions, PathProblem, PathStyle,
-    ThroughputDirection, ThroughputWatch, WatchGuard, WatchList, MAX_EXCLUSIONS,
-    MAX_THROUGHPUT_MBPS, MAX_WATCH_PATHS, MIN_THROUGHPUT_MBPS,
+    ExclusionList, ExclusionMatcher, ExclusionProblem, KindSetting, NetworkFirstSeenOptions,
+    PathProblem, PathStyle, ThroughputDirection, ThroughputWatch, WatchGuard, WatchList,
+    MAX_EXCLUSIONS, MAX_EXCLUSION_LABEL_BYTES, MAX_EXCLUSION_PATTERN_BYTES, MAX_THROUGHPUT_MBPS,
+    MAX_WATCH_PATHS, MIN_THROUGHPUT_MBPS,
 };
 
 use crate::copy::event_kind_label;
@@ -366,6 +367,17 @@ impl Draft {
         }
     }
 
+    /// Gives the entry `key` of `kind` the pattern `pattern`, keeping its identity; returns
+    /// whether the draft changed.
+    pub fn set_pattern(&mut self, kind: &EventKind, key: &str, pattern: &str) -> bool {
+        let mut list = self.exclusions(kind).clone();
+        let changed = list.set_pattern(key, Some(pattern.to_owned()));
+        if changed {
+            self.settings.exclusions.insert(kind.clone(), list);
+        }
+        changed
+    }
+
     pub fn exclusions_are_default(&self, kind: &EventKind) -> bool {
         self.exclusions(kind).is_empty()
     }
@@ -573,6 +585,42 @@ impl SavePlan {
     pub fn is_empty(&self) -> bool {
         self.settings.is_none() && self.watch.is_none()
     }
+}
+
+/// Why `text` cannot be the pattern of the entry `own_key` in `list` (`None` for an entry that
+/// is not in the list yet), as a sentence for the user.
+pub fn pattern_problem(list: &ExclusionList, own_key: Option<&str>, text: &str) -> Option<String> {
+    let problem = match ExclusionMatcher::compile_pattern(text) {
+        Err(problem) => problem,
+        Ok(_)
+            if list
+                .iter()
+                .any(|e| Some(e.key.as_str()) != own_key && e.pattern.as_deref() == Some(text)) =>
+        {
+            ExclusionProblem::DuplicatePattern
+        }
+        Ok(_) => return None,
+    };
+    Some(match problem {
+        ExclusionProblem::PatternEmpty => "Enter a pattern, or remove this exclusion.".to_owned(),
+        ExclusionProblem::PatternTooLong => {
+            format!("A pattern can be up to {MAX_EXCLUSION_PATTERN_BYTES} bytes long.")
+        }
+        ExclusionProblem::PatternTooComplex => "This pattern is too complex.".to_owned(),
+        ExclusionProblem::DuplicatePattern => {
+            "Another exclusion already uses this pattern.".to_owned()
+        }
+        _ => "This is not a valid regular expression.".to_owned(),
+    })
+}
+
+/// The label stored with an entry created from `pattern`: the pattern, cut to the label limit.
+pub fn pattern_label(pattern: &str) -> String {
+    let mut end = pattern.len().min(MAX_EXCLUSION_LABEL_BYTES);
+    while !pattern.is_char_boundary(end) {
+        end -= 1;
+    }
+    pattern[..end].to_owned()
 }
 
 fn threshold_problem() -> String {
@@ -1238,5 +1286,71 @@ mod tests {
         assert!(!service.matches("installs"));
         assert!(service.matches(""));
         assert!(service.matches("   "));
+    }
+
+    #[test]
+    fn pattern_problems_are_plain_sentences_and_ignore_the_entry_itself() {
+        let list: ExclusionList = [
+            EntityExclusion::new("a", "A", None).with_pattern("^one$"),
+            EntityExclusion::new("b", "B", None),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(pattern_problem(&list, Some("a"), "^two$"), None);
+        assert_eq!(pattern_problem(&list, Some("a"), "^one$"), None);
+        assert!(pattern_problem(&list, Some("b"), "^one$")
+            .unwrap()
+            .contains("already uses"));
+        assert!(pattern_problem(&list, None, "(")
+            .unwrap()
+            .contains("not a valid"));
+        assert!(pattern_problem(&list, None, "").unwrap().contains("Enter"));
+        let long = "a".repeat(MAX_EXCLUSION_PATTERN_BYTES + 1);
+        assert!(pattern_problem(&list, None, &long).unwrap().contains("512"));
+        assert!(pattern_problem(&list, None, "(a{1000}){1000}")
+            .unwrap()
+            .contains("too complex"));
+    }
+
+    #[test]
+    fn a_pattern_label_is_cut_on_a_character_boundary() {
+        let text = "é".repeat(MAX_EXCLUSION_LABEL_BYTES);
+        let label = pattern_label(&text);
+        assert!(label.len() <= MAX_EXCLUSION_LABEL_BYTES);
+        assert!(text.starts_with(&label));
+        assert_eq!(pattern_label("^x$"), "^x$");
+    }
+
+    #[test]
+    fn setting_a_pattern_keeps_the_key_and_converts_a_legacy_entry() {
+        let kind = EventKind::NetworkFirstSeen;
+        let stored = EventSettings::default().with_exclusion(
+            &kind,
+            EntityExclusion::new("app-1", "one.exe", Some("/opt/one".into())),
+        );
+        let mut draft = Draft::new(stored);
+        assert!(draft.set_pattern(&kind, "app-1", "^/opt/one$"));
+        assert!(!draft.set_pattern(&kind, "app-1", "^/opt/one$"));
+        assert!(!draft.set_pattern(&kind, "missing", "^x$"));
+        let entry = draft.exclusions(&kind).find("app-1").unwrap();
+        assert_eq!(entry.pattern.as_deref(), Some("^/opt/one$"));
+        assert_eq!(entry.label, "one.exe");
+        assert_eq!(draft.exclusions(&kind).len(), 1);
+    }
+
+    #[test]
+    fn a_system_file_pattern_edit_goes_to_set_watch_paths_with_the_stored_list_kept() {
+        let kind = EventKind::SystemFileChanged;
+        let stored = EventSettings::default().with_exclusion(&kind, file_exclusion("hosts"));
+        let mut draft = Draft::new(stored.clone());
+        assert!(draft.set_pattern(&kind, "file-hosts", "^/etc/hosts.*$"));
+        let plan = draft.plan(&stored).unwrap();
+        assert!(plan.settings.is_none());
+        let guard = plan.watch.expect("the pattern change");
+        let sent = guard.system_file_exclusions.expect("the list");
+        assert_eq!(
+            sent.find("file-hosts").unwrap().pattern.as_deref(),
+            Some("^/etc/hosts.*$")
+        );
     }
 }

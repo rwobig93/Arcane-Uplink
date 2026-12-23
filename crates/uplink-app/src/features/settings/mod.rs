@@ -22,6 +22,8 @@ mod startup;
 mod testing;
 pub mod validation;
 
+pub(crate) use agent::exclusion_patterns_supported;
+
 use iced::futures::{stream, Stream, StreamExt};
 use iced::widget::{column, container, text};
 use iced::{Element, Length, Subscription, Task};
