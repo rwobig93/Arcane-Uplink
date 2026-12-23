@@ -390,6 +390,11 @@ pub struct EventLog {
     unread: u32,
     /// Bumped whenever the rows change, so derived views know when to rebuild.
     revision: u64,
+    /// The highest stored id seen on any page or stream; the agent's read watermark is an id,
+    /// not a time, so it must cover rows that sort lower than the newest one shown.
+    max_seen_stored_id: Option<i64>,
+    /// Stored ids that replaced a row already read locally and still need the agent told.
+    pending_read_sync: Vec<i64>,
 }
 
 impl EventLog {
@@ -439,13 +444,30 @@ impl EventLog {
     pub fn replace(&mut self, mut records: Vec<EventRecord>) {
         records.sort_by_key(newest_first_key);
         records.dedup_by_key(|record| record.id);
+        self.max_seen_stored_id = None;
+        self.note_stored_ids(&records);
         self.records = records;
         self.revision += 1;
+    }
+
+    fn note_stored_ids(&mut self, records: &[EventRecord]) {
+        let page_max = records
+            .iter()
+            .map(|record| record.id)
+            .filter(|id| *id >= 0)
+            .max();
+        self.max_seen_stored_id = self.max_seen_stored_id.max(page_max);
+    }
+
+    /// Stored ids whose read state the agent still has to be told about, drained.
+    pub fn take_pending_read_sync(&mut self) -> Vec<i64> {
+        std::mem::take(&mut self.pending_read_sync)
     }
 
     /// Appends an older page; returns how many rows were new.
     pub fn extend_older(&mut self, page: Vec<EventRecord>) -> usize {
         self.revision += 1;
+        self.note_stored_ids(&page);
         let before = self.records.len();
         for record in page {
             if self.records.iter().all(|known| known.id != record.id) {
@@ -458,11 +480,17 @@ impl EventLog {
 
     /// Inserts a streamed row; an unread one raises the unread count. Returns
     /// `false` for a row already loaded.
-    pub fn prepend(&mut self, record: EventRecord) -> bool {
+    pub fn prepend(&mut self, mut record: EventRecord) -> bool {
         if self.records.iter().any(|known| known.id == record.id) {
             return false;
         }
-        self.drop_unstored_twins(&record);
+        if record.id >= 0 {
+            self.max_seen_stored_id = self.max_seen_stored_id.max(Some(record.id));
+        }
+        if self.drop_unstored_twins(&record) && is_unread(&record) {
+            record.read = true;
+            self.pending_read_sync.push(record.id);
+        }
         if is_unread(&record) {
             self.unread = self.unread.saturating_add(1);
         }
@@ -476,16 +504,21 @@ impl EventLog {
     }
 
     /// Removes the streamed, not yet stored copy of `stored`, so its stored announce does not
-    /// leave a duplicate.
-    fn drop_unstored_twins(&mut self, stored: &EventRecord) {
+    /// leave a duplicate. Returns whether a removed copy had been read locally.
+    fn drop_unstored_twins(&mut self, stored: &EventRecord) -> bool {
         let unread_lost = self
             .records
             .iter()
             .filter(|known| is_unstored_twin(known, stored) && is_unread(known))
             .count() as u32;
+        let was_read = self
+            .records
+            .iter()
+            .any(|known| is_unstored_twin(known, stored) && known.read);
         self.records
             .retain(|known| !is_unstored_twin(known, stored));
         self.unread = self.unread.saturating_sub(unread_lost);
+        was_read
     }
 
     /// Marks one row read; returns whether it changed.
@@ -517,13 +550,13 @@ impl EventLog {
         true
     }
 
-    /// The watermark "Mark all as read" sends: the newest id on screen, so
-    /// rows that arrive afterwards stay unread. `None` when nothing is unread.
+    /// The watermark "Mark all as read" sends: the highest stored id seen, so rows that
+    /// arrive afterwards stay unread. `None` when nothing is unread or no stored id is known.
     pub fn mark_all_target(&self) -> Option<i64> {
         if self.unread == 0 {
             return None;
         }
-        self.newest_id()
+        self.max_seen_stored_id
     }
 
     /// Marks every loaded row with `id <= up_to_id` read.
@@ -729,6 +762,70 @@ mod tests {
         log.mark_all_read(3);
         assert_eq!(log.unread(), 2);
         assert_eq!(log.mark_all_target(), Some(5));
+    }
+
+    #[test]
+    fn mark_all_target_covers_a_backdated_row_with_a_higher_id() {
+        let mut log = EventLog::default();
+        let mut newer = record(5, EventKind::NetworkFirstSeen, Criticality::Event, false);
+        newer.ts_unix_ms = 1_000;
+        let mut backdated = record(6, EventKind::NetworkFirstSeen, Criticality::Event, false);
+        backdated.ts_unix_ms = 500;
+        log.replace(vec![newer, backdated]);
+        log.set_unread(2);
+        assert_eq!(log.mark_all_target(), Some(6));
+        log.mark_all_read(6);
+        assert_eq!(log.unread(), 0);
+        assert!(log.records().iter().all(|record| record.read));
+    }
+
+    #[test]
+    fn mark_all_target_tracks_a_higher_id_on_an_older_page() {
+        let mut log = sample();
+        let mut backdated = record(9, EventKind::NetworkFirstSeen, Criticality::Event, false);
+        backdated.ts_unix_ms = 1;
+        log.extend_older(vec![backdated]);
+        assert_eq!(log.mark_all_target(), Some(9));
+    }
+
+    #[test]
+    fn mark_all_target_needs_a_stored_id() {
+        let mut log = EventLog::default();
+        assert!(log.prepend(record(-1, EventKind::NetworkFirstSeen, Criticality::Event, false)));
+        assert_eq!(log.unread(), 1);
+        assert_eq!(log.mark_all_target(), None);
+    }
+
+    #[test]
+    fn a_row_read_before_it_was_stored_stays_read_and_is_synced() {
+        let mut log = sample();
+        let mut unstored = record(-1, EventKind::InstallAdded, Criticality::Event, false);
+        unstored.ts_unix_ms = 2_000_000_000_000;
+        assert!(log.prepend(unstored.clone()));
+        assert_eq!(log.unread(), 4);
+        let target = log.mark_all_target().unwrap();
+        log.mark_all_read(target);
+        assert_eq!(log.unread(), 0);
+
+        let mut stored = unstored;
+        stored.id = 9;
+        assert!(log.prepend(stored));
+        assert_eq!(log.unread(), 0);
+        assert!(log.get(9).unwrap().read);
+        assert_eq!(log.take_pending_read_sync(), vec![9]);
+        assert!(log.take_pending_read_sync().is_empty());
+    }
+
+    #[test]
+    fn an_unread_unstored_row_is_not_synced_as_read() {
+        let mut log = EventLog::default();
+        let mut unstored = record(-1, EventKind::InstallAdded, Criticality::Event, false);
+        unstored.ts_unix_ms = 2_000;
+        log.prepend(unstored.clone());
+        unstored.id = 9;
+        log.prepend(unstored);
+        assert_eq!(log.unread(), 1);
+        assert!(log.take_pending_read_sync().is_empty());
     }
 
     #[test]

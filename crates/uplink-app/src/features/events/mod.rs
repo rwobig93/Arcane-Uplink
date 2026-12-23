@@ -581,7 +581,11 @@ impl State {
         match message {
             StreamMessage::Event(Event::Appended(record)) => {
                 self.on_appended(record, ctx);
-                Task::none()
+                let synced = self.log.take_pending_read_sync();
+                if synced.is_empty() {
+                    return Task::none();
+                }
+                Task::perform(self.client.clone().mark_read(synced), Message::Marked)
             }
             StreamMessage::Event(Event::UnreadCount(count)) => {
                 self.log.set_unread(count);
