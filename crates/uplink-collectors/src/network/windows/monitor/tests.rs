@@ -398,7 +398,11 @@ async fn announced_app(subscribed: bool, pid: u32) -> (ActivityEvent, bool, usiz
     assert!(settled, "a view with the app totals is stored");
     let (full, apps, rows) = {
         let state = read(&harness.inner.state);
-        (state.live_full, state.live.apps.len(), state.live.flows.len())
+        (
+            state.live_full,
+            state.live.apps.len(),
+            state.live.flows.len(),
+        )
     };
     harness.stop().await;
     (announced, full, apps, rows)
