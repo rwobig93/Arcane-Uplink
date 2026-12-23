@@ -518,6 +518,7 @@ impl Draft {
         let watch = (paths_changed || silenced).then(|| WatchGuard {
             system_files: paths_changed.then(|| self.settings.system_files.clone()),
             system_file_changed: silenced.then_some(wanted),
+            excluded_mode: None,
         });
         Ok(SavePlan {
             settings: (settings != *stored).then_some(settings),

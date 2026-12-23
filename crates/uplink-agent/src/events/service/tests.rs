@@ -434,6 +434,7 @@ fn watch_paths(extra: &[&str], system_file_changed: Option<KindSetting>) -> Conf
             ignore_paths: Vec::new(),
         }),
         system_file_changed,
+        excluded_mode: None,
     })
 }
 
@@ -503,6 +504,7 @@ async fn set_settings_refuses_paths_and_silencing_system_files_for_every_caller(
         ConfigureCommand::SetWatchPaths(WatchGuard {
             system_files: None,
             system_file_changed: off.kinds.get(&EventKind::SystemFileChanged).copied(),
+            excluded_mode: None,
         }),
     )
     .await
@@ -562,6 +564,7 @@ async fn set_watch_paths_needs_an_elevated_windows_token() {
         ConfigureCommand::SetWatchPaths(WatchGuard {
             system_files: None,
             system_file_changed: Some(silenced),
+            excluded_mode: None,
         }),
     )
     .await
@@ -623,6 +626,7 @@ async fn remote_device_and_pseudo_paths_are_bad_requests_even_when_elevated() {
         let guard = WatchGuard {
             system_files: Some(system_files),
             system_file_changed: None,
+            excluded_mode: None,
         };
         for command in [
             ConfigureCommand::SetSettings(settings),
@@ -1040,5 +1044,208 @@ fn an_ignore_system_change_names_the_kind() {
             "{} ignore system processes on",
             EventKind::NetworkServiceFirstSeen.id()
         )
+    );
+}
+
+fn with_mode(settings: &EventSettings, excluded_mode: ExcludedMode) -> EventSettings {
+    EventSettings {
+        excluded_mode,
+        ..settings.clone()
+    }
+}
+
+/// Settings excluding one entry from System file changed. Validation does not
+/// accept them yet, so tests store them directly as an older or newer build
+/// could have.
+fn excluding_system_files() -> EventSettings {
+    let mut settings = EventSettings::default();
+    settings.exclusions.insert(
+        EventKind::SystemFileChanged,
+        [exclusion("file-1")].into_iter().collect(),
+    );
+    settings
+}
+
+/// A service over a hub whose stored settings are `stored`, saved without
+/// validation.
+async fn service_storing(stored: &EventSettings) -> (Fixture, EventsService) {
+    use super::super::hub::SETTINGS_NAME;
+    use uplink_collectors::service::settings_key;
+    let fixture = Fixture::open().await;
+    fixture
+        .settings
+        .save_typed(&settings_key(PILLAR, SETTINGS_NAME), stored)
+        .await
+        .expect("save");
+    let hub = Fixture::hub(&fixture.temp, &fixture.settings, &fixture.alerts).await;
+    assert_eq!(&hub.settings(), stored);
+    let service = EventsService::new(hub.clone());
+    (Fixture { hub, ..fixture }, service)
+}
+
+#[test]
+fn an_excluded_mode_change_is_audited_and_notes_system_file_exclusions() {
+    let current = EventSettings::default();
+    let ignore = with_mode(&current, ExcludedMode::Ignore);
+    let change = SettingsChange::between(&current, &ignore);
+    assert_eq!(
+        change.excluded_mode,
+        Some((ExcludedMode::Log, ExcludedMode::Ignore))
+    );
+    assert!(!change.system_file_exclusions);
+    assert_eq!(change.to_string(), "excluded mode log->ignore");
+    assert_eq!(
+        SettingsChange::between(&ignore, &current).to_string(),
+        "excluded mode ignore->log"
+    );
+    assert_eq!(
+        SettingsChange::between(&ignore, &ignore).excluded_mode,
+        None
+    );
+
+    let guarded = excluding_system_files();
+    assert!(SettingsChange::between(&guarded, &current).system_file_exclusions);
+    assert!(SettingsChange::between(&current, &guarded).system_file_exclusions);
+    assert!(SettingsChange::between(&guarded, &guarded).system_file_exclusions);
+}
+
+#[test]
+fn set_settings_reserves_a_mode_switch_only_while_system_files_have_exclusions() {
+    let plain = EventSettings::default();
+    let guarded = excluding_system_files();
+    for (current, requested) in [
+        (&guarded, with_mode(&guarded, ExcludedMode::Ignore)),
+        (&with_mode(&guarded, ExcludedMode::Ignore), guarded.clone()),
+        (&guarded, with_mode(&plain, ExcludedMode::Ignore)),
+        (&plain, with_mode(&guarded, ExcludedMode::Ignore)),
+    ] {
+        let change = SettingsChange::between(current, &requested);
+        let err = EventsService::reserved_for_watch_paths(&change).expect_err("reserved");
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert_eq!(err.message, EXCLUDED_MODE_NEEDS_SET_WATCH_PATHS, "{change}");
+    }
+    for (current, requested) in [
+        (&plain, with_mode(&plain, ExcludedMode::Ignore)),
+        (&with_mode(&plain, ExcludedMode::Ignore), plain.clone()),
+        (&guarded, guarded.clone()),
+    ] {
+        let change = SettingsChange::between(current, &requested);
+        assert!(
+            EventsService::reserved_for_watch_paths(&change).is_ok(),
+            "{change}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unelevated_user_may_switch_the_mode_without_system_file_exclusions() {
+    let (fixture, service) = service().await;
+    let captured = Captured::default();
+    let _guard = captured.install();
+    let ignore = with_mode(&EventSettings::default(), ExcludedMode::Ignore);
+    configure(
+        &service,
+        &windows_peer("S-1-5-21-1-1004", false),
+        ConfigureCommand::SetSettings(ignore.clone()),
+    )
+    .await
+    .expect("an ordinary setting");
+    assert_eq!(fixture.hub.settings(), ignore);
+    configure(
+        &service,
+        &unix_user(1000),
+        ConfigureCommand::SetSettings(EventSettings::default()),
+    )
+    .await
+    .expect("and back");
+    assert_eq!(fixture.hub.settings(), EventSettings::default());
+
+    let audit: Vec<String> = captured
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains("event settings changed over ipc"))
+        .collect();
+    assert_eq!(audit.len(), 2, "{audit:?}");
+    assert!(audit[0].contains("LocalSetting"), "{}", audit[0]);
+    assert!(
+        audit[0].contains("excluded mode log->ignore"),
+        "{}",
+        audit[0]
+    );
+    assert!(
+        audit[1].contains("excluded mode ignore->log"),
+        "{}",
+        audit[1]
+    );
+}
+
+#[tokio::test]
+async fn set_settings_refuses_a_mode_switch_while_system_files_have_exclusions() {
+    let guarded = excluding_system_files();
+    let (fixture, service) = service_storing(&guarded).await;
+    let switched = with_mode(&EventSettings::default(), ExcludedMode::Ignore);
+    for ctx in [
+        windows_peer("S-1-5-21-1-1001", false),
+        windows_peer("S-1-5-21-1-1001", true),
+        unix_user(1000),
+    ] {
+        let err = configure(
+            &service,
+            &ctx,
+            ConfigureCommand::SetSettings(switched.clone()),
+        )
+        .await
+        .expect_err("needs SetWatchPaths");
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert_eq!(err.message, EXCLUDED_MODE_NEEDS_SET_WATCH_PATHS);
+    }
+    assert_eq!(fixture.hub.settings(), guarded);
+}
+
+#[tokio::test]
+async fn set_watch_paths_switches_the_mode_only_for_an_elevated_token() {
+    let (fixture, service) = service().await;
+    let captured = Captured::default();
+    let _guard = captured.install();
+    let guard = |mode| {
+        ConfigureCommand::SetWatchPaths(WatchGuard {
+            excluded_mode: Some(mode),
+            ..WatchGuard::default()
+        })
+    };
+
+    let err = configure(
+        &service,
+        &windows_peer("S-1-5-21-1-1001", false),
+        guard(ExcludedMode::Ignore),
+    )
+    .await
+    .expect_err("needs elevation");
+    assert_eq!(err.code, ErrorCode::PermissionDenied);
+    assert_eq!(fixture.hub.settings(), EventSettings::default());
+
+    configure(
+        &service,
+        &windows_peer("S-1-5-21-1-1001", true),
+        guard(ExcludedMode::Ignore),
+    )
+    .await
+    .expect("elevated");
+    assert_eq!(
+        fixture.hub.settings(),
+        with_mode(&EventSettings::default(), ExcludedMode::Ignore)
+    );
+
+    let audit: Vec<String> = captured
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains("event settings changed over ipc"))
+        .collect();
+    assert_eq!(audit.len(), 1, "{audit:?}");
+    assert!(audit[0].contains("Privileged"), "{}", audit[0]);
+    assert!(
+        audit[0].contains("excluded mode log->ignore"),
+        "{}",
+        audit[0]
     );
 }

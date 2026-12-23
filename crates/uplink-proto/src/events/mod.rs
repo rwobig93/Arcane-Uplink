@@ -59,12 +59,14 @@ pub enum ConfigureCommand {
     /// the kinds, the throughput thresholds, the first-seen options and the
     /// app exclusions only: a request whose
     /// `system_files` differ from the stored ones, or that turns
-    /// [`EventKind::SystemFileChanged`] off or lowers it, is refused with
+    /// [`EventKind::SystemFileChanged`] off or lowers it, or that changes
+    /// [`EventSettings::excluded_mode`] while the stored or requested
+    /// settings exclude anything from `SystemFileChanged`, is refused with
     /// `BadRequest`; those changes go through [`Self::SetWatchPaths`].
     SetSettings(EventSettings),
-    /// Machine-wide and privileged: the system-file watch and the
-    /// [`EventKind::SystemFileChanged`] setting. Responds with the stored
-    /// [`EventSettings`].
+    /// Machine-wide and privileged: the system-file watch, the
+    /// [`EventKind::SystemFileChanged`] setting and the excluded mode.
+    /// Responds with the stored [`EventSettings`].
     SetWatchPaths(WatchGuard),
     /// Marks these events unread for the calling user only; `Log` events
     /// stay read.
@@ -95,6 +97,8 @@ pub struct WatchGuard {
     /// Replaces the [`EventKind::SystemFileChanged`] entry of
     /// [`EventSettings::kinds`].
     pub system_file_changed: Option<KindSetting>,
+    /// Replaces [`EventSettings::excluded_mode`].
+    pub excluded_mode: Option<ExcludedMode>,
 }
 
 impl WatchGuard {
@@ -106,6 +110,9 @@ impl WatchGuard {
         }
         if let Some(setting) = self.system_file_changed {
             settings.kinds.insert(EventKind::SystemFileChanged, setting);
+        }
+        if let Some(mode) = self.excluded_mode {
+            settings.excluded_mode = mode;
         }
         settings
     }

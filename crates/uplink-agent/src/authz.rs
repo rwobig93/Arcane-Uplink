@@ -379,9 +379,10 @@ impl ConsentPolicy {
     /// now. The LocalSystem watcher opens every `extra_paths` entry with its
     /// own token, so choosing paths decides what SYSTEM reads (and, for a
     /// network path, whom it authenticates to), and `ignore_paths` hides
-    /// changes to files it watches; turning System file changed off or
-    /// lowering its criticality hides the same tampering signal. Each of
-    /// those is [`ConsentClass::Privileged`] and is only accepted through
+    /// changes to files it watches; turning System file changed off,
+    /// lowering its criticality, or switching the excluded mode while it has
+    /// exclusions hides the same tampering signal. Each of those is
+    /// [`ConsentClass::Privileged`] and is only accepted through
     /// `SetWatchPaths`; `EventsService` refuses it in `SetSettings`, and this
     /// still classifies it `Privileged` should one reach the gate. Every
     /// other kind's switch and criticality, and the throughput thresholds,
@@ -400,7 +401,10 @@ impl ConsentPolicy {
 
     /// [`Self::event_settings_class`] for an already computed change.
     pub fn event_change_class(change: &crate::events::service::SettingsChange) -> ConsentClass {
-        if Self::changes_watch_paths(change) || Self::silences_system_files(change) {
+        if Self::changes_watch_paths(change)
+            || Self::silences_system_files(change)
+            || Self::switches_system_file_exclusions(change)
+        {
             ConsentClass::Privileged
         } else {
             Self::class_for(uplink_proto::events::PILLAR, "SetSettings")
@@ -420,6 +424,15 @@ impl ConsentPolicy {
                 .lowered
                 .iter()
                 .any(|(kind, _, _)| *kind == EventKind::SystemFileChanged)
+    }
+
+    /// Whether `change` switches the excluded mode while System file changed
+    /// has exclusions: going to `Ignore` drops the system file changes they
+    /// match, and going to `Log` is the same decision in reverse.
+    pub(crate) fn switches_system_file_exclusions(
+        change: &crate::events::service::SettingsChange,
+    ) -> bool {
+        change.excluded_mode.is_some() && change.system_file_exclusions
     }
 }
 
@@ -1748,6 +1761,66 @@ mod tests {
         }
     }
 
+    /// Switching what exclusions do could silence the system file changes
+    /// System file changed excludes, so it needs elevation while that kind
+    /// has exclusions, and is an ordinary local setting otherwise.
+    #[test]
+    fn switching_the_excluded_mode_is_privileged_while_system_files_have_exclusions() {
+        use crate::events::service::SettingsChange;
+        use uplink_proto::events::{EntityExclusion, EventKind, EventSettings, ExcludedMode};
+
+        let with_mode = |settings: &EventSettings, excluded_mode| EventSettings {
+            excluded_mode,
+            ..settings.clone()
+        };
+        let plain = EventSettings::default();
+        let plain_ignore = with_mode(&plain, ExcludedMode::Ignore);
+        let mut guarded = plain.clone();
+        guarded.exclusions.insert(
+            EventKind::SystemFileChanged,
+            [EntityExclusion::new("file-1", "hosts", None)]
+                .into_iter()
+                .collect(),
+        );
+        let guarded_ignore = with_mode(&guarded, ExcludedMode::Ignore);
+
+        for (current, requested) in [(&plain, &plain_ignore), (&plain_ignore, &plain)] {
+            assert_eq!(
+                ConsentPolicy::event_settings_class(current, requested),
+                ConsentClass::LocalSetting
+            );
+        }
+        for (current, requested) in [
+            (&guarded, &guarded_ignore),
+            (&guarded_ignore, &guarded),
+            (&guarded, &plain_ignore),
+            (&plain, &guarded_ignore),
+        ] {
+            let change = SettingsChange::between(current, requested);
+            assert!(change.system_file_exclusions);
+            assert_eq!(
+                ConsentPolicy::event_change_class(&change),
+                ConsentClass::Privileged,
+                "{change}"
+            );
+        }
+        assert_eq!(
+            ConsentPolicy::event_settings_class(&guarded_ignore, &guarded_ignore),
+            ConsentClass::LocalSetting,
+            "holding system file exclusions without switching changes nothing"
+        );
+
+        let standard = windows_peer(false, false, true);
+        let elevated = windows_peer(false, true, true);
+        let switch = SettingsChange::between(&guarded, &guarded_ignore);
+        assert!(!ConsentGate::check_event_change(&standard, &switch).is_allowed());
+        assert!(ConsentGate::check_event_change(&elevated, &switch).is_allowed());
+        assert!(!ConsentGate::check_watch_paths(&standard, &switch).is_allowed());
+        assert!(ConsentGate::check_watch_paths(&elevated, &switch).is_allowed());
+        let plain_switch = SettingsChange::between(&plain, &plain_ignore);
+        assert!(ConsentGate::check_event_change(&standard, &plain_switch).is_allowed());
+    }
+
     #[test]
     fn linux_consent_defers_to_polkit() {
         use uplink_proto::alerts::ConfigureCommand;
@@ -2264,6 +2337,13 @@ mod tests {
                         ignore_paths: Vec::new(),
                     }),
                     system_file_changed: None,
+                    excluded_mode: None,
+                }),
+            )),
+            class_of(&ev::Command::Configure(
+                ev::ConfigureCommand::SetWatchPaths(ev::WatchGuard {
+                    excluded_mode: Some(ev::ExcludedMode::Log),
+                    ..ev::WatchGuard::default()
                 }),
             )),
         ] {

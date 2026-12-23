@@ -1429,6 +1429,7 @@ fn full_guard() -> WatchGuard {
             ignore_paths: vec!["/etc/*.bak".into()],
         }),
         system_file_changed: Some(KindSetting::new(false, Criticality::Log)),
+        excluded_mode: Some(ExcludedMode::Ignore),
     }
 }
 
@@ -1447,6 +1448,11 @@ fn set_watch_paths_round_trips_and_absent_fields_decode_as_none() {
         guard.system_file_changed,
         Some(KindSetting::new(true, Criticality::Alert))
     );
+    assert_eq!(guard.excluded_mode, None);
+    let guard: WatchGuard =
+        serde_json::from_str(r#"{"excluded_mode":"Ignore"}"#).expect("mode only");
+    assert_eq!(guard.excluded_mode, Some(ExcludedMode::Ignore));
+    assert_eq!(guard.system_files, None);
 }
 
 #[test]
@@ -1471,6 +1477,53 @@ fn a_watch_guard_replaces_only_its_own_fields() {
         KindSetting::new(false, Criticality::Log)
     );
     assert_eq!(applied.network_throughput, current.network_throughput);
+    assert_eq!(applied.excluded_mode, ExcludedMode::Ignore);
+
+    let mode_only = WatchGuard {
+        excluded_mode: Some(ExcludedMode::Ignore),
+        ..WatchGuard::default()
+    };
+    assert_eq!(
+        mode_only.applied_to(&current),
+        EventSettings {
+            excluded_mode: ExcludedMode::Ignore,
+            ..current.clone()
+        }
+    );
+}
+
+#[test]
+fn settings_without_an_excluded_mode_decode_to_log_and_ignore_round_trips() {
+    assert_eq!(EventSettings::default().excluded_mode, ExcludedMode::Log);
+    for old in [
+        "{}",
+        r#"{"kinds":{"install_added":{"enabled":true,"criticality":"Event"}}}"#,
+        r#"{"schema_version":3,"kinds":{},"exclusions":{"network_throughput":[{"app_identity_id":"app-1","label":"One"}]}}"#,
+    ] {
+        let decoded: EventSettings = serde_json::from_str(old).expect("decode");
+        assert_eq!(decoded.excluded_mode, ExcludedMode::Log, "{old}");
+    }
+    let default_json = serde_json::to_string(&EventSettings::default()).expect("encode");
+    assert!(
+        !default_json.contains("excluded_mode"),
+        "the default mode is not written"
+    );
+
+    let ignore = EventSettings {
+        excluded_mode: ExcludedMode::Ignore,
+        ..EventSettings::default()
+    };
+    assert_round_trip(&ignore);
+    let json = serde_json::to_string(&ignore).expect("encode");
+    assert!(json.contains(r#""excluded_mode":"Ignore""#), "{json}");
+    let back: EventSettings = serde_json::from_str(&json).expect("decode");
+    assert_eq!(back.excluded_mode, ExcludedMode::Ignore);
+    assert_eq!(
+        serde_json::from_str::<EventSettings>(r#"{"excluded_mode":"Log"}"#)
+            .expect("decode")
+            .excluded_mode,
+        ExcludedMode::Log
+    );
 }
 
 #[test]

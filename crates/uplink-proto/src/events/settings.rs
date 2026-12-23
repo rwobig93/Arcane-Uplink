@@ -36,12 +36,16 @@ pub struct EventSettings {
     pub system_files: SystemFileWatch,
     pub network_throughput: ThroughputWatch,
     pub network_first_seen: NetworkFirstSeenOptions,
-    /// Entities whose events of a kind are dropped instead of recorded, only for
-    /// kinds where [`EventKind::supports_exclusions`] holds. Kinds without
-    /// exclusions have no entry; edit through [`Self::with_exclusion`] and
+    /// Entities whose events of a kind are recorded at `Log` or dropped, as
+    /// [`Self::excluded_mode`] says, only for kinds where
+    /// [`EventKind::supports_exclusions`] holds. Kinds without exclusions
+    /// have no entry; edit through [`Self::with_exclusion`] and
     /// [`Self::without_exclusion`], which keep it that way.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub exclusions: BTreeMap<EventKind, ExclusionList>,
+    /// What an exclusion does to the events it matches.
+    #[serde(default, skip_serializing_if = "ExcludedMode::is_default")]
+    pub excluded_mode: ExcludedMode,
 }
 
 impl Default for EventSettings {
@@ -53,6 +57,7 @@ impl Default for EventSettings {
             network_throughput: ThroughputWatch::default(),
             network_first_seen: NetworkFirstSeenOptions::default(),
             exclusions: BTreeMap::new(),
+            excluded_mode: ExcludedMode::default(),
         }
     }
 }
@@ -69,6 +74,7 @@ struct StoredEventSettings {
     network_throughput: ThroughputWatch,
     network_first_seen: NetworkFirstSeenOptions,
     exclusions: BTreeMap<EventKind, ExclusionList>,
+    excluded_mode: ExcludedMode,
 }
 
 /// Kinds an earlier build defined and this one dropped. Their saved entries
@@ -112,6 +118,7 @@ impl From<StoredEventSettings> for EventSettings {
             network_throughput: stored.network_throughput,
             network_first_seen: stored.network_first_seen,
             exclusions,
+            excluded_mode: stored.excluded_mode,
         }
     }
 }
@@ -497,6 +504,31 @@ impl fmt::Display for ExclusionProblem {
                 f.write_str("repeats the pattern of an earlier exclusion")
             }
         }
+    }
+}
+
+/// What happens to an event an exclusion matches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExcludedMode {
+    /// Recorded at [`Criticality::Log`]: listed, never unread, and raising
+    /// no notification or alert.
+    #[default]
+    Log,
+    /// Dropped before it is recorded.
+    Ignore,
+}
+
+impl ExcludedMode {
+    /// Lowercase name for log lines.
+    pub fn id(self) -> &'static str {
+        match self {
+            ExcludedMode::Log => "log",
+            ExcludedMode::Ignore => "ignore",
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        *self == ExcludedMode::default()
     }
 }
 

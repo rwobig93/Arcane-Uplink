@@ -8,7 +8,8 @@
 //! Per draft: the kind's effective setting decides whether it is dropped
 //! (disabled kinds never reach the store) and its criticality, and a draft
 //! an exclusion of its kind matches (a pattern against its path subject, or
-//! the key of an entry without one) is dropped the same way. Exclusions are
+//! the key of an entry without one) is recorded at `Log` or, in
+//! [`ExcludedMode::Ignore`], dropped the same way. Exclusions are
 //! compiled when settings load or change, never per draft; repeats of a
 //! `dedup_key` inside the dedup window are dropped atomically with the
 //! insert; the stored record is published on `Topic::Stream` and routed by
@@ -54,8 +55,8 @@ use uplink_collectors::error::PersistError;
 use uplink_collectors::service::{settings_key, SettingsStore};
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::events::{
-    Criticality, EventField, EventKind, EventListQuery, EventRecord, EventSettings, ExclusionKey,
-    ExclusionMatcher, SourceRef, SystemFileWatch, PILLAR,
+    Criticality, EventField, EventKind, EventListQuery, EventRecord, EventSettings, ExcludedMode,
+    ExclusionKey, ExclusionMatcher, SourceRef, SystemFileWatch, PILLAR,
 };
 use uplink_store::repos::events::{EventCriticality, EventFilter, EventRow, EventsRepo, NewEvent};
 use uplink_store::{StoreError, TimeRange};
@@ -361,7 +362,8 @@ impl EventsHub {
 
     /// [`Self::record_batch`] that empties `drafts` but keeps its capacity.
     /// A draft [`DraftFilter`] refuses is not kept, so turning an ignore
-    /// option off or removing an exclusion later does not bring it back.
+    /// option off, removing an exclusion or switching to
+    /// [`ExcludedMode::Log`] later does not bring it back.
     async fn record_drained(
         &self,
         drafts: &mut Vec<EventDraft>,
@@ -766,8 +768,9 @@ impl<'a> DraftFilter<'a> {
     }
 
     /// The criticality to record `draft` at, or `None` when its kind is off,
-    /// it is a system process its kind ignores, or its app is excluded from
-    /// its kind.
+    /// it is a system process its kind ignores, or it is excluded from its
+    /// kind in [`ExcludedMode::Ignore`]. An excluded draft in
+    /// [`ExcludedMode::Log`] is capped at `Log`.
     fn admits(&self, draft: &EventDraft) -> Option<Criticality> {
         let setting = self.settings.effective(&draft.kind);
         if !setting.enabled {
@@ -776,17 +779,23 @@ impl<'a> DraftFilter<'a> {
         if draft.system_process && self.settings.network_first_seen.ignores_system(&draft.kind) {
             return None;
         }
-        if ExclusionKey::of(
+        let excluded = ExclusionKey::of(
             &draft.kind,
             draft.source_ref.as_ref(),
             &draft.fields,
             draft.path.as_deref(),
         )
-        .is_some_and(|entity| self.matcher.excludes(&draft.kind, &entity))
-        {
-            return None;
-        }
-        Some(match draft.criticality_cap {
+        .is_some_and(|entity| self.matcher.excludes(&draft.kind, &entity));
+        let exclusion_cap = match (excluded, self.settings.excluded_mode) {
+            (false, _) => None,
+            (true, ExcludedMode::Ignore) => return None,
+            (true, ExcludedMode::Log) => Some(Criticality::Log),
+        };
+        let cap = match (draft.criticality_cap, exclusion_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (cap, None) | (None, cap) => cap,
+        };
+        Some(match cap {
             Some(cap) => setting.criticality.min(cap),
             None => setting.criticality,
         })
@@ -1052,10 +1061,18 @@ mod tests {
     }
 
     fn excluding(app: &str) -> EventSettings {
-        EventSettings::default().with_exclusion(
+        ignoring(EventSettings::default().with_exclusion(
             &EventKind::NetworkThroughput,
             uplink_proto::events::EntityExclusion::new(app, "Excluded app", None),
-        )
+        ))
+    }
+
+    /// `settings` dropping what they exclude instead of logging it.
+    fn ignoring(settings: EventSettings) -> EventSettings {
+        EventSettings {
+            excluded_mode: ExcludedMode::Ignore,
+            ..settings
+        }
     }
 
     #[tokio::test]
@@ -1181,44 +1198,171 @@ mod tests {
             ),
         ];
 
-        for (kind, excluded, other) in cases {
-            let fixture = Fixture::open().await;
-            let mut settings = EventSettings::default();
-            settings
-                .kinds
-                .insert(kind.clone(), KindSetting::new(true, Criticality::Alert));
-            let entity = ExclusionKey::of(
-                &kind,
-                excluded.source_ref.as_ref(),
-                &excluded.fields,
-                excluded.path.as_deref(),
-            )
-            .expect("entity");
-            let settings = settings.with_exclusion(&kind, entity.into_exclusion());
-            fixture.hub.set_settings(settings).await.expect("settings");
-            let generation = fixture.hub.subscribe_generation();
+        for mode in [ExcludedMode::Ignore, ExcludedMode::Log] {
+            for (kind, excluded, other) in cases.clone() {
+                let fixture = Fixture::open().await;
+                let mut alerting = EventSettings::default();
+                alerting
+                    .kinds
+                    .insert(kind.clone(), KindSetting::new(true, Criticality::Alert));
+                let entity = ExclusionKey::of(
+                    &kind,
+                    excluded.source_ref.as_ref(),
+                    &excluded.fields,
+                    excluded.path.as_deref(),
+                )
+                .expect("entity");
+                let settings = EventSettings {
+                    excluded_mode: mode,
+                    ..alerting.with_exclusion(&kind, entity.into_exclusion())
+                };
+                fixture.hub.set_settings(settings).await.expect("settings");
+                let generation = fixture.hub.subscribe_generation();
 
-            assert_eq!(fixture.hub.record(excluded.clone()).await, None, "{kind}");
-            assert!(fixture.alerts.raised().is_empty(), "{kind}");
-            assert!(!generation.has_changed().expect("open"), "{kind}");
-            assert!(fixture.hub.record(other).await.is_some(), "{kind}");
+                let recorded = fixture.hub.record(excluded.clone()).await;
+                match mode {
+                    ExcludedMode::Ignore => assert_eq!(recorded, None, "{kind}"),
+                    ExcludedMode::Log => {
+                        let record = recorded.expect("logged");
+                        assert_eq!(record.criticality, Criticality::Log, "{kind}");
+                        assert!(record.read, "{kind}");
+                    }
+                }
+                assert!(fixture.alerts.raised().is_empty(), "{kind} {mode:?}");
+                assert!(!generation.has_changed().expect("open"), "{kind} {mode:?}");
+                let other = fixture.hub.record(other).await.expect("kept");
+                assert_eq!(other.criticality, Criticality::Alert, "{kind} {mode:?}");
+                assert_eq!(fixture.alerts.raised().len(), 1, "{kind} {mode:?}");
 
-            let same_entity_other_kind = EventDraft {
-                kind: EventKind::AgentUpdateAvailable,
-                ..excluded.clone()
-            };
-            assert!(
-                fixture.hub.record(same_entity_other_kind).await.is_some(),
-                "{kind}"
-            );
+                let same_entity_other_kind = EventDraft {
+                    kind: EventKind::AgentUpdateAvailable,
+                    ..excluded.clone()
+                };
+                assert!(
+                    fixture.hub.record(same_entity_other_kind).await.is_some(),
+                    "{kind}"
+                );
 
+                fixture.hub.set_settings(alerting).await.expect("settings");
+                let restored = fixture.hub.record(excluded).await.expect("recorded");
+                assert_eq!(restored.criticality, Criticality::Alert, "{kind} {mode:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_excluded_draft_is_logged_in_log_mode_and_dropped_in_ignore_mode() {
+        let fixture = Fixture::open().await;
+        let kind = EventKind::NetworkThroughput;
+        let mut settings = EventSettings::default().with_exclusion(
+            &kind,
+            uplink_proto::events::EntityExclusion::new("app-1", "Excluded app", None),
+        );
+        settings
+            .kinds
+            .insert(kind.clone(), KindSetting::new(true, Criticality::Alert));
+        assert_eq!(settings.excluded_mode, ExcludedMode::Log, "the default");
+        fixture
+            .hub
+            .set_settings(settings.clone())
+            .await
+            .expect("settings");
+        let alice = user("win:alice");
+        fixture.hub.ensure_user(&alice).await.expect("ensure");
+        let mut stream = fixture.hub.subscribe_stream();
+        let generation = fixture.hub.subscribe_generation();
+
+        let logged = fixture
+            .hub
+            .record(about_app(kind.clone(), "app-1").with_dedup_key("thr:app-1"))
+            .await
+            .expect("logged");
+        assert_eq!(logged.criticality, Criticality::Log);
+        assert!(logged.read, "a Log row is never unread");
+        assert_eq!(stream.try_recv().expect("streamed"), logged);
+        assert_eq!(fixture.hub.unread_count(&alice).await.expect("count"), 0);
+        assert!(!generation.has_changed().expect("open"));
+        assert!(fixture.alerts.raised().is_empty(), "no builtin alert");
+        assert_eq!(
             fixture
                 .hub
-                .set_settings(EventSettings::default())
-                .await
-                .expect("settings");
-            assert!(fixture.hub.record(excluded).await.is_some(), "{kind}");
-        }
+                .record(about_app(kind.clone(), "app-1").with_dedup_key("thr:app-1"))
+                .await,
+            None,
+            "a logged row is deduplicated like any other"
+        );
+        let capped = fixture
+            .hub
+            .record(about_app(kind.clone(), "app-1").with_criticality_cap(Criticality::Event))
+            .await
+            .expect("logged");
+        assert_eq!(capped.criticality, Criticality::Log, "the lower cap wins");
+
+        let kept = fixture
+            .hub
+            .record(about_app(kind.clone(), "app-2"))
+            .await
+            .expect("kept");
+        assert_eq!(kept.criticality, Criticality::Alert);
+        assert_eq!(fixture.alerts.raised().len(), 1);
+        let listed = fixture.hub.list(&alice, &everything()).await.expect("list");
+        assert_eq!(listed.len(), 3);
+        assert!(listed
+            .iter()
+            .filter(|record| record.id != kept.id)
+            .all(|record| record.criticality == Criticality::Log && record.read));
+        assert_eq!(fixture.hub.unread_count(&alice).await.expect("count"), 1);
+
+        fixture
+            .hub
+            .set_settings(ignoring(settings))
+            .await
+            .expect("settings");
+        let mut stream = fixture.hub.subscribe_stream();
+        assert_eq!(
+            fixture.hub.record(about_app(kind.clone(), "app-1")).await,
+            None
+        );
+        assert!(stream.try_recv().is_err(), "nothing is streamed");
+        let kept = fixture
+            .hub
+            .record(about_app(kind, "app-2"))
+            .await
+            .expect("kept");
+        assert_eq!(kept.criticality, Criticality::Alert);
+        assert_eq!(fixture.alerts.raised().len(), 2);
+    }
+
+    #[test]
+    fn a_stored_row_follows_the_excluded_mode() {
+        let kind = EventKind::InstallAdded;
+        let package = |key: &str| {
+            draft(kind.clone()).with_source_ref(SourceRef::InstallPackage { key: key.into() })
+        };
+        let (excluded, other) = (package("pkg-1"), package("pkg-2"));
+        let entity = ExclusionKey::of(
+            &kind,
+            excluded.source_ref.as_ref(),
+            &excluded.fields,
+            excluded.path.as_deref(),
+        )
+        .expect("entity");
+        let mut settings = EventSettings::default();
+        settings
+            .kinds
+            .insert(kind.clone(), KindSetting::new(true, Criticality::Notify));
+        let settings = settings.with_exclusion(&kind, entity.into_exclusion());
+        let matcher = EventsHub::compile_exclusions(&settings);
+
+        let row = EventsHub::stored_row(&settings, &matcher, &excluded).expect("logged");
+        assert_eq!(row.criticality, EventCriticality::Log);
+        let row = EventsHub::stored_row(&settings, &matcher, &other).expect("kept");
+        assert_eq!(row.criticality, EventCriticality::Notify);
+
+        let settings = ignoring(settings);
+        assert!(EventsHub::stored_row(&settings, &matcher, &excluded).is_none());
+        let row = EventsHub::stored_row(&settings, &matcher, &other).expect("kept");
+        assert_eq!(row.criticality, EventCriticality::Notify);
     }
 
     #[tokio::test]
@@ -1316,13 +1460,13 @@ mod tests {
         use uplink_proto::events::ExclusionPattern;
         let fixture = Fixture::open().await;
         let kind = EventKind::NetworkThroughput;
-        let settings = EventSettings::default().with_exclusion(
+        let settings = ignoring(EventSettings::default().with_exclusion(
             &kind,
             pattern_entry(
                 "app-1",
                 ExclusionPattern::for_path("/opt/app/1.2.3/bin/app"),
             ),
-        );
+        ));
         fixture.hub.set_settings(settings).await.expect("settings");
 
         let updated = at_path(kind.clone(), "app-9", "/opt/app/1.2.4/bin/app", None);
@@ -1344,18 +1488,20 @@ mod tests {
         let svchost = r"C:\Windows\System32\svchost.exe";
         let kind = EventKind::NetworkServiceFirstSeen;
         let fixture = Fixture::open().await;
-        let settings = EventSettings::default()
-            .with_exclusion(
-                &kind,
-                pattern_entry(
-                    "svc-dns",
-                    ExclusionPattern::for_service(svchost, "Dnscache"),
+        let settings = ignoring(
+            EventSettings::default()
+                .with_exclusion(
+                    &kind,
+                    pattern_entry(
+                        "svc-dns",
+                        ExclusionPattern::for_service(svchost, "Dnscache"),
+                    ),
+                )
+                .with_exclusion(
+                    &kind,
+                    uplink_proto::events::EntityExclusion::new("svc-bits", "BITS", None),
                 ),
-            )
-            .with_exclusion(
-                &kind,
-                uplink_proto::events::EntityExclusion::new("svc-bits", "BITS", None),
-            );
+        );
         fixture.hub.set_settings(settings).await.expect("settings");
 
         let service = |app: &str, name: &str| at_path(kind.clone(), app, svchost, Some(name));
@@ -1412,7 +1558,7 @@ mod tests {
     async fn a_stored_pattern_that_cannot_compile_is_skipped_at_load() {
         let fixture = Fixture::open().await;
         let kind = EventKind::NetworkThroughput;
-        let mut stored = EventSettings::default();
+        let mut stored = ignoring(EventSettings::default());
         stored.exclusions.insert(
             kind.clone(),
             [

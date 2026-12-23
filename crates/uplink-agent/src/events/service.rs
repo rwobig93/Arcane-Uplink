@@ -19,7 +19,7 @@ use uplink_collectors::service::LagCounter;
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::events::{
     Command, ConfigureCommand, Criticality, DirectionWatch, Event, EventKind, EventSettings,
-    ExclusionList, ReadCommand, Response, ThroughputDirection, Topic, WatchGuard,
+    ExcludedMode, ExclusionList, ReadCommand, Response, ThroughputDirection, Topic, WatchGuard,
     MAX_MARK_READ_IDS, PILLAR,
 };
 
@@ -51,6 +51,12 @@ pub const SILENCING_SYSTEM_FILES_NEEDS_SET_WATCH_PATHS: &str =
     "turning off System file changed or lowering its criticality can only be done with \
      SetWatchPaths, which requires an elevated administrator token";
 
+/// Refusal for a `SetSettings` that changes the excluded mode while
+/// anything is excluded from System file changed.
+pub const EXCLUDED_MODE_NEEDS_SET_WATCH_PATHS: &str =
+    "changing what exclusions do while System file changed has exclusions can only be done \
+     with SetWatchPaths, which requires an elevated administrator token";
+
 /// What a `SetSettings` or `SetWatchPaths` request changes relative to the
 /// stored settings.
 /// Drives both the consent class ([`ConsentPolicy::event_change_class`]) and
@@ -79,6 +85,12 @@ pub struct SettingsChange {
     /// that keep their key but whose pattern differs. Counts only: names,
     /// paths and patterns stay out of the log.
     pub exclusions: Vec<(EventKind, usize, usize, usize)>,
+    /// `(from, to)` when [`EventSettings::excluded_mode`] changed.
+    pub excluded_mode: Option<(ExcludedMode, ExcludedMode)>,
+    /// Whether the stored or the requested settings exclude anything from
+    /// [`EventKind::SystemFileChanged`], so that switching the mode could
+    /// silence system file changes. Context for the gate, not a change.
+    pub system_file_exclusions: bool,
 }
 
 impl SettingsChange {
@@ -160,6 +172,14 @@ impl SettingsChange {
                     .push((kind.clone(), added, removed, changed));
             }
         }
+        if current.excluded_mode != requested.excluded_mode {
+            change.excluded_mode = Some((current.excluded_mode, requested.excluded_mode));
+        }
+        change.system_file_exclusions = [current, requested].iter().any(|settings| {
+            !settings
+                .exclusions_for(&EventKind::SystemFileChanged)
+                .is_empty()
+        });
         change
     }
 }
@@ -228,6 +248,9 @@ impl fmt::Display for SettingsChange {
                 kind.id()
             ));
         }
+        if let Some((from, to)) = self.excluded_mode {
+            parts.push(format!("excluded mode {}->{}", from.id(), to.id()));
+        }
         if parts.is_empty() {
             f.write_str("no changes")
         } else {
@@ -291,6 +314,10 @@ impl EventsService {
         } else if ConsentPolicy::silences_system_files(change) {
             Err(Self::bad_request(
                 SILENCING_SYSTEM_FILES_NEEDS_SET_WATCH_PATHS.into(),
+            ))
+        } else if ConsentPolicy::switches_system_file_exclusions(change) {
+            Err(Self::bad_request(
+                EXCLUDED_MODE_NEEDS_SET_WATCH_PATHS.into(),
             ))
         } else {
             Ok(())
