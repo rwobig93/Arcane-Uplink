@@ -3,6 +3,7 @@
 
 pub mod history;
 pub mod live;
+pub mod memory;
 pub mod processes;
 pub mod storage;
 
@@ -27,6 +28,8 @@ pub enum Tab {
     History,
     Processes,
     Temperatures,
+    /// Where RAM goes: apps, services, system, kernel, cache and free.
+    Memory,
     /// Volumes, scans and what uses the space; works without the agent.
     Storage,
     /// Pressure stall information on Linux, counter-based estimates on Windows.
@@ -35,11 +38,12 @@ pub enum Tab {
 
 impl Tab {
     /// Every tab in display order; Pressure is always offered; the tab itself says when the agent has no data.
-    pub const ALL: [Tab; 6] = [
+    pub const ALL: [Tab; 7] = [
         Tab::Overview,
         Tab::History,
         Tab::Processes,
         Tab::Temperatures,
+        Tab::Memory,
         Tab::Storage,
         Tab::Pressure,
     ];
@@ -51,6 +55,7 @@ impl Tab {
             Self::History => "history",
             Self::Processes => "processes",
             Self::Temperatures => "temperatures",
+            Self::Memory => "memory",
             Self::Storage => "storage",
             Self::Pressure => "pressure",
         }
@@ -62,6 +67,7 @@ impl Tab {
             Self::History => "History",
             Self::Processes => "Processes",
             Self::Temperatures => "Temperatures",
+            Self::Memory => "Memory",
             Self::Storage => "Storage",
             Self::Pressure => "Waiting",
         }
@@ -77,6 +83,7 @@ pub struct State {
     live: live::State,
     history: history::State,
     processes: processes::State,
+    memory: memory::State,
     storage: storage::State,
     tabs: TabsState,
     offered: Vec<Tab>,
@@ -92,6 +99,7 @@ pub enum Message {
     Live(live::Message),
     History(history::Message),
     Processes(processes::Message),
+    Memory(memory::Message),
     Storage(storage::Message),
     /// The Storage tab can be seen (screen shown, window visible), connected or not.
     StorageShown(bool),
@@ -104,6 +112,7 @@ impl State {
             live: live::State::new(ctx),
             history: history::State::new(ctx),
             processes: processes::State::new(ctx),
+            memory: memory::State::new(ctx),
             storage: storage::State::new(ctx),
             tabs: TabsState::new(0),
             tab_items: items(&offered),
@@ -137,6 +146,7 @@ impl State {
             Message::Processes(message) => {
                 self.processes.update(message, ctx).map(Message::Processes)
             }
+            Message::Memory(message) => self.memory.update(message, ctx).map(Message::Memory),
             Message::Storage(message) => self.storage.update(message, ctx).map(Message::Storage),
             Message::StorageShown(_) => self.sync_visibility(ctx),
         }
@@ -179,6 +189,7 @@ impl State {
             Tab::Pressure => live_tab(self.live.pressure(p, ctx.clock).map(Message::Live), p),
             Tab::History => self.history.view(ctx).map(Message::History),
             Tab::Processes => self.processes.view(ctx).map(Message::Processes),
+            Tab::Memory => self.memory.view(ctx).map(Message::Memory),
             Tab::Storage => self.storage.view(ctx).map(Message::Storage),
         };
         column![
@@ -203,6 +214,7 @@ impl State {
                 Subscription::none()
             },
             self.processes.subscription().map(Message::Processes),
+            self.memory.subscription().map(Message::Memory),
             Subscription::run_with(Self::storage_wanted(ctx), storage_wanted_changes)
                 .map(Message::StorageShown),
             self.storage.subscription().map(Message::Storage),
@@ -215,6 +227,7 @@ impl State {
             || self.live.is_animating(&ctx.clock)
             || self.history.is_animating(&ctx.clock)
             || self.processes.is_animating(&ctx.clock)
+            || self.memory.is_animating(&ctx.clock)
             || self.storage.is_animating(&ctx.clock)
     }
 
@@ -230,7 +243,7 @@ impl State {
         ctx.route == Route::Resources && ctx.main_visible
     }
 
-    /// Tells the History, Processes and Storage tabs which of them is on screen.
+    /// Tells the History, Processes, Memory and Storage tabs which of them is on screen.
     fn sync_visibility(&mut self, ctx: &AppCtx) -> Task<Message> {
         let shown = Self::feed_wanted(ctx);
         let selected = self.selected();
@@ -241,6 +254,9 @@ impl State {
             self.processes
                 .set_visible(shown && selected == Tab::Processes)
                 .map(Message::Processes),
+            self.memory
+                .set_visible(shown && selected == Tab::Memory)
+                .map(Message::Memory),
             self.storage
                 .set_visible(Self::storage_wanted(ctx) && selected == Tab::Storage)
                 .map(Message::Storage),
@@ -293,8 +309,14 @@ mod tests {
 
     #[test]
     fn pressure_tab_is_always_offered() {
-        assert_eq!(Tab::offered().len(), 6);
+        assert_eq!(Tab::offered().len(), 7);
         assert_eq!(Tab::offered().last(), Some(&Tab::Pressure));
+    }
+
+    #[test]
+    fn memory_tab_has_its_slug_and_label() {
+        assert_eq!(Tab::Memory.slug(), "memory");
+        assert_eq!(Tab::Memory.label(), "Memory");
     }
 
     #[test]
@@ -307,6 +329,7 @@ mod tests {
                 "History",
                 "Processes",
                 "Temperatures",
+                "Memory",
                 "Storage",
                 "Waiting"
             ]

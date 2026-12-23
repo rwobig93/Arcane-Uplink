@@ -151,7 +151,8 @@ fn resources_command(command: &resources::Command) -> Result<(), &'static str> {
             resources::ReadCommand::Snapshot
             | resources::ReadCommand::Processes { .. }
             | resources::ReadCommand::Settings
-            | resources::ReadCommand::ProbeCpuSensor,
+            | resources::ReadCommand::ProbeCpuSensor
+            | resources::ReadCommand::MemoryBreakdown,
         ) => Ok(()),
         _ => Err(NO_HISTORY),
     }
