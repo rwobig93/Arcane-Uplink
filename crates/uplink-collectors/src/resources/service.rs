@@ -723,28 +723,31 @@ fn platform_memory_source() -> Box<dyn MemoryBreakdownSource> {
     Box::new(super::windows::WindowsMemoryBreakdown::new())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
 fn platform_memory_source() -> Box<dyn MemoryBreakdownSource> {
-    Box::new(TotalsOnlyMemory(None))
+    Box::new(super::linux::LinuxMemoryBreakdown::new())
 }
 
 /// Total and free memory only, so the command answers where no OS reader
 /// fills the rest of the breakdown.
-#[cfg(not(target_os = "windows"))]
-struct TotalsOnlyMemory(Option<sysinfo::System>);
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn platform_memory_source() -> Box<dyn MemoryBreakdownSource> {
+    struct TotalsOnlyMemory(Option<sysinfo::System>);
 
-#[cfg(not(target_os = "windows"))]
-impl MemoryBreakdownSource for TotalsOnlyMemory {
-    fn read(&mut self) -> MemoryBreakdown {
-        let system = self.0.get_or_insert_with(sysinfo::System::new);
-        system.refresh_memory();
-        MemoryBreakdown {
-            total: system.total_memory(),
-            free: Some(system.free_memory()),
-            sampled_unix_ms: now_unix_ms(),
-            ..MemoryBreakdown::default()
+    impl MemoryBreakdownSource for TotalsOnlyMemory {
+        fn read(&mut self) -> MemoryBreakdown {
+            let system = self.0.get_or_insert_with(sysinfo::System::new);
+            system.refresh_memory();
+            MemoryBreakdown {
+                total: system.total_memory(),
+                free: Some(system.free_memory()),
+                sampled_unix_ms: now_unix_ms(),
+                ..MemoryBreakdown::default()
+            }
         }
     }
+
+    Box::new(TotalsOnlyMemory(None))
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ mod amdgpu;
 mod dmi_memory;
 mod fdinfo;
 mod hwmon;
+mod meminfo;
 mod net_link;
 mod nvml;
 mod process_table;
@@ -22,4 +23,5 @@ mod sampler;
 mod smart;
 mod taskstats;
 
+pub use meminfo::LinuxMemoryBreakdown;
 pub use sampler::LinuxResourceSampler;
