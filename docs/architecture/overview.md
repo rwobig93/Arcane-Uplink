@@ -51,6 +51,10 @@ collectors -> pillar backend -> persistence adapter -> store (SQLite)
 3. An IPC session (`crates/uplink-agent/src/session.rs`) decodes each frame, passes it through `dispatch.rs` for tier authorisation and calls the pillar service. Live updates travel as subscriptions
 4. `uplink-host` owns the client connection and routes replies and events to the app, which keeps one `State`, `Message`, `update` and `view` per feature
 
+## Crash recovery
+
+Release builds use `panic = "abort"`, so a panicking collector ends the agent process instead of being restarted in place. The service manager restarts it: systemd through `Restart=on-failure` with `RestartSec=2` in `arcane-uplink-agent.service`, and the Windows SCM through the `sc.exe failure` recovery actions (restart after 5 s, then 60 s) with `failureflag 1` set in `packaging/windows/scripts/postinstall.ps1`. Collectors that merely return or fail to start are restarted with backoff inside the agent
+
 ## Privilege model
 
 Every request carries a permission tier (`uplink_core::tier::PermissionTier`), and the agent checks it before decoding the body:

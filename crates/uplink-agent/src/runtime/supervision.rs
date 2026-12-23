@@ -42,6 +42,10 @@ impl TaskSupervisor {
     /// are silent. Cancelling `stop` (or the supervisor's shutdown, when
     /// `stop` is its child) cancels a pending restart; a panic after that is
     /// re-raised so [`Self::drain`] counts it.
+    ///
+    /// Panic recovery only applies to unwind builds. Release builds use
+    /// `panic = "abort"`, so a panic ends the whole process and the service
+    /// manager restarts it; this loop then only restarts tasks that return.
     pub(crate) fn spawn_critical<F, Fut>(
         &mut self,
         name: &'static str,
@@ -327,5 +331,24 @@ mod tests {
         assert_eq!(failed, 1);
         assert!(ran.load(Ordering::SeqCst));
         assert_eq!(std::fs::metadata(&wal).map_or(0, |m| m.len()), 0);
+    }
+
+    #[test]
+    fn service_manager_restart_settings_are_present() {
+        let unit = include_str!("../../dist/linux/arcane-uplink-agent.service");
+        assert!(
+            unit.lines().any(|l| l.trim() == "Restart=on-failure"),
+            "systemd unit must restart the agent after an abort"
+        );
+        let postinstall = include_str!("../../../../packaging/windows/scripts/postinstall.ps1");
+        assert!(
+            postinstall.contains("sc.exe failure $ServiceName")
+                && postinstall.contains("restart/5000/restart/60000/restart/60000"),
+            "postinstall must configure SCM failure actions"
+        );
+        assert!(
+            postinstall.contains("sc.exe failureflag $ServiceName 1"),
+            "postinstall must set the SCM failure flag"
+        );
     }
 }
