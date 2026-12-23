@@ -120,3 +120,6 @@ Hard-won facts about third-party libraries this repo uses, confirmed against the
 
 ## Pillar client errors
 - `Failure::from(PillarError)` collapses BadRequest and Failed into Failure::Failed, so an old service rejecting a new command can only be recognised at the call site.
+
+## Paced canvases
+- `kit::Bar` supports `.paced(FramePace)` like `Gauge` and `Sparkline`; Overview `wants_frames` is always false because tile easing is driven by paced canvases.

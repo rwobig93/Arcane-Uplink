@@ -19,3 +19,6 @@ Verified on the Windows dev machine during the iced migration (2026-12).
 - `-p uplink-collectors` alone on Linux needs `once_cell/std` (hickory-proto enables `critical-section` without a provider); full workspace builds hide this.
 - No python on this Windows host (WindowsApps stub); use `uv run --no-project --with pyyaml python scripts/ci/check-gitlab-ci.py`.
 - `cargo check -p uplink-collectors --tests --target x86_64-unknown-linux-gnu` works on the Windows host and type-checks Linux-only collector code.
+- Run Pester suites and `scripts/docs/Capture-DocScreenshots.ps1` with `powershell.exe` (5.1); under pwsh 7 the capture fails (DocWin type) and 2 perf tests fail.
+- `cargo xtask ...` rebuilds xtask on the Windows target and blocks (or fails "Access is denied" on `target\debug\xtask.exe`) while another xtask runs; run the prebuilt `target/debug/xtask.exe docker-cargo-ui ...` directly when parallel cargo jobs hold the lock.
+- `act_helper::tests::an_allowed_request_streams_progress_then_one_result` (5 ms ticks) can flake on a loaded machine; rerun before treating it as a failure.
