@@ -27,6 +27,7 @@ Budgets under test:
 | `Measure-InputLatency.ps1` | Sidebar click to page-visible latency (p50/p95/max), optionally across a first-run warm-up window | No - it launches the UI itself |
 | `Measure-UiPerf.ps1` | UI process CPU and working set, main window visible and hidden to the tray | No - it launches the UI itself |
 | `Measure-DiskScan.ps1` / `measure-disk-scan.sh` | Disk scanner throughput, retained and peak memory, cancel latency; `-Source Mft` also MFT read time, reader memory and parity with the walker | `-Source Mft` needs an elevated console |
+| `Measure-StoreWriterBisect.ps1` | Store writer benchmark (`bench_writer`) at several git refs on one machine (default `main` vs `17472ce^`): wall-clock proxy and process CPU percent, bytes written, machine load before and during | Yes - run on a quiet machine, ideally the physical one |
 | `../bench-resources.ps1` / `.sh` | Resources sampler CPU only | No |
 
 `PerfCommon.psm1` holds `Logger`/`ScriptControl`/`MachineState`/`UiProcessSampler` and the UI run helpers (`UiRunConfig`, `UiLauncher`, `UiWindows`, `UiBudget`, `FramePacingSummary`),
@@ -259,6 +260,30 @@ unexplained folder differences). The example can also be run directly:
 Frame pacing during a scan uses the existing tool: start
 `Measure-FramePacing.ps1 -Page storage`, then start a scan from the Storage tab
 by hand within the warmup window, and compare with a run without a scan.
+
+## Compare the store writer across refs
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/perf/Measure-StoreWriterBisect.ps1 -Refs main,17472ce^ -Repeats 3
+```
+
+For each ref it creates a detached worktree `temp/perf/bisect-<ref>`, builds
+`crates/uplink-store/tests/bench_writer.rs` in release into a shared
+`temp/perf/bisect-target`, then runs `--ignored --nocapture --test-threads=1`
+`-Repeats` times, each under `-TimeoutMinutes` (default 45). Machine-wide CPU is
+sampled for 5 s before each run and every 2 s during it. It parses the bench's
+wall-clock proxy, process user and kernel CPU and bytes-written lines for both
+cadences (per tick and 5 s window), and writes
+`temp/perf/store-writer-bisect-<timestamp>.json` plus a `.md` table of medians.
+Worktrees are removed when it finishes or fails; the shared build directory is
+removed too unless `-KeepTarget` is given. It refuses to start while `cargo` or
+`rustc` is running.
+
+Run it on a quiet machine, ideally the physical machine the 2% budget was
+recorded on; a loaded VM inflates the kernel time and the bytes written for
+both refs. If `main` is clearly worse than `17472ce^` on the same machine, the
+savepoint or writer-thread change is the suspect; otherwise re-baseline the
+store writer row in the results doc with the machine noted.
 
 ## Output
 
