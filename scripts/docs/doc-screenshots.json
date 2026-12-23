@@ -25,6 +25,7 @@
 	{ "name": "degraded-fix-dialog", "route": "overview?fix=open", "endpoint": "\\\\.\\pipe\\arcane-uplink-docs-none", "settleMs": 2500, "after": [ { "key": 27 } ] },
 	{ "name": "resources-waiting", "route": "resources/pressure", "settleMs": 6000 },
 	{ "name": "resources-history-apps", "route": "resources/history", "clicks": [ { "wheel": -1000, "x": 640, "y": 500, "waitMs": 2500 } ], "settleMs": 6000 },
+	{ "name": "resources-memory", "route": "resources/memory", "settleMs": 6000 },
 	{ "name": "resources-processes", "route": "resources/processes", "target": "screen", "clicks": [ { "x": 500, "y": 280, "button": "right", "waitMs": 2500 } ], "settleMs": 800, "after": [ { "key": 27 } ] },
 	{ "name": "software-package-detail", "route": "software/inventory?open=Northwind%20Editor", "settleMs": 2500, "after": [ { "key": 27 } ] },
 	{ "name": "software-reliability", "route": "software/reliability?open=first", "settleMs": 2500, "after": [ { "key": 27 } ] },

@@ -23,7 +23,8 @@ Tabs:
 | Tab | What it shows |
 |---|---|
 | Overview | Live CPU, memory, disk, GPU and network readings, plus CPU, Memory and Disk waiting rings that turn amber at 10% and red at 25%. On Windows the rings are marked "Estimate" |
-| History | Charts of past readings, for the metrics the service has recorded. Charts and sections with no data in the selected range are hidden. In the CPU cores chart the lines connect, and the tooltip lists the busiest cores first. Beside the CPU cores, Memory used and first disk chart sits a per-app chart (CPU by app, Memory by app, and Disk activity by app on Linux or I/O by app on Windows) showing the 10 busiest apps as stacked bars, with "Other" for everything else. Windows services that share one program, such as svchost, appear as separate entries. On Windows, I/O counts disk, network and device traffic; on Linux it counts disk activity only, and without the service running as root only the service user's own processes report it. Each legend entry shows the app's average and peak in the range, and hovering the program name shows its path. Hovering either chart of a pair shows both at the same time. The per-app charts need "Record which apps use CPU, memory and disk" in Settings > Data storage |
+| History | Charts of past readings, for the metrics the service has recorded. Charts and sections with no data in the selected range are hidden. In the CPU cores chart the lines connect, and the tooltip lists the busiest cores first. Beside the CPU cores, Memory used and first disk chart sits a per-app chart (CPU by app, Memory by app, and Disk activity by app on Linux or I/O by app on Windows) showing the 10 busiest apps as stacked bars, with "Other" for everything else. Windows services that share one program, such as svchost, appear as separate entries. On Windows, I/O counts disk, network and device traffic; on Linux it counts disk activity only, and without the service running as root only the service user's own processes report it. Each legend entry shows the app's average and peak in the range, and hovering the program name shows its path. Hovering either chart of a pair shows both at the same time. The CPU, Memory and Disk per-app charts need "Record which apps use CPU, memory and disk" in Settings > Data storage. "Network by app" and "GPU by app" sit beside the network and GPU charts, see [Network and GPU by app](#network-and-gpu-by-app) |
+| Memory | Where your RAM goes, as a grid and a table. See [Memory](#memory) |
 | Processes | Running processes with a name filter, "Show as tree" or "Show as list", and sorting by CPU, Memory, Disk activity (I/O on Windows) or GPU. CPU is the share of the whole PC. A Service column names the Windows service a process hosts. I/O on Windows includes disk, network and device transfers. Right-click a row, or press Shift+F10 or the Menu key, to copy the name, PID or path, open the file location, end the process, or stop or restart its service |
 | Temperatures | Temperatures grouped into CPU / motherboard, GPU, Drives and Battery panels; Drives and Battery appear only when your PC reports them |
 | Storage | What uses the space on each drive, with actions to clean it up. See [Storage](#storage) |
@@ -37,11 +38,42 @@ Tabs:
 
 ![Resources, Waiting tab with a card for each kind of wait](images/resources-waiting.png)
 
+![Resources, Memory tab with the grid, legend and table](images/resources-memory.png)
+
 On Windows, CPU temperature comes from the thermal zones your PC firmware reports. This is a coarse board reading rather than the processor die temperature, and it needs no driver. Many desktops report no zone or a fixed value, and the Temperatures tab then shows that no temperature is available. GPU temperature comes from the graphics driver for any vendor that reports it (the same reading Task Manager shows); a GPU whose driver reports none shows as unknown. Drive temperatures come from the storage driver that ships with Windows and are shown for SSD and NVMe drives only; hard disks are never polled so they can still spin down, and virtual disks or some USB enclosures that do not report a temperature are left out. Each drive is read about every 30 seconds.
 
 When the CPU panel has no temperature on Windows, the tab gives the specific reason and, where Arcane Uplink can fix it, one button. **Check again** asks the service to look at the sensor right away and shows the time and result of the check, and a **Details** block lists what was found with a Copy button. See [CPU temperature driver (Windows)](privacy-and-permissions.md#cpu-temperature-driver-windows).
 
 ![Resources, Temperatures tab explaining how to enable the CPU temperature](images/pawnio-how-to-enable.png)
+
+### Memory
+
+The Memory tab shows how your RAM is used. A grid of rounded squares fills with colour, and each square stands for the same amount of memory: total RAM divided by the number of squares. A legend above the grid names the seven categories and their colours.
+
+| Category | What it counts |
+|---|---|
+| Kernel | Memory the operating system itself holds, such as the System, Registry and Memory Compression processes on Windows |
+| System | Operating system processes |
+| Services | Background services, grouped by service name |
+| Apps | Everything you run, grouped by app |
+| Shared/unaccounted | Memory that no single process owns, such as pages shared between processes, and the memory of processes not listed in the table |
+| Cache/standby | Memory holding data that can be dropped when something else needs it |
+| Free | Memory nothing uses |
+
+Hover a square to see its category, size, share of total memory, the number of processes behind it and the three largest contributors. The grid animates as readings change; with Reduced motion on, it updates without animation.
+
+The categories add up to your total RAM, so they differ from the "used" figure on the Overview tab. Pages that several processes share are counted once, under Shared/unaccounted, instead of once per process.
+
+The table below lists the same memory by name, largest first, with the columns Name, Category, Memory, % of total and Processes. It shows the 1000 largest processes, and a note says so when more ran. The memory of the rest is counted as Shared/unaccounted. A service too old to report memory shows "Update the service".
+
+### Network and GPU by app
+
+Two more charts on the History tab break use down by app, as stacked bars with the busiest apps and "Other" for the rest.
+
+- **Network by app** shows network traffic per app for the last 14 days. A longer range shows an empty state. It does not depend on the per-app recording setting. A service too old for it shows "Update the service"
+- **GPU by app** has a **Utilisation** / **Memory** switch. Utilisation shows GPU use per app. Memory shows dedicated GPU memory summed per app
+
+On Windows, per-app GPU memory can over-report (see Microsoft KB4490156), so the values are scaled down until the apps together do not exceed the adapter's dedicated memory in use. The chart help says so. On Linux, per-app GPU use needs a driver that exposes DRM fdinfo, such as amdgpu or i915. With the proprietary NVIDIA driver the chart shows "Per-app GPU usage is unavailable on this driver".
 
 ### Storage
 
