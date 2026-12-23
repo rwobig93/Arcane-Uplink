@@ -89,6 +89,12 @@ Reachability added `reachability/common/scheduler.rs` to the frozen `common` dir
 - Linux reads system PSI, else the agent's own cgroup v2 PSI, else reports `pressure_requires`. System-wide CPU `full` is dropped (undefined, reported as zero by the kernel since 5.13).
 - `resources/linux/cgroup.rs` was removed; per-unit pressure is not read.
 
+### Amendment: memory breakdown
+
+- Wire, appended: `ReadCommand::MemoryBreakdown` and `Response::MemoryBreakdown(MemoryBreakdown)`. `MemoryBreakdown` is `#[serde(default)]`: `total` in bytes, every other figure `Option<u64>` bytes (`None` where the OS or the service's privileges do not expose it). No `PROTOCOL_VERSION` bump; an older service answers `BadRequest`. Wire bytes pinned in `crates/uplink-proto/tests/golden_frames.rs`.
+- `uplink-proto/src/resources/memory_allocation.rs` (`allocate`, `MemoryAllocation`, `MemoryCategory`, `ProcessMemory`) is the only definition of how a breakdown and per-category process sums become the seven Memory tab categories; they always sum to `total`. Both OSes and the app use it unchanged; change it only through a contracts update.
+- `MemoryBreakdownSource` (in `resources/service.rs`, not the frozen `common`) is the per-OS reader. The service reads it on `spawn_blocking` only when asked and reuses a breakdown younger than 1 s. Windows: `resources/windows/memory.rs`. Elsewhere a totals-only reader (total and free) answers until an OS reader replaces it.
+
 ## Shared pillars with two OS implementations (installs, network)
 
 - `installs/service.rs` and `network/service.rs` are cfg-dispatch files written by the contracts step. They call `platform::build(ctx, store)`, where `platform` is `windows` or `linux`.

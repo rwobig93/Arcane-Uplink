@@ -12,9 +12,9 @@ use uplink_proto::query::SeriesPoint;
 use uplink_proto::resources::{
     Command, ConfigureCommand, CpuSensorFacts, CpuSensorRemedy, CpuSensorState, CpuSensorStatus,
     CpuStats, CpuTempCause, DiskStats, EffectiveLinkSpeed, Event, GpuStats, InterfaceStats,
-    LoadAverage, MemoryStats, PressureDetail, PressureResource, PressureSource, PressureStats,
-    PressureWindows, ProcessHistory, ProcessHistoryApp, ProcessHistoryQuery, ProcessIoScope,
-    ProcessSort, ProcessStats, ReadCommand, ResourceCapabilities, ResourceSettings,
+    LoadAverage, MemoryBreakdown, MemoryStats, PressureDetail, PressureResource, PressureSource,
+    PressureStats, PressureWindows, ProcessHistory, ProcessHistoryApp, ProcessHistoryQuery,
+    ProcessIoScope, ProcessSort, ProcessStats, ReadCommand, ResourceCapabilities, ResourceSettings,
     ResourceSnapshot, Response, SeriesDescriptor, SeriesHistory, SeriesKey, SmartHealth,
     SystemStats, TemperatureKind, TemperatureReading, Topic, UsageMetric, WindowsPressureFacts,
 };
@@ -169,6 +169,26 @@ fn pressure_at(ts: i64) -> PressureStats {
                 busiest_disk_busy_pct: Some(DISK_BUSY.percent_at(ts)),
             }),
         }),
+    }
+}
+
+/// A Windows-shaped breakdown consistent with the snapshot's memory figures.
+fn memory_breakdown_at(ts: i64) -> MemoryBreakdown {
+    let total = 32 * GIB;
+    let used = (MEMORY_USED.at(ts) * GIB as f64) as u64;
+    let available = total - used;
+    let modified = GIB / 4;
+    let free = available / 4;
+    MemoryBreakdown {
+        total,
+        free: Some(free),
+        cache_standby: Some(available - free - modified),
+        modified: Some(modified),
+        compressed: Some(GIB / 2),
+        kernel_paged: Some(GIB * 3 / 4),
+        kernel_nonpaged: Some(GIB * 3 / 8),
+        sampled_unix_ms: ts,
+        ..MemoryBreakdown::default()
     }
 }
 
@@ -466,6 +486,9 @@ impl PillarBackend for DemoResources {
                     .validate()
                     .map_err(|message| RemoteError::new(ErrorCode::BadRequest, message))?;
                 Ok(Response::ProcessHistory(process_history(&query)))
+            }
+            Command::Read(ReadCommand::MemoryBreakdown) => {
+                Ok(Response::MemoryBreakdown(memory_breakdown_at(now)))
             }
             Command::Configure(ConfigureCommand::SetSettings(settings)) => {
                 settings

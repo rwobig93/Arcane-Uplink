@@ -25,6 +25,10 @@ Every change inside a protocol version is additive, as the append-only rules in 
 - New enum variants go last. An older peer cannot decode a variant it does not know, so a new variant must only reach a peer that asked for it (a reply to a new command), or be filtered for older peers in `compat.rs`, or use a type that already decodes unknown values (`EventKind::Other`).
 - New commands and pillars need no shim. An older service answers a new pillar with `UnknownPillar`, which the app maps to "Update the Arcane Uplink service to use this", and a command it cannot decode with `BadRequest` ("The request was not understood. Make sure Arcane Uplink and its service are the same version, then try again.", in `crates/uplink-agent/src/dispatch.rs` since 0.5.0).
 
+## Additive changes within version 3
+
+- `resources` `ReadCommand::MemoryBreakdown` and `Response::MemoryBreakdown(MemoryBreakdown)`, appended last. The reply only reaches a peer that sent the command, and an older service answers the command with `BadRequest`, so no version bump or `compat.rs` filter is needed. Golden frames `memory_breakdown_request` and `memory_breakdown_reply` pin the bytes.
+
 ## Bumping the version
 
 Bump `PROTOCOL_VERSION` only when a change cannot be made additive, or when the service would send a value the previous version cannot decode in a reply it did not ask for (3 was bumped for the new `ResourceMetric` variants in the `ListSeries` reply).

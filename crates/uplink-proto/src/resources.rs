@@ -77,6 +77,9 @@ pub enum ReadCommand {
     ProbeCpuSensor,
     /// Per-app usage history ([`Response::ProcessHistory`]). Appended.
     ProcessHistory(ProcessHistoryQuery),
+    /// System memory split by what holds it ([`Response::MemoryBreakdown`]),
+    /// read when asked. Appended; an older service answers `BadRequest`.
+    MemoryBreakdown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -95,6 +98,8 @@ pub enum Response {
     CpuSensor(CpuSensorStatus),
     /// Appended.
     ProcessHistory(ProcessHistory),
+    /// Appended.
+    MemoryBreakdown(MemoryBreakdown),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1065,6 +1070,46 @@ impl ResourceSettings {
         Ok(())
     }
 }
+
+/// System memory split by what holds it, answered by
+/// [`ReadCommand::MemoryBreakdown`]. Every figure is bytes; `None` means this
+/// OS, or the service's privileges, do not expose it. The figures overlap
+/// (the compressed store is kernel memory, for one), so they are not meant to
+/// be summed: [`memory_allocation::allocate`] turns them into categories that
+/// add up to `total`. Appended; the struct-level `#[serde(default)]` lets a
+/// later field decode from an older service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryBreakdown {
+    /// Physical memory the OS manages, which is slightly less than installed.
+    pub total: u64,
+    /// Pages holding nothing: Windows free and zeroed lists, Linux `MemFree`.
+    pub free: Option<u64>,
+    /// Anonymous process memory where the OS reports it as one figure.
+    pub apps_private: Option<u64>,
+    /// Clean cached pages that can be reused without I/O: Windows standby
+    /// lists, Linux page cache without shared memory.
+    pub cache_standby: Option<u64>,
+    /// Dirty pages waiting to be written out (Windows modified lists).
+    pub modified: Option<u64>,
+    /// The compressed store. On Windows this is the Memory Compression
+    /// process's working set, which the allocation already counts as Kernel.
+    pub compressed: Option<u64>,
+    pub kernel_paged: Option<u64>,
+    pub kernel_nonpaged: Option<u64>,
+    /// Kernel memory outside the pools: slab, kernel stacks, page tables and
+    /// vmalloc on Linux.
+    pub kernel_other: Option<u64>,
+    /// Shared memory (Linux `Shmem`). Informational.
+    pub shared: Option<u64>,
+    /// Memory reserved for huge pages. Informational.
+    pub hugepages: Option<u64>,
+    pub sampled_unix_ms: UnixMs,
+}
+
+pub mod memory_allocation;
+
+pub use memory_allocation::{allocate, MemoryAllocation, MemoryCategory, ProcessMemory};
 
 impl PillarCommand for Command {
     const PILLAR: &'static str = PILLAR;

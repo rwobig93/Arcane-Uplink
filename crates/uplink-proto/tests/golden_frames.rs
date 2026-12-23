@@ -20,16 +20,19 @@ use uplink_proto::handshake::{
     evaluate_client_hello, ClientHello, ServerHello, PREVIOUS_PROTOCOL_VERSION, PROTOCOL_VERSION,
     SUPPORTED_PROTOCOL_VERSIONS,
 };
-use uplink_proto::resources::{self, ResourceMetric, SeriesDescriptor, SeriesKey};
+use uplink_proto::resources::{self, MemoryBreakdown, ResourceMetric, SeriesDescriptor, SeriesKey};
 
-/// The frames each version's fixtures hold.
-const FRAMES: [&str; 6] = [
+/// The frames the current version's fixtures hold: the six the previous
+/// version's fixtures hold, then frames of commands appended since.
+const FRAMES: [&str; 8] = [
     "client_hello",
     "server_hello",
     "read_request",
     "read_reply",
     "event_push",
     "configure_request",
+    "memory_breakdown_request",
+    "memory_breakdown_reply",
 ];
 
 fn fixture_dir(version: u16) -> PathBuf {
@@ -70,6 +73,24 @@ fn current_series() -> resources::Response {
     ])
 }
 
+/// A Windows breakdown: Linux-only figures are absent.
+fn memory_breakdown() -> MemoryBreakdown {
+    MemoryBreakdown {
+        total: 34_216_591_360,
+        free: Some(6_442_450_944),
+        apps_private: None,
+        cache_standby: Some(12_884_901_888),
+        modified: Some(268_435_456),
+        compressed: Some(536_870_912),
+        kernel_paged: Some(805_306_368),
+        kernel_nonpaged: Some(402_653_184),
+        kernel_other: None,
+        shared: None,
+        hugepages: None,
+        sampled_unix_ms: 1_765_620_000_000,
+    }
+}
+
 fn reply_body(envelope: &Envelope) -> &[u8] {
     match &envelope.message {
         Message::Response(Response::Ok { body }) => body,
@@ -101,6 +122,7 @@ fn current_frames() -> Vec<Vec<u8>> {
         EntityExclusion::new("app-1", "Code.exe", Some(r"C:\Apps\Code.exe".into())),
     );
     let configure = events::Command::Configure(events::ConfigureCommand::SetSettings(settings));
+    let memory = resources::Command::Read(resources::ReadCommand::MemoryBreakdown);
     vec![
         encode(&ClientHello::new("uplink-ui")),
         encode(&ServerHello::Accepted {
@@ -127,6 +149,16 @@ fn current_frames() -> Vec<Vec<u8>> {
         encode(&Envelope::new(
             2,
             Message::Request(Request::from_command(&configure).unwrap()),
+        )),
+        encode(&Envelope::new(
+            3,
+            Message::Request(Request::from_command(&memory).unwrap()),
+        )),
+        encode(&Envelope::new(
+            3,
+            Message::Response(Response::Ok {
+                body: encode(&resources::Response::MemoryBreakdown(memory_breakdown())),
+            }),
         )),
     ]
 }
@@ -222,6 +254,50 @@ fn previous_version_frames_decode_with_the_current_types() {
         }
         other => panic!("expected event settings, got {other:?}"),
     }
+}
+
+#[test]
+fn memory_breakdown_frames_decode_to_the_appended_types() {
+    let current = PROTOCOL_VERSION;
+    let request: Envelope =
+        FrameCodec::decode(&fixture(current, "memory_breakdown_request")).unwrap();
+    let Message::Request(request) = request.message else {
+        panic!("expected a request");
+    };
+    assert_eq!(request.pillar, resources::PILLAR);
+    assert_eq!(
+        FrameCodec::decode::<resources::Command>(&request.body).unwrap(),
+        resources::Command::Read(resources::ReadCommand::MemoryBreakdown)
+    );
+
+    let reply: Envelope = FrameCodec::decode(&fixture(current, "memory_breakdown_reply")).unwrap();
+    assert_eq!(
+        FrameCodec::decode::<resources::Response>(reply_body(&reply)).unwrap(),
+        resources::Response::MemoryBreakdown(memory_breakdown())
+    );
+}
+
+/// A breakdown with only some figures (a Linux service before it reads
+/// `/proc/meminfo` in full) decodes with the rest absent.
+#[test]
+fn a_partial_memory_breakdown_decodes_with_absent_figures() {
+    #[derive(serde::Serialize)]
+    struct Partial {
+        total: u64,
+        free: Option<u64>,
+    }
+    let body = encode(&Partial {
+        total: 8_000,
+        free: Some(6_000),
+    });
+    assert_eq!(
+        FrameCodec::decode::<MemoryBreakdown>(&body).unwrap(),
+        MemoryBreakdown {
+            total: 8_000,
+            free: Some(6_000),
+            ..MemoryBreakdown::default()
+        }
+    );
 }
 
 /// A series list sent to a previous-version peer is byte for byte what the

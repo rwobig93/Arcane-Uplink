@@ -24,8 +24,8 @@ use uplink_core::time::now_unix_ms;
 use uplink_proto::alerts::AlertInput;
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::resources::{
-    Command, ConfigureCommand, CpuSensorStatus, Event, ProcessIoScope, ReadCommand,
-    ResourceSettings, ResourceSnapshot, Response, SeriesHistory, SeriesKey, Topic,
+    Command, ConfigureCommand, CpuSensorStatus, Event, MemoryBreakdown, ProcessIoScope,
+    ReadCommand, ResourceSettings, ResourceSnapshot, Response, SeriesHistory, SeriesKey, Topic,
     MAX_PROCESS_LIMIT, MIN_SAMPLE_INTERVAL_MS, PILLAR,
 };
 
@@ -86,6 +86,8 @@ struct ResourceRuntime {
     /// The last forced CPU sensor probe, so a caller that loops on
     /// [`ReadCommand::ProbeCpuSensor`] cannot make the agent hammer the driver.
     cpu_probe: Mutex<Option<(Instant, CpuSensorStatus)>>,
+    /// Answers [`ReadCommand::MemoryBreakdown`]; read only when asked.
+    memory: Mutex<MemoryBreakdownCache>,
     /// Series names already formatted, so a steady-state tick formats none.
     series_names: Mutex<SeriesNames>,
 }
@@ -105,6 +107,39 @@ impl SeriesNames {
 
 /// A probe requested within this window of the previous forced probe gets that probe's status.
 const CPU_PROBE_COALESCE: Duration = Duration::from_secs(2);
+
+/// A memory breakdown answers repeated reads for this long.
+const MEMORY_BREAKDOWN_TTL: Duration = Duration::from_secs(1);
+
+/// Per-OS reader of the system [`MemoryBreakdown`]. Blocking; the service
+/// calls it on `spawn_blocking`. Absent figures are `None`, never an error.
+pub trait MemoryBreakdownSource: Send {
+    fn read(&mut self) -> MemoryBreakdown;
+}
+
+/// The last breakdown read, reused while younger than the TTL so a UI that
+/// polls from several views reads the OS once.
+struct MemoryBreakdownCache {
+    source: Box<dyn MemoryBreakdownSource>,
+    last: Option<(Instant, MemoryBreakdown)>,
+}
+
+impl MemoryBreakdownCache {
+    fn new(source: Box<dyn MemoryBreakdownSource>) -> Self {
+        Self { source, last: None }
+    }
+
+    fn read(&mut self, ttl: Duration) -> MemoryBreakdown {
+        if let Some((at, breakdown)) = self.last {
+            if at.elapsed() < ttl {
+                return breakdown;
+            }
+        }
+        let breakdown = self.source.read();
+        self.last = Some((Instant::now(), breakdown));
+        breakdown
+    }
+}
 
 #[derive(Clone, Copy)]
 struct LatestMeta {
@@ -160,6 +195,7 @@ impl ResourceRuntime {
             usage_task: Mutex::new(None),
             process_subscribers: AtomicUsize::new(0),
             cpu_probe: Mutex::new(None),
+            memory: Mutex::new(MemoryBreakdownCache::new(platform_memory_source())),
             series_names: Mutex::default(),
         })
     }
@@ -405,6 +441,14 @@ impl ResourceRuntime {
         .map_err(|err| RemoteError::new(ErrorCode::Internal, err.to_string()))?
     }
 
+    async fn memory_breakdown(self: &Arc<Self>) -> Result<MemoryBreakdown, RemoteError> {
+        let this = self.clone();
+        // The lock is held across the read so concurrent callers share it.
+        tokio::task::spawn_blocking(move || this.memory.lock().read(MEMORY_BREAKDOWN_TTL))
+            .await
+            .map_err(|err| RemoteError::new(ErrorCode::Internal, err.to_string()))
+    }
+
     /// Spawns the sampling loop if it isn't already running. Idempotent, and
     /// called from both [`Collector::start`] (privileged agent lifecycle)
     /// and every [`RuntimeBackend`] command/subscription (degraded in-process
@@ -572,6 +616,9 @@ impl PillarBackend for RuntimeBackend {
             Command::Read(ReadCommand::ProbeCpuSensor) => Ok(Response::CpuSensor(
                 runtime.probe_cpu_sensor(CPU_PROBE_COALESCE).await?,
             )),
+            Command::Read(ReadCommand::MemoryBreakdown) => {
+                Ok(Response::MemoryBreakdown(runtime.memory_breakdown().await?))
+            }
             Command::Configure(ConfigureCommand::SetSettings(mut settings)) => {
                 settings.sample_interval_ms =
                     settings.sample_interval_ms.max(MIN_SAMPLE_INTERVAL_MS);
@@ -669,6 +716,35 @@ fn platform_sampler(
     _ctx: &PillarBuildContext,
 ) -> Result<(Box<dyn ResourceSampler>, &'static str), BuildError> {
     Err(BuildError::UnsupportedPlatform)
+}
+
+#[cfg(target_os = "windows")]
+fn platform_memory_source() -> Box<dyn MemoryBreakdownSource> {
+    Box::new(super::windows::WindowsMemoryBreakdown::new())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn platform_memory_source() -> Box<dyn MemoryBreakdownSource> {
+    Box::new(TotalsOnlyMemory(None))
+}
+
+/// Total and free memory only, so the command answers where no OS reader
+/// fills the rest of the breakdown.
+#[cfg(not(target_os = "windows"))]
+struct TotalsOnlyMemory(Option<sysinfo::System>);
+
+#[cfg(not(target_os = "windows"))]
+impl MemoryBreakdownSource for TotalsOnlyMemory {
+    fn read(&mut self) -> MemoryBreakdown {
+        let system = self.0.get_or_insert_with(sysinfo::System::new);
+        system.refresh_memory();
+        MemoryBreakdown {
+            total: system.total_memory(),
+            free: Some(system.free_memory()),
+            sampled_unix_ms: now_unix_ms(),
+            ..MemoryBreakdown::default()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -856,6 +932,69 @@ mod tests {
             }),
             "resources.test",
         )
+    }
+
+    /// Answers with a breakdown whose `total` is the number of reads so far.
+    struct CountingMemory(Arc<AtomicU32>);
+
+    impl MemoryBreakdownSource for CountingMemory {
+        fn read(&mut self) -> MemoryBreakdown {
+            let reads = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            MemoryBreakdown {
+                total: u64::from(reads),
+                free: Some(1),
+                ..MemoryBreakdown::default()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_breakdown_reads_within_a_second_share_one_read() {
+        let probes = Arc::new(AtomicU32::new(0));
+        let runtime = probing_runtime(&probes, true);
+        let reads = Arc::new(AtomicU32::new(0));
+        *runtime.memory.lock() = MemoryBreakdownCache::new(Box::new(CountingMemory(reads.clone())));
+        let backend = RuntimeBackend(runtime.clone());
+        let ctx = BackendContext::in_process();
+        let ask = || backend.handle(Command::Read(ReadCommand::MemoryBreakdown), &ctx);
+
+        let first = ask().await.expect("breakdown");
+        let second = ask().await.expect("breakdown");
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        let Response::MemoryBreakdown(breakdown) = first else {
+            panic!("expected a memory breakdown, got {first:?}");
+        };
+        assert_eq!(breakdown.total, 1);
+        assert_eq!(second, Response::MemoryBreakdown(breakdown));
+    }
+
+    #[test]
+    fn an_expired_memory_breakdown_is_read_again() {
+        let reads = Arc::new(AtomicU32::new(0));
+        let mut cache = MemoryBreakdownCache::new(Box::new(CountingMemory(reads.clone())));
+        assert_eq!(cache.read(Duration::from_secs(60)).total, 1);
+        assert_eq!(cache.read(Duration::from_secs(60)).total, 1);
+        assert_eq!(cache.read(Duration::ZERO).total, 2);
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn the_platform_memory_breakdown_answers_the_command() {
+        let probes = Arc::new(AtomicU32::new(0));
+        let backend = RuntimeBackend(probing_runtime(&probes, true));
+        let reply = backend
+            .handle(
+                Command::Read(ReadCommand::MemoryBreakdown),
+                &BackendContext::in_process(),
+            )
+            .await
+            .expect("breakdown");
+        let Response::MemoryBreakdown(breakdown) = reply else {
+            panic!("expected a memory breakdown, got {reply:?}");
+        };
+        assert!(breakdown.total > 0);
+        assert!(breakdown.kernel_paged.is_some());
     }
 
     #[tokio::test]
