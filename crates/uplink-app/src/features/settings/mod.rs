@@ -9,6 +9,7 @@ pub mod appearance;
 mod client;
 mod compact;
 mod data;
+mod excluded;
 mod form;
 mod general;
 mod hardware;
@@ -91,6 +92,7 @@ pub struct State {
     client: SettingsClient,
     appearance: appearance::State,
     data: data::State,
+    excluded: excluded::State,
     location: location::State,
     lookups: lookups::State,
     hardware: hardware::State,
@@ -108,6 +110,7 @@ pub enum Message {
     Appearance(appearance::Message),
     Updates(Box<updates::Message>),
     Data(data::Message),
+    Excluded(excluded::Message),
     Location(location::Message),
     Lookups(lookups::Message),
     Hardware(hardware::Message),
@@ -128,6 +131,7 @@ impl State {
             client: SettingsClient::new(ctx.host.clone()),
             appearance: appearance::State::new(ctx),
             data: data::State::default(),
+            excluded: excluded::State::new(ctx),
             location: location::State::default(),
             lookups: lookups::State::default(),
             hardware: hardware::State::default(),
@@ -165,6 +169,9 @@ impl State {
             Message::Updates(_) => {}
             Message::Data(m) => {
                 return self.data.update(m, &self.client, ctx).map(Message::Data);
+            }
+            Message::Excluded(m) => {
+                return self.excluded.update(m, ctx).map(Message::Excluded);
             }
             Message::Location(m) => return self.location.update(m, ctx).map(Message::Location),
             Message::Hardware(m) => {
@@ -211,6 +218,7 @@ impl State {
             ]),
             Tab::Service => self.local_api.load(&self.client).map(Message::LocalApi),
             Tab::Data => self.data.load(&self.client).map(Message::Data),
+            Tab::Notifications => self.excluded.load(&ctx.connection).map(Message::Excluded),
             Tab::Os => {
                 self.startup.refresh(ctx);
                 self.startup.detect_tray_host().map(Message::Startup)
@@ -248,7 +256,7 @@ impl State {
                 self.location
                     .wrap_help(page, ctx, Message::Location(location::Message::CloseHelp))
             }
-            Tab::Notifications => scroll_page(notifications_view(ctx), p),
+            Tab::Notifications => scroll_page(notifications_view(self, ctx), p),
             Tab::Service => scroll_page(
                 column![
                     self.agent.view(ctx).map(Message::Agent),
@@ -324,7 +332,7 @@ fn entered(key: &(bool, bool)) -> impl Stream<Item = Message> + use<> {
     first.chain(stream::pending())
 }
 
-fn notifications_view<'a>(ctx: &ViewCtx) -> Element<'a, Message> {
+fn notifications_view<'a>(state: &State, ctx: &ViewCtx) -> Element<'a, Message> {
     let p = ctx.palette;
     let system = panel(
         "System notifications",
@@ -362,7 +370,8 @@ fn notifications_view<'a>(ctx: &ViewCtx) -> Element<'a, Message> {
         .spacing(10),
         p,
     );
-    column![system, channels].spacing(16).into()
+    let excluded = state.excluded.view(ctx).map(Message::Excluded);
+    column![system, excluded, channels].spacing(16).into()
 }
 
 #[cfg(test)]

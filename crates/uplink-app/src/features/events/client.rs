@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use uplink_host::ipc::HostHandle;
 use uplink_proto::events::{
-    Command, ConfigureCommand, Event, EventListQuery, EventRecord, EventSettings, ReadCommand,
-    Response, Topic, WatchGuard, PILLAR,
+    Command, ConfigureCommand, Event, EventKind, EventListQuery, EventRecord, EventSettings,
+    ExcludedMode, ReadCommand, Response, Topic, WatchGuard, PILLAR,
 };
 
 pub use crate::client::Failure;
@@ -77,6 +77,21 @@ impl EventsClient {
         )
     }
 
+    /// Sets what an exclusion does to the events it matches, from the settings as the service
+    /// stores them now. Takes the privileged route while a System file changed exclusion exists.
+    pub async fn set_excluded_mode(self, mode: ExcludedMode) -> Result<EventSettings, Failure> {
+        let current = self.clone().settings().await?;
+        match ModeChange::plan(current, mode) {
+            ModeChange::Settings(settings) => self.set_settings(settings).await,
+            ModeChange::Privileged(guard) => self.set_watch_paths(guard).await,
+        }
+    }
+
+    /// Whether changing the excluded mode of `settings` needs administrator approval.
+    pub fn mode_change_needs_approval(settings: &EventSettings) -> bool {
+        ModeChange::needs_approval(settings)
+    }
+
     /// Opens an events topic for `owner`; `None` means it failed (already logged).
     pub fn subscribe(&self, owner: &str, topic: &Topic) -> Option<u64> {
         self.pillar.subscription_id(owner, topic)
@@ -91,6 +106,36 @@ impl EventsClient {
             Response::Ack => Ok(()),
             other => Err(Failure::unexpected(PILLAR, &other)),
         }
+    }
+}
+
+/// The request that changes the excluded mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModeChange {
+    /// `SetSettings` with the stored settings and the new mode.
+    Settings(EventSettings),
+    /// `SetWatchPaths` carrying the mode alone; the service refuses a mode change in
+    /// `SetSettings` while System file changed has exclusions.
+    Privileged(WatchGuard),
+}
+
+impl ModeChange {
+    pub fn plan(mut current: EventSettings, mode: ExcludedMode) -> Self {
+        if Self::needs_approval(&current) {
+            return Self::Privileged(WatchGuard {
+                excluded_mode: Some(mode),
+                ..WatchGuard::default()
+            });
+        }
+        current.excluded_mode = mode;
+        Self::Settings(current)
+    }
+
+    /// Whether a mode change has to be approved by an administrator.
+    pub fn needs_approval(settings: &EventSettings) -> bool {
+        !settings
+            .exclusions_for(&EventKind::SystemFileChanged)
+            .is_empty()
     }
 }
 
@@ -117,6 +162,39 @@ mod tests {
         assert_eq!(
             stored_settings(Response::Ack),
             Err(Failure::UnexpectedReply)
+        );
+    }
+
+    fn with_system_file_exclusion() -> EventSettings {
+        EventSettings::default().with_exclusion(
+            &EventKind::SystemFileChanged,
+            uplink_proto::events::EntityExclusion::new("C:\\Windows\\a.dll", "a.dll", None),
+        )
+    }
+
+    #[test]
+    fn without_system_file_exclusions_the_mode_goes_through_set_settings_alone() {
+        let current = EventSettings::default();
+        let ModeChange::Settings(sent) = ModeChange::plan(current.clone(), ExcludedMode::Ignore)
+        else {
+            panic!("expected SetSettings");
+        };
+        assert_eq!(sent.excluded_mode, ExcludedMode::Ignore);
+        let mut expected = current;
+        expected.excluded_mode = ExcludedMode::Ignore;
+        assert_eq!(sent, expected);
+    }
+
+    #[test]
+    fn with_system_file_exclusions_only_the_mode_goes_through_set_watch_paths() {
+        let current = with_system_file_exclusion();
+        assert!(ModeChange::needs_approval(&current));
+        assert_eq!(
+            ModeChange::plan(current, ExcludedMode::Ignore),
+            ModeChange::Privileged(WatchGuard {
+                excluded_mode: Some(ExcludedMode::Ignore),
+                ..WatchGuard::default()
+            })
         );
     }
 

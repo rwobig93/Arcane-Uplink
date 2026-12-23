@@ -37,7 +37,40 @@ const RESTART_UPTIME_SLACK_SECS: u64 = 2;
 const FAILED_PROBE_SECS: u64 = 5;
 /// First service version that understands the restart command. A feature gate on the
 /// service's release version, independent of the protocol version the handshake negotiates.
-const RESTART_MIN_VERSION: (u32, u32, u32) = (0, 1, 0);
+const RESTART_MIN_VERSION: ServiceVersion = ServiceVersion::new(0, 1, 0);
+/// First service version that understands exclusion patterns and the excluded mode.
+pub const EXCLUSION_PATTERNS_MIN_VERSION: ServiceVersion = ServiceVersion::new(1, 3, 0);
+
+/// The release version a service reports, for feature gates that are independent of the
+/// protocol version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ServiceVersion(u32, u32, u32);
+
+impl ServiceVersion {
+    pub const fn new(major: u32, minor: u32, patch: u32) -> Self {
+        Self(major, minor, patch)
+    }
+
+    /// Reads `major.minor.patch`, ignoring any pre-release or build suffix; a part that does
+    /// not parse counts as 0.
+    pub fn parse(version: &str) -> Self {
+        let mut parts = version
+            .split(['-', '+'])
+            .next()
+            .unwrap_or_default()
+            .split('.')
+            .map(|part| part.parse::<u32>().unwrap_or(0));
+        Self(
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+        )
+    }
+
+    pub fn at_least(self, minimum: Self) -> bool {
+        self >= minimum
+    }
+}
 
 /// What the app currently sees of the restarting service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,18 +120,7 @@ pub enum RestartOutcome {
 impl RestartPhase {
     /// Whether the connected service is new enough to restart itself.
     pub fn version_supported(agent_version: &str) -> bool {
-        let mut parts = agent_version
-            .split(['-', '+'])
-            .next()
-            .unwrap_or_default()
-            .split('.')
-            .map(|part| part.parse::<u32>().unwrap_or(0));
-        let version = (
-            parts.next().unwrap_or(0),
-            parts.next().unwrap_or(0),
-            parts.next().unwrap_or(0),
-        );
-        version >= RESTART_MIN_VERSION
+        ServiceVersion::parse(agent_version).at_least(RESTART_MIN_VERSION)
     }
 
     /// Whether the restart button can be pressed.
@@ -864,6 +886,9 @@ mod tests {
         );
         assert_eq!(phase, RestartPhase::Unsupported);
         assert!(RestartPhase::version_supported("0.1.0"));
+        assert!(ServiceVersion::parse("1.3.0-rc.1+build").at_least(ServiceVersion::new(1, 3, 0)));
+        assert!(!ServiceVersion::parse("1.2.9").at_least(ServiceVersion::new(1, 3, 0)));
+        assert!(ServiceVersion::parse("2").at_least(ServiceVersion::new(1, 3, 0)));
         assert!(RestartPhase::version_supported("1.2.3-beta+5"));
         assert!(!RestartPhase::version_supported("0.0.9"));
     }
