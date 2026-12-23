@@ -17,3 +17,5 @@ Verified on the Windows dev machine during the iced migration (2026-12).
 - Docker cache volumes per check: `arcane-uplink-linux-target`, `arcane-uplink-cargo-registry`, `arcane-uplink-rustup` (verify), `arcane-uplink-net-linux-*` (test-network-linux), `arcane-uplink-reachability-*` (test-reachability-netns), `uplink-installs-linux-target` (test-installs-linux).
 - rustls: the agent links both aws-lc-rs (reqwest) and ring (lettre), so `ClientConfig::builder()` panics; always use `builder_with_provider`.
 - `-p uplink-collectors` alone on Linux needs `once_cell/std` (hickory-proto enables `critical-section` without a provider); full workspace builds hide this.
+- No python on this Windows host (WindowsApps stub); use `uv run --no-project --with pyyaml python scripts/ci/check-gitlab-ci.py`.
+- `cargo check -p uplink-collectors --tests --target x86_64-unknown-linux-gnu` works on the Windows host and type-checks Linux-only collector code.

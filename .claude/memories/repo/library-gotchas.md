@@ -38,6 +38,7 @@ Hard-won facts about third-party libraries this repo uses, confirmed against the
 - Chart time labels are UTC until a local offset source exists (`ChartState::with_time_axis(TimeAxis::new(offset))`).
 - `DesktopLayer::attach/detach(RawWindowHandle)` must run on the window's own thread; on Wayland the on-desktop widget mode is unavailable.
 - One pending redraw time per window: `RedrawRequest::At` replaces the slot (`iced_winit-0.14.1/src/window.rs:205`), so `iced::widget::tooltip` arming `request_redraw_at(now + delay)` from a mouse event pushes back an animation's sooner frame request (the effects scene stalled for the 450 ms tooltip delay). Wake early from mouse events and schedule later wakes from redraw events; `kit/hover_label.rs` does this and `kit::tooltip::Tooltip` is built on it. Avoid `iced::widget::tooltip`; callers without a palette use `HoverLabel::styled`.
+- A paced canvas whose cache key holds `clock.now()` rebuilds every frame; while a continuous scroll is the only motion, key it on a quantised pixel offset (`SparkKey.scroll_step`, `SCROLL_STEP` in `kit/sparkline.rs`).
 
 ## wgpu / cargo
 - If `wgpu-hal` fails to compile with E0308/E0277, pin `gpu-allocator`: `cargo update -p gpu-allocator --precise 0.27.0`. Never run a bare `cargo update`.
@@ -90,3 +91,32 @@ Hard-won facts about third-party libraries this repo uses, confirmed against the
 - `bpfel-unknown-none` (nightly-2026-11-25) exposes no `core::sync::atomic::AtomicU64`; use `core::intrinsics::atomic_xadd::<u64, u64, { AtomicOrdering::Relaxed }>` with the result unused. Relaxed + unused compiles to `lock *(u64 *)` (`BPF_XADD`, imm 0), accepted before 5.12; check with `llvm-objdump -d` that no `atomic_fetch_add` appears.
 - fexit `ctx.arg(n)` for an `int` return: the 64-bit slot is not sign-extended, so read it as `i32` (as `i64`, `-EAGAIN` becomes 2^32 - 11). Verified on WSL2 6.18.
 - Shared (non-per-CPU) map values are copied to userspace with plain `memcpy`, so a single u64 can in principle tear under concurrent atomic adds; per-CPU maps use `bpf_long_memcpy`. Not observed in the live suite.
+
+## GitHub REST API
+- GitHub GET `/releases/tags/{tag}` returns published releases only; find drafts in GET `/releases` (push access). `make_latest` is a string enum (`"true"`/`"false"`/`"legacy"`). Asset `digest` is `sha256:<hex>` or null.
+
+## Git Bash and fake tooling
+- Git Bash: arguments passed to a native Windows python are path-converted inconsistently (`--data-binary @/tmp/x` converted, `--header @/tmp/x` not); fakes must translate /tmp paths themselves.
+
+## wiremock
+- `MockServer` is pooled, so dropping it does not close the port; use a dead address such as `127.0.0.1:9` for a refused connection.
+
+## ferrisetw (Windows ETW)
+- ferrisetw 1.2 `try_parse::<uN>` checks only byte length and uses native-endian reads; `try_parse::<IpAddr>` requires an IPv4/IPv6 out-type. Test fakes with inherent methods named `u32`/`u64`/`string` shadow trait methods - use UFCS (`EventProperties::u32(&props, ..)`).
+
+## regex
+- `size_limit` caps the compiled NFA; Unicode `\w+` is ~50 KiB and `\w{50}` ~2.5 MiB, so bound user patterns with `RegexBuilder::size_limit`.
+
+## rustfmt
+- `cargo fmt -p` fails when a sibling file has a parse error and touches other files; for scoped formatting use `rustfmt --edition 2021 --config skip_children=true <files>`.
+
+## Event exclusions and settings
+- EventSettings stored with a SystemFileChanged exclusion loads without validation, but SetSettings/SetWatchPaths validate the full result; tests needing one in current settings save it with `settings.save_typed` and reload the hub.
+- ProcessStats with pid == 2 classifies as Kernel in `memory::model::classify`, so test fixtures need pids >= 10.
+
+## Windows memory counters
+- NtQuerySystemInformation(SystemMemoryListInformation=80) answered a non-elevated token without SeProfileSingleProcessPrivilege on Win11 26300 (phnt annotates the privilege on the set side). SYSTEM_MEMORY_LIST_INFORMATION (not in windows 0.62) is 22 ULONG_PTR (176 bytes x64): Zero, Free, Modified, ModifiedNoWrite, Bad, PageCountByPriority[8] (standby), RepurposedPagesByPriority[8], ModifiedPageCountPageFile. Reader enables the privilege only on STATUS_PRIVILEGE_NOT_HELD/ACCESS_DENIED.
+- PERFORMANCE_INFORMATION.SystemCache already includes the standby list; never add it to standby. GetPerformanceInfo needs the windows crate feature `Win32_System_ProcessStatus`.
+
+## Pillar client errors
+- `Failure::from(PillarError)` collapses BadRequest and Failed into Failure::Failed, so an old service rejecting a new command can only be recognised at the call site.
