@@ -31,6 +31,7 @@ const OTHER_LABEL: &str = "Other";
 
 pub const TURNED_OFF: &str = "Per-app history is turned off in Settings > Data storage";
 pub const NO_DATA: &str = "No per-app data recorded in this range";
+pub const GPU_UNAVAILABLE: &str = "Per-app GPU usage is unavailable on this driver";
 pub const OWN_PROCESSES_NOTE: &str =
     "Only processes of the Arcane Uplink service user report disk activity";
 pub const GPU_MEMORY_NOTE: &str = "Per-app GPU memory is dedicated usage summed per app. It can over-report on Windows (Microsoft KB4490156), so it is scaled down to keep the apps within the adapter-wide dedicated usage";
@@ -294,6 +295,8 @@ impl ProcessUsageChart {
                 Some(history) if !history.recording && self.companion != Companion::Network => {
                     Body::Message(TURNED_OFF.to_owned())
                 }
+                // The agent records no GPU rows when the driver exposes no per-process feed.
+                _ if self.companion == Companion::Gpu => Body::Message(GPU_UNAVAILABLE.to_owned()),
                 _ => Body::Message(NO_DATA.to_owned()),
             },
         }
@@ -589,7 +592,10 @@ mod tests {
     fn gpu_without_data_is_empty_and_an_older_service_asks_for_an_update() {
         let mut chart = ProcessUsageChart::new(Companion::Gpu);
         loaded(&mut chart, history(Vec::new(), true));
-        assert_eq!(chart.body(), Body::Message(NO_DATA.to_owned()));
+        assert_eq!(chart.body(), Body::Message(GPU_UNAVAILABLE.to_owned()));
+        chart.set_gpu_view(GpuView::Memory);
+        loaded(&mut chart, history(Vec::new(), true));
+        assert_eq!(chart.body(), Body::Message(GPU_UNAVAILABLE.to_owned()));
 
         let refused = Failure::rejected("BadRequest", "unknown variant `Gpu`");
         let mut chart = ProcessUsageChart::new(Companion::Gpu);

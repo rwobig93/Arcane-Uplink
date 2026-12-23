@@ -422,7 +422,7 @@ impl ProcessUsageSource {
                     memory_bytes: sample.memory_bytes,
                     io_read_bytes: io.map(|counters| counters.read_bytes),
                     io_write_bytes: io.map(|counters| counters.write_bytes),
-                    // Per-process GPU history has no Linux feed yet.
+                    // Filled from DRM fdinfo by the sampler after the scan.
                     gpu_pct: None,
                     gpu_memory_bytes: None,
                 }

@@ -25,7 +25,7 @@ use uplink_proto::resources::{
 
 use super::amdgpu::read_amdgpu_cards;
 use super::dmi_memory::read_memory_speed_mts;
-use super::fdinfo::{read_process_fdinfo, total_engine_ns};
+use super::fdinfo::{engine_pct, read_process_fdinfo, total_engine_ns, DrmUsage};
 use super::hwmon::read_hwmon_dir;
 use super::net_link::SysfsLinkSource;
 use super::nvml::NvmlSource;
@@ -35,7 +35,10 @@ use super::smart::query_smart_health;
 use crate::error::SourceError;
 use crate::network::linux::procfs::ProcFs;
 use crate::resources::common::virt::VirtualMachine;
-use crate::resources::common::{CounterRates, LinkRefresher, ProcessUsageTick, ResourceSampler};
+use crate::resources::common::{
+    CounterRates, GpuTotals, GpuWindow, LinkRefresher, ProcessUsageRow, ProcessUsageTick,
+    ResourceSampler,
+};
 use crate::service::{BuildError, PillarBuildContext};
 
 type CounterKey = (String, &'static str);
@@ -48,6 +51,10 @@ pub struct LinuxResourceSampler {
     disk_busy: DiskBusyTicks,
     net_rates: CounterRates<CounterKey>,
     gpu_engine_rates: CounterRates<u32>,
+    /// Per-process DRM usage for the 10 s usage tick.
+    drm_usage: DrmUsage,
+    /// Machine-wide GPU readings averaged between usage ticks.
+    gpu_window: GpuWindow,
     nvml: Option<NvmlSource>,
     smart_enabled_capable: bool,
     proc_root: PathBuf,
@@ -76,6 +83,8 @@ impl LinuxResourceSampler {
             disk_busy: DiskBusyTicks::new(),
             net_rates: CounterRates::new(),
             gpu_engine_rates: CounterRates::new(),
+            drm_usage: DrmUsage::new(PathBuf::from("/proc")),
+            gpu_window: GpuWindow::default(),
             nvml: NvmlSource::probe(),
             smart_enabled_capable: ctx.privilege_mode == PrivilegeMode::Privileged,
             proc_root: PathBuf::from("/proc"),
@@ -132,7 +141,70 @@ impl LinuxResourceSampler {
         }
         let ns = total_engine_ns(&fd_infos);
         let ns_per_sec = self.gpu_engine_rates.update(pid, ns, ts)?;
-        Some((ns_per_sec / 1_000_000_000.0 * 100.0).clamp(0.0, 100.0))
+        Some(engine_pct(ns_per_sec))
+    }
+
+    fn read_gpus(&self) -> Vec<uplink_proto::resources::GpuStats> {
+        let mut gpus = read_amdgpu_cards(&self.sys_root.join("class/drm"));
+        if let Some(nvml) = &self.nvml {
+            if let Ok(nvidia) = nvml.sample() {
+                let offset = gpus.len() as u32;
+                gpus.extend(nvidia.into_iter().map(|mut g| {
+                    g.index += offset;
+                    g
+                }));
+            }
+        }
+        gpus
+    }
+
+    /// Stamps per-process DRM usage onto the tick and sets its machine-wide
+    /// totals. A host whose driver exposes no fdinfo (proprietary NVIDIA)
+    /// leaves `tick.gpu` unset, which records no GPU history.
+    fn apply_drm_usage(&mut self, tick: &mut ProcessUsageTick) {
+        let usage = self.drm_usage.sample(
+            tick.rows.iter().map(|r| (r.pid, r.start_time_ticks)),
+            tick.ts_unix_ms,
+        );
+        let machine = gpu_totals(&self.read_gpus());
+        self.gpu_window.record(machine, std::iter::empty());
+        let averaged = self.gpu_window.take().map(|a| a.totals);
+        if usage.is_empty() {
+            return;
+        }
+        for row in &mut tick.rows {
+            if let Some(gpu) = usage.get(&row.pid) {
+                row.gpu_pct = gpu.gpu_pct;
+                row.gpu_memory_bytes = gpu.memory_bytes;
+            }
+        }
+        tick.gpu = Some(complete_totals(averaged.unwrap_or(machine), &tick.rows));
+    }
+}
+
+/// Busiest adapter's utilisation and dedicated memory summed over adapters.
+fn gpu_totals(gpus: &[uplink_proto::resources::GpuStats]) -> GpuTotals {
+    GpuTotals {
+        util_pct: gpus.iter().filter_map(|gpu| gpu.util_pct).reduce(f64::max),
+        memory_bytes: gpus
+            .iter()
+            .filter_map(|gpu| gpu.memory_used_bytes)
+            .reduce(u64::saturating_add),
+    }
+}
+
+/// Adapters that report no utilisation or memory (Intel) fall back to what
+/// the processes themselves add up to, so the per-app figures have a cap.
+fn complete_totals(machine: GpuTotals, rows: &[ProcessUsageRow]) -> GpuTotals {
+    let pct: Vec<f64> = rows.iter().filter_map(|r| r.gpu_pct).collect();
+    let bytes: Vec<u64> = rows.iter().filter_map(|r| r.gpu_memory_bytes).collect();
+    GpuTotals {
+        util_pct: machine
+            .util_pct
+            .or_else(|| (!pct.is_empty()).then(|| pct.iter().sum::<f64>().min(100.0))),
+        memory_bytes: machine
+            .memory_bytes
+            .or_else(|| bytes.into_iter().reduce(u64::saturating_add)),
     }
 }
 
@@ -259,16 +331,9 @@ impl ResourceSampler for LinuxResourceSampler {
             self.net_rates.retain(|(name, _)| live.contains(name));
         }
 
-        let mut gpus = read_amdgpu_cards(&self.sys_root.join("class/drm"));
-        if let Some(nvml) = &self.nvml {
-            if let Ok(nvidia) = nvml.sample() {
-                let offset = gpus.len() as u32;
-                gpus.extend(nvidia.into_iter().map(|mut g| {
-                    g.index += offset;
-                    g
-                }));
-            }
-        }
+        let gpus = self.read_gpus();
+        self.gpu_window
+            .record(gpu_totals(&gpus), std::iter::empty());
 
         let processes = if gather_processes {
             let top_n = settings.top_n_processes.max(1) as usize;
@@ -340,9 +405,11 @@ impl ResourceSampler for LinuxResourceSampler {
     fn process_usage(&mut self) -> Result<Option<ProcessUsageTick>, SourceError> {
         self.system.refresh_memory();
         let logical_cpus = u32::try_from(self.system.cpus().len()).unwrap_or(u32::MAX);
-        self.process_usage
-            .tick(logical_cpus, self.system.used_memory())
-            .map(Some)
+        let mut tick = self
+            .process_usage
+            .tick(logical_cpus, self.system.used_memory())?;
+        self.apply_drm_usage(&mut tick);
+        Ok(Some(tick))
     }
 }
 
@@ -631,6 +698,48 @@ mod tests {
                 assert!((0.0..=100.0).contains(&pct), "{} -> {pct}", disk.name);
             }
         }
+    }
+
+    fn gpu_row(pct: Option<f64>, bytes: Option<u64>) -> ProcessUsageRow {
+        let app = std::sync::Arc::new(crate::resources::common::AppKey::derive(
+            "app",
+            crate::resources::common::AppKind::App,
+            Some("/usr/bin/app".into()),
+            None,
+            None,
+        ));
+        ProcessUsageRow {
+            pid: 1,
+            start_time_ticks: 1,
+            app,
+            cpu_time_ns: 0,
+            memory_bytes: 0,
+            io_read_bytes: None,
+            io_write_bytes: None,
+            gpu_pct: pct,
+            gpu_memory_bytes: bytes,
+        }
+    }
+
+    #[test]
+    fn adapter_totals_win_and_process_sums_fill_the_gaps() {
+        let rows = [
+            gpu_row(Some(30.0), Some(100)),
+            gpu_row(Some(90.0), Some(50)),
+            gpu_row(None, None),
+        ];
+        let reported = GpuTotals {
+            util_pct: Some(70.0),
+            memory_bytes: Some(1000),
+        };
+        assert_eq!(complete_totals(reported, &rows), reported);
+        let filled = complete_totals(GpuTotals::default(), &rows);
+        assert_eq!(filled.util_pct, Some(100.0));
+        assert_eq!(filled.memory_bytes, Some(150));
+        assert_eq!(
+            complete_totals(GpuTotals::default(), &[gpu_row(None, None)]),
+            GpuTotals::default()
+        );
     }
 
     fn disk(name: &str, mount_point: &str) -> DiskStats {
