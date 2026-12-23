@@ -1018,6 +1018,29 @@ mod tests {
     }
 
     #[test]
+    fn network_by_app_sits_beside_the_network_chart_and_asks_for_the_network_metric() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ctx = AppCtx::detached(runtime.handle().clone());
+        let mut state = State::new(&ctx);
+        state.set_series(
+            vec![
+                descriptor(ResourceMetric::NetRxBps, Some("eth0")),
+                descriptor(ResourceMetric::NetTxBps, Some("eth0")),
+            ],
+            &ctx.ui,
+        );
+        let anchor = state.anchors[Companion::Network.index()].expect("network anchor");
+        assert_eq!(state.charts[anchor].metric(), ResourceMetric::NetRxBps);
+        assert!(state.open_companions().contains(&Companion::Network));
+        assert_eq!(
+            state.companions[Companion::Network.index()]
+                .query(TimeRange::new(0, 60_000), 600.0)
+                .metric,
+            uplink_proto::resources::UsageMetric::Network
+        );
+    }
+
+    #[test]
     fn per_app_charts_load_only_while_their_section_is_open() {
         let (_rt, _ctx, mut state) = state_with_series();
         // Cores are closed by default; memory and disk are open.

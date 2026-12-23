@@ -321,7 +321,7 @@ fn usage_value(app: &DemoApp, metric: UsageMetric, ts: i64) -> f64 {
     match metric {
         UsageMetric::Cpu => app.cpu.at(ts).min(100.0),
         UsageMetric::Memory => app.memory_bytes(ts) as f64,
-        UsageMetric::Io => app_io_bps(app, ts),
+        UsageMetric::Io | UsageMetric::Network => app_io_bps(app, ts),
     }
 }
 

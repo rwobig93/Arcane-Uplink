@@ -18,9 +18,10 @@
 //! `accumulate` call with unknown enrichment keeps the previously known
 //! value rather than overwriting it with NULL.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uplink_core::identity::{UNKNOWN_PROCESS_EXE, UNKNOWN_PROCESS_ID, UNKNOWN_PROCESS_NAME};
 
@@ -28,6 +29,7 @@ use crate::error::StoreError;
 use crate::lttb::lttb;
 use crate::pool::ReaderPool;
 use crate::query::{Point, RowQuery, TimeRange};
+use crate::repos::process_usage::BucketGrid;
 use crate::repos::ColumnCodec;
 use crate::writer::StoreWriter;
 
@@ -214,6 +216,25 @@ pub struct ActivityRow {
     pub entries: u32,
 }
 
+/// One app's rates (bytes/s, sent plus received) across the buckets of an
+/// [`AppTrafficSeries`]; `None` marks a bucket with no known byte counts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppTrafficRow {
+    pub app: AppListRow,
+    pub values: Vec<Option<f64>>,
+}
+
+/// Bucketed top-N per-app traffic with the same shape as the per-app usage
+/// series: every vector has one entry per bucket.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AppTrafficSeries {
+    pub step_ms: i64,
+    pub bucket_starts: Vec<i64>,
+    pub apps: Vec<AppTrafficRow>,
+    pub other: Vec<Option<f64>>,
+    pub total: Vec<Option<f64>>,
+}
+
 /// Most buckets one [`NetworkRepo::activity`] call returns.
 pub const MAX_ACTIVITY_BUCKETS: i64 = 10_000;
 
@@ -262,6 +283,14 @@ const ACTIVITY_SQL: &str = "
     FROM network_flows_1m
     WHERE bucket_start_unix_ms >= ?1 AND bucket_start_unix_ms < ?2
     GROUP BY slot ORDER BY slot";
+
+/// Known byte counts per app and minute bucket; both `NULL` when nothing was
+/// counted.
+const TOP_APPS_SQL: &str = "
+    SELECT bucket_start_unix_ms, app_identity_id, SUM(bytes_sent), SUM(bytes_recv)
+    FROM network_flows_1m
+    WHERE bucket_start_unix_ms >= ?1 AND bucket_start_unix_ms < ?2
+    GROUP BY bucket_start_unix_ms, app_identity_id";
 
 #[derive(Clone)]
 pub struct NetworkRepo {
@@ -531,6 +560,116 @@ impl NetworkRepo {
             out.entries = row.get::<_, i64>(3)? as u32;
         }
         Ok(rows)
+    }
+
+    /// The `top` apps by sent plus received bytes over `range`, as rates in at
+    /// most `max_buckets` buckets, plus what the rest moved and the total.
+    /// A step bucket averages the minute buckets that have known counts, an
+    /// app absent from one of them counting as 0; a step bucket without any
+    /// known count is `None`, never 0. Reads on the reader pool.
+    pub fn top_apps_history(
+        &self,
+        range: TimeRange,
+        max_buckets: usize,
+        top: usize,
+    ) -> Result<AppTrafficSeries, StoreError> {
+        let start = range.start_unix_ms();
+        let end = range.end_unix_ms().max(start + 1);
+        let (step, first) = BucketGrid::fit(start, end, FLOW_BUCKET_MS, max_buckets.max(1) as i64);
+        let count = ((end - first + step - 1) / step).max(1) as usize;
+
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare_cached(TOP_APPS_SQL)?;
+        let rows = stmt
+            .query_map(params![first, end], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut present: Vec<BTreeSet<i64>> = vec![BTreeSet::new(); count];
+        let mut sums: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+        for (bucket, app, sent, recv) in rows {
+            if sent.is_none() && recv.is_none() {
+                continue;
+            }
+            let idx = ((bucket - first) / step) as usize;
+            if idx >= count {
+                continue;
+            }
+            present[idx].insert(bucket);
+            let bytes = sent.unwrap_or(0) + recv.unwrap_or(0);
+            sums.entry(app).or_insert_with(|| vec![0.0; count])[idx] += bytes as f64;
+        }
+        let rate = |bytes: f64, idx: usize| -> Option<f64> {
+            let minutes = present[idx].len();
+            (minutes > 0).then(|| bytes * 1_000.0 / (minutes as i64 * FLOW_BUCKET_MS) as f64)
+        };
+
+        let mut ranked: Vec<(&String, f64)> = sums
+            .iter()
+            .map(|(id, values)| (id, values.iter().sum::<f64>()))
+            .filter(|(_, sum)| *sum > 0.0)
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
+        ranked.truncate(top);
+
+        let total: Vec<Option<f64>> = (0..count)
+            .map(|idx| rate(sums.values().map(|values| values[idx]).sum(), idx))
+            .collect();
+        let mut apps = Vec::with_capacity(ranked.len());
+        let mut shown = vec![0.0; count];
+        for (id, _) in &ranked {
+            let values: Vec<Option<f64>> =
+                (0..count).map(|idx| rate(sums[*id][idx], idx)).collect();
+            for (idx, value) in values.iter().enumerate() {
+                shown[idx] += value.unwrap_or(0.0);
+            }
+            apps.push(AppTrafficRow {
+                app: Self::load_app(&conn, id)?,
+                values,
+            });
+        }
+        let other = total
+            .iter()
+            .zip(&shown)
+            .map(|(total, shown)| total.map(|total| (total - shown).max(0.0)))
+            .collect();
+
+        Ok(AppTrafficSeries {
+            step_ms: step,
+            bucket_starts: (0..count as i64).map(|idx| first + idx * step).collect(),
+            apps,
+            other,
+            total,
+        })
+    }
+
+    fn load_app(conn: &rusqlite::Connection, id: &str) -> Result<AppListRow, StoreError> {
+        let identity: Option<(Option<String>, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT exe_path, windows_service, systemd_unit FROM app_identity WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let (exe_path, windows_service, systemd_unit) = identity.unwrap_or_default();
+        Ok(AppListRow {
+            display_name: AppListRow::display_name(
+                id,
+                exe_path.as_deref(),
+                windows_service.as_deref(),
+                systemd_unit.as_deref(),
+            ),
+            app_identity_id: id.to_owned(),
+            exe_path: exe_path.filter(|p| p != UNKNOWN_PROCESS_EXE),
+            windows_service,
+            systemd_unit,
+        })
     }
 
     /// Deletes buckets that start before `cutoff_unix_ms`, leaving app
@@ -1174,6 +1313,96 @@ mod tests {
             .activity(window(10, 10), 60_000)
             .expect("empty range")
             .is_empty());
+    }
+
+    fn assert_rates(actual: &[Option<f64>], expected: &[Option<f64>]) {
+        assert_eq!(actual.len(), expected.len(), "{actual:?} vs {expected:?}");
+        for (a, e) in actual.iter().zip(expected) {
+            match (a, e) {
+                (Some(a), Some(e)) => assert!((a - e).abs() < 1e-9, "{actual:?} vs {expected:?}"),
+                _ => assert_eq!(a, e, "{actual:?} vs {expected:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn top_apps_history_ranks_by_bytes_with_per_bucket_rates_and_an_other_row() {
+        let store = open_test_store().await;
+        let big = app(&store, "/usr/bin/big").await;
+        let small = app(&store, "/usr/bin/small").await;
+        let tiny = app(&store, "/usr/bin/tiny").await;
+        let degraded = app(&store, "/usr/bin/degraded").await;
+        store
+            .network()
+            .accumulate(vec![
+                flow(&small, 0, 1, 443, Some(300), Some(300)),
+                flow(&big, 0, 1, 443, Some(600), Some(5_400)),
+                flow(&big, 60_000, 1, 443, Some(12_000), None),
+                flow(&big, 120_000, 1, 443, None, Some(18_000)),
+                flow(&small, 60_000, 1, 443, Some(1_200), Some(0)),
+                flow(&small, 120_000, 1, 443, Some(60), None),
+                flow(&tiny, 0, 1, 443, Some(60), None),
+                flow(&degraded, 0, 1, 443, None, None),
+                flow(&degraded, 180_000, 1, 443, None, None),
+            ])
+            .await
+            .expect("accumulate");
+
+        let series = store
+            .network()
+            .top_apps_history(window(0, 240_000), 4, 2)
+            .expect("history");
+
+        assert_eq!(series.step_ms, 60_000);
+        assert_eq!(series.bucket_starts, [0, 60_000, 120_000, 180_000]);
+        let names: Vec<&str> = series
+            .apps
+            .iter()
+            .map(|row| row.app.display_name.as_str())
+            .collect();
+        assert_eq!(names, ["big", "small"], "ordered by total bytes");
+        assert_rates(
+            &series.apps[0].values,
+            &[Some(100.0), Some(200.0), Some(300.0), None],
+        );
+        assert_rates(
+            &series.apps[1].values,
+            &[Some(10.0), Some(20.0), Some(1.0), None],
+        );
+        assert_rates(&series.other, &[Some(1.0), Some(0.0), Some(0.0), None]);
+        assert_rates(
+            &series.total,
+            &[Some(111.0), Some(220.0), Some(301.0), None],
+        );
+    }
+
+    #[tokio::test]
+    async fn top_apps_history_averages_minutes_inside_a_wide_step_and_is_empty_without_traffic() {
+        let store = open_test_store().await;
+        let a = app(&store, "/usr/bin/a").await;
+        store
+            .network()
+            .accumulate(vec![
+                flow(&a, 0, 1, 443, Some(6_000), None),
+                flow(&a, 60_000, 1, 443, Some(18_000), None),
+            ])
+            .await
+            .expect("accumulate");
+
+        let wide = store
+            .network()
+            .top_apps_history(window(0, 120_000), 1, 5)
+            .expect("history");
+        assert_eq!(wide.step_ms, 120_000);
+        assert_rates(&wide.apps[0].values, &[Some(200.0)]);
+
+        let empty = store
+            .network()
+            .top_apps_history(window(10_000_000, 10_120_000), 2, 5)
+            .expect("history");
+        assert!(empty.apps.is_empty());
+        assert_rates(&empty.total, &[None, None]);
+        assert_rates(&empty.other, &[None, None]);
     }
 
     #[tokio::test]

@@ -11,16 +11,18 @@ pub enum Companion {
     Cpu,
     Memory,
     Disk,
+    Network,
 }
 
 impl Companion {
-    pub const ALL: [Self; 3] = [Self::Cpu, Self::Memory, Self::Disk];
+    pub const ALL: [Self; 4] = [Self::Cpu, Self::Memory, Self::Disk, Self::Network];
 
     pub const fn index(self) -> usize {
         match self {
             Self::Cpu => 0,
             Self::Memory => 1,
             Self::Disk => 2,
+            Self::Network => 3,
         }
     }
 
@@ -29,6 +31,7 @@ impl Companion {
             Self::Cpu => UsageMetric::Cpu,
             Self::Memory => UsageMetric::Memory,
             Self::Disk => UsageMetric::Io,
+            Self::Network => UsageMetric::Network,
         }
     }
 
@@ -38,6 +41,7 @@ impl Companion {
             Self::Cpu => CPU_CORES_SUBGROUP_ID,
             Self::Memory => "memory",
             Self::Disk => "disk",
+            Self::Network => "network",
         }
     }
 
@@ -47,6 +51,7 @@ impl Companion {
             Self::Cpu => ResourceMetric::CpuCorePct,
             Self::Memory => ResourceMetric::MemoryUsedBytes,
             Self::Disk => ResourceMetric::DiskBusyPct,
+            Self::Network => ResourceMetric::NetRxBps,
         }
     }
 
@@ -183,10 +188,37 @@ mod tests {
     }
 
     #[test]
-    fn other_sections_keep_their_charts_alone() {
-        let list = [ResourceMetric::NetRxBps, ResourceMetric::NetTxBps];
+    fn network_by_app_follows_the_receive_chart() {
+        let list = [ResourceMetric::NetTxBps, ResourceMetric::NetRxBps];
         assert_eq!(
             arrange("network", &[0, 1], metrics(&list)),
+            [
+                Slot::Chart(1),
+                Slot::Apps(Companion::Network),
+                Slot::Chart(0)
+            ]
+        );
+        assert_eq!(Companion::Network.metric(), UsageMetric::Network);
+    }
+
+    #[test]
+    fn network_without_a_receive_chart_gets_no_companion() {
+        let list = [ResourceMetric::NetTxBps];
+        assert_eq!(arrange("network", &[0], metrics(&list)), [Slot::Chart(0)]);
+    }
+
+    #[test]
+    fn companion_indexes_follow_the_order_of_all() {
+        for (i, companion) in Companion::ALL.into_iter().enumerate() {
+            assert_eq!(companion.index(), i);
+        }
+    }
+
+    #[test]
+    fn sections_without_a_companion_keep_their_charts_alone() {
+        let list = [ResourceMetric::NetRxBps, ResourceMetric::NetTxBps];
+        assert_eq!(
+            arrange("pressure", &[0, 1], metrics(&list)),
             [Slot::Chart(0), Slot::Chart(1)]
         );
     }

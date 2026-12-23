@@ -200,6 +200,7 @@ impl Runtime {
         let rollup_hold = RollupHold::new();
         let metric_sink = StoreMetricSink::new(self.store.metrics())
             .with_process_usage(self.store.process_usage())
+            .with_network(self.store.network())
             .with_checkpoints(self.store.writer().clone())
             .with_rollup_hold(rollup_hold.clone());
         let metric_flusher = metric_sink.flusher();

@@ -1,5 +1,5 @@
 //! The per-app chart beside a system chart: stacked bars of the apps using the most CPU,
-//! memory or disk in the window, with the remainder as "Other".
+//! memory, disk or network in the window, with the remainder as "Other".
 
 use uplink_proto::query::TimeRange;
 use uplink_proto::resources::{
@@ -8,6 +8,7 @@ use uplink_proto::resources::{
 };
 
 use super::placement::Companion;
+use crate::copy::feature_unsupported;
 use crate::features::resources::live::client::Failure;
 use crate::format::units::{format_resource_history_value, format_size};
 use crate::kit::chart::{
@@ -61,7 +62,7 @@ impl Unit {
         match metric {
             UsageMetric::Cpu => Self::Percent,
             UsageMetric::Memory => Self::Bytes,
-            UsageMetric::Io => Self::BytesPerSecond,
+            UsageMetric::Io | UsageMetric::Network => Self::BytesPerSecond,
         }
     }
 
@@ -137,6 +138,7 @@ impl ProcessUsageChart {
                 ProcessIoScope::AllIo => "I/O by app (disk, network and devices)",
                 _ => "Disk activity by app",
             },
+            Companion::Network => "Network by app",
         }
     }
 
@@ -198,7 +200,19 @@ impl ProcessUsageChart {
                 self.load = Load::Loaded;
                 self.rebuild(window, clock);
             }
-            Err(failure) => self.load = Load::Failed(failure.message()),
+            Err(failure) => self.load = Load::Failed(self.failure_message(&failure)),
+        }
+    }
+
+    /// A service older than the Network query refuses it as a bad request.
+    fn failure_message(&self, failure: &Failure) -> String {
+        match failure {
+            Failure::Rejected { code, .. }
+                if self.companion == Companion::Network && code == "BadRequest" =>
+            {
+                feature_unsupported("network history by app")
+            }
+            _ => failure.message(),
         }
     }
 
@@ -209,7 +223,11 @@ impl ProcessUsageChart {
             Load::Loading => Body::Loading,
             Load::Loaded => match &self.history {
                 Some(history) if !history.apps.is_empty() => Body::Chart,
-                Some(history) if !history.recording => Body::Message(TURNED_OFF.to_owned()),
+                // Network history comes from the flow store, which the per-app usage setting does
+                // not switch off.
+                Some(history) if !history.recording && self.companion != Companion::Network => {
+                    Body::Message(TURNED_OFF.to_owned())
+                }
                 _ => Body::Message(NO_DATA.to_owned()),
             },
         }
@@ -433,6 +451,42 @@ mod tests {
             chart.body(),
             Body::Message(Failure::Failed("boom".into()).message())
         );
+    }
+
+    #[test]
+    fn network_by_app_asks_for_the_network_metric_in_bytes_per_second() {
+        let mut chart = ProcessUsageChart::new(Companion::Network);
+        assert_eq!(chart.title(), "Network by app");
+        assert_eq!(chart.query(WINDOW, 600.0).metric, UsageMetric::Network);
+        let mut reply = history(vec![app("Curl", &[2048.0, 2048.0, 2048.0])], false);
+        reply.metric = UsageMetric::Network;
+        loaded(&mut chart, reply);
+        assert_eq!(chart.body(), Body::Chart);
+        assert_eq!(chart.legend[0].detail, "avg 2.0 KiB/s  peak 2.0 KiB/s");
+    }
+
+    #[test]
+    fn network_without_data_is_empty_not_turned_off() {
+        let mut chart = ProcessUsageChart::new(Companion::Network);
+        loaded(&mut chart, history(Vec::new(), false));
+        assert_eq!(chart.body(), Body::Message(NO_DATA.to_owned()));
+    }
+
+    #[test]
+    fn an_older_service_refusing_the_network_query_asks_for_an_update() {
+        let refused = || Failure::rejected("BadRequest", "unknown variant `Network`");
+        let mut chart = ProcessUsageChart::new(Companion::Network);
+        chart.begin_load(1);
+        chart.apply(1, Err(refused()), WINDOW, &clock());
+        assert_eq!(
+            chart.body(),
+            Body::Message(feature_unsupported("network history by app"))
+        );
+
+        let mut cpu = ProcessUsageChart::new(Companion::Cpu);
+        cpu.begin_load(1);
+        cpu.apply(1, Err(refused()), WINDOW, &clock());
+        assert_eq!(cpu.body(), Body::Message(refused().message()));
     }
 
     #[test]

@@ -29,6 +29,7 @@ use uplink_proto::resources::{
 };
 use uplink_store::lttb::lttb;
 use uplink_store::repos::metrics::{MetricsRepo, Sample};
+use uplink_store::repos::network::{AppTrafficSeries, NetworkRepo};
 use uplink_store::repos::process_usage::{
     ProcessApp, ProcessUsageRepo, UsageMetric as StoredMetric, UsageSample, UsageSeries,
     UsageSubject,
@@ -334,6 +335,8 @@ pub struct StoreMetricSink {
     core: Arc<SinkCore>,
     /// Per-app usage storage; without it the sink reports it unsupported.
     process_usage: Option<ProcessUsageRepo>,
+    /// Per-app network history; without it network history queries fail.
+    network: Option<NetworkRepo>,
     flush_interval: Duration,
     /// Writer the flusher checkpoints after each timed write; none skips it.
     checkpoints: Option<StoreWriter>,
@@ -349,6 +352,7 @@ impl StoreMetricSink {
                 write_turn: tokio::sync::Mutex::new(()),
             }),
             process_usage: None,
+            network: None,
             flush_interval: FLUSH_INTERVAL,
             checkpoints: None,
         }
@@ -391,6 +395,12 @@ impl StoreMetricSink {
             interval: self.flush_interval,
             checkpoints: self.checkpoints.clone(),
         }
+    }
+
+    /// Enables per-app network history queries over `repo`.
+    pub fn with_network(mut self, repo: NetworkRepo) -> Self {
+        self.network = Some(repo);
+        self
     }
 
     fn usage_repo(&self) -> Result<&ProcessUsageRepo, PersistError> {
@@ -475,11 +485,38 @@ impl UsageBridge {
             .collect()
     }
 
-    fn stored_metric(metric: UsageMetric) -> StoredMetric {
+    /// The stored metric behind `metric`; `None` for query-only metrics.
+    fn stored_metric(metric: UsageMetric) -> Option<StoredMetric> {
         match metric {
-            UsageMetric::Cpu => StoredMetric::Cpu,
-            UsageMetric::Memory => StoredMetric::Memory,
-            UsageMetric::Io => StoredMetric::Io,
+            UsageMetric::Cpu => Some(StoredMetric::Cpu),
+            UsageMetric::Memory => Some(StoredMetric::Memory),
+            UsageMetric::Io => Some(StoredMetric::Io),
+            UsageMetric::Network => None,
+        }
+    }
+
+    fn app(
+        key: String,
+        label: String,
+        kind: String,
+        exe_path: Option<String>,
+        service: Option<String>,
+        values: Vec<Option<f64>>,
+    ) -> ProcessHistoryApp {
+        let present: Vec<f64> = values.iter().flatten().copied().collect();
+        ProcessHistoryApp {
+            key,
+            label,
+            kind,
+            exe_path,
+            service,
+            average: if present.is_empty() {
+                0.0
+            } else {
+                present.iter().sum::<f64>() / present.len() as f64
+            },
+            peak: present.iter().copied().fold(0.0, f64::max),
+            values,
         }
     }
 
@@ -488,25 +525,51 @@ impl UsageBridge {
             .apps
             .into_iter()
             .map(|app| {
-                let present: Vec<f64> = app.values.iter().flatten().copied().collect();
-                ProcessHistoryApp {
-                    key: app.app.key,
-                    label: app.app.label,
-                    kind: app.app.kind,
-                    exe_path: app.app.exe_path,
-                    service: app.app.service,
-                    average: if present.is_empty() {
-                        0.0
-                    } else {
-                        present.iter().sum::<f64>() / present.len() as f64
-                    },
-                    peak: present.iter().copied().fold(0.0, f64::max),
-                    values: app.values,
-                }
+                Self::app(
+                    app.app.key,
+                    app.app.label,
+                    app.app.kind,
+                    app.app.exe_path,
+                    app.app.service,
+                    app.values,
+                )
             })
             .collect();
         ProcessHistory {
             metric,
+            bucket_ms: series.step_ms,
+            buckets: series.bucket_starts,
+            apps,
+            other: series.other,
+            total: series.total,
+            io_scope: ProcessIoScope::default(),
+            recording: false,
+        }
+    }
+
+    fn network_history(series: AppTrafficSeries) -> ProcessHistory {
+        let apps = series
+            .apps
+            .into_iter()
+            .map(|row| {
+                let app = row.app;
+                let kind = if app.windows_service.is_some() || app.systemd_unit.is_some() {
+                    "service"
+                } else {
+                    "app"
+                };
+                Self::app(
+                    app.app_identity_id,
+                    app.display_name,
+                    kind.to_owned(),
+                    app.exe_path,
+                    app.windows_service.or(app.systemd_unit),
+                    row.values,
+                )
+            })
+            .collect();
+        ProcessHistory {
+            metric: UsageMetric::Network,
             bucket_ms: series.step_ms,
             buckets: series.bucket_starts,
             apps,
@@ -652,11 +715,28 @@ impl MetricSink for StoreMetricSink {
         &self,
         query: ProcessHistoryQuery,
     ) -> Result<ProcessHistory, PersistError> {
+        let Some(stored) = UsageBridge::stored_metric(query.metric) else {
+            let network = self
+                .network
+                .clone()
+                .ok_or_else(|| PersistError("network history storage is not enabled".into()))?;
+            return BlockingRead::run(&network, move |repo| {
+                let series = repo
+                    .top_apps_history(
+                        StoreBridge::range(query.range),
+                        query.max_buckets as usize,
+                        query.top as usize,
+                    )
+                    .map_err(StoreBridge::error)?;
+                Ok(UsageBridge::network_history(series))
+            })
+            .await;
+        };
         let usage = self.usage_repo()?.clone();
         BlockingRead::run(&usage, move |repo| {
             let series = repo
                 .query(
-                    UsageBridge::stored_metric(query.metric),
+                    stored,
                     StoreBridge::range(query.range),
                     query.max_buckets as usize,
                     query.top as usize,
@@ -1135,6 +1215,64 @@ mod tests {
         assert_eq!(work.peak, 4.0);
         assert_eq!(work.average, 3.0);
         assert_eq!(history.buckets.len(), history.total.len());
+    }
+
+    #[tokio::test]
+    async fn network_history_reads_the_network_repo_not_process_usage() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use uplink_store::repos::network::{FlowKey, FlowRow};
+
+        let temp = TempStore::open().await;
+        let identity = uplink_core::identity::AppIdentity::new(
+            "/usr/bin/curl",
+            None,
+            None,
+            uplink_core::time::now(),
+        );
+        temp.store.app_identities().upsert(&identity).await.unwrap();
+        temp.store
+            .network()
+            .accumulate(vec![FlowRow {
+                key: FlowKey {
+                    app_identity_id: identity.id.clone(),
+                    bucket_start_unix_ms: 0,
+                    proto: "tcp".into(),
+                    remote_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+                    remote_port: Some(443),
+                },
+                remote_host: None,
+                remote_host_source: None,
+                bytes_sent: Some(6_000),
+                bytes_recv: Some(12_000),
+                connection_count: 1,
+                enrichment: None,
+            }])
+            .await
+            .unwrap();
+        let query = ProcessHistoryQuery {
+            metric: UsageMetric::Network,
+            range: uplink_proto::query::TimeRange::new(0, 60_000),
+            max_buckets: 10,
+            top: 5,
+        };
+
+        let without = StoreMetricSink::new(temp.store.metrics())
+            .with_process_usage(temp.store.process_usage());
+        assert!(
+            without.process_history(query).await.is_err(),
+            "no network repo, and process usage must not answer"
+        );
+
+        let sink = StoreMetricSink::new(temp.store.metrics())
+            .with_process_usage(temp.store.process_usage())
+            .with_network(temp.store.network());
+        let history = sink.process_history(query).await.unwrap();
+        assert_eq!(history.metric, UsageMetric::Network);
+        assert_eq!(history.apps.len(), 1);
+        let curl = &history.apps[0];
+        assert_eq!(curl.label, "curl");
+        assert_eq!(curl.values, vec![Some(300.0)]);
+        assert_eq!(history.total, vec![Some(300.0)]);
     }
 
     #[test]

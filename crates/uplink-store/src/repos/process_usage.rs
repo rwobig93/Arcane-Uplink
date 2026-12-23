@@ -264,12 +264,12 @@ impl ProcessUsageRepo {
 }
 
 /// Alignment of query buckets to a multiple of a table's granularity.
-struct BucketGrid;
+pub(crate) struct BucketGrid;
 
 impl BucketGrid {
     /// `(step, first bucket start)` giving at most `max_buckets` buckets over
     /// `[start, end)`.
-    fn fit(start: i64, end: i64, granularity: i64, max_buckets: i64) -> (i64, i64) {
+    pub(crate) fn fit(start: i64, end: i64, granularity: i64, max_buckets: i64) -> (i64, i64) {
         let mut multiple = ((end - start + granularity - 1) / granularity / max_buckets).max(1);
         loop {
             let step = granularity * multiple;
@@ -282,7 +282,7 @@ impl BucketGrid {
     }
 }
 
-fn floor_to(ms: i64, bucket_ms: i64) -> i64 {
+pub(crate) fn floor_to(ms: i64, bucket_ms: i64) -> i64 {
     ms - ms.rem_euclid(bucket_ms)
 }
 

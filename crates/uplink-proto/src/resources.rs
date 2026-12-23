@@ -298,6 +298,9 @@ pub enum UsageMetric {
     Memory,
     /// Bytes per second read plus written.
     Io,
+    /// Bytes per second sent plus received. Answered from the network flow
+    /// history, so it is not a stored per-app usage metric.
+    Network,
 }
 
 /// Request for the top apps of one metric over a range. Limits are refused,
@@ -1884,6 +1887,23 @@ mod tests {
         let bytes = rmp_serde::to_vec_named(&Response::ProcessHistory(history.clone())).unwrap();
         let back: Response = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(back, Response::ProcessHistory(history));
+    }
+
+    #[test]
+    fn network_usage_metric_round_trips_and_old_variants_keep_their_names() {
+        for (metric, name) in [
+            (UsageMetric::Cpu, "Cpu"),
+            (UsageMetric::Memory, "Memory"),
+            (UsageMetric::Io, "Io"),
+            (UsageMetric::Network, "Network"),
+        ] {
+            let bytes = rmp_serde::to_vec_named(&metric).unwrap();
+            assert_eq!(
+                rmp_serde::from_slice::<UsageMetric>(&bytes).unwrap(),
+                metric
+            );
+            assert_eq!(serde_json::to_value(metric).unwrap(), name);
+        }
     }
 
     #[test]
