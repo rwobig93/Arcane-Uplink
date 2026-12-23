@@ -27,7 +27,7 @@ use uplink_collectors::installs::common::{RepairPairing, RepairPlanner};
 use uplink_collectors::service::{settings_key, SettingsStore};
 use uplink_proto::alerts::AlertInput;
 use uplink_proto::codec::FrameCodec;
-use uplink_proto::events::EventSettings;
+use uplink_proto::events::{EventSettings, ExclusionMatcher};
 use uplink_proto::installs::{InstallEvent, PILLAR};
 use uplink_store::repos::events::{EventLocator, EventPairRewrite};
 use uplink_store::repos::installs::{InstallPairing, InstallRepair, InstallRepairStats};
@@ -168,10 +168,11 @@ impl InstallsRepair {
             return Ok(RepairOutcome::BackupUnavailable(reason));
         }
         let marker = Self::encode(MARKER_SET)?;
+        let exclusions = EventsHub::compile_exclusions(events);
         let repair = InstallRepair {
             events: pairings
                 .iter()
-                .map(|pairing| Self::event_rewrite(pairing, events))
+                .map(|pairing| Self::event_rewrite(pairing, events, &exclusions))
                 .collect(),
             pairings: pairings
                 .iter()
@@ -216,12 +217,16 @@ impl InstallsRepair {
     /// The event log rows of `pairing`, located by the dedup keys the
     /// adapter gave them, become the row the adapter and `settings` would
     /// record for the merged update.
-    fn event_rewrite(pairing: &RepairPairing, settings: &EventSettings) -> EventPairRewrite {
+    fn event_rewrite(
+        pairing: &RepairPairing,
+        settings: &EventSettings,
+        exclusions: &ExclusionMatcher,
+    ) -> EventPairRewrite {
         EventPairRewrite {
             kept: Self::draft(&pairing.installed).and_then(Self::locator),
             dropped: Self::draft(&pairing.removed).and_then(Self::locator),
             replacement: Self::draft(&pairing.merged())
-                .and_then(|draft| EventsHub::stored_row(settings, &draft)),
+                .and_then(|draft| EventsHub::stored_row(settings, exclusions, &draft)),
         }
     }
 
@@ -486,9 +491,10 @@ mod tests {
                 .await
                 .expect("record install events");
             let settings = EventSettings::default();
+            let exclusions = ExclusionMatcher::default();
             for event in &self.events {
                 let row = from_alert_input(&AlertInput::Install(Box::new(event.clone())))
-                    .and_then(|draft| EventsHub::stored_row(&settings, &draft));
+                    .and_then(|draft| EventsHub::stored_row(&settings, &exclusions, &draft));
                 if let Some(row) = row {
                     self.temp
                         .store

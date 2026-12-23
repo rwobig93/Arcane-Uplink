@@ -885,18 +885,47 @@ fn an_exclusion_change_counts_entries_and_names_no_app() {
         .with_exclusion(&kind, exclusion("app-3"))
         .with_exclusion(&kind, exclusion("app-4"));
     let change = SettingsChange::between(&current, &requested);
-    assert_eq!(change.exclusions, [(kind.clone(), 2, 1)]);
+    assert_eq!(change.exclusions, [(kind.clone(), 2, 1, 0)]);
     let line = change.to_string();
-    assert_eq!(line, "exclusions network_throughput +2 -1");
+    assert_eq!(line, "exclusions network_throughput +2 -1 ~0");
     assert!(!line.contains("Secret") && !line.contains("app-"), "{line}");
 
     assert_eq!(
         SettingsChange::between(&current, &EventSettings::default()).to_string(),
-        "exclusions network_throughput +0 -2"
+        "exclusions network_throughput +0 -2 ~0"
     );
     assert!(SettingsChange::between(&current, &current)
         .exclusions
         .is_empty());
+}
+
+#[test]
+fn editing_an_exclusion_pattern_counts_as_changed_and_names_no_pattern() {
+    let kind = EventKind::NetworkThroughput;
+    let current = EventSettings::default()
+        .with_exclusion(&kind, exclusion("app-1"))
+        .with_exclusion(&kind, exclusion("app-2").with_pattern("^/Secret-Old$"));
+    let mut requested = current.clone();
+    let mut list = requested.exclusions_for(&kind).clone();
+    assert!(list.set_pattern("app-2", Some("^/Secret-New$".into())));
+    requested.exclusions.insert(kind.clone(), list);
+
+    let change = SettingsChange::between(&current, &requested);
+    assert_eq!(change.exclusions, [(kind.clone(), 0, 0, 1)]);
+    let line = change.to_string();
+    assert_eq!(line, "exclusions network_throughput +0 -0 ~1");
+    assert!(!line.contains("Secret"), "{line}");
+
+    let mut cleared = requested.clone();
+    let mut list = cleared.exclusions_for(&kind).clone();
+    assert!(list.set_pattern("app-1", Some("^/a$".into())));
+    assert!(list.set_pattern("app-2", None));
+    cleared.exclusions.insert(kind.clone(), list);
+    assert_eq!(
+        SettingsChange::between(&requested, &cleared).exclusions,
+        [(kind, 0, 0, 2)],
+        "adding or dropping a pattern is a change too"
+    );
 }
 
 #[tokio::test]

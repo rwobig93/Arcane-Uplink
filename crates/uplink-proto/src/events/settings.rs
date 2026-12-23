@@ -141,7 +141,9 @@ impl EventSettings {
         self.exclusions.get(kind).unwrap_or(&EMPTY)
     }
 
-    /// Whether events of `kind` about the entity `key` are dropped.
+    /// Whether an entry of `kind` has the identity `key`. Compares keys
+    /// only; whether an event is excluded, patterns included, is
+    /// [`ExclusionMatcher::excludes`].
     pub fn is_excluded(&self, kind: &EventKind, key: &str) -> bool {
         self.exclusions
             .get(kind)
@@ -223,11 +225,13 @@ impl EventSettings {
                 });
             }
             for (index, entry) in list.iter().enumerate() {
-                let duplicate = list.0[..index]
-                    .iter()
-                    .any(|earlier| earlier.key == entry.key);
-                let problem = if duplicate {
+                let earlier = &list.0[..index];
+                let problem = if earlier.iter().any(|other| other.key == entry.key) {
                     Some(ExclusionProblem::Duplicate)
+                } else if entry.pattern.is_some()
+                    && earlier.iter().any(|other| other.pattern == entry.pattern)
+                {
+                    Some(ExclusionProblem::DuplicatePattern)
                 } else {
                     entry.problem()
                 };
@@ -253,32 +257,50 @@ pub const MAX_EXCLUSION_ID_BYTES: usize = 512;
 /// Longest [`EntityExclusion::label`] in bytes.
 pub const MAX_EXCLUSION_LABEL_BYTES: usize = 256;
 
-/// One excluded entity. Matching is by `key` alone; `label` and `detail` are
-/// what the user saw when adding it, kept for display. The serialized names
-/// are those of the app-only exclusion this generalises.
+/// One exclusion. With a `pattern` it matches events whose
+/// [`ExclusionKey::subject`] the pattern matches; without one (entries saved
+/// before patterns existed) it matches the entity whose
+/// [`ExclusionKey::key`] equals `key`. `label` and `detail` are what the user
+/// saw when adding it, kept for display. The serialized names are those of
+/// the app-only exclusion this generalises.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntityExclusion {
-    /// The [`ExclusionKey::key`] of the entity (for an app, its
-    /// [`crate::network::AppRef::app_identity_id`]). The shared
-    /// unknown-process identity cannot be excluded.
+    /// The entry's identity, which editing the pattern never changes: the
+    /// [`ExclusionKey::key`] of the entity it was created from (for an app,
+    /// its [`crate::network::AppRef::app_identity_id`]), or a
+    /// [`ExclusionList::fresh_pattern_key`] for an entry created from a
+    /// pattern alone. The shared unknown-process identity cannot be
+    /// excluded.
     #[serde(rename = "app_identity_id")]
     pub key: String,
     pub label: String,
     #[serde(default, rename = "exe_path", skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Regex matched against the event's [`ExclusionKey::subject`]; see
+    /// [`ExclusionPattern`] for the generated default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
 }
 
 impl EntityExclusion {
+    /// An entry without a pattern, matching `key` exactly.
     pub fn new(key: impl Into<String>, label: impl Into<String>, detail: Option<String>) -> Self {
         Self {
             key: key.into(),
             label: label.into(),
             detail,
+            pattern: None,
         }
     }
 
+    /// This entry matching `pattern` instead of its key.
+    pub fn with_pattern(mut self, pattern: impl Into<String>) -> Self {
+        self.pattern = Some(pattern.into());
+        self
+    }
+
     /// Why this entry may not be stored, if it may not. Duplicates are
-    /// checked by the list.
+    /// checked by the list. A pattern is compiled to be checked.
     pub fn problem(&self) -> Option<ExclusionProblem> {
         let id = self.key.as_str();
         if id.is_empty() {
@@ -297,6 +319,8 @@ impl EntityExclusion {
             .is_some_and(|path| path.len() > limits::MAX_PATH_BYTES)
         {
             Some(ExclusionProblem::PathTooLong)
+        } else if let Some(pattern) = &self.pattern {
+            ExclusionMatcher::compile_pattern(pattern).err()
         } else {
             None
         }
@@ -333,6 +357,55 @@ impl ExclusionList {
 
     pub fn get(&self, index: usize) -> Option<&EntityExclusion> {
         self.0.get(index)
+    }
+
+    /// The entry whose identity is `key`.
+    pub fn find(&self, key: &str) -> Option<&EntityExclusion> {
+        self.0.iter().find(|entry| entry.key == key)
+    }
+
+    /// Whether an entry carries exactly `pattern`.
+    pub fn contains_pattern(&self, pattern: &str) -> bool {
+        self.0
+            .iter()
+            .any(|entry| entry.pattern.as_deref() == Some(pattern))
+    }
+
+    /// Replaces the pattern of the entry `key`, keeping its identity;
+    /// returns whether the list changed.
+    pub fn set_pattern(&mut self, key: &str, pattern: Option<String>) -> bool {
+        match self.0.iter_mut().find(|entry| entry.key == key) {
+            Some(entry) if entry.pattern != pattern => {
+                entry.pattern = pattern;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// An unused key for an entry created from `pattern` alone:
+    /// `pattern:<FNV-1a 64 hex of the pattern>`, plus `-<n>` from 2 up when
+    /// that key is taken. Stable across builds, so the same pattern gets the
+    /// same key on the agent and in the app.
+    pub fn fresh_pattern_key(&self, pattern: &str) -> String {
+        let base = format!("pattern:{:016x}", Self::fnv1a64(pattern.as_bytes()));
+        let mut key = base.clone();
+        let mut n = 1u32;
+        while self.contains(&key) {
+            n += 1;
+            key = format!("{base}-{n}");
+        }
+        key
+    }
+
+    /// FNV-1a, 64-bit. Hand-written because the standard hashers do not
+    /// promise the same output across Rust releases.
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        bytes.iter().fold(OFFSET_BASIS, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(PRIME)
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -376,6 +449,14 @@ pub enum ExclusionProblem {
     Duplicate,
     LabelTooLong,
     PathTooLong,
+    PatternEmpty,
+    PatternTooLong,
+    /// Not a valid regular expression.
+    PatternInvalid,
+    /// Compiles past [`EXCLUSION_PATTERN_SIZE_LIMIT`].
+    PatternTooComplex,
+    /// Repeats the pattern of an earlier entry of the same kind.
+    DuplicatePattern,
 }
 
 impl fmt::Display for ExclusionProblem {
@@ -403,6 +484,18 @@ impl fmt::Display for ExclusionProblem {
                 "has a program path longer than {} bytes",
                 limits::MAX_PATH_BYTES
             ),
+            ExclusionProblem::PatternEmpty => f.write_str("has an empty pattern"),
+            ExclusionProblem::PatternTooLong => write!(
+                f,
+                "has a pattern longer than {MAX_EXCLUSION_PATTERN_BYTES} bytes"
+            ),
+            ExclusionProblem::PatternInvalid => {
+                f.write_str("has a pattern that is not a valid regular expression")
+            }
+            ExclusionProblem::PatternTooComplex => f.write_str("has a pattern that is too complex"),
+            ExclusionProblem::DuplicatePattern => {
+                f.write_str("repeats the pattern of an earlier exclusion")
+            }
         }
     }
 }

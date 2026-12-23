@@ -7,7 +7,9 @@
 //!
 //! Per draft: the kind's effective setting decides whether it is dropped
 //! (disabled kinds never reach the store) and its criticality, and a draft
-//! about an app excluded from its kind is dropped the same way; repeats of a
+//! an exclusion of its kind matches (a pattern against its path subject, or
+//! the key of an entry without one) is dropped the same way. Exclusions are
+//! compiled when settings load or change, never per draft; repeats of a
 //! `dedup_key` inside the dedup window are dropped atomically with the
 //! insert; the stored record is published on `Topic::Stream` and routed by
 //! criticality ([`EventRouter`]).
@@ -53,7 +55,7 @@ use uplink_collectors::service::{settings_key, SettingsStore};
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::events::{
     Criticality, EventField, EventKind, EventListQuery, EventRecord, EventSettings, ExclusionKey,
-    SourceRef, SystemFileWatch, PILLAR,
+    ExclusionMatcher, SourceRef, SystemFileWatch, PILLAR,
 };
 use uplink_store::repos::events::{EventCriticality, EventFilter, EventRow, EventsRepo, NewEvent};
 use uplink_store::{StoreError, TimeRange};
@@ -113,7 +115,7 @@ pub struct EventsHub {
     repo: EventsRepo,
     settings_store: Arc<dyn SettingsStore>,
     names: EventNames,
-    settings: RwLock<EventSettings>,
+    settings: RwLock<ActiveSettings>,
     config_lock: AsyncMutex<()>,
     system_files: watch::Sender<SystemFileWatch>,
     throughput: ThroughputWatchFeed,
@@ -252,7 +254,7 @@ impl EventsHub {
             settings_store: deps.settings,
             system_files: watch::channel(settings.system_files.clone()).0,
             throughput: ThroughputWatchFeed::new(&settings),
-            settings: RwLock::new(settings),
+            settings: RwLock::new(ActiveSettings::new(settings)),
             config_lock: AsyncMutex::new(()),
             routes: RouteLanes::new(EventRouter::new(deps.alerts)),
             dedup_window_ms,
@@ -366,8 +368,8 @@ impl EventsHub {
         wait: RouteWait,
     ) -> Vec<EventRecord> {
         let accepted: Vec<(EventDraft, Criticality)> = {
-            let settings = self.settings.read();
-            let filter = DraftFilter::new(&settings);
+            let active = self.settings.read();
+            let filter = DraftFilter::new(&active.settings, &active.matcher);
             drafts
                 .drain(..)
                 .filter_map(|draft| {
@@ -539,7 +541,13 @@ impl EventsHub {
     }
 
     pub fn settings(&self) -> EventSettings {
-        self.settings.read().clone()
+        self.settings.read().settings.clone()
+    }
+
+    /// The compiled exclusions in force; replaced only when the settings are.
+    #[cfg(test)]
+    fn exclusion_matcher(&self) -> Arc<ExclusionMatcher> {
+        self.settings.read().matcher.clone()
     }
 
     /// Validates, persists and applies machine-wide settings; invalid input
@@ -555,7 +563,8 @@ impl EventsHub {
         self.settings_store
             .save_typed(&settings_key(PILLAR, SETTINGS_NAME), &settings)
             .await?;
-        *self.settings.write() = settings.clone();
+        let active = ActiveSettings::new(settings.clone());
+        *self.settings.write() = active;
         self.system_files.send_if_modified(|current| {
             let changed = *current != settings.system_files;
             if changed {
@@ -700,12 +709,47 @@ impl EventsHub {
         RemoteError::new(ErrorCode::Internal, err.to_string())
     }
 
-    /// The row `draft` is stored as under `settings`, or `None` when the
-    /// settings drop it. Skips name resolution and dedup, so it suits
-    /// rewriting recorded install rows, not recording new events.
-    pub(crate) fn stored_row(settings: &EventSettings, draft: &EventDraft) -> Option<NewEvent> {
-        let criticality = DraftFilter::new(settings).admits(draft)?;
+    /// The row `draft` is stored as under `settings`, whose exclusions
+    /// `matcher` holds compiled, or `None` when the settings drop it. Skips
+    /// name resolution and dedup, so it suits rewriting recorded install
+    /// rows, not recording new events.
+    pub(crate) fn stored_row(
+        settings: &EventSettings,
+        matcher: &ExclusionMatcher,
+        draft: &EventDraft,
+    ) -> Option<NewEvent> {
+        let criticality = DraftFilter::new(settings, matcher).admits(draft)?;
         Some(EventCodec::new_event(draft, criticality))
+    }
+
+    /// The exclusions of `settings`, compiled. An entry whose pattern cannot
+    /// be used is left out and logged by kind and position; the pattern text
+    /// stays out of the log.
+    pub(crate) fn compile_exclusions(settings: &EventSettings) -> ExclusionMatcher {
+        let (matcher, skipped) = ExclusionMatcher::compile(settings);
+        for entry in skipped {
+            tracing::warn!(
+                kind = %entry.kind,
+                index = entry.index,
+                problem = %entry.problem,
+                "event exclusion skipped: its pattern cannot be used"
+            );
+        }
+        matcher
+    }
+}
+
+/// The settings in force with their exclusions compiled, swapped together so
+/// a draft is never filtered by one without the other.
+struct ActiveSettings {
+    settings: EventSettings,
+    matcher: Arc<ExclusionMatcher>,
+}
+
+impl ActiveSettings {
+    fn new(settings: EventSettings) -> Self {
+        let matcher = Arc::new(EventsHub::compile_exclusions(&settings));
+        Self { settings, matcher }
     }
 }
 
@@ -713,11 +757,12 @@ impl EventsHub {
 /// names, dedup and storage.
 struct DraftFilter<'a> {
     settings: &'a EventSettings,
+    matcher: &'a ExclusionMatcher,
 }
 
 impl<'a> DraftFilter<'a> {
-    fn new(settings: &'a EventSettings) -> Self {
-        Self { settings }
+    fn new(settings: &'a EventSettings, matcher: &'a ExclusionMatcher) -> Self {
+        Self { settings, matcher }
     }
 
     /// The criticality to record `draft` at, or `None` when its kind is off,
@@ -731,8 +776,13 @@ impl<'a> DraftFilter<'a> {
         if draft.system_process && self.settings.network_first_seen.ignores_system(&draft.kind) {
             return None;
         }
-        if ExclusionKey::of(&draft.kind, draft.source_ref.as_ref(), &draft.fields)
-            .is_some_and(|entity| self.settings.is_excluded(&draft.kind, &entity.key))
+        if ExclusionKey::of(
+            &draft.kind,
+            draft.source_ref.as_ref(),
+            &draft.fields,
+            draft.path.as_deref(),
+        )
+        .is_some_and(|entity| self.matcher.excludes(&draft.kind, &entity))
         {
             return None;
         }
@@ -1137,8 +1187,13 @@ mod tests {
             settings
                 .kinds
                 .insert(kind.clone(), KindSetting::new(true, Criticality::Alert));
-            let entity = ExclusionKey::of(&kind, excluded.source_ref.as_ref(), &excluded.fields)
-                .expect("entity");
+            let entity = ExclusionKey::of(
+                &kind,
+                excluded.source_ref.as_ref(),
+                &excluded.fields,
+                excluded.path.as_deref(),
+            )
+            .expect("entity");
             let settings = settings.with_exclusion(&kind, entity.into_exclusion());
             fixture.hub.set_settings(settings).await.expect("settings");
             let generation = fixture.hub.subscribe_generation();
@@ -1240,6 +1295,152 @@ mod tests {
             .expect_err("refused");
         assert_eq!(err.code, ErrorCode::BadRequest);
         assert_eq!(fixture.hub.settings(), EventSettings::default());
+    }
+
+    fn at_path(kind: EventKind, app: &str, path: &str, services: Option<&str>) -> EventDraft {
+        let mut draft = about_app(kind, app)
+            .with_field(uplink_proto::events::field::EXE_PATH, path)
+            .with_path(path);
+        if let Some(services) = services {
+            draft = draft.with_field(uplink_proto::events::field::SERVICES, services);
+        }
+        draft
+    }
+
+    fn pattern_entry(key: &str, pattern: String) -> uplink_proto::events::EntityExclusion {
+        uplink_proto::events::EntityExclusion::new(key, "Excluded", None).with_pattern(pattern)
+    }
+
+    #[tokio::test]
+    async fn a_pattern_exclusion_drops_drafts_whose_path_matches() {
+        use uplink_proto::events::ExclusionPattern;
+        let fixture = Fixture::open().await;
+        let kind = EventKind::NetworkThroughput;
+        let settings = EventSettings::default().with_exclusion(
+            &kind,
+            pattern_entry(
+                "app-1",
+                ExclusionPattern::for_path("/opt/app/1.2.3/bin/app"),
+            ),
+        );
+        fixture.hub.set_settings(settings).await.expect("settings");
+
+        let updated = at_path(kind.clone(), "app-9", "/opt/app/1.2.4/bin/app", None);
+        assert_eq!(fixture.hub.record(updated).await, None);
+        let same_key_elsewhere = at_path(kind.clone(), "app-1", "/usr/bin/curl", None);
+        assert!(
+            fixture.hub.record(same_key_elsewhere).await.is_some(),
+            "a pattern entry matches by path, not by its key"
+        );
+        assert!(
+            fixture.hub.record(about_app(kind, "app-1")).await.is_some(),
+            "a draft without a path never matches a pattern"
+        );
+    }
+
+    #[tokio::test]
+    async fn service_exclusions_do_not_reach_other_services_of_the_same_program() {
+        use uplink_proto::events::ExclusionPattern;
+        let svchost = r"C:\Windows\System32\svchost.exe";
+        let kind = EventKind::NetworkServiceFirstSeen;
+        let fixture = Fixture::open().await;
+        let settings = EventSettings::default()
+            .with_exclusion(
+                &kind,
+                pattern_entry(
+                    "svc-dns",
+                    ExclusionPattern::for_service(svchost, "Dnscache"),
+                ),
+            )
+            .with_exclusion(
+                &kind,
+                uplink_proto::events::EntityExclusion::new("svc-bits", "BITS", None),
+            );
+        fixture.hub.set_settings(settings).await.expect("settings");
+
+        let service = |app: &str, name: &str| at_path(kind.clone(), app, svchost, Some(name));
+        assert_eq!(fixture.hub.record(service("svc-x", "Dnscache")).await, None);
+        assert_eq!(fixture.hub.record(service("svc-bits", "BITS")).await, None);
+        assert!(fixture
+            .hub
+            .record(service("svc-wcm", "Wcmsvc"))
+            .await
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn exclusions_compile_once_per_settings_change() {
+        let fixture = Fixture::open().await;
+        let kind = EventKind::NetworkThroughput;
+        let settings =
+            EventSettings::default().with_exclusion(&kind, pattern_entry("app-1", "^/a$".into()));
+        fixture
+            .hub
+            .set_settings(settings.clone())
+            .await
+            .expect("settings");
+        let compiled = fixture.hub.exclusion_matcher();
+        assert!(!compiled.is_empty());
+        for path in ["/a", "/b", "/a"] {
+            let _ = fixture
+                .hub
+                .record(at_path(kind.clone(), "app", path, None))
+                .await;
+        }
+        assert!(
+            Arc::ptr_eq(&compiled, &fixture.hub.exclusion_matcher()),
+            "recording reuses the compiled exclusions"
+        );
+
+        let mut refused = settings.clone();
+        refused.network_throughput.combined.threshold_mbps = 0;
+        fixture
+            .hub
+            .set_settings(refused)
+            .await
+            .expect_err("refused");
+        assert!(Arc::ptr_eq(&compiled, &fixture.hub.exclusion_matcher()));
+
+        fixture.hub.set_settings(settings).await.expect("settings");
+        assert!(
+            !Arc::ptr_eq(&compiled, &fixture.hub.exclusion_matcher()),
+            "a settings change compiles anew"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stored_pattern_that_cannot_compile_is_skipped_at_load() {
+        let fixture = Fixture::open().await;
+        let kind = EventKind::NetworkThroughput;
+        let mut stored = EventSettings::default();
+        stored.exclusions.insert(
+            kind.clone(),
+            [
+                pattern_entry("app-0", "(unclosed".into()),
+                pattern_entry("app-1", "^/opt/good$".into()),
+                uplink_proto::events::EntityExclusion::new("app-2", "Legacy", None),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        fixture
+            .settings
+            .save_typed(&settings_key(PILLAR, SETTINGS_NAME), &stored)
+            .await
+            .expect("save");
+
+        let hub = Fixture::hub(&fixture.temp, &fixture.settings, &fixture.alerts).await;
+        assert_eq!(hub.settings(), stored, "the stored settings load unchanged");
+        assert_eq!(
+            hub.record(at_path(kind.clone(), "app-9", "/opt/good", None))
+                .await,
+            None
+        );
+        assert_eq!(hub.record(about_app(kind.clone(), "app-2")).await, None);
+        assert!(hub
+            .record(at_path(kind, "app-0", "(unclosed", None))
+            .await
+            .is_some());
     }
 
     #[tokio::test]

@@ -849,16 +849,31 @@ fn keyed(
     source_ref: Option<SourceRef>,
     fields: &[(&str, &str)],
 ) -> Option<ExclusionKey> {
+    keyed_at(kind, source_ref, fields, None)
+}
+
+fn keyed_at(
+    kind: EventKind,
+    source_ref: Option<SourceRef>,
+    fields: &[(&str, &str)],
+    path: Option<&str>,
+) -> Option<ExclusionKey> {
     let fields: Vec<_> = fields
         .iter()
         .map(|(k, v)| EventField::new(*k, *v))
         .collect();
-    let from_draft = ExclusionKey::of(&kind, source_ref.as_ref(), &fields);
+    let from_draft = ExclusionKey::of(&kind, source_ref.as_ref(), &fields, path);
     let mut stored = record(1, kind);
     stored.source_ref = source_ref;
     stored.fields = fields;
+    stored.path = path.map(str::to_owned);
     assert_eq!(
-        ExclusionKey::of(&stored.kind, stored.source_ref.as_ref(), &stored.fields),
+        ExclusionKey::of(
+            &stored.kind,
+            stored.source_ref.as_ref(),
+            &stored.fields,
+            stored.path.as_deref()
+        ),
         from_draft
     );
     from_draft
@@ -1098,6 +1113,293 @@ fn validate_refuses_bad_exclusions() {
         Some("p".repeat(limits::MAX_PATH_BYTES)),
     );
     assert_eq!(with(kind, vec![at_limits]), Ok(()));
+}
+
+const SVCHOST: &str = r"C:\Windows\System32\svchost.exe";
+
+fn app_entity(key: &str, subject: Option<&str>) -> ExclusionKey {
+    ExclusionKey {
+        key: key.into(),
+        label: key.into(),
+        detail: None,
+        subject: subject.map(str::to_owned),
+    }
+}
+
+fn settings_with(kind: &EventKind, entries: Vec<EntityExclusion>) -> EventSettings {
+    let mut settings = EventSettings::default();
+    settings
+        .exclusions
+        .insert(kind.clone(), entries.into_iter().collect());
+    settings
+}
+
+#[test]
+fn app_subjects_are_the_program_path_and_the_service_it_runs() {
+    let app = || {
+        Some(SourceRef::NetworkApp {
+            app_identity_id: "app-1".into(),
+        })
+    };
+    let subject = |kind: EventKind, fields: &[(&str, &str)], path: Option<&str>| {
+        keyed_at(kind, app(), fields, path).and_then(|key| key.subject)
+    };
+    let kind = EventKind::NetworkThroughput;
+    assert_eq!(
+        subject(
+            kind.clone(),
+            &[(field::EXE_PATH, "/usr/bin/curl")],
+            Some("/usr/bin/curl")
+        )
+        .as_deref(),
+        Some("/usr/bin/curl")
+    );
+    assert_eq!(
+        subject(kind.clone(), &[(field::EXE_PATH, "/usr/bin/curl")], None).as_deref(),
+        Some("/usr/bin/curl"),
+        "the exe_path field stands in for a missing path"
+    );
+    assert_eq!(subject(kind, &[], None), None);
+
+    let service = EventKind::NetworkServiceFirstSeen;
+    assert_eq!(
+        subject(
+            service.clone(),
+            &[(field::SERVICES, "Dnscache, Wcmsvc")],
+            Some(SVCHOST)
+        ),
+        Some(format!("{SVCHOST}|Dnscache, Wcmsvc"))
+    );
+    assert_eq!(
+        subject(
+            service,
+            &[
+                (field::SERVICES, "ignored"),
+                (field::SYSTEMD_UNIT, "backup.service")
+            ],
+            Some("/usr/bin/python3")
+        )
+        .as_deref(),
+        Some("/usr/bin/python3|backup.service")
+    );
+
+    let package = keyed_at(
+        EventKind::InstallAdded,
+        Some(SourceRef::InstallPackage { key: "pkg".into() }),
+        &[],
+        Some("/opt/pkg"),
+    )
+    .unwrap();
+    assert_eq!(package.subject.as_deref(), Some("/opt/pkg"));
+}
+
+#[test]
+fn a_legacy_entry_matches_its_own_key_and_not_another_service_on_the_program() {
+    let kind = EventKind::NetworkServiceFirstSeen;
+    let settings = settings_with(
+        &kind,
+        vec![EntityExclusion::new(
+            "svc-dnscache",
+            "Dnscache",
+            Some(SVCHOST.into()),
+        )],
+    );
+    let (matcher, skipped) = ExclusionMatcher::compile(&settings);
+    assert!(skipped.is_empty());
+    let dnscache = format!("{SVCHOST}|Dnscache");
+    let wcmsvc = format!("{SVCHOST}|Wcmsvc");
+    assert!(matcher.excludes(&kind, &app_entity("svc-dnscache", Some(&dnscache))));
+    assert!(matcher.excludes(&kind, &app_entity("svc-dnscache", None)));
+    assert!(!matcher.excludes(&kind, &app_entity("svc-wcmsvc", Some(&wcmsvc))));
+    assert!(
+        !matcher.excludes(&kind, &app_entity("svc-wcmsvc", Some(SVCHOST))),
+        "a legacy entry never matches by path"
+    );
+    assert!(!matcher.excludes(
+        &EventKind::NetworkFirstSeen,
+        &app_entity("svc-dnscache", None)
+    ));
+}
+
+#[test]
+fn a_pattern_entry_matches_its_subject_instead_of_its_key() {
+    let kind = EventKind::NetworkThroughput;
+    let discord = r"C:\Users\x\AppData\Local\Discord\app-1.0.9\Discord.exe";
+    let settings = settings_with(
+        &kind,
+        vec![EntityExclusion::new("app-1", "Discord", None)
+            .with_pattern(ExclusionPattern::for_path(discord))],
+    );
+    let (matcher, _) = ExclusionMatcher::compile(&settings);
+    let updated = r"C:\Users\x\AppData\Local\Discord\app-1.0.10\Discord.exe";
+    assert!(matcher.excludes(&kind, &app_entity("app-1", Some(discord))));
+    assert!(matcher.excludes(&kind, &app_entity("app-2", Some(updated))));
+    assert!(!matcher.excludes(&kind, &app_entity("app-1", Some(r"C:\Tools\curl.exe"))));
+    assert!(!matcher.excludes(&kind, &app_entity("app-1", None)));
+    assert!(!matcher.excludes(
+        &EventKind::NetworkFirstSeen,
+        &app_entity("app-1", Some(discord))
+    ));
+
+    let service = EventKind::NetworkServiceFirstSeen;
+    let settings = settings_with(
+        &service,
+        vec![EntityExclusion::new("svc", "Dnscache", None)
+            .with_pattern(ExclusionPattern::for_service(SVCHOST, "Dnscache"))],
+    );
+    let (matcher, _) = ExclusionMatcher::compile(&settings);
+    let on = |services: &str| app_entity("other", Some(&format!("{SVCHOST}|{services}")));
+    assert!(matcher.excludes(&service, &on("Dnscache")));
+    assert!(!matcher.excludes(&service, &on("Wcmsvc")));
+}
+
+#[test]
+fn validate_refuses_bad_patterns() {
+    let kind = EventKind::NetworkThroughput;
+    let with = |pattern: &str| {
+        settings_with(
+            &kind,
+            vec![
+                excluded("app-0").with_pattern("^a$"),
+                EntityExclusion::new("app-1", "x", None).with_pattern(pattern),
+            ],
+        )
+        .validate_for(PathStyle::Unix)
+    };
+    let refused = |problem| {
+        Err(EventSettingsError::InvalidExclusion {
+            kind: kind.clone(),
+            index: 1,
+            problem,
+        })
+    };
+    assert_eq!(with("^b$"), Ok(()));
+    assert_eq!(with(&"a".repeat(MAX_EXCLUSION_PATTERN_BYTES)), Ok(()));
+    assert_eq!(with(""), refused(ExclusionProblem::PatternEmpty));
+    assert_eq!(
+        with(&"a".repeat(MAX_EXCLUSION_PATTERN_BYTES + 1)),
+        refused(ExclusionProblem::PatternTooLong)
+    );
+    assert_eq!(with("(unclosed"), refused(ExclusionProblem::PatternInvalid));
+    assert_eq!(
+        with(r"(?:\w{100}){100}"),
+        refused(ExclusionProblem::PatternTooComplex)
+    );
+    assert_eq!(with("^a$"), refused(ExclusionProblem::DuplicatePattern));
+
+    let legacy_twins = settings_with(
+        &kind,
+        vec![
+            EntityExclusion::new("app-0", "x", None),
+            EntityExclusion::new("app-1", "x", None),
+        ],
+    );
+    assert_eq!(
+        legacy_twins.validate_for(PathStyle::Unix),
+        Ok(()),
+        "entries without a pattern are not duplicates of each other"
+    );
+}
+
+#[test]
+fn unusable_patterns_are_skipped_at_load_and_the_others_still_match() {
+    let kind = EventKind::NetworkThroughput;
+    let settings = settings_with(
+        &kind,
+        vec![
+            EntityExclusion::new("app-0", "x", None).with_pattern("^/opt/good$"),
+            EntityExclusion::new("app-1", "x", None).with_pattern("(unclosed"),
+            EntityExclusion::new("legacy", "x", None),
+            EntityExclusion::new("app-3", "x", None)
+                .with_pattern("a".repeat(MAX_EXCLUSION_PATTERN_BYTES + 1)),
+        ],
+    );
+    assert!(settings.validate_for(PathStyle::Unix).is_err());
+    let (matcher, skipped) = ExclusionMatcher::compile(&settings);
+    assert_eq!(
+        skipped,
+        [
+            SkippedExclusion {
+                kind: kind.clone(),
+                index: 1,
+                problem: ExclusionProblem::PatternInvalid,
+            },
+            SkippedExclusion {
+                kind: kind.clone(),
+                index: 3,
+                problem: ExclusionProblem::PatternTooLong,
+            },
+        ]
+    );
+    assert!(matcher.excludes(&kind, &app_entity("app-9", Some("/opt/good"))));
+    assert!(matcher.excludes(&kind, &app_entity("legacy", None)));
+    assert!(!matcher.excludes(&kind, &app_entity("app-1", Some("(unclosed"))));
+}
+
+#[test]
+fn settings_without_patterns_decode_to_none_and_patterns_round_trip() {
+    let json = r#"{"exclusions":{"network_throughput":[{"app_identity_id":"x","label":"y"}]}}"#;
+    let decoded: EventSettings = serde_json::from_str(json).expect("decode");
+    let entry = decoded
+        .exclusions_for(&EventKind::NetworkThroughput)
+        .get(0)
+        .expect("entry");
+    assert_eq!(entry.pattern, None);
+
+    let with_pattern = EventSettings::default().with_exclusion(
+        &EventKind::NetworkThroughput,
+        excluded("app-1").with_pattern(r"(?i)^C:\\Apps\\app\-1\.exe$"),
+    );
+    assert_round_trip(&with_pattern);
+    let json = serde_json::to_string(&with_pattern).expect("encode");
+    assert!(json.contains(r#""pattern":"#), "{json}");
+    let back: EventSettings = serde_json::from_str(&json).expect("decode");
+    assert_eq!(back, with_pattern);
+}
+
+#[test]
+fn fresh_pattern_keys_are_stable_and_suffixed_on_collision() {
+    let mut list = ExclusionList::default();
+    // FNV-1a 64 of "a", the published test vector.
+    assert_eq!(list.fresh_pattern_key("a"), "pattern:af63dc4c8601ec8c");
+    assert_eq!(list.fresh_pattern_key("a"), list.fresh_pattern_key("a"));
+    assert_ne!(list.fresh_pattern_key("a"), list.fresh_pattern_key("b"));
+    let key = list.fresh_pattern_key("^a$");
+    assert!(list.add(EntityExclusion::new(key.clone(), "a", None).with_pattern("^a$")));
+    let second = list.fresh_pattern_key("^a$");
+    assert_eq!(second, format!("{key}-2"));
+    assert!(list.add(EntityExclusion::new(second, "a", None)));
+    assert_eq!(list.fresh_pattern_key("^a$"), format!("{key}-3"));
+}
+
+#[test]
+fn editing_a_pattern_keeps_the_entry_identity() {
+    let mut list: ExclusionList = [excluded("app-1")].into_iter().collect();
+    assert!(!list.contains_pattern("^x$"));
+    assert!(list.set_pattern("app-1", Some("^x$".into())));
+    assert!(!list.set_pattern("app-1", Some("^x$".into())));
+    assert!(!list.set_pattern("missing", Some("^y$".into())));
+    assert!(list.contains_pattern("^x$"));
+    let entry = list.find("app-1").expect("entry");
+    assert_eq!(entry.pattern.as_deref(), Some("^x$"));
+    assert_eq!(entry.label, "app-1.exe");
+    assert_eq!(list.len(), 1);
+}
+
+#[test]
+fn generated_path_patterns_fit_the_size_limit() {
+    let long = format!(
+        r"C:\Users\someone\AppData\Local\{}\app-12.3.4\Program With A Long Name.exe",
+        "Vendor Name With Many Words\\Product".repeat(4)
+    );
+    assert!(ExclusionMatcher::compile_pattern(&ExclusionPattern::for_path(&long)).is_ok());
+    assert!(
+        ExclusionMatcher::compile_pattern(&ExclusionPattern::for_service(
+            SVCHOST,
+            "Dnscache, Wcmsvc, LanmanWorkstation"
+        ))
+        .is_ok()
+    );
 }
 
 /// The UI sends the newest id it has shown; an event appended after the

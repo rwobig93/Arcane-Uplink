@@ -382,25 +382,34 @@ impl ExclusionSubject {
 
 /// The entity an event is about, as derived by [`ExclusionKey::of`]. The
 /// agent derives it from a draft and the app from the stored record, so both
-/// sides match on the same `key`.
+/// sides match on the same `key` and `subject`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExclusionKey {
-    /// Opaque stable identifier, the match key of [`EntityExclusion`].
+    /// Opaque stable identifier, the match key of an [`EntityExclusion`]
+    /// without a pattern.
     pub key: String,
     /// Name to show; falls back to the key.
     pub label: String,
     /// Extra display fact such as a program path.
     pub detail: Option<String>,
+    /// The text an [`EntityExclusion::pattern`] is matched against, `None`
+    /// when the event has none (patterns then never match it). For apps and
+    /// services, the program path, followed by `|<service>` when the event
+    /// names the service the program runs (its `systemd_unit` field, else
+    /// its `services` field verbatim). For other kinds, the event's path.
+    pub subject: Option<String>,
 }
 
 impl ExclusionKey {
     /// The entity an event of `kind` is about. `None` when the kind has no
     /// excludable entity or the event carries no entity (for example a
-    /// service lifecycle change, which is not about one component).
+    /// service lifecycle change, which is not about one component). `path`
+    /// is the event's [`EventRecord::path`].
     pub fn of(
         kind: &EventKind,
         source_ref: Option<&SourceRef>,
         fields: &[EventField],
+        path: Option<&str>,
     ) -> Option<Self> {
         let value = |name: &str| {
             fields
@@ -409,10 +418,12 @@ impl ExclusionKey {
                 .map(|entry| entry.value.trim())
                 .filter(|value| !value.is_empty())
         };
+        let path = path.filter(|path| !path.is_empty());
         let named = |key: &str, name: Option<&str>, detail: Option<&str>| Self {
             key: key.to_owned(),
             label: name.unwrap_or(key).to_owned(),
             detail: detail.map(str::to_owned),
+            subject: path.map(str::to_owned),
         };
         match kind.exclusion_subject()? {
             ExclusionSubject::App | ExclusionSubject::Service => {
@@ -422,7 +433,15 @@ impl ExclusionKey {
                 };
                 let exe_path = value(field::EXE_PATH);
                 let name = value(field::APP_NAME).or_else(|| exe_path.and_then(file_name));
-                Some(named(id, name, exe_path))
+                let service = value(field::SYSTEMD_UNIT).or_else(|| value(field::SERVICES));
+                let subject = path.or(exe_path).map(|program| match service {
+                    Some(service) => format!("{program}|{service}"),
+                    None => program.to_owned(),
+                });
+                Some(Self {
+                    subject,
+                    ..named(id, name, exe_path)
+                })
             }
             ExclusionSubject::Package => {
                 let key = match source_ref {
@@ -783,7 +802,13 @@ impl KindSetting {
     }
 }
 
+mod exclusion_pattern;
+mod matcher;
 mod settings;
+pub use exclusion_pattern::ExclusionPattern;
+pub use matcher::{
+    ExclusionMatcher, SkippedExclusion, EXCLUSION_PATTERN_SIZE_LIMIT, MAX_EXCLUSION_PATTERN_BYTES,
+};
 pub use settings::*;
 
 impl PillarCommand for Command {

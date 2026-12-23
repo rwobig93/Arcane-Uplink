@@ -82,8 +82,13 @@ pub struct ExclusionTarget {
 impl ExclusionTarget {
     /// `None` unless the kind supports exclusions and the record names an app that may be excluded.
     pub fn from_record(record: &EventRecord) -> Option<Self> {
-        let entry = ExclusionKey::of(&record.kind, record.source_ref.as_ref(), &record.fields)?
-            .into_exclusion();
+        let entry = ExclusionKey::of(
+            &record.kind,
+            record.source_ref.as_ref(),
+            &record.fields,
+            record.path.as_deref(),
+        )?
+        .into_exclusion();
         entry.problem().is_none().then(|| Self {
             kind: record.kind.clone(),
             entry,

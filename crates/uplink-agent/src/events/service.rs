@@ -74,10 +74,11 @@ pub struct SettingsChange {
     /// `(kind, ignore)` for each first-seen kind whose ignore-system-processes
     /// option changed.
     pub ignore_system: Vec<(EventKind, bool)>,
-    /// `(kind, added, removed)` app exclusion counts for each kind whose
-    /// exclusions changed. Counts only: app names and paths stay out of the
-    /// log.
-    pub exclusions: Vec<(EventKind, usize, usize)>,
+    /// `(kind, added, removed, changed)` exclusion counts for each kind whose
+    /// exclusions changed, entries matched by key; `changed` counts entries
+    /// that keep their key but whose pattern differs. Counts only: names,
+    /// paths and patterns stay out of the log.
+    pub exclusions: Vec<(EventKind, usize, usize, usize)>,
 }
 
 impl SettingsChange {
@@ -146,8 +147,17 @@ impl SettingsChange {
                     .count()
             };
             let (added, removed) = (missing_from(to, from), missing_from(from, to));
-            if added > 0 || removed > 0 {
-                change.exclusions.push((kind.clone(), added, removed));
+            let changed = to
+                .iter()
+                .filter(|entry| {
+                    from.find(&entry.key)
+                        .is_some_and(|before| before.pattern != entry.pattern)
+                })
+                .count();
+            if added > 0 || removed > 0 || changed > 0 {
+                change
+                    .exclusions
+                    .push((kind.clone(), added, removed, changed));
             }
         }
         change
@@ -212,8 +222,11 @@ impl fmt::Display for SettingsChange {
             let state = if *ignore { "on" } else { "off" };
             parts.push(format!("{} ignore system processes {state}", kind.id()));
         }
-        for (kind, added, removed) in &self.exclusions {
-            parts.push(format!("exclusions {} +{added} -{removed}", kind.id()));
+        for (kind, added, removed, changed) in &self.exclusions {
+            parts.push(format!(
+                "exclusions {} +{added} -{removed} ~{changed}",
+                kind.id()
+            ));
         }
         if parts.is_empty() {
             f.write_str("no changes")
