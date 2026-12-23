@@ -295,8 +295,11 @@ impl ProcessUsageChart {
                 Some(history) if !history.recording && self.companion != Companion::Network => {
                     Body::Message(TURNED_OFF.to_owned())
                 }
-                // The agent records no GPU rows when the driver exposes no per-process feed.
-                _ if self.companion == Companion::Gpu => Body::Message(GPU_UNAVAILABLE.to_owned()),
+                // Linux drivers without DRM fdinfo expose no per-process feed, so the agent
+                // records no GPU rows; Windows always has one.
+                _ if self.companion == Companion::Gpu && cfg!(target_os = "linux") => {
+                    Body::Message(GPU_UNAVAILABLE.to_owned())
+                }
                 _ => Body::Message(NO_DATA.to_owned()),
             },
         }
@@ -591,11 +594,16 @@ mod tests {
     #[test]
     fn gpu_without_data_is_empty_and_an_older_service_asks_for_an_update() {
         let mut chart = ProcessUsageChart::new(Companion::Gpu);
+        let expected = if cfg!(target_os = "linux") {
+            "Per-app GPU usage is unavailable on this driver"
+        } else {
+            NO_DATA
+        };
         loaded(&mut chart, history(Vec::new(), true));
-        assert_eq!(chart.body(), Body::Message(GPU_UNAVAILABLE.to_owned()));
+        assert_eq!(chart.body(), Body::Message(expected.to_owned()));
         chart.set_gpu_view(GpuView::Memory);
         loaded(&mut chart, history(Vec::new(), true));
-        assert_eq!(chart.body(), Body::Message(GPU_UNAVAILABLE.to_owned()));
+        assert_eq!(chart.body(), Body::Message(expected.to_owned()));
 
         let refused = Failure::rejected("BadRequest", "unknown variant `Gpu`");
         let mut chart = ProcessUsageChart::new(Companion::Gpu);
