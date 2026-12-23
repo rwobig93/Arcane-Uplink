@@ -56,7 +56,7 @@ using module '.\lib\UiInput.psm1'
 	a tooltip (Reachability) and its neighbour, so tooltips re-arm every dwell.
 
 .PARAMETER Page
-	Route to measure on (overview, resources, installs, network, network/map, reachability,
+	Route to measure on (overview, resources, installs, network, network/map, resources/memory, reachability,
 	alerts, events, widgets, settings, about). Default overview.
 
 .PARAMETER DwellMs
@@ -102,7 +102,7 @@ param(
 	[switch]$ExpandedSidebar,
 
 	[Parameter(Mandatory = $false)]
-	[ValidateSet("overview", "resources", "installs", "network", "network/map", "reachability", "alerts", "events", "widgets", "settings", "about")]
+	[ValidateSet("overview", "resources", "installs", "network", "network/map", "resources/memory", "reachability", "alerts", "events", "widgets", "settings", "about")]
 	[string]$Page = "overview",
 
 	[Parameter(Mandatory = $false)]

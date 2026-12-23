@@ -6,6 +6,7 @@
 
 mod client;
 mod columns;
+mod grid;
 mod model;
 mod sort;
 
@@ -20,7 +21,9 @@ use self::columns::{columns, MEMORY_COLUMN};
 use self::model::{build, MemoryRow};
 use super::live::client::{Failure, ResourcesClient};
 use crate::kit::empty_state::EmptyState;
+use crate::kit::memory_grid::MemoryGridState;
 use crate::kit::table::{table, Column, SortDirection, TableMessage, TableState};
+use crate::motion::{Animate, FramePace, MotionClock, ScrollGate};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 
 /// Reading up to 1000 processes is the heaviest read of the screen, so not faster than this.
@@ -54,6 +57,7 @@ pub struct State {
     truncated: bool,
     table: TableState,
     columns: Vec<Column<MemoryRow, Message>>,
+    grid: MemoryGridState,
     generation: u64,
     in_flight: bool,
 }
@@ -81,12 +85,13 @@ impl State {
             truncated: false,
             table,
             columns: columns(),
+            grid: MemoryGridState::new(),
             generation: 0,
             in_flight: false,
         }
     }
 
-    pub fn update(&mut self, message: Message, _ctx: &mut AppCtx) -> Task<Message> {
+    pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
         let task = match message {
             Message::Refresh => {
                 if self.visible && !self.in_flight {
@@ -96,7 +101,7 @@ impl State {
                 }
             }
             Message::Loaded { generation, result } => {
-                self.on_loaded(generation, result);
+                self.on_loaded(generation, result, &ctx.clock);
                 Task::none()
             }
             Message::Table(message) => {
@@ -141,16 +146,26 @@ impl State {
                 .into()
             }
         };
-        column![self.grid_slot(), body]
+        column![self.grid_slot(ctx), body]
             .spacing(12)
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
     }
 
-    /// Where the allocation grid goes, above the table.
-    fn grid_slot<'a>(&self) -> Element<'a, Message> {
-        space().height(Length::Shrink).into()
+    /// The legend and the allocation grid above the table, once there is a reading.
+    fn grid_slot<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
+        if self.grid.is_empty() {
+            return space().height(Length::Shrink).into();
+        }
+        column![
+            self.grid.legend(&ctx.palette),
+            self.grid
+                .view(ctx.clock, &ctx.palette)
+                .paced(Some(FramePace::for_chart())),
+        ]
+        .spacing(8)
+        .into()
     }
 
     /// Tells the tab whether it is on screen; showing it requests a fresh reading.
@@ -174,9 +189,15 @@ impl State {
         }
     }
 
-    /// Nothing on this tab animates yet.
-    pub fn is_animating(&self, _clock: &crate::motion::MotionClock) -> bool {
-        false
+    /// Whether the grid's squares are still sweeping and motion is allowed.
+    pub fn is_animating(&self, clock: &MotionClock) -> bool {
+        self.animating_under(clock, ScrollGate::current())
+    }
+
+    fn animating_under(&self, clock: &MotionClock, gate: ScrollGate) -> bool {
+        self.visible
+            && self.grid.is_animating(clock)
+            && FramePace::for_chart().scroll_allowed(gate, clock.reduced())
     }
 
     fn polling(&self) -> bool {
@@ -194,7 +215,7 @@ impl State {
         })
     }
 
-    fn on_loaded(&mut self, generation: u64, result: Result<Loaded, Failure>) {
+    fn on_loaded(&mut self, generation: u64, result: Result<Loaded, Failure>, clock: &MotionClock) {
         if generation != self.generation {
             return;
         }
@@ -205,6 +226,8 @@ impl State {
                 self.status = Status::Ready;
                 self.stale_reason = None;
                 self.truncated = model.truncated;
+                self.grid
+                    .set(grid::slices(&model), model.allocation.total(), clock);
                 self.set_rows(model.rows);
             }
             Err(failure) if self.status == Status::Ready => {
@@ -303,6 +326,36 @@ mod tests {
         ] {
             assert!(state.rows.iter().any(|row| row.category == category));
         }
+    }
+
+    #[test]
+    fn the_grid_fills_on_the_first_reading_and_eases_only_after_a_change() {
+        let (_rt, mut ctx, mut state) = state();
+        ctx.clock.set_reduced(false);
+        let open = ScrollGate {
+            main_shown: true,
+            focused: true,
+            effects_off: false,
+            smooth_scroll: true,
+        };
+        assert!(state.grid.is_empty());
+        let _ = state.set_visible(true);
+        loaded(&mut state, &mut ctx, Ok(sample()));
+        assert!(!state.grid.is_empty());
+        assert!(!state.animating_under(&ctx.clock, open), "first reading");
+
+        let _ = state.request();
+        let mut changed = sample();
+        changed.breakdown.free = Some(10_000);
+        loaded(&mut state, &mut ctx, Ok(changed));
+        assert!(state.animating_under(&ctx.clock, open));
+        let closed = ScrollGate {
+            focused: false,
+            ..open
+        };
+        assert!(!state.animating_under(&ctx.clock, closed), "unfocused");
+        let _ = state.set_visible(false);
+        assert!(!state.animating_under(&ctx.clock, open), "tab hidden");
     }
 
     #[test]

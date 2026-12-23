@@ -29,6 +29,7 @@ pub mod hover_label;
 pub mod icon;
 pub mod last_updated;
 pub mod list;
+pub mod memory_grid;
 pub mod modal;
 pub mod pager;
 pub mod panel;
