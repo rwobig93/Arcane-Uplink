@@ -54,6 +54,29 @@ pub fn unix_now_ms() -> UnixMs {
 pub trait EventProperties {
     /// Raw property bytes as laid out in the event payload.
     fn raw(&self, name: &str) -> Option<Vec<u8>>;
+    /// Little-endian `u16`; `None` when absent or not exactly 2 bytes.
+    fn u16(&self, name: &str) -> Option<u16> {
+        Some(u16::from_le_bytes(
+            self.raw(name)?.as_slice().try_into().ok()?,
+        ))
+    }
+    /// Little-endian `u32`; `None` when absent or not exactly 4 bytes.
+    fn u32(&self, name: &str) -> Option<u32> {
+        Some(u32::from_le_bytes(
+            self.raw(name)?.as_slice().try_into().ok()?,
+        ))
+    }
+    /// Little-endian `u64`; `None` when absent or not exactly 8 bytes.
+    fn u64(&self, name: &str) -> Option<u64> {
+        Some(u64::from_le_bytes(
+            self.raw(name)?.as_slice().try_into().ok()?,
+        ))
+    }
+    /// Network-order IPv4 (4 bytes) or IPv6 (16 bytes) address, not
+    /// canonicalised; `None` when absent or of another length.
+    fn ip_addr(&self, name: &str) -> Option<IpAddr> {
+        ip_from_bytes(&self.raw(name)?)
+    }
     /// Decoded string property (UTF-16/ANSI).
     fn string(&self, name: &str) -> Option<String>;
 }
@@ -148,9 +171,7 @@ pub fn decode_kernel_network(
     // PID is whichever process was interrupted (often 0, the idle process).
     // The payload `PID` names the owner; legacy templates without it fall
     // back to the header.
-    let pid = props
-        .raw("PID")
-        .and_then(|raw| size_from_bytes(&raw))
+    let pid = uint(props, "PID")
         .and_then(|pid| u32::try_from(pid).ok())
         .filter(|pid| *pid != 0)
         .unwrap_or(header_pid);
@@ -159,10 +180,7 @@ pub fn decode_kernel_network(
     }
     let size = match op {
         NetOp::Send | NetOp::Recv => decode_size(props)?,
-        _ => props
-            .raw("size")
-            .and_then(|raw| size_from_bytes(&raw))
-            .unwrap_or(0),
+        _ => uint(props, "size").unwrap_or(0),
     };
     Ok(Some(KernelNetEvent {
         pid,
@@ -176,57 +194,60 @@ pub fn decode_kernel_network(
     }))
 }
 
-fn required(props: &impl EventProperties, name: &'static str) -> Result<Vec<u8>, DecodeError> {
-    props.raw(name).ok_or(DecodeError::MissingProperty(name))
+/// A 4 or 8 byte unsigned property, read without copying the payload.
+fn uint(props: &impl EventProperties, name: &str) -> Option<u64> {
+    props.u32(name).map(u64::from).or_else(|| props.u64(name))
 }
 
-fn size_from_bytes(raw: &[u8]) -> Option<u64> {
-    match raw.len() {
-        4 => Some(u64::from(u32::from_le_bytes(raw.try_into().ok()?))),
-        8 => Some(u64::from_le_bytes(raw.try_into().ok()?)),
-        _ => None,
+/// Re-reads a property the typed accessors rejected so the error names the
+/// missing property or the offending length.
+#[cold]
+fn length_error(props: &impl EventProperties, name: &'static str) -> DecodeError {
+    match props.raw(name) {
+        Some(raw) => DecodeError::BadLength {
+            property: name,
+            len: raw.len(),
+        },
+        None => DecodeError::MissingProperty(name),
     }
 }
 
 fn decode_size(props: &impl EventProperties) -> Result<u64, DecodeError> {
-    let raw = required(props, "size")?;
-    size_from_bytes(&raw).ok_or(DecodeError::BadLength {
-        property: "size",
-        len: raw.len(),
-    })
+    uint(props, "size").ok_or_else(|| length_error(props, "size"))
+}
+
+pub(super) fn ip_from_bytes(bytes: &[u8]) -> Option<IpAddr> {
+    match *bytes {
+        [a, b, c, d] => Some(IpAddr::V4(Ipv4Addr::new(a, b, c, d))),
+        _ => <[u8; 16]>::try_from(bytes)
+            .ok()
+            .map(|bytes| IpAddr::V6(Ipv6Addr::from(bytes))),
+    }
 }
 
 /// IPv4 (4 bytes) or IPv6 (16 bytes), network order; v4-mapped IPv6 is
 /// canonicalised to IPv4 so both paths produce the same key.
 fn decode_addr(props: &impl EventProperties, name: &'static str) -> Result<IpAddr, DecodeError> {
-    let raw = required(props, name)?;
-    let ip = match raw.as_slice() {
-        &[a, b, c, d] => IpAddr::V4(Ipv4Addr::new(a, b, c, d)),
-        bytes => match <[u8; 16]>::try_from(bytes) {
-            Ok(bytes) => IpAddr::V6(Ipv6Addr::from(bytes)),
-            Err(_) => {
-                return Err(DecodeError::BadLength {
-                    property: name,
-                    len: bytes.len(),
-                })
-            }
-        },
-    };
-    Ok(ip.to_canonical())
+    props
+        .ip_addr(name)
+        .map(|ip| ip.to_canonical())
+        .ok_or_else(|| length_error(props, name))
 }
 
 /// `win:Port` is a network-order u16. A 4-byte variant carries the same
 /// network-order port in its first two bytes (same layout as the
 /// `MIB_*ROW_OWNER_PID` port fields).
 fn decode_port(props: &impl EventProperties, name: &'static str) -> Result<u16, DecodeError> {
-    let raw = required(props, name)?;
-    match raw.len() {
-        2 | 4 => Ok(u16::from_be_bytes([raw[0], raw[1]])),
-        len => Err(DecodeError::BadLength {
-            property: name,
-            len,
-        }),
+    if let Some(port) = props.u16(name) {
+        return Ok(u16::from_be_bytes(port.to_le_bytes()));
     }
+    props
+        .u32(name)
+        .map(|value| {
+            let [hi, lo, ..] = value.to_le_bytes();
+            u16::from_be_bytes([hi, lo])
+        })
+        .ok_or_else(|| length_error(props, name))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -340,10 +361,7 @@ pub fn decode_dns(
     if !DNS_RESULT_EVENT_IDS.contains(&event_id) {
         return None;
     }
-    let status = props
-        .raw("QueryStatus")
-        .or_else(|| props.raw("Status"))
-        .and_then(|raw| size_from_bytes(&raw));
+    let status = uint(props, "QueryStatus").or_else(|| uint(props, "Status"));
     if status.is_some_and(|status| status != 0) {
         return None;
     }
@@ -358,9 +376,7 @@ pub fn decode_dns(
     }
     // Newer event versions name the real client in `ClientPID`; the header
     // PID can be the DNS cache service.
-    let pid = props
-        .raw("ClientPID")
-        .and_then(|raw| size_from_bytes(&raw))
+    let pid = uint(props, "ClientPID")
         .and_then(|pid| u32::try_from(pid).ok())
         .filter(|pid| *pid != 0)
         .unwrap_or(header_pid);
@@ -421,27 +437,11 @@ pub fn decode_kernel_process(
 }
 
 fn decode_u32(props: &impl EventProperties, name: &'static str) -> Result<u32, DecodeError> {
-    let raw = required(props, name)?;
-    let bytes: [u8; 4] = raw
-        .as_slice()
-        .try_into()
-        .map_err(|_| DecodeError::BadLength {
-            property: name,
-            len: raw.len(),
-        })?;
-    Ok(u32::from_le_bytes(bytes))
+    props.u32(name).ok_or_else(|| length_error(props, name))
 }
 
 fn decode_filetime(props: &impl EventProperties, name: &'static str) -> Result<u64, DecodeError> {
-    let raw = required(props, name)?;
-    let bytes: [u8; 8] = raw
-        .as_slice()
-        .try_into()
-        .map_err(|_| DecodeError::BadLength {
-            property: name,
-            len: raw.len(),
-        })?;
-    Ok(u64::from_le_bytes(bytes))
+    props.u64(name).ok_or_else(|| length_error(props, name))
 }
 
 /// Parses DNS-Client `QueryResults`, e.g.
@@ -595,5 +595,135 @@ mod tests {
             decode_kernel_process(PROCESS_START_EVENT_ID, &unnamed),
             Ok(None)
         );
+    }
+
+    impl Props {
+        fn bytes(mut self, name: &'static str, value: &[u8]) -> Self {
+            self.raw.insert(name, value.to_vec());
+            self
+        }
+    }
+
+    fn tcp_send(size: &[u8], port: &[u8]) -> Props {
+        Props::default()
+            .u32("PID", 900)
+            .bytes("size", size)
+            .bytes("saddr", &[10, 0, 0, 5])
+            .bytes("sport", port)
+            .bytes(
+                "daddr",
+                &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 93, 184, 216, 34],
+            )
+            .bytes("dport", &[0x01, 0xbb])
+    }
+
+    #[test]
+    fn typed_accessors_default_to_exact_length_little_endian_reads() {
+        let props = Props::default()
+            .bytes("a", &[0x34, 0x12])
+            .bytes("b", &[1, 0, 0, 0])
+            .bytes("c", &[2, 0, 0, 0, 0, 0, 0, 0])
+            .bytes("v6", &[0; 16]);
+        assert_eq!(EventProperties::u16(&props, "a"), Some(0x1234));
+        assert_eq!(EventProperties::u32(&props, "b"), Some(1));
+        assert_eq!(EventProperties::u64(&props, "c"), Some(2));
+        assert_eq!(EventProperties::u16(&props, "b"), None);
+        assert_eq!(EventProperties::u32(&props, "a"), None);
+        assert_eq!(EventProperties::u64(&props, "b"), None);
+        assert_eq!(EventProperties::u32(&props, "missing"), None);
+        assert_eq!(
+            EventProperties::ip_addr(&props, "b"),
+            Some(IpAddr::V4(Ipv4Addr::new(1, 0, 0, 0)))
+        );
+        assert_eq!(
+            EventProperties::ip_addr(&props, "v6"),
+            Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED))
+        );
+        assert_eq!(EventProperties::ip_addr(&props, "a"), None);
+    }
+
+    #[test]
+    fn a_kernel_network_send_decodes_through_typed_reads() {
+        let event = decode_kernel_network(10, 4, &tcp_send(&[0x10, 0x27, 0, 0], &[0x1f, 0x90]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.pid, 900);
+        assert_eq!(event.size, 10_000);
+        assert_eq!(event.local_ip, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)));
+        assert_eq!(event.local_port, 8080);
+        assert_eq!(event.remote_ip, IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
+        assert_eq!(event.remote_port, 443);
+        let wide =
+            decode_kernel_network(10, 4, &tcp_send(&[1, 0, 0, 0, 1, 0, 0, 0], &[0x1f, 0x90]))
+                .unwrap()
+                .unwrap();
+        assert_eq!(wide.size, (1 << 32) + 1);
+        let four_byte_port =
+            decode_kernel_network(10, 4, &tcp_send(&[1, 0, 0, 0], &[0x1f, 0x90, 0, 0]))
+                .unwrap()
+                .unwrap();
+        assert_eq!(four_byte_port.local_port, 8080);
+    }
+
+    #[test]
+    fn malformed_kernel_network_events_keep_their_error_shape() {
+        assert_eq!(
+            decode_kernel_network(10, 4, &tcp_send(&[1, 2, 3], &[0x1f, 0x90])),
+            Err(DecodeError::BadLength {
+                property: "size",
+                len: 3
+            })
+        );
+        assert_eq!(
+            decode_kernel_network(10, 4, &tcp_send(&[1, 0, 0, 0], &[1])),
+            Err(DecodeError::BadLength {
+                property: "sport",
+                len: 1
+            })
+        );
+        let no_addr = Props::default().u32("PID", 1).u32("size", 1);
+        assert_eq!(
+            decode_kernel_network(10, 4, &no_addr),
+            Err(DecodeError::MissingProperty("saddr"))
+        );
+    }
+
+    /// Fails the test if a decode reaches for `raw`.
+    struct TypedOnly(Props);
+
+    impl EventProperties for TypedOnly {
+        fn raw(&self, name: &str) -> Option<Vec<u8>> {
+            panic!("raw read of '{name}' on the typed path");
+        }
+
+        fn u16(&self, name: &str) -> Option<u16> {
+            EventProperties::u16(&self.0, name)
+        }
+
+        fn u32(&self, name: &str) -> Option<u32> {
+            EventProperties::u32(&self.0, name)
+        }
+
+        fn u64(&self, name: &str) -> Option<u64> {
+            EventProperties::u64(&self.0, name)
+        }
+
+        fn ip_addr(&self, name: &str) -> Option<IpAddr> {
+            EventProperties::ip_addr(&self.0, name)
+        }
+
+        fn string(&self, name: &str) -> Option<String> {
+            EventProperties::string(&self.0, name)
+        }
+    }
+
+    #[test]
+    fn successful_decodes_never_read_raw_property_bytes() {
+        let net = TypedOnly(tcp_send(&[8, 0, 0, 0], &[0x1f, 0x90]));
+        assert!(decode_kernel_network(10, 4, &net).unwrap().is_some());
+        let process = TypedOnly(start_v3());
+        assert!(decode_kernel_process(PROCESS_START_EVENT_ID, &process)
+            .unwrap()
+            .is_some());
     }
 }

@@ -23,6 +23,7 @@
 //!   Attribution, service names, signer and enrichment run later on the
 //!   pump, never here.
 
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -43,7 +44,7 @@ use windows::Win32::System::Diagnostics::Etw::{
 use super::super::common::{DnsObservation, DnsObserver, FlowCoalescer, FlowEvent, FlowSource};
 use super::events::{
     classify, decode_dns, decode_kernel_network, decode_kernel_process, filetime_to_unix_ms,
-    kernel_network_event_ids, to_flow_event, ConnectionDirections, EventProperties,
+    ip_from_bytes, kernel_network_event_ids, to_flow_event, ConnectionDirections, EventProperties,
     ProcessLifecycleEvent, DNS_CLIENT_PROVIDER, DNS_RESULT_EVENT_IDS, KERNEL_NETWORK_PROVIDER,
     KERNEL_PROCESS_KEYWORD, KERNEL_PROCESS_PROVIDER, PROCESS_START_EVENT_ID, PROCESS_STOP_EVENT_ID,
 };
@@ -66,6 +67,27 @@ struct ParserProps<'schema, 'record>(Parser<'schema, 'record>);
 impl EventProperties for ParserProps<'_, '_> {
     fn raw(&self, name: &str) -> Option<Vec<u8>> {
         self.0.try_parse::<Vec<u8>>(name).ok()
+    }
+
+    fn u16(&self, name: &str) -> Option<u16> {
+        self.0.try_parse::<u16>(name).ok()
+    }
+
+    fn u32(&self, name: &str) -> Option<u32> {
+        self.0.try_parse::<u32>(name).ok()
+    }
+
+    fn u64(&self, name: &str) -> Option<u64> {
+        self.0.try_parse::<u64>(name).ok()
+    }
+
+    /// ferrisetw only accepts properties typed `win:IPv4`/`win:IPv6`; any
+    /// other template falls back to the raw bytes.
+    fn ip_addr(&self, name: &str) -> Option<IpAddr> {
+        self.0
+            .try_parse::<IpAddr>(name)
+            .ok()
+            .or_else(|| ip_from_bytes(&self.raw(name)?))
     }
 
     fn string(&self, name: &str) -> Option<String> {
