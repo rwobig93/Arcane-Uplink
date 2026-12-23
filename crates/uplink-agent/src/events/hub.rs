@@ -369,11 +369,17 @@ impl EventsHub {
         drafts: &mut Vec<EventDraft>,
         wait: RouteWait,
     ) -> Vec<EventRecord> {
+        // Names are resolved first: a reachability target's address, which
+        // its exclusions match, is only known once it is.
+        let mut named = Vec::with_capacity(drafts.len());
+        for draft in drafts.drain(..) {
+            named.push(self.names.resolve(draft).await);
+        }
         let accepted: Vec<(EventDraft, Criticality)> = {
             let active = self.settings.read();
             let filter = DraftFilter::new(&active.settings, &active.matcher);
-            drafts
-                .drain(..)
+            named
+                .into_iter()
                 .filter_map(|draft| {
                     let criticality = filter.admits(&draft)?;
                     Some((draft, criticality))
@@ -383,11 +389,6 @@ impl EventsHub {
         if accepted.is_empty() {
             return Vec::new();
         }
-        let mut named = Vec::with_capacity(accepted.len());
-        for (draft, criticality) in accepted {
-            named.push((self.names.resolve(draft).await, criticality));
-        }
-        let accepted = named;
         let rows: Vec<NewEvent> = accepted
             .iter()
             .map(|(draft, criticality)| EventCodec::new_event(draft, *criticality))
@@ -1147,6 +1148,8 @@ mod tests {
                 (field::COMPONENT, name),
             ]
         };
+        let action =
+            |target: &'static str| [(field::ACTION, "end_process"), (field::TARGET, target)];
         let cases: Vec<(EventKind, EventDraft, EventDraft)> = vec![
             (
                 EventKind::NetworkFirstSeen,
@@ -1195,6 +1198,26 @@ mod tests {
                 EventKind::AgentServiceChanged,
                 draft(EventKind::AgentServiceChanged).with_fields(component("a")),
                 draft(EventKind::AgentServiceChanged).with_fields(component("b")),
+            ),
+            (
+                EventKind::SystemFileChanged,
+                draft(EventKind::SystemFileChanged).with_path("/etc/a"),
+                draft(EventKind::SystemFileChanged).with_path("/etc/b"),
+            ),
+            (
+                EventKind::AgentVersionChanged,
+                draft(EventKind::AgentVersionChanged).with_field(field::VERSION, "1.0.0"),
+                draft(EventKind::AgentVersionChanged).with_field(field::VERSION, "1.0.1"),
+            ),
+            (
+                EventKind::EntityAction,
+                draft(EventKind::EntityAction).with_fields(action("a")),
+                draft(EventKind::EntityAction).with_fields(action("b")),
+            ),
+            (
+                EventKind::Other("usb_mounted".into()),
+                draft(EventKind::Other("usb_mounted".into())).with_path("/media/a"),
+                draft(EventKind::Other("usb_mounted".into())).with_path("/media/b"),
             ),
         ];
 
@@ -1421,14 +1444,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exclusions_for_an_unsupported_kind_are_refused() {
+    async fn invalid_system_file_exclusions_are_refused() {
         let fixture = Fixture::open().await;
         let mut settings = EventSettings::default();
         settings.exclusions.insert(
             EventKind::SystemFileChanged,
-            [uplink_proto::events::EntityExclusion::new(
-                "app-1", "x", None,
-            )]
+            [
+                uplink_proto::events::EntityExclusion::new("file-1", "x", None)
+                    .with_pattern("(unclosed"),
+            ]
             .into_iter()
             .collect(),
         );
@@ -1439,6 +1463,104 @@ mod tests {
             .expect_err("refused");
         assert_eq!(err.code, ErrorCode::BadRequest);
         assert_eq!(fixture.hub.settings(), EventSettings::default());
+    }
+
+    fn file_created(path: &str) -> EventDraft {
+        use uplink_proto::events::field;
+        draft(EventKind::SystemFileChanged)
+            .with_field(field::FILE_PATH, path)
+            .with_field(field::CHANGE, "created")
+            .with_path(path)
+    }
+
+    #[tokio::test]
+    async fn a_system_file_create_matching_a_pattern_is_dropped_or_logged_by_mode() {
+        use uplink_proto::events::ExclusionPattern;
+        let kind = EventKind::SystemFileChanged;
+        let dropped = if cfg!(windows) {
+            r"C:\Windows\System32\drivers\etc\hosts.tmp"
+        } else {
+            "/etc/hosts.tmp"
+        };
+        let kept = if cfg!(windows) {
+            r"C:\Windows\System32\drivers\etc\hosts"
+        } else {
+            "/etc/hosts"
+        };
+        let entity = ExclusionKey::of(&kind, None, &file_created(dropped).fields, Some(dropped))
+            .expect("a system file has an entity");
+        assert_eq!(entity.pattern, Some(ExclusionPattern::for_path(dropped)));
+        let mut alerting = EventSettings::default();
+        alerting
+            .kinds
+            .insert(kind.clone(), KindSetting::new(true, Criticality::Alert));
+        let logging = alerting.with_exclusion(&kind, entity.into_pattern_exclusion());
+
+        let fixture = Fixture::open().await;
+        fixture
+            .hub
+            .set_settings(ignoring(logging.clone()))
+            .await
+            .expect("settings");
+        assert_eq!(fixture.hub.record(file_created(dropped)).await, None);
+        let other = fixture.hub.record(file_created(kept)).await.expect("kept");
+        assert_eq!(other.criticality, Criticality::Alert);
+
+        fixture.hub.set_settings(logging).await.expect("settings");
+        let logged = fixture
+            .hub
+            .record(file_created(dropped).with_dedup_key("again"))
+            .await
+            .expect("logged");
+        assert_eq!(logged.criticality, Criticality::Log);
+        assert!(logged.read);
+        assert_eq!(
+            fixture.alerts.raised().len(),
+            1,
+            "only the kept file alerted"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reachability_exclusion_matches_the_stored_targets_address() {
+        use uplink_collectors::service::settings_key;
+        use uplink_proto::events::field;
+        use uplink_proto::reachability::Target;
+        let fixture = Fixture::open().await;
+        fixture
+            .settings
+            .save_typed(
+                &settings_key(uplink_proto::reachability::PILLAR, "targets"),
+                &vec![
+                    Target::new("t-1", "gateway.example"),
+                    Target::new("t-2", "dns.example"),
+                ],
+            )
+            .await
+            .expect("targets");
+        let kind = EventKind::ReachabilityIncident;
+        let incident = |id: &str| {
+            draft(kind.clone())
+                .with_field(field::TARGET, id)
+                .with_source_ref(SourceRef::ReachabilityTarget {
+                    target_id: id.into(),
+                })
+        };
+        let settings = ignoring(
+            EventSettings::default().with_exclusion(
+                &kind,
+                uplink_proto::events::EntityExclusion::new("excluded", "Gateway", None)
+                    .with_pattern(r"^gateway\.example$"),
+            ),
+        );
+        fixture.hub.set_settings(settings).await.expect("settings");
+
+        assert_eq!(fixture.hub.record(incident("t-1")).await, None);
+        let kept = fixture.hub.record(incident("t-2")).await.expect("kept");
+        assert!(kept
+            .fields
+            .iter()
+            .any(|entry| entry.key == field::REMOTE_HOST && entry.value == "dns.example"));
     }
 
     fn at_path(kind: EventKind, app: &str, path: &str, services: Option<&str>) -> EventDraft {

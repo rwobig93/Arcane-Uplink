@@ -1,4 +1,4 @@
-use uplink_proto::events::{EventListQuery, KindSetting};
+use uplink_proto::events::{EventListQuery, KindSetting, NEEDS_ELEVATION_TO_EXCLUDE_SYSTEM_FILES};
 use uplink_proto::query::TimeRange;
 use uplink_proto::transport::{PeerCredentials, UnixPeer, WindowsPeer};
 
@@ -435,6 +435,7 @@ fn watch_paths(extra: &[&str], system_file_changed: Option<KindSetting>) -> Conf
         }),
         system_file_changed,
         excluded_mode: None,
+        system_file_exclusions: None,
     })
 }
 
@@ -505,6 +506,7 @@ async fn set_settings_refuses_paths_and_silencing_system_files_for_every_caller(
             system_files: None,
             system_file_changed: off.kinds.get(&EventKind::SystemFileChanged).copied(),
             excluded_mode: None,
+            system_file_exclusions: None,
         }),
     )
     .await
@@ -565,6 +567,7 @@ async fn set_watch_paths_needs_an_elevated_windows_token() {
             system_files: None,
             system_file_changed: Some(silenced),
             excluded_mode: None,
+            system_file_exclusions: None,
         }),
     )
     .await
@@ -627,6 +630,7 @@ async fn remote_device_and_pseudo_paths_are_bad_requests_even_when_elevated() {
             system_files: Some(system_files),
             system_file_changed: None,
             excluded_mode: None,
+            system_file_exclusions: None,
         };
         for command in [
             ConfigureCommand::SetSettings(settings),
@@ -988,6 +992,7 @@ async fn exclusions_for_system_file_changed_are_a_bad_request_for_every_caller()
         EventKind::SystemFileChanged,
         [exclusion("app-1")].into_iter().collect(),
     );
+    assert_eq!(settings.validate(), Ok(()), "valid, but reserved");
     for ctx in [
         windows_peer("S-1-5-21-1-1001", false),
         windows_peer("S-1-5-21-1-1001", true),
@@ -999,8 +1004,9 @@ async fn exclusions_for_system_file_changed_are_a_bad_request_for_every_caller()
             ConfigureCommand::SetSettings(settings.clone()),
         )
         .await
-        .expect_err("unsupported kind");
+        .expect_err("needs SetWatchPaths");
         assert_eq!(err.code, ErrorCode::BadRequest);
+        assert_eq!(err.message, SYSTEM_FILE_EXCLUSIONS_NEED_SET_WATCH_PATHS);
     }
     let unknown = EventSettings::default().with_exclusion(
         &EventKind::NetworkThroughput,
@@ -1054,9 +1060,8 @@ fn with_mode(settings: &EventSettings, excluded_mode: ExcludedMode) -> EventSett
     }
 }
 
-/// Settings excluding one entry from System file changed. Validation does not
-/// accept them yet, so tests store them directly as an older or newer build
-/// could have.
+/// Settings excluding one entry from System file changed. `SetSettings` may
+/// not add it, so tests store it directly as `SetWatchPaths` would have.
 fn excluding_system_files() -> EventSettings {
     let mut settings = EventSettings::default();
     settings.exclusions.insert(
@@ -1248,4 +1253,214 @@ async fn set_watch_paths_switches_the_mode_only_for_an_elevated_token() {
         "{}",
         audit[0]
     );
+}
+
+fn file_exclusion(name: &str) -> uplink_proto::events::EntityExclusion {
+    uplink_proto::events::EntityExclusion::new(
+        format!("file-{name}"),
+        name,
+        Some(format!("/etc/Secret-{name}")),
+    )
+    .with_pattern(format!("^/etc/Secret\\-{name}$"))
+}
+
+fn with_system_file_exclusions(
+    settings: &EventSettings,
+    entries: &[uplink_proto::events::EntityExclusion],
+) -> EventSettings {
+    let mut settings = settings.clone();
+    settings.exclusions.remove(&EventKind::SystemFileChanged);
+    if !entries.is_empty() {
+        settings.exclusions.insert(
+            EventKind::SystemFileChanged,
+            entries.iter().cloned().collect(),
+        );
+    }
+    settings
+}
+
+#[tokio::test]
+async fn set_settings_refuses_any_system_file_exclusion_change_for_every_caller() {
+    let stored = with_system_file_exclusions(&EventSettings::default(), &[file_exclusion("hosts")]);
+    let (fixture, service) = service_storing(&stored).await;
+    let added = with_system_file_exclusions(
+        &stored,
+        &[file_exclusion("hosts"), file_exclusion("passwd")],
+    );
+    let removed = with_system_file_exclusions(&stored, &[]);
+    let edited = with_system_file_exclusions(
+        &stored,
+        &[file_exclusion("hosts").with_pattern("^/etc/Secret\\-hosts.*$")],
+    );
+    for (requested, counts) in [
+        (&added, "+1 -0 ~0"),
+        (&removed, "+0 -1 ~0"),
+        (&edited, "+0 -0 ~1"),
+    ] {
+        let change = SettingsChange::between(&stored, requested);
+        assert_eq!(
+            ConsentPolicy::event_change_class(&change),
+            crate::authz::ConsentClass::Privileged,
+            "{change}"
+        );
+        assert_eq!(
+            change.to_string(),
+            format!("exclusions system_file_changed {counts}")
+        );
+        for ctx in [
+            windows_peer("S-1-5-21-1-1001", false),
+            windows_peer("S-1-5-21-1-1001", true),
+            unix_user(1000),
+        ] {
+            let err = configure(
+                &service,
+                &ctx,
+                ConfigureCommand::SetSettings(requested.clone()),
+            )
+            .await
+            .expect_err("needs SetWatchPaths");
+            assert_eq!(err.code, ErrorCode::BadRequest, "{change}");
+            assert_eq!(err.message, SYSTEM_FILE_EXCLUSIONS_NEED_SET_WATCH_PATHS);
+        }
+    }
+    assert_eq!(fixture.hub.settings(), stored);
+}
+
+#[tokio::test]
+async fn set_settings_keeping_the_system_file_exclusions_may_change_other_kinds() {
+    let stored = with_system_file_exclusions(&EventSettings::default(), &[file_exclusion("hosts")]);
+    let (fixture, service) = service_storing(&stored).await;
+    let captured = Captured::default();
+    let _guard = captured.install();
+    let other_kind = stored.with_exclusion(&EventKind::NetworkThroughput, exclusion("app-1"));
+    configure(
+        &service,
+        &windows_peer("S-1-5-21-1-1005", false),
+        ConfigureCommand::SetSettings(other_kind.clone()),
+    )
+    .await
+    .expect("an ordinary setting");
+    assert_eq!(fixture.hub.settings(), other_kind);
+    let mut louder = other_kind.clone();
+    louder.kinds.insert(
+        EventKind::InstallAdded,
+        KindSetting::new(true, Criticality::Alert),
+    );
+    configure(
+        &service,
+        &unix_user(1000),
+        ConfigureCommand::SetSettings(louder.clone()),
+    )
+    .await
+    .expect("the list is kept");
+    assert_eq!(fixture.hub.settings(), louder);
+    assert_eq!(
+        fixture
+            .hub
+            .settings()
+            .exclusions_for(&EventKind::SystemFileChanged),
+        stored.exclusions_for(&EventKind::SystemFileChanged)
+    );
+
+    let audit: Vec<String> = captured
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains("event settings changed over ipc"))
+        .collect();
+    assert_eq!(audit.len(), 2, "{audit:?}");
+    assert!(
+        audit.iter().all(|line| line.contains("LocalSetting")),
+        "{audit:?}"
+    );
+    assert!(
+        audit[0].contains("exclusions network_throughput +1 -0 ~0"),
+        "{}",
+        audit[0]
+    );
+    assert!(
+        audit
+            .iter()
+            .all(|line| !line.contains("system_file_changed")),
+        "{audit:?}"
+    );
+}
+
+#[tokio::test]
+async fn set_watch_paths_changes_system_file_exclusions_only_for_an_elevated_token() {
+    let stored = with_system_file_exclusions(
+        &with_mode(&EventSettings::default(), ExcludedMode::Ignore),
+        &[file_exclusion("hosts"), file_exclusion("group")],
+    );
+    let (fixture, service) = service_storing(&stored).await;
+    let captured = Captured::default();
+    let _guard = captured.install();
+    let replacement: uplink_proto::events::ExclusionList = [
+        file_exclusion("hosts").with_pattern("^/etc/Secret\\-hosts.*$"),
+        file_exclusion("passwd"),
+        file_exclusion("shadow"),
+    ]
+    .into_iter()
+    .collect();
+    let guard = |list: ExclusionList| {
+        ConfigureCommand::SetWatchPaths(WatchGuard {
+            system_file_exclusions: Some(list),
+            ..WatchGuard::default()
+        })
+    };
+
+    let err = configure(
+        &service,
+        &windows_peer("S-1-5-21-1-1001", false),
+        guard(replacement.clone()),
+    )
+    .await
+    .expect_err("needs elevation");
+    assert_eq!(err.code, ErrorCode::PermissionDenied);
+    assert_eq!(err.message, NEEDS_ELEVATION_TO_EXCLUDE_SYSTEM_FILES);
+    assert_eq!(fixture.hub.settings(), stored);
+
+    let invalid: ExclusionList = [file_exclusion("bad").with_pattern("(unclosed")]
+        .into_iter()
+        .collect();
+    let err = configure(
+        &service,
+        &windows_peer("S-1-5-21-1-1001", true),
+        guard(invalid),
+    )
+    .await
+    .expect_err("validated like SetSettings");
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert_eq!(fixture.hub.settings(), stored);
+
+    configure(
+        &service,
+        &windows_peer("S-1-5-21-1-1001", true),
+        guard(replacement.clone()),
+    )
+    .await
+    .expect("elevated");
+    let applied = fixture.hub.settings();
+    assert_eq!(
+        applied.exclusions_for(&EventKind::SystemFileChanged),
+        &replacement
+    );
+    assert_eq!(
+        applied.excluded_mode,
+        ExcludedMode::Ignore,
+        "the guard changes only the list"
+    );
+
+    let audit: Vec<String> = captured
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains("event settings changed over ipc"))
+        .collect();
+    assert_eq!(audit.len(), 1, "{audit:?}");
+    assert!(audit[0].contains("Privileged"), "{}", audit[0]);
+    assert!(
+        audit[0].contains("exclusions system_file_changed +2 -1 ~1"),
+        "{}",
+        audit[0]
+    );
+    assert!(!audit[0].contains("Secret"), "{}", audit[0]);
 }

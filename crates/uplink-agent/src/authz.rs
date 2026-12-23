@@ -238,12 +238,13 @@ impl ConsentPolicy {
         ("alerts", "AcknowledgeMatching", ConsentClass::LocalSetting),
         ("alerts", "SnoozeMatching", ConsentClass::LocalSetting),
         ("alerts", "UnsnoozeMatching", ConsentClass::LocalSetting),
-        // events: read state is per calling user. SetSettings changes kinds
-        // and throughput thresholds only; `EventsService` refuses one that
-        // changes the watched paths or silences System file changed, which
-        // only SetWatchPaths carries. The LocalSystem watcher opens every
-        // extra path with its own token and ignores hide changes to watched
-        // files, so SetWatchPaths keeps elevation (see `event_settings_class`).
+        // events: read state is per calling user. SetSettings changes kinds,
+        // throughput thresholds and exclusions only; `EventsService` refuses
+        // one that changes the watched paths, silences System file changed or
+        // changes its exclusions, which only SetWatchPaths carries. The
+        // LocalSystem watcher opens every extra path with its own token and
+        // ignores hide changes to watched files, so SetWatchPaths keeps
+        // elevation (see `event_settings_class`).
         ("events", "MarkRead", ConsentClass::LocalSetting),
         ("events", "MarkUnread", ConsentClass::LocalSetting),
         ("events", "MarkAllRead", ConsentClass::LocalSetting),
@@ -380,8 +381,9 @@ impl ConsentPolicy {
     /// own token, so choosing paths decides what SYSTEM reads (and, for a
     /// network path, whom it authenticates to), and `ignore_paths` hides
     /// changes to files it watches; turning System file changed off,
-    /// lowering its criticality, or switching the excluded mode while it has
-    /// exclusions hides the same tampering signal. Each of those is
+    /// lowering its criticality, adding, removing or editing one of its
+    /// exclusions, or switching the excluded mode while it has exclusions
+    /// hides the same tampering signal. Each of those is
     /// [`ConsentClass::Privileged`] and is only accepted through
     /// `SetWatchPaths`; `EventsService` refuses it in `SetSettings`, and this
     /// still classifies it `Privileged` should one reach the gate. Every
@@ -404,6 +406,7 @@ impl ConsentPolicy {
         if Self::changes_watch_paths(change)
             || Self::silences_system_files(change)
             || Self::switches_system_file_exclusions(change)
+            || Self::changes_system_file_exclusions(change)
         {
             ConsentClass::Privileged
         } else {
@@ -433,6 +436,19 @@ impl ConsentPolicy {
         change: &crate::events::service::SettingsChange,
     ) -> bool {
         change.excluded_mode.is_some() && change.system_file_exclusions
+    }
+
+    /// Whether `change` adds, removes or changes the pattern of a System
+    /// file changed exclusion, any of which can hide or reveal changes to
+    /// watched system files.
+    pub(crate) fn changes_system_file_exclusions(
+        change: &crate::events::service::SettingsChange,
+    ) -> bool {
+        use uplink_proto::events::EventKind;
+        change
+            .exclusions
+            .iter()
+            .any(|(kind, ..)| *kind == EventKind::SystemFileChanged)
     }
 }
 
@@ -629,7 +645,8 @@ impl ConsentGate {
 
     /// [`Self::check`] for an events `SetSettings` change classified by
     /// [`ConsentPolicy::event_change_class`]. When silencing System file
-    /// changed is the only reason it needs elevation, the refusal names that
+    /// changed, or changing its exclusions or what they do, is the reason it
+    /// needs elevation and no watched path changes, the refusal names that
     /// kind instead of the generic machine-wide wording.
     pub fn check_event_change(
         peer: &PeerCredentials,
@@ -663,12 +680,21 @@ impl ConsentGate {
             {
                 AuthzDecision::deny(NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES)
             }
+            AuthzDecision::Deny { .. }
+                if !ConsentPolicy::changes_watch_paths(change)
+                    && (ConsentPolicy::changes_system_file_exclusions(change)
+                        || ConsentPolicy::switches_system_file_exclusions(change)) =>
+            {
+                AuthzDecision::deny(NEEDS_ELEVATION_TO_EXCLUDE_SYSTEM_FILES)
+            }
             decision => decision,
         }
     }
 }
 
-pub use uplink_proto::events::NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES;
+pub use uplink_proto::events::{
+    NEEDS_ELEVATION_TO_EXCLUDE_SYSTEM_FILES, NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES,
+};
 
 /// polkit action guarding a tier when the command's class is not known: the
 /// strictest action for that tier.
@@ -1819,6 +1845,90 @@ mod tests {
         assert!(ConsentGate::check_watch_paths(&elevated, &switch).is_allowed());
         let plain_switch = SettingsChange::between(&plain, &plain_ignore);
         assert!(ConsentGate::check_event_change(&standard, &plain_switch).is_allowed());
+        match ConsentGate::check_event_change(&standard, &switch) {
+            AuthzDecision::Deny { reason } => {
+                assert_eq!(reason, NEEDS_ELEVATION_TO_EXCLUDE_SYSTEM_FILES)
+            }
+            AuthzDecision::Allow => panic!("a mode switch with system file exclusions"),
+        }
+    }
+
+    /// Any change to the System file changed exclusion list can hide changes
+    /// to watched system files, so adding, removing or editing an entry is
+    /// privileged; changing another kind's exclusions is not.
+    #[test]
+    fn changing_system_file_exclusions_is_privileged_and_other_kinds_are_not() {
+        use crate::events::service::SettingsChange;
+        use uplink_proto::events::{EntityExclusion, EventKind, EventSettings};
+
+        let kind = EventKind::SystemFileChanged;
+        let hosts = EntityExclusion::new("file-hosts", "hosts", None).with_pattern("^/etc/hosts$");
+        let current = EventSettings::default().with_exclusion(&kind, hosts.clone());
+        let added = current.with_exclusion(
+            &kind,
+            EntityExclusion::new("file-passwd", "passwd", None).with_pattern("^/etc/passwd$"),
+        );
+        let removed = current.without_exclusion(&kind, "file-hosts");
+        let mut edited = current.clone();
+        edited
+            .exclusions
+            .get_mut(&kind)
+            .expect("list")
+            .set_pattern("file-hosts", Some("^/etc/hosts.*$".into()));
+        let relabelled = current
+            .without_exclusion(&kind, "file-hosts")
+            .with_exclusion(
+                &kind,
+                EntityExclusion {
+                    label: "Hosts file".into(),
+                    ..hosts
+                },
+            );
+        let other_kind = current.with_exclusion(
+            &EventKind::InstallAdded,
+            EntityExclusion::new("pkg", "Pkg", None),
+        );
+
+        let standard = windows_peer(false, false, true);
+        let elevated = windows_peer(false, true, true);
+        for (requested, counts) in [
+            (&added, (1, 0, 0)),
+            (&removed, (0, 1, 0)),
+            (&edited, (0, 0, 1)),
+        ] {
+            let change = SettingsChange::between(&current, requested);
+            assert_eq!(
+                change.exclusions,
+                [(kind.clone(), counts.0, counts.1, counts.2)],
+                "{change}"
+            );
+            assert!(ConsentPolicy::changes_system_file_exclusions(&change));
+            assert_eq!(
+                ConsentPolicy::event_change_class(&change),
+                ConsentClass::Privileged,
+                "{change}"
+            );
+            match ConsentGate::check_event_change(&standard, &change) {
+                AuthzDecision::Deny { reason } => {
+                    assert_eq!(reason, NEEDS_ELEVATION_TO_EXCLUDE_SYSTEM_FILES, "{change}")
+                }
+                AuthzDecision::Allow => panic!("{change} needs elevation"),
+            }
+            assert!(ConsentGate::check_event_change(&elevated, &change).is_allowed());
+            assert!(!ConsentGate::check_watch_paths(&standard, &change).is_allowed());
+            assert!(ConsentGate::check_watch_paths(&elevated, &change).is_allowed());
+        }
+
+        for requested in [&relabelled, &other_kind, &current] {
+            let change = SettingsChange::between(&current, requested);
+            assert!(!ConsentPolicy::changes_system_file_exclusions(&change));
+            assert_eq!(
+                ConsentPolicy::event_change_class(&change),
+                ConsentClass::LocalSetting,
+                "{change}"
+            );
+            assert!(ConsentGate::check_event_change(&standard, &change).is_allowed());
+        }
     }
 
     #[test]
@@ -2338,11 +2448,18 @@ mod tests {
                     }),
                     system_file_changed: None,
                     excluded_mode: None,
+                    system_file_exclusions: None,
                 }),
             )),
             class_of(&ev::Command::Configure(
                 ev::ConfigureCommand::SetWatchPaths(ev::WatchGuard {
                     excluded_mode: Some(ev::ExcludedMode::Log),
+                    ..ev::WatchGuard::default()
+                }),
+            )),
+            class_of(&ev::Command::Configure(
+                ev::ConfigureCommand::SetWatchPaths(ev::WatchGuard {
+                    system_file_exclusions: Some(ev::ExclusionList::default()),
                     ..ev::WatchGuard::default()
                 }),
             )),

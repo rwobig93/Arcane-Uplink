@@ -57,6 +57,12 @@ pub const EXCLUDED_MODE_NEEDS_SET_WATCH_PATHS: &str =
     "changing what exclusions do while System file changed has exclusions can only be done \
      with SetWatchPaths, which requires an elevated administrator token";
 
+/// Refusal for a `SetSettings` that adds, removes or changes the pattern of
+/// a System file changed exclusion.
+pub const SYSTEM_FILE_EXCLUSIONS_NEED_SET_WATCH_PATHS: &str =
+    "System file changed exclusions can only be changed with SetWatchPaths, which requires an \
+     elevated administrator token";
+
 /// What a `SetSettings` or `SetWatchPaths` request changes relative to the
 /// stored settings.
 /// Drives both the consent class ([`ConsentPolicy::event_change_class`]) and
@@ -318,6 +324,10 @@ impl EventsService {
         } else if ConsentPolicy::switches_system_file_exclusions(change) {
             Err(Self::bad_request(
                 EXCLUDED_MODE_NEEDS_SET_WATCH_PATHS.into(),
+            ))
+        } else if ConsentPolicy::changes_system_file_exclusions(change) {
+            Err(Self::bad_request(
+                SYSTEM_FILE_EXCLUSIONS_NEED_SET_WATCH_PATHS.into(),
             ))
         } else {
             Ok(())

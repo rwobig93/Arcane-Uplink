@@ -395,7 +395,7 @@ impl ExclusionList {
     /// that key is taken. Stable across builds, so the same pattern gets the
     /// same key on the agent and in the app.
     pub fn fresh_pattern_key(&self, pattern: &str) -> String {
-        let base = format!("pattern:{:016x}", Self::fnv1a64(pattern.as_bytes()));
+        let base = Self::pattern_key(pattern);
         let mut key = base.clone();
         let mut n = 1u32;
         while self.contains(&key) {
@@ -403,6 +403,12 @@ impl ExclusionList {
             key = format!("{base}-{n}");
         }
         key
+    }
+
+    /// `pattern:<FNV-1a 64 hex of the pattern>`, the key of an entry created
+    /// from `pattern` alone before any collision suffix.
+    pub fn pattern_key(pattern: &str) -> String {
+        format!("pattern:{:016x}", Self::fnv1a64(pattern.as_bytes()))
     }
 
     /// FNV-1a, 64-bit. Hand-written because the standard hashers do not
@@ -486,11 +492,9 @@ impl fmt::Display for ExclusionProblem {
                     "has a name longer than {MAX_EXCLUSION_LABEL_BYTES} bytes"
                 )
             }
-            ExclusionProblem::PathTooLong => write!(
-                f,
-                "has a program path longer than {} bytes",
-                limits::MAX_PATH_BYTES
-            ),
+            ExclusionProblem::PathTooLong => {
+                write!(f, "has a path longer than {} bytes", limits::MAX_PATH_BYTES)
+            }
             ExclusionProblem::PatternEmpty => f.write_str("has an empty pattern"),
             ExclusionProblem::PatternTooLong => write!(
                 f,
@@ -911,11 +915,11 @@ pub enum EventSettingsError {
         "throughput threshold {mbps} Mbps is outside {MIN_THROUGHPUT_MBPS}..={MAX_THROUGHPUT_MBPS}"
     )]
     ThroughputOutOfRange { mbps: u32 },
-    #[error("{kind} does not support app exclusions")]
+    #[error("{kind} does not support exclusions")]
     ExclusionsNotSupported { kind: EventKind },
-    #[error("{kind} has {count} app exclusions; at most {MAX_EXCLUSIONS} are allowed")]
+    #[error("{kind} has {count} exclusions; at most {MAX_EXCLUSIONS} are allowed")]
     TooManyExclusions { kind: EventKind, count: usize },
-    #[error("{kind} app exclusion {index} {problem}")]
+    #[error("{kind} exclusion {index} {problem}")]
     InvalidExclusion {
         kind: EventKind,
         index: usize,

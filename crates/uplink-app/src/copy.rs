@@ -377,6 +377,10 @@ mod tests {
             (Device, "devices"),
             (Target, "targets"),
             (Component, "components"),
+            (Path, "paths"),
+            (Release, "releases"),
+            (Action, "actions"),
+            (Source, "sources"),
         ] {
             let copy = ExclusionCopy(subject);
             assert_eq!(copy.plural(), plural);

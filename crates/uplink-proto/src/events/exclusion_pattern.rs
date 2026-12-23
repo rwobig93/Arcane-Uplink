@@ -82,6 +82,12 @@ impl ExclusionPattern {
         shape.anchored(body)
     }
 
+    /// The default pattern of a subject that is not a path: anchored and
+    /// escaped, with no wildcard, so it matches exactly `text`.
+    pub fn for_literal(text: &str) -> String {
+        format!("^{}$", Self::escape(text))
+    }
+
     /// `text` with every regex metacharacter escaped, so the result matches
     /// `text` literally. Escapes the same characters as `regex::escape`.
     pub fn escape(text: &str) -> String {
@@ -459,6 +465,16 @@ mod tests {
                 "{segment:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_literal_pattern_matches_only_the_exact_text() {
+        let pattern = ExclusionPattern::for_literal("arcane-uplink/1.2.3");
+        assert_eq!(pattern, r"^arcane\-uplink/1\.2\.3$");
+        assert!(matches(&pattern, "arcane-uplink/1.2.3"));
+        assert!(!matches(&pattern, "arcane-uplink/1.2.4"));
+        assert!(!matches(&pattern, "arcane-uplink/1x2.3"));
+        assert!(!matches(&pattern, "ARCANE-UPLINK/1.2.3"));
     }
 
     #[test]

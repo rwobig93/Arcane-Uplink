@@ -498,8 +498,9 @@ impl Draft {
 
     /// Splits the draft against the stored settings into the ordinary settings
     /// call and the administrator-only watch call. The agent refuses changed
-    /// paths and a disabled or lowered System file changed in `SetSettings`, so
-    /// the first call carries the stored values for those.
+    /// paths, a disabled or lowered System file changed and changed System file
+    /// changed exclusions in `SetSettings`, so the first call carries the stored
+    /// values for those.
     pub fn plan(&self, stored: &EventSettings) -> Result<SavePlan, EventSettingsError> {
         self.settings.validate()?;
         let paths_changed = self.settings.system_files != stored.system_files;
@@ -507,6 +508,9 @@ impl Draft {
         let current = stored.effective(&EventKind::SystemFileChanged);
         let silenced =
             (current.enabled && !wanted.enabled) || wanted.criticality < current.criticality;
+        let wanted_exclusions = self.settings.exclusions_for(&EventKind::SystemFileChanged);
+        let exclusions_changed =
+            wanted_exclusions != stored.exclusions_for(&EventKind::SystemFileChanged);
 
         let mut settings = self.settings.clone();
         if paths_changed {
@@ -515,10 +519,14 @@ impl Draft {
         if silenced {
             copy_system_file_changed(&mut settings, stored);
         }
-        let watch = (paths_changed || silenced).then(|| WatchGuard {
+        if exclusions_changed {
+            copy_system_file_exclusions(&mut settings, stored);
+        }
+        let watch = (paths_changed || silenced || exclusions_changed).then(|| WatchGuard {
             system_files: paths_changed.then(|| self.settings.system_files.clone()),
             system_file_changed: silenced.then_some(wanted),
             excluded_mode: None,
+            system_file_exclusions: exclusions_changed.then(|| wanted_exclusions.clone()),
         });
         Ok(SavePlan {
             settings: (settings != *stored).then_some(settings),
@@ -526,10 +534,12 @@ impl Draft {
         })
     }
 
-    /// Puts the watched paths and the System file changed setting back to `stored`.
+    /// Puts the watched paths, the System file changed setting and its exclusions back to
+    /// `stored`.
     pub fn revert_watch_to(&mut self, stored: &EventSettings) {
         self.settings.system_files = stored.system_files.clone();
         copy_system_file_changed(&mut self.settings, stored);
+        copy_system_file_exclusions(&mut self.settings, stored);
     }
 }
 
@@ -540,12 +550,22 @@ fn copy_system_file_changed(target: &mut EventSettings, from: &EventSettings) {
     };
 }
 
+fn copy_system_file_exclusions(target: &mut EventSettings, from: &EventSettings) {
+    match from.exclusions.get(&EventKind::SystemFileChanged) {
+        Some(list) => target
+            .exclusions
+            .insert(EventKind::SystemFileChanged, list.clone()),
+        None => target.exclusions.remove(&EventKind::SystemFileChanged),
+    };
+}
+
 /// The calls one save makes, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavePlan {
-    /// `SetSettings`: kinds, thresholds, options and excluded apps.
+    /// `SetSettings`: kinds, thresholds, options and exclusions.
     pub settings: Option<EventSettings>,
-    /// `SetWatchPaths`: the paths, and System file changed when it is turned off or lowered.
+    /// `SetWatchPaths`: the paths, and System file changed when it is turned off or lowered or
+    /// its exclusions change.
     pub watch: Option<WatchGuard>,
 }
 
@@ -575,14 +595,14 @@ pub fn error_message(error: &EventSettingsError) -> String {
     match error {
         EventSettingsError::ThroughputOutOfRange { .. } => threshold_problem(),
         EventSettingsError::ExclusionsNotSupported { kind } => {
-            format!("{} cannot have excluded apps.", event_kind_label(kind))
+            format!("{} cannot have exclusions.", event_kind_label(kind))
         }
         EventSettingsError::TooManyExclusions { kind, .. } => format!(
-            "{} can have up to {MAX_EXCLUSIONS} excluded apps.",
+            "{} can have up to {MAX_EXCLUSIONS} exclusions.",
             event_kind_label(kind)
         ),
         EventSettingsError::InvalidExclusion { kind, problem, .. } => {
-            format!("An app excluded from {} {problem}.", event_kind_label(kind))
+            format!("An exclusion for {} {problem}.", event_kind_label(kind))
         }
         other => other.to_string(),
     }
@@ -1104,12 +1124,84 @@ mod tests {
     }
 
     #[test]
-    fn only_kinds_with_exclusions_or_other_options_have_options() {
-        assert!(kind_has_options(&EventKind::NetworkThroughput));
-        assert!(kind_has_options(&EventKind::InstallAdded));
-        assert!(kind_has_options(&EventKind::ReachabilityIncident));
-        assert!(!kind_has_options(&EventKind::AgentUpdateAvailable));
-        assert!(!kind_has_options(&EventKind::AgentVersionChanged));
+    fn every_kind_has_options_now_that_every_kind_takes_exclusions() {
+        for kind in [
+            EventKind::NetworkThroughput,
+            EventKind::InstallAdded,
+            EventKind::ReachabilityIncident,
+            EventKind::AgentUpdateAvailable,
+            EventKind::AgentVersionChanged,
+            EventKind::EntityAction,
+            EventKind::SystemFileChanged,
+        ] {
+            assert!(kind_has_options(&kind), "{kind}");
+        }
+    }
+
+    fn file_exclusion(name: &str) -> EntityExclusion {
+        EntityExclusion::new(format!("file-{name}"), name, None)
+            .with_pattern(format!("^/etc/{name}$"))
+    }
+
+    #[test]
+    fn a_system_file_exclusion_change_goes_to_set_watch_paths_with_the_stored_list_kept() {
+        let kind = EventKind::SystemFileChanged;
+        let stored = EventSettings::default().with_exclusion(&kind, file_exclusion("hosts"));
+        let mut draft = Draft::new(stored.clone());
+        draft.add_exclusion(&kind, file_exclusion("passwd"));
+        draft.set_enabled(&EventKind::InstallAdded, false);
+        let plan = draft.plan(&stored).unwrap();
+
+        let settings = plan.settings.expect("the kind change");
+        assert_eq!(settings.exclusions_for(&kind), stored.exclusions_for(&kind));
+        assert!(!settings.effective(&EventKind::InstallAdded).enabled);
+        let guard = plan.watch.expect("the exclusion change");
+        assert_eq!(
+            guard.system_file_exclusions.as_ref(),
+            Some(draft.exclusions(&kind))
+        );
+        assert!(guard.system_files.is_none() && guard.system_file_changed.is_none());
+
+        let mut emptied = Draft::new(stored.clone());
+        emptied.remove_exclusion(&kind, 0);
+        let plan = emptied.plan(&stored).unwrap();
+        assert!(plan.settings.is_none());
+        assert_eq!(
+            plan.watch.unwrap().system_file_exclusions,
+            Some(ExclusionList::default())
+        );
+
+        let mut other_kind = Draft::new(stored.clone());
+        other_kind.add_exclusion(
+            &EventKind::InstallAdded,
+            EntityExclusion::new("pkg", "Pkg", None),
+        );
+        let plan = other_kind.plan(&stored).unwrap();
+        assert!(
+            plan.watch.is_none(),
+            "another kind's exclusions stay ordinary"
+        );
+        assert_eq!(
+            plan.settings.unwrap().exclusions_for(&kind),
+            stored.exclusions_for(&kind)
+        );
+    }
+
+    #[test]
+    fn reverting_the_watch_part_restores_the_system_file_exclusions() {
+        let kind = EventKind::SystemFileChanged;
+        let stored = EventSettings::default().with_exclusion(&kind, file_exclusion("hosts"));
+        let mut draft = Draft::new(stored.clone());
+        draft.remove_exclusion(&kind, 0);
+        draft.add_exclusion(
+            &EventKind::InstallAdded,
+            EntityExclusion::new("pkg", "Pkg", None),
+        );
+        draft.revert_watch_to(&stored);
+        assert_eq!(draft.exclusions(&kind), stored.exclusions_for(&kind));
+        assert!(draft
+            .settings()
+            .is_excluded(&EventKind::InstallAdded, "pkg"));
     }
 
     #[test]

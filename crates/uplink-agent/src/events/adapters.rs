@@ -772,6 +772,58 @@ mod tests {
         }
     }
 
+    fn subject_of(draft: &EventDraft) -> uplink_proto::events::ExclusionKey {
+        uplink_proto::events::ExclusionKey::of(
+            &draft.kind,
+            draft.source_ref.as_ref(),
+            &draft.fields,
+            draft.path.as_deref(),
+        )
+        .expect("an entity")
+    }
+
+    #[test]
+    fn a_hosted_service_is_excluded_by_program_and_service_name() {
+        use uplink_proto::events::{EventSettings, ExclusionMatcher};
+        let svchost = r"C:\Windows\System32\svchost.exe";
+        let hosting = |service: &str| {
+            new_connection_draft(AppRef {
+                app_identity_id: format!("svc-{service}"),
+                exe_path: Some(svchost.into()),
+                services: vec![service.into()],
+                ..app()
+            })
+        };
+        let dnscache = subject_of(&hosting("Dnscache"));
+        assert_eq!(dnscache.subject, Some(format!("{svchost}|Dnscache")));
+        let kind = EventKind::NetworkServiceFirstSeen;
+        let settings = EventSettings::default()
+            .with_exclusion(&kind, dnscache.clone().into_pattern_exclusion());
+        let (matcher, _) = ExclusionMatcher::compile(&settings);
+        assert!(matcher.excludes(&kind, &dnscache));
+        assert!(!matcher.excludes(&kind, &subject_of(&hosting("Wcmsvc"))));
+
+        let unit = subject_of(&new_connection_draft(AppRef {
+            systemd_unit: Some("sshd.service".into()),
+            services: vec!["ignored".into()],
+            ..app()
+        }));
+        assert_eq!(unit.subject.as_deref(), Some("/usr/bin/curl|sshd.service"));
+    }
+
+    #[test]
+    fn a_system_file_draft_is_excluded_by_its_path() {
+        let draft = from_alert_input(&AlertInput::HostChange(HostChange::FileChanged {
+            path: "/etc/hosts".into(),
+            change: FileChangeKind::Created,
+            ts_unix_ms: 1,
+        }))
+        .expect("draft");
+        let key = subject_of(&draft);
+        assert_eq!(key.subject.as_deref(), Some("/etc/hosts"));
+        assert_eq!(key.pattern.as_deref(), Some("^/etc/hosts$"));
+    }
+
     #[test]
     fn a_scope_unit_or_plain_app_stays_a_network_app_event() {
         let scope = AppRef {

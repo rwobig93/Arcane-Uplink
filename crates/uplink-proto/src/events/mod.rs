@@ -57,16 +57,18 @@ pub enum ConfigureCommand {
     MarkAllRead { up_to_id: i64 },
     /// Machine-wide; refused unless [`EventSettings::validate`] passes. Sets
     /// the kinds, the throughput thresholds, the first-seen options and the
-    /// app exclusions only: a request whose
+    /// exclusions only: a request whose
     /// `system_files` differ from the stored ones, or that turns
     /// [`EventKind::SystemFileChanged`] off or lowers it, or that changes
     /// [`EventSettings::excluded_mode`] while the stored or requested
-    /// settings exclude anything from `SystemFileChanged`, is refused with
-    /// `BadRequest`; those changes go through [`Self::SetWatchPaths`].
+    /// settings exclude anything from `SystemFileChanged`, or that adds,
+    /// removes or changes the pattern of a `SystemFileChanged` exclusion, is
+    /// refused with `BadRequest`; those changes go through
+    /// [`Self::SetWatchPaths`].
     SetSettings(EventSettings),
     /// Machine-wide and privileged: the system-file watch, the
-    /// [`EventKind::SystemFileChanged`] setting and the excluded mode.
-    /// Responds with the stored [`EventSettings`].
+    /// [`EventKind::SystemFileChanged`] setting and exclusions, and the
+    /// excluded mode. Responds with the stored [`EventSettings`].
     SetWatchPaths(WatchGuard),
     /// Marks these events unread for the calling user only; `Log` events
     /// stay read.
@@ -99,6 +101,11 @@ pub struct WatchGuard {
     pub system_file_changed: Option<KindSetting>,
     /// Replaces [`EventSettings::excluded_mode`].
     pub excluded_mode: Option<ExcludedMode>,
+    /// Replaces the [`EventKind::SystemFileChanged`] entry of
+    /// [`EventSettings::exclusions`]; an empty list removes it. Validated
+    /// like [`EventSettings::validate`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_file_exclusions: Option<ExclusionList>,
 }
 
 impl WatchGuard {
@@ -113,6 +120,15 @@ impl WatchGuard {
         }
         if let Some(mode) = self.excluded_mode {
             settings.excluded_mode = mode;
+        }
+        if let Some(list) = &self.system_file_exclusions {
+            if list.is_empty() {
+                settings.exclusions.remove(&EventKind::SystemFileChanged);
+            } else {
+                settings
+                    .exclusions
+                    .insert(EventKind::SystemFileChanged, list.clone());
+            }
         }
         settings
     }
@@ -331,29 +347,29 @@ impl EventKind {
     }
 
     /// The kind of entity events of this kind are about and may be excluded
-    /// by, or `None` when the kind has no excludable entity. System file
-    /// changed never has one, since silencing it needs elevation.
+    /// by. Every kind has one; the `Option` leaves room for a kind that
+    /// cannot be excluded. Changes to the [`EventKind::SystemFileChanged`]
+    /// exclusions need elevation (see [`ConfigureCommand::SetSettings`]).
     pub fn exclusion_subject(&self) -> Option<ExclusionSubject> {
-        match self {
-            EventKind::NetworkFirstSeen | EventKind::NetworkThroughput => {
-                Some(ExclusionSubject::App)
-            }
-            EventKind::NetworkServiceFirstSeen => Some(ExclusionSubject::Service),
+        Some(match self {
+            EventKind::NetworkFirstSeen | EventKind::NetworkThroughput => ExclusionSubject::App,
+            EventKind::NetworkServiceFirstSeen => ExclusionSubject::Service,
             EventKind::InstallAdded
             | EventKind::InstallUpdated
             | EventKind::InstallRemoved
-            | EventKind::InstallFailed => Some(ExclusionSubject::Package),
+            | EventKind::InstallFailed => ExclusionSubject::Package,
             EventKind::DeviceAdded | EventKind::DeviceRemoved | EventKind::HardwareChanged(_) => {
-                Some(ExclusionSubject::Device)
+                ExclusionSubject::Device
             }
-            EventKind::ReachabilityIncident => Some(ExclusionSubject::Target),
-            EventKind::AgentServiceChanged => Some(ExclusionSubject::Component),
-            EventKind::AgentUpdateAvailable
-            | EventKind::AgentVersionChanged
-            | EventKind::SystemFileChanged
-            | EventKind::EntityAction
-            | EventKind::Other(_) => None,
-        }
+            EventKind::ReachabilityIncident => ExclusionSubject::Target,
+            EventKind::AgentServiceChanged => ExclusionSubject::Component,
+            EventKind::SystemFileChanged => ExclusionSubject::Path,
+            EventKind::AgentUpdateAvailable | EventKind::AgentVersionChanged => {
+                ExclusionSubject::Release
+            }
+            EventKind::EntityAction => ExclusionSubject::Action,
+            EventKind::Other(_) => ExclusionSubject::Source,
+        })
     }
 
     /// Whether [`EventSettings::exclusions`] may hold entries for this kind.
@@ -362,7 +378,7 @@ impl EventKind {
     }
 }
 
-/// What an exclusion of an event kind names.
+/// What an exclusion of an event kind names. New variants go last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExclusionSubject {
     App,
@@ -371,6 +387,14 @@ pub enum ExclusionSubject {
     Device,
     Target,
     Component,
+    /// A watched system file or folder.
+    Path,
+    /// An Arcane Uplink release.
+    Release,
+    /// An entity action and what it acted on.
+    Action,
+    /// The source of an event kind from a newer agent.
+    Source,
 }
 
 impl ExclusionSubject {
@@ -383,9 +407,16 @@ impl ExclusionSubject {
             ExclusionSubject::Device => "device",
             ExclusionSubject::Target => "target",
             ExclusionSubject::Component => "component",
+            ExclusionSubject::Path => "path",
+            ExclusionSubject::Release => "release",
+            ExclusionSubject::Action => "action",
+            ExclusionSubject::Source => "source",
         }
     }
 }
+
+/// Source name of the events the agent raises about its own releases.
+pub const AGENT_SOURCE: &str = "arcane-uplink";
 
 /// The entity an event is about, as derived by [`ExclusionKey::of`]. The
 /// agent derives it from a draft and the app from the stored record, so both
@@ -393,18 +424,68 @@ impl ExclusionSubject {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExclusionKey {
     /// Opaque stable identifier, the match key of an [`EntityExclusion`]
-    /// without a pattern.
+    /// without a pattern. Kinds without an entity identifier use
+    /// [`ExclusionList::pattern_key`] of [`Self::pattern`].
     pub key: String,
     /// Name to show; falls back to the key.
     pub label: String,
     /// Extra display fact such as a program path.
     pub detail: Option<String>,
     /// The text an [`EntityExclusion::pattern`] is matched against, `None`
-    /// when the event has none (patterns then never match it). For apps and
-    /// services, the program path, followed by `|<service>` when the event
-    /// names the service the program runs (its `systemd_unit` field, else
-    /// its `services` field verbatim). For other kinds, the event's path.
+    /// when the event has none (patterns then never match it):
+    ///
+    /// - apps: the program path, followed by `|<service>` when the event
+    ///   names the service the program runs (its `systemd_unit` field, else
+    ///   its `services` field verbatim);
+    /// - services: the same `<program path>|<service>`;
+    /// - packages: the install location (the event's path) when known, else
+    ///   the package key;
+    /// - devices: the device id (the instance path on Windows);
+    /// - reachability targets: the target's address (its `remote_host`
+    ///   field), `None` on events recorded before they carried it;
+    /// - components: the component name;
+    /// - system files: the event's path, else its `file_path` field;
+    /// - releases: `arcane-uplink/<version>`, or `arcane-uplink` without a
+    ///   version;
+    /// - entity actions: `<action>/<target>`, or `<action>` without a
+    ///   target;
+    /// - kinds from a newer agent: the event's path, else the kind id.
     pub subject: Option<String>,
+    /// The default pattern for `subject`, `None` when it is `None`:
+    /// [`ExclusionPattern::for_path`] for paths,
+    /// [`ExclusionPattern::for_service`] for services and
+    /// [`ExclusionPattern::for_literal`] for the rest.
+    pub pattern: Option<String>,
+}
+
+/// An exclusion subject and the generator of its default pattern.
+enum SubjectText<'a> {
+    /// A filesystem path.
+    Path(&'a str),
+    /// A program path and the service it runs.
+    Service(&'a str, &'a str),
+    /// Any other identifier, matched literally.
+    Literal(String),
+}
+
+impl SubjectText<'_> {
+    fn text(&self) -> String {
+        match self {
+            SubjectText::Path(path) => (*path).to_owned(),
+            SubjectText::Service(program, service) => format!("{program}|{service}"),
+            SubjectText::Literal(text) => text.clone(),
+        }
+    }
+
+    fn pattern(&self) -> String {
+        match self {
+            SubjectText::Path(path) => ExclusionPattern::for_path(path),
+            SubjectText::Service(program, service) => {
+                ExclusionPattern::for_service(program, service)
+            }
+            SubjectText::Literal(text) => ExclusionPattern::for_literal(text),
+        }
+    }
 }
 
 impl ExclusionKey {
@@ -426,12 +507,6 @@ impl ExclusionKey {
                 .filter(|value| !value.is_empty())
         };
         let path = path.filter(|path| !path.is_empty());
-        let named = |key: &str, name: Option<&str>, detail: Option<&str>| Self {
-            key: key.to_owned(),
-            label: name.unwrap_or(key).to_owned(),
-            detail: detail.map(str::to_owned),
-            subject: path.map(str::to_owned),
-        };
         match kind.exclusion_subject()? {
             ExclusionSubject::App | ExclusionSubject::Service => {
                 let id = match source_ref {
@@ -442,47 +517,133 @@ impl ExclusionKey {
                 let name = value(field::APP_NAME).or_else(|| exe_path.and_then(file_name));
                 let service = value(field::SYSTEMD_UNIT).or_else(|| value(field::SERVICES));
                 let subject = path.or(exe_path).map(|program| match service {
-                    Some(service) => format!("{program}|{service}"),
-                    None => program.to_owned(),
+                    Some(service) => SubjectText::Service(program, service),
+                    None => SubjectText::Path(program),
                 });
-                Some(Self {
-                    subject,
-                    ..named(id, name, exe_path)
-                })
+                Some(Self::entity(id, name, exe_path, subject))
             }
             ExclusionSubject::Package => {
                 let key = match source_ref {
                     Some(SourceRef::InstallPackage { key }) => key.as_str(),
                     _ => return None,
                 };
-                Some(named(key, value(field::PACKAGE_NAME), None))
+                let subject = match path {
+                    Some(path) => SubjectText::Path(path),
+                    None => SubjectText::Literal(key.to_owned()),
+                };
+                Some(Self::entity(
+                    key,
+                    value(field::PACKAGE_NAME),
+                    None,
+                    Some(subject),
+                ))
             }
             ExclusionSubject::Device => {
                 let id = match source_ref {
                     Some(SourceRef::Device { device_id }) => device_id.as_str(),
                     _ => value(field::DEVICE_ID)?,
                 };
-                Some(named(id, value(field::DEVICE_NAME), None))
+                let subject = SubjectText::Literal(id.to_owned());
+                Some(Self::entity(
+                    id,
+                    value(field::DEVICE_NAME),
+                    None,
+                    Some(subject),
+                ))
             }
             ExclusionSubject::Target => {
                 let id = match source_ref {
                     Some(SourceRef::ReachabilityTarget { target_id }) => target_id.as_str(),
                     _ => value(field::TARGET)?,
                 };
-                Some(named(id, value(field::TARGET), None))
+                let address = value(field::REMOTE_HOST);
+                let subject = address.map(|address| SubjectText::Literal(address.to_owned()));
+                Some(Self::entity(id, value(field::TARGET), None, subject))
             }
             ExclusionSubject::Component => {
                 let health = matches!(value(field::SERVICE_STATUS), Some("degraded" | "recovered"));
                 let component = value(field::COMPONENT)?;
-                health.then(|| named(component, None, None))
+                let subject = SubjectText::Literal(component.to_owned());
+                health.then(|| Self::entity(component, None, None, Some(subject)))
+            }
+            ExclusionSubject::Path => {
+                let file = path.or_else(|| value(field::FILE_PATH))?;
+                Some(Self::by_pattern(
+                    file_name(file),
+                    Some(file),
+                    SubjectText::Path(file),
+                ))
+            }
+            ExclusionSubject::Release => {
+                let release = match value(field::VERSION) {
+                    Some(version) => format!("{AGENT_SOURCE}/{version}"),
+                    None => AGENT_SOURCE.to_owned(),
+                };
+                Some(Self::by_pattern(None, None, SubjectText::Literal(release)))
+            }
+            ExclusionSubject::Action => {
+                let action = value(field::ACTION)?;
+                let text = match value(field::TARGET) {
+                    Some(target) => format!("{action}/{target}"),
+                    None => action.to_owned(),
+                };
+                Some(Self::by_pattern(None, None, SubjectText::Literal(text)))
+            }
+            ExclusionSubject::Source => {
+                let subject = match path {
+                    Some(path) => SubjectText::Path(path),
+                    None => SubjectText::Literal(kind.id().into_owned()),
+                };
+                Some(Self::by_pattern(None, None, subject))
             }
         }
         .filter(|found| !found.key.is_empty())
     }
 
-    /// The settings entry that excludes this entity.
+    /// An entity with its own identifier.
+    fn entity(
+        key: &str,
+        name: Option<&str>,
+        detail: Option<&str>,
+        subject: Option<SubjectText<'_>>,
+    ) -> Self {
+        Self {
+            key: key.to_owned(),
+            label: name.unwrap_or(key).to_owned(),
+            detail: detail.map(str::to_owned),
+            subject: subject.as_ref().map(SubjectText::text),
+            pattern: subject.as_ref().map(SubjectText::pattern),
+        }
+    }
+
+    /// An entity without an identifier of its own, keyed by its default
+    /// pattern and named by `name`, else by its subject.
+    fn by_pattern(name: Option<&str>, detail: Option<&str>, subject: SubjectText<'_>) -> Self {
+        let text = subject.text();
+        let pattern = subject.pattern();
+        Self {
+            key: ExclusionList::pattern_key(&pattern),
+            label: name.map_or_else(|| text.clone(), str::to_owned),
+            detail: detail.map(str::to_owned),
+            subject: Some(text),
+            pattern: Some(pattern),
+        }
+    }
+
+    /// The settings entry that excludes this entity by its key.
     pub fn into_exclusion(self) -> EntityExclusion {
         EntityExclusion::new(self.key, self.label, self.detail)
+    }
+
+    /// The settings entry that excludes this entity by its default pattern,
+    /// or by its key when it has no subject.
+    pub fn into_pattern_exclusion(self) -> EntityExclusion {
+        let pattern = self.pattern.clone();
+        let entry = self.into_exclusion();
+        match pattern {
+            Some(pattern) => entry.with_pattern(pattern),
+            None => entry,
+        }
     }
 }
 
@@ -517,6 +678,13 @@ impl<'de> Deserialize<'de> for EventKind {
 pub const NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES: &str =
     "turning off System file changed or lowering its criticality hides changes to watched \
      system files and requires an elevated administrator token";
+
+/// Refusal for changing the System file changed exclusions, or what
+/// exclusions do while it has any, without an elevated token. Shared so
+/// clients can recognise the reason.
+pub const NEEDS_ELEVATION_TO_EXCLUDE_SYSTEM_FILES: &str =
+    "changing System file changed exclusions, or what exclusions do while it has any, can hide \
+     changes to watched system files and requires an elevated administrator token";
 
 /// How loudly an event is surfaced. Ordered `Log < Event < Notify < Alert`.
 ///

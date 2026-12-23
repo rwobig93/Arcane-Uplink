@@ -1,6 +1,6 @@
 //! Replaces the ids in reachability drafts with the names the user
-//! gave the target. Adapters only know ids, so the hub resolves names
-//! just before a draft is stored.
+//! gave the target, and adds the target's address. Adapters only know ids,
+//! so the hub resolves names before a draft is filtered and stored.
 
 use std::sync::Arc;
 
@@ -23,26 +23,39 @@ impl EventNames {
         Self { settings }
     }
 
-    /// `draft` with its title and summary naming the target; drafts
-    /// of other kinds, and ids with no stored name, come back unchanged.
+    /// `draft` with its title and summary naming the target and a
+    /// [`field::REMOTE_HOST`] holding its address, which the target's
+    /// exclusions match; drafts of other kinds, and ids with no stored
+    /// target, come back unchanged.
     pub async fn resolve(&self, mut draft: EventDraft) -> EventDraft {
-        if draft.kind == EventKind::ReachabilityIncident {
-            if let Some(name) = self.target_name(&draft).await {
-                draft.title = target_down_title(&name);
-                draft.summary = target_down_summary(&name);
-            }
+        if draft.kind != EventKind::ReachabilityIncident {
+            return draft;
+        }
+        let Some(target) = self.target_of(&draft).await else {
+            return draft;
+        };
+        if let Some(name) = Self::name(&target) {
+            draft.title = target_down_title(name);
+            draft.summary = target_down_summary(name);
+        }
+        if !target.host.trim().is_empty() {
+            draft = draft.with_field(field::REMOTE_HOST, target.host.trim());
         }
         draft
     }
 
-    async fn target_name(&self, draft: &EventDraft) -> Option<String> {
-        self.target_name_of(Self::field(draft, field::TARGET)?)
-            .await
+    async fn target_of(&self, draft: &EventDraft) -> Option<Target> {
+        self.stored_target(Self::field(draft, field::TARGET)?).await
     }
 
     /// The name stored for reachability target `id`; `None` once the target
     /// is gone or has no name.
     pub async fn target_name_of(&self, id: &str) -> Option<String> {
+        let target = self.stored_target(id).await?;
+        Self::name(&target).map(str::to_owned)
+    }
+
+    async fn stored_target(&self, id: &str) -> Option<Target> {
         let targets: Vec<Target> = self
             .settings
             .load_or_default(&settings_key(
@@ -51,11 +64,11 @@ impl EventNames {
             ))
             .await
             .ok()?;
-        targets
-            .into_iter()
-            .find(|target| target.id == id)
-            .map(|target| target.name)
-            .filter(|name| !name.trim().is_empty())
+        targets.into_iter().find(|target| target.id == id)
+    }
+
+    fn name(target: &Target) -> Option<&str> {
+        Some(target.name.as_str()).filter(|name| !name.trim().is_empty())
     }
 
     fn field<'a>(draft: &'a EventDraft, key: &str) -> Option<&'a str> {
@@ -135,5 +148,28 @@ mod tests {
         assert_eq!(draft.title, "Target down: Home router");
         assert_eq!(draft.summary, "Home router stopped responding");
         assert_eq!(draft.dedup_key.as_deref(), Some("reach:t-9"));
+        assert_eq!(host(&draft), Some("192.168.1.1"));
+    }
+
+    #[tokio::test]
+    async fn a_stored_target_adds_its_address_even_without_a_name() {
+        let (names, settings) = names();
+        let mut target = Target::new("t-9", "gateway.example");
+        target.name = " ".into();
+        settings
+            .save_typed(
+                &settings_key(uplink_proto::reachability::PILLAR, REACHABILITY_TARGETS),
+                &vec![target],
+            )
+            .await
+            .expect("saved");
+        let draft = names.resolve(incident("t-9")).await;
+        assert_eq!(draft.title, "Target down: t-9");
+        assert_eq!(host(&draft), Some("gateway.example"));
+        assert_eq!(host(&names.resolve(incident("t-1")).await), None);
+    }
+
+    fn host(draft: &EventDraft) -> Option<&str> {
+        EventNames::field(draft, field::REMOTE_HOST)
     }
 }

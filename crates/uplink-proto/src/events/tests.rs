@@ -812,10 +812,10 @@ fn with_and_without_exclusion_are_idempotent_and_leave_no_empty_list() {
     assert_eq!(removed.without_exclusion(&kind, "app-1"), base);
     assert!(removed.exclusions_for(&kind).is_empty());
 
-    assert_eq!(
-        base.with_exclusion(&EventKind::SystemFileChanged, excluded("app-1")),
-        base,
-        "a kind without exclusions is left alone"
+    let system_files = base.with_exclusion(&EventKind::SystemFileChanged, excluded("file-1"));
+    assert!(
+        system_files.is_excluded(&EventKind::SystemFileChanged, "file-1"),
+        "system files take exclusions like every other kind"
     );
 }
 
@@ -824,24 +824,279 @@ fn every_kind_maps_to_its_exclusion_subject() {
     use ExclusionSubject::*;
     for kind in every_kind() {
         let expected = match &kind {
-            EventKind::NetworkFirstSeen | EventKind::NetworkThroughput => Some(App),
-            EventKind::NetworkServiceFirstSeen => Some(Service),
+            EventKind::NetworkFirstSeen | EventKind::NetworkThroughput => App,
+            EventKind::NetworkServiceFirstSeen => Service,
             EventKind::InstallAdded
             | EventKind::InstallUpdated
             | EventKind::InstallRemoved
-            | EventKind::InstallFailed => Some(Package),
+            | EventKind::InstallFailed => Package,
             EventKind::DeviceAdded | EventKind::DeviceRemoved | EventKind::HardwareChanged(_) => {
-                Some(Device)
+                Device
             }
-            EventKind::ReachabilityIncident => Some(Target),
-            EventKind::AgentServiceChanged => Some(Component),
-            _ => None,
+            EventKind::ReachabilityIncident => Target,
+            EventKind::AgentServiceChanged => Component,
+            EventKind::SystemFileChanged => Path,
+            EventKind::AgentUpdateAvailable | EventKind::AgentVersionChanged => Release,
+            EventKind::EntityAction => Action,
+            EventKind::Other(_) => Source,
         };
-        assert_eq!(kind.exclusion_subject(), expected, "{kind}");
-        assert_eq!(kind.supports_exclusions(), expected.is_some(), "{kind}");
+        assert_eq!(kind.exclusion_subject(), Some(expected), "{kind}");
+        assert!(kind.supports_exclusions(), "{kind}");
     }
-    assert_eq!(EventKind::SystemFileChanged.exclusion_subject(), None);
-    assert_eq!(ExclusionSubject::Package.noun(), "package");
+    for (subject, noun) in [
+        (Package, "package"),
+        (Path, "path"),
+        (Release, "release"),
+        (Action, "action"),
+        (Source, "source"),
+    ] {
+        assert_eq!(subject.noun(), noun);
+    }
+}
+
+/// A representative event of `kind` as the agent adapters build it.
+fn sample_event(
+    kind: &EventKind,
+) -> (
+    Option<SourceRef>,
+    Vec<(&'static str, &'static str)>,
+    Option<&'static str>,
+) {
+    let app = || {
+        Some(SourceRef::NetworkApp {
+            app_identity_id: "app-1".into(),
+        })
+    };
+    match kind {
+        EventKind::NetworkFirstSeen | EventKind::NetworkThroughput => (
+            app(),
+            vec![(field::EXE_PATH, "/usr/bin/curl")],
+            Some("/usr/bin/curl"),
+        ),
+        EventKind::NetworkServiceFirstSeen => (
+            app(),
+            vec![(field::EXE_PATH, SVCHOST), (field::SERVICES, "Dnscache")],
+            Some(SVCHOST),
+        ),
+        EventKind::InstallAdded
+        | EventKind::InstallUpdated
+        | EventKind::InstallRemoved
+        | EventKind::InstallFailed => (
+            Some(SourceRef::InstallPackage {
+                key: "msi:contoso".into(),
+            }),
+            vec![(field::PACKAGE_NAME, "Contoso")],
+            Some(r"C:\Program Files\Contoso"),
+        ),
+        EventKind::DeviceAdded | EventKind::DeviceRemoved | EventKind::HardwareChanged(_) => (
+            Some(SourceRef::Device {
+                device_id: r"USB\VID_046D&PID_C52B\5&1A2B".into(),
+            }),
+            vec![(field::DEVICE_NAME, "Receiver")],
+            None,
+        ),
+        EventKind::ReachabilityIncident => (
+            Some(SourceRef::ReachabilityTarget {
+                target_id: "target-1".into(),
+            }),
+            vec![
+                (field::TARGET, "target-1"),
+                (field::REMOTE_HOST, "gateway.example"),
+            ],
+            None,
+        ),
+        EventKind::AgentServiceChanged => (
+            None,
+            vec![
+                (field::SERVICE_STATUS, "degraded"),
+                (field::COMPONENT, "store"),
+            ],
+            None,
+        ),
+        EventKind::SystemFileChanged => (
+            None,
+            vec![(field::FILE_PATH, "/etc/hosts"), (field::CHANGE, "created")],
+            Some("/etc/hosts"),
+        ),
+        EventKind::AgentUpdateAvailable | EventKind::AgentVersionChanged => {
+            (None, vec![(field::VERSION, "0.6.0")], None)
+        }
+        EventKind::EntityAction => (
+            None,
+            vec![
+                (field::ACTION, "end_process"),
+                (field::TARGET, "chrome.exe"),
+            ],
+            None,
+        ),
+        EventKind::Other(_) => (None, Vec::new(), None),
+    }
+}
+
+#[test]
+fn every_kind_yields_a_subject_and_a_default_pattern_that_matches_it() {
+    for kind in every_kind() {
+        let (source_ref, fields, path) = sample_event(&kind);
+        let key = keyed_at(kind.clone(), source_ref, &fields, path)
+            .unwrap_or_else(|| panic!("{kind} has no entity"));
+        let subject = key.subject.clone().unwrap_or_default();
+        assert!(!subject.is_empty(), "{kind}");
+        assert!(!key.key.is_empty(), "{kind}");
+        let pattern = key.pattern.clone().unwrap_or_default();
+        let regex = ExclusionMatcher::compile_pattern(&pattern).expect("compiles");
+        assert!(regex.is_match(&subject), "{kind}: {pattern} on {subject}");
+
+        let entry = key.clone().into_pattern_exclusion();
+        assert_eq!(entry.pattern.as_deref(), Some(pattern.as_str()), "{kind}");
+        let settings = settings_with(&kind, vec![entry]);
+        assert_eq!(settings.validate_for(PathStyle::Unix), Ok(()), "{kind}");
+        let (matcher, skipped) = ExclusionMatcher::compile(&settings);
+        assert!(skipped.is_empty(), "{kind}");
+        assert!(matcher.excludes(&kind, &key), "{kind}");
+    }
+}
+
+#[test]
+fn each_kind_has_its_documented_subject() {
+    let subject = |kind: EventKind| {
+        let (source_ref, fields, path) = sample_event(&kind);
+        keyed_at(kind, source_ref, &fields, path).unwrap()
+    };
+    let service = subject(EventKind::NetworkServiceFirstSeen);
+    assert_eq!(service.subject, Some(format!("{SVCHOST}|Dnscache")));
+    assert_eq!(
+        service.pattern.as_deref(),
+        Some(r"(?i)^C:\\Windows\\System32\\svchost\.exe\|Dnscache$")
+    );
+    let package = subject(EventKind::InstallAdded);
+    assert_eq!(
+        package.subject.as_deref(),
+        Some(r"C:\Program Files\Contoso")
+    );
+    assert_eq!(package.key, "msi:contoso");
+    let device = subject(EventKind::DeviceAdded);
+    assert_eq!(
+        device.subject.as_deref(),
+        Some(r"USB\VID_046D&PID_C52B\5&1A2B")
+    );
+    assert_eq!(
+        device.pattern.as_deref(),
+        Some(r"^USB\\VID_046D\&PID_C52B\\5\&1A2B$")
+    );
+    let target = subject(EventKind::ReachabilityIncident);
+    assert_eq!(target.subject.as_deref(), Some("gateway.example"));
+    assert_eq!(target.key, "target-1");
+    assert_eq!(
+        subject(EventKind::AgentServiceChanged).subject.as_deref(),
+        Some("store")
+    );
+
+    let file = subject(EventKind::SystemFileChanged);
+    assert_eq!(file.subject.as_deref(), Some("/etc/hosts"));
+    assert_eq!(file.pattern.as_deref(), Some("^/etc/hosts$"));
+    assert_eq!(file.label, "hosts");
+    assert_eq!(file.detail.as_deref(), Some("/etc/hosts"));
+    assert_eq!(file.key, ExclusionList::pattern_key("^/etc/hosts$"));
+    let from_field = keyed_at(
+        EventKind::SystemFileChanged,
+        None,
+        &[(field::FILE_PATH, r"\\server\share\hosts")],
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        from_field.subject.as_deref(),
+        Some(r"\\server\share\hosts"),
+        "the file_path field stands in for a path the event could not carry"
+    );
+
+    let release = subject(EventKind::AgentUpdateAvailable);
+    assert_eq!(release.subject.as_deref(), Some("arcane-uplink/0.6.0"));
+    assert_eq!(
+        release.pattern.as_deref(),
+        Some(r"^arcane\-uplink/0\.6\.0$")
+    );
+    let unversioned = keyed(EventKind::AgentVersionChanged, None, &[]).unwrap();
+    assert_eq!(unversioned.subject.as_deref(), Some(AGENT_SOURCE));
+    assert_ne!(unversioned.key, release.key);
+
+    assert_eq!(
+        subject(EventKind::EntityAction).subject.as_deref(),
+        Some("end_process/chrome.exe")
+    );
+    let untargeted = keyed(
+        EventKind::EntityAction,
+        None,
+        &[(field::ACTION, "deleted_open_files"), (field::TARGET, "")],
+    )
+    .unwrap();
+    assert_eq!(untargeted.subject.as_deref(), Some("deleted_open_files"));
+
+    let other = EventKind::Other("usb_storage_mounted".into());
+    assert_eq!(
+        keyed(other.clone(), None, &[]).unwrap().subject.as_deref(),
+        Some("usb_storage_mounted")
+    );
+    assert_eq!(
+        keyed_at(other, None, &[], Some("/media/usb"))
+            .unwrap()
+            .subject
+            .as_deref(),
+        Some("/media/usb")
+    );
+}
+
+#[test]
+fn a_service_pattern_excludes_only_the_service_it_was_made_for() {
+    let kind = EventKind::NetworkServiceFirstSeen;
+    let hosting = |service: &str| {
+        keyed_at(
+            kind.clone(),
+            Some(SourceRef::NetworkApp {
+                app_identity_id: format!("svc-{service}"),
+            }),
+            &[(field::EXE_PATH, SVCHOST), (field::SERVICES, service)],
+            Some(SVCHOST),
+        )
+        .unwrap()
+    };
+    let dnscache = hosting("Dnscache");
+    assert_eq!(dnscache.subject, Some(format!("{SVCHOST}|Dnscache")));
+    let settings = settings_with(&kind, vec![dnscache.clone().into_pattern_exclusion()]);
+    let (matcher, _) = ExclusionMatcher::compile(&settings);
+    assert!(matcher.excludes(&kind, &dnscache));
+    assert!(!matcher.excludes(&kind, &hosting("Wcmsvc")));
+}
+
+#[test]
+fn a_system_file_pattern_survives_an_edit_and_keeps_its_key() {
+    let kind = EventKind::SystemFileChanged;
+    let at = |path: &str| {
+        keyed_at(
+            kind.clone(),
+            None,
+            &[(field::FILE_PATH, path), (field::CHANGE, "created")],
+            Some(path),
+        )
+        .unwrap()
+    };
+    let hosts = at("/etc/hosts");
+    assert_eq!(hosts.key, at("/etc/hosts").key, "the key is stable");
+    assert_ne!(hosts.key, at("/etc/passwd").key);
+
+    let mut list: ExclusionList = [hosts.clone().into_pattern_exclusion()]
+        .into_iter()
+        .collect();
+    assert!(list.set_pattern(&hosts.key, Some("^/etc/(hosts|passwd)$".into())));
+    let mut settings = EventSettings::default();
+    settings.exclusions.insert(kind.clone(), list);
+    let (matcher, _) = ExclusionMatcher::compile(&settings);
+    assert!(matcher.excludes(&kind, &at("/etc/passwd")));
+    assert!(!matcher.excludes(&kind, &at("/etc/shadow")));
+    assert!(
+        settings.exclusions_for(&kind).contains(&hosts.key),
+        "editing the pattern keeps the entry's identity"
+    );
 }
 
 fn keyed(
@@ -964,16 +1219,38 @@ fn service_changes_key_only_on_health_events_with_a_component() {
 }
 
 #[test]
-fn kinds_without_an_entity_have_no_key() {
+fn events_missing_their_entity_have_no_key() {
     let app = SourceRef::NetworkApp {
         app_identity_id: "app-1".into(),
     };
     assert_eq!(
         keyed(EventKind::SystemFileChanged, Some(app.clone()), &[]),
-        None
+        None,
+        "a system file event without a path"
     );
-    assert_eq!(keyed(EventKind::AgentVersionChanged, Some(app), &[]), None);
+    assert_eq!(
+        keyed(EventKind::EntityAction, Some(app), &[(field::TARGET, "x")]),
+        None,
+        "an entity action without its action"
+    );
     assert_eq!(keyed(EventKind::NetworkThroughput, None, &[]), None);
+
+    let recorded_before_addresses = keyed(
+        EventKind::ReachabilityIncident,
+        Some(SourceRef::ReachabilityTarget {
+            target_id: "target-1".into(),
+        }),
+        &[(field::TARGET, "target-1")],
+    )
+    .unwrap();
+    assert_eq!(recorded_before_addresses.key, "target-1");
+    assert_eq!(recorded_before_addresses.subject, None);
+    assert_eq!(recorded_before_addresses.pattern, None);
+    assert_eq!(
+        recorded_before_addresses.into_pattern_exclusion().pattern,
+        None,
+        "without a subject the entry matches by key"
+    );
 }
 
 #[test]
@@ -1046,14 +1323,18 @@ fn validate_refuses_bad_exclusions() {
     assert_eq!(with(kind.clone(), vec![excluded("app-1")]), Ok(()));
     assert_eq!(with(EventKind::SystemFileChanged, Vec::new()), Ok(()));
 
-    for unsupported in [
+    // Kinds once refused with `ExclusionsNotSupported` now take exclusions.
+    for formerly_unsupported in [
         EventKind::SystemFileChanged,
         EventKind::AgentVersionChanged,
+        EventKind::AgentUpdateAvailable,
+        EventKind::EntityAction,
         EventKind::Other("future".into()),
     ] {
         assert_eq!(
-            with(unsupported.clone(), vec![excluded("app-1")]),
-            Err(EventSettingsError::ExclusionsNotSupported { kind: unsupported })
+            with(formerly_unsupported.clone(), vec![excluded("app-1")]),
+            Ok(()),
+            "{formerly_unsupported}"
         );
     }
 
@@ -1123,6 +1404,7 @@ fn app_entity(key: &str, subject: Option<&str>) -> ExclusionKey {
         label: key.into(),
         detail: None,
         subject: subject.map(str::to_owned),
+        pattern: None,
     }
 }
 
@@ -1430,6 +1712,11 @@ fn full_guard() -> WatchGuard {
         }),
         system_file_changed: Some(KindSetting::new(false, Criticality::Log)),
         excluded_mode: Some(ExcludedMode::Ignore),
+        system_file_exclusions: Some(
+            [EntityExclusion::new("file-1", "hosts", None).with_pattern("^/etc/hosts$")]
+                .into_iter()
+                .collect(),
+        ),
     }
 }
 
@@ -1453,6 +1740,15 @@ fn set_watch_paths_round_trips_and_absent_fields_decode_as_none() {
         serde_json::from_str(r#"{"excluded_mode":"Ignore"}"#).expect("mode only");
     assert_eq!(guard.excluded_mode, Some(ExcludedMode::Ignore));
     assert_eq!(guard.system_files, None);
+    assert_eq!(guard.system_file_exclusions, None);
+    let json = serde_json::to_string(&guard).expect("encode");
+    assert!(
+        !json.contains("system_file_exclusions"),
+        "an absent list is not written, so older agents see the same payload: {json}"
+    );
+    let guard: WatchGuard =
+        serde_json::from_str(r#"{"system_file_exclusions":[]}"#).expect("an empty list");
+    assert_eq!(guard.system_file_exclusions, Some(ExclusionList::default()));
 }
 
 #[test]
@@ -1478,6 +1774,27 @@ fn a_watch_guard_replaces_only_its_own_fields() {
     );
     assert_eq!(applied.network_throughput, current.network_throughput);
     assert_eq!(applied.excluded_mode, ExcludedMode::Ignore);
+    assert_eq!(
+        applied.exclusions_for(&EventKind::SystemFileChanged),
+        &full_guard().system_file_exclusions.unwrap()
+    );
+
+    let other_kind = current.with_exclusion(
+        &EventKind::InstallAdded,
+        EntityExclusion::new("pkg", "Pkg", None),
+    );
+    let cleared = WatchGuard {
+        system_file_exclusions: Some(ExclusionList::default()),
+        ..WatchGuard::default()
+    }
+    .applied_to(&full_guard().applied_to(&other_kind));
+    assert!(
+        !cleared
+            .exclusions
+            .contains_key(&EventKind::SystemFileChanged),
+        "an empty list removes the entry"
+    );
+    assert!(cleared.is_excluded(&EventKind::InstallAdded, "pkg"));
 
     let mode_only = WatchGuard {
         excluded_mode: Some(ExcludedMode::Ignore),
