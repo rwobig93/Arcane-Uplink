@@ -28,6 +28,12 @@ Every change inside a protocol version is additive, as the append-only rules in 
 ## Additive changes within version 3
 
 - `resources` `ReadCommand::MemoryBreakdown` and `Response::MemoryBreakdown(MemoryBreakdown)`, appended last. The reply only reaches a peer that sent the command, and an older service answers the command with `BadRequest`, so no version bump or `compat.rs` filter is needed. Golden frames `memory_breakdown_request` and `memory_breakdown_reply` pin the bytes.
+- `resources` `UsageMetric::Network`, `UsageMetric::Gpu` and `UsageMetric::GpuMemory`, appended last. They only appear in a `ProcessHistoryQuery` the app sends and in the reply to it, and an older service answers a query it cannot decode with `BadRequest`, so no bump is needed. `Network` is query-only: it is answered from the network flow history and is not a stored per-app usage metric.
+- `events` exclusion and mode fields, all serde-defaulted and absent from the wire at their defaults, so older payloads decode unchanged and `EVENT_SETTINGS_SCHEMA` stays 3:
+  - `EntityExclusion.pattern`, an optional regex matched against the event's path subject. An entry without it keeps the earlier exact-key meaning.
+  - `EventSettings.excluded_mode` (`ExcludedMode`: `Log`, the default, or `Ignore`).
+  - `WatchGuard.excluded_mode` and `WatchGuard.system_file_exclusions`, so the privileged `SetWatchPaths` command can change the `SystemFileChanged` exclusion list and the mode. `SetSettings` refuses those changes (see [contracts.md](contracts.md#event-criticality-protocol-version-2)).
+  - New `ExclusionSubject` variants `Path`, `Release`, `Action` and `Source`, and new `ExclusionProblem` variants `PatternEmpty`, `PatternTooLong`, `PatternInvalid`, `PatternTooComplex` and `DuplicatePattern`. Both are app-side types that never cross the wire as values (the subject follows from the event kind and a refusal reaches the app as a `BadRequest` message), so an older peer is unaffected.
 
 ## Bumping the version
 

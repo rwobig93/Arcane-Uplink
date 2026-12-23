@@ -96,6 +96,7 @@ Choose **Compact database** to compact it now, whatever its size. Compacting nee
 
 - **Show system notifications** turns desktop notifications for alerts and events on or off. The unread badge and in-app messages are not affected
 - **Notification channels** explains where alerts are sent and links to Alerts > Channels. See [Alerts and channels](alerts-and-channels.md)
+- **When an event is excluded**: what happens to an event that matches an exclusion (see [Excluded events](events-and-criticality.md#excluded-events)). **Log** (the default) records it quietly: it is listed in the log but never unread, with no notification and no alert. **Ignore** drops it, so it is not recorded at all. The choice applies to every event type. Changing it needs the service, and needs administrator approval while System file changed has exclusions
 
 ## Service
 

@@ -55,7 +55,7 @@ Arcane Uplink action records each finished action that Arcane Uplink carried out
 - **Approved through**, how the action was allowed: the Windows administrator prompt, an app running as administrator, the system authentication prompt (Linux) or the system account
 - **Requested by (as stated by the app)**, only when the app names a different account than the one that ran the action. Arcane Uplink cannot verify this name
 
-Lookups that change nothing (finding which programs hold a file open, measuring a folder, listing deleted files that are still open) are saved at the Log level at most, so they do not add to the unread count. This event type has no entity to exclude.
+Lookups that change nothing (finding which programs hold a file open, measuring a folder, listing deleted files that are still open) are saved at the Log level at most, so they do not add to the unread count.
 
 Most types are on and set to Notify by default. Arcane Uplink action defaults to Event (saved and unread, no desktop notification). Device connected, Device disconnected, Hardware changed and Arcane Uplink Service Change default to Log (saved, never unread). The new defaults apply to fresh installs; settings you already saved keep their values until you use Reset to default for a type. Target unreachable at Notify can show an event notification next to the notification from your alert rules.
 
@@ -68,7 +68,7 @@ Open **Events** and stay on the **Log** tab.
 - Right click an event, or select it and press Shift+F10 or the Menu key, to open its menu. Use Up and Down to move, Enter to choose and Esc to close. The same menu opens on rows in the Timeline list. Items that do not apply to the event are left out:
   - **Open details**
   - **Mark as read** or **Mark as unread**. Log events are never unread, so they have no read item
-  - **Go to ...** and **Exclude ...**, the same actions as in the details (see [Event details](#event-details))
+  - **Go to ...** and **Exclude ...**, the same actions as in the details (see [Event details](#event-details)). Exclude opens the pattern dialog described under [Exclude an event](#exclude-an-event)
   - **Copy summary** and **Copy all**
   - **Show in file manager**, for events that involve a file or folder
 
@@ -107,7 +107,7 @@ Buttons in the dialog:
 
 - **Copy all** copies the event as text
 - **Show in file manager** (or **Open folder** when the path is a folder) and **Copy path** appear for events that involve a file or folder. The file is selected in your file manager. The path is shown without the Windows `\\?\` prefix, and Show in file manager is disabled, with a tooltip, when the path no longer exists
-- **Exclude app Name**, **Exclude service Name**, **Exclude package Name**, **Exclude device Name**, **Exclude target Name** or **Exclude component Name** stops new events of this type about that entity. It appears for the types listed under [Excluded entities](#excluded-entities). Long names are shortened on the button; the tooltip shows the full name. Once saved, the button reads **App excluded**, **Service excluded** and so on. If the settings cannot be read, the dialog says "Exclusions unavailable" with the reason
+- **Exclude app Name**, **Exclude service Name**, **Exclude package Name**, **Exclude device Name**, **Exclude target Name**, **Exclude component Name**, **Exclude path Name**, **Exclude release Name**, **Exclude action Name** or **Exclude source Name** opens a dialog where you choose the pattern that stops new events of this type about it. Every event type has one. See [Exclude an event](#exclude-an-event). Long names are shortened on the button; the tooltip shows the full name. Once saved, the button reads **App excluded**, **Service excluded** and so on. If the settings cannot be read, the dialog says "Exclusions unavailable" with the reason
 - **Go to ...** opens the page the event is about, narrowed to that item. The button names the destination:
 
   | Event | Button | Opens |
@@ -142,45 +142,78 @@ Extra options:
   - Windows: a process running as SYSTEM, Local Service, Network Service or a service account, and the System process. When the account cannot be read, a program in the Windows folder counts as a system process
   - Linux: a process running as root or another system account (user ID below 1000), and kernel threads. Programs you start with `sudo` run as root, so they count too
 - **Throughput thresholds (Mbps)** set when High network throughput is recorded. There is one threshold for Combined (an app's upload and download together), one for Inbound and one for Outbound, each with its own switch. The defaults are 1000 for Combined and 500 for Inbound and Outbound, from 1 to 100000. It needs full network monitoring, which requires the Arcane Uplink service or elevated access
-- **Excluded apps, services, packages, devices, targets and components** list what a type never records events about. See [Excluded entities](#excluded-entities)
+- **Excluded apps, services, packages, devices, targets, components, paths, releases, actions and sources** list the patterns that decide what a type does not record. Edit them there or add one with **Add pattern**. See [Excluded events](#excluded-events)
 - **System files**: the page lists the files and folders that are always watched. You can add more under "Extra files and folders to watch" and exclude some under "Files and folders to ignore". A path with `*` or `?` is a pattern
 
-### Excluded entities
+### Excluded events
 
-An exclusion tells one event type to skip new events about one thing, such as one app, one package or one device. Other things are still recorded, and the same thing still shows up for other event types. Each type keeps its own list:
+An exclusion tells one event type to skip events about something that matches a pattern, such as one app, one folder or one device. Other events of the type are still recorded, and the same thing still shows up for other event types. Every event type can have its own exclusions, and each exclusion is one pattern.
 
-| Event type | You can exclude | What an exclusion matches |
+A pattern is a regular expression (regex) that Arcane Uplink compares with a piece of text about the event. The text depends on the type:
+
+| Event type | The pattern is compared with | Example text |
 |---|---|---|
-| New app on the network, High network throughput | Apps | The app itself: its program, plus the service or unit it runs as. It keeps working after restarts and updates that keep the same program path |
-| New service on the network | Services | The service itself, the same way |
-| Program installed, Program updated, Program removed, Install failed | Packages | The package, however its version changes |
-| Device connected, Device disconnected, Hardware changed (per hardware type) | Devices | The device |
-| Target unreachable | Targets | The reachability target |
-| Arcane Uplink Service Change | Components | A part of the service that became degraded or recovered. Start, stop, pause, privilege mode and connection outage events are not about one part and cannot be excluded |
+| New app on the network, High network throughput | The program path, followed by `\|` and the service name when the program runs as a service | `C:\Program Files\Acme\1.4.2\acme.exe` |
+| New service on the network | The program path, `\|`, then the service name | `/usr/lib/acme/acmed\|acmed.service` |
+| Program installed, Program updated, Program removed, Install failed | The install location, or the package name when no location is known | `C:\Program Files\Acme` |
+| Device connected, Device disconnected, Hardware changed | The device ID | `USB\VID_046D&PID_C52B\5&2f1b` |
+| Target unreachable | The target address | `gateway.example.com` |
+| Arcane Uplink Service Change | The name of the part of the service | `Network collector` |
+| System file changed | The path of the file or folder | `/etc/hosts` |
+| Arcane Uplink update available, Arcane Uplink updated | `arcane-uplink/` and the version | `arcane-uplink/0.5.0` |
+| Arcane Uplink action | The action, `/`, then what it acted on | `end_process/acme.exe` |
 
-Arcane Uplink update available, Arcane Uplink updated, Arcane Uplink action and System file changed have nothing to exclude. System file changed cannot be excluded because silencing it needs administrator rights; use "Files and folders to ignore" instead (see [Changes that need administrator rights](#changes-that-need-administrator-rights)).
+The comparison finds the pattern anywhere in the text unless the pattern starts with `^` (start of the text) or ends with `$` (end of the text). Some regex shortcuts that cover most needs:
+
+| You want to match | Pattern |
+|---|---|
+| Every program under one folder | `Acme\\` (on Linux `/opt/acme/`) |
+| One exact program, any version folder | `^C:\\Program Files\\Acme\\[^\\/]+\\acme\.exe$` |
+| Any program with a given name | `acme\.exe$` |
+| Either of two names | `acme\|widget` |
+| Ignoring upper and lower case | `(?i)acme` |
+
+Write `\.` for a literal dot and `\\` for a literal backslash. A pattern can be up to 512 bytes, a type holds up to 256 of them, and a pattern that is empty, not valid regex or too complex is refused with a message under the field. The preview in the exclude dialog tells you whether the pattern matches the event you started from.
 
 What to expect:
 
-- Events already in the log stay there. An exclusion only stops new ones, and removing it does not bring back events skipped while it was in place
+- Events already in the log stay there. An exclusion only changes new ones, and removing it does not bring back events skipped while it was in place
+- What happens to an excluded event depends on the setting **When an event is excluded** in [Settings > Notifications](settings.md#notifications): it is recorded quietly at the Log level (the default), or dropped
+- An excluded event raises no notification and no alert from its event type, and adds nothing to the unread count
 - An exclusion hides the events only. Alert rules you defined in [Alerts and channels](alerts-and-channels.md) are not affected and keep their own exclude patterns
-- An excluded thing raises no notification and no alert from its event type, and adds nothing to the unread count
 - Processes whose program could not be read share one "Unknown process" entry, which cannot be excluded
+- Exclusions saved before patterns existed show an "Exact match" tag. They keep matching the same app, package, device or target until you edit their pattern
 
-To exclude, select **Exclude app Name** (or the matching noun) in the details of one of its events, or in the event's right-click menu. The button then reads **App excluded**, and the entry appears on the **Event types** tab under that type, in a list titled "Excluded apps", "Excluded services", "Excluded packages", "Excluded devices", "Excluded targets" or "Excluded components". A collapsed type shows how many entries it has, for example "2 excluded".
+### Exclude an event
 
-To remove one, select the X on its row. **Reset to default** for the type and **Reset all to defaults** remove every excluded entry.
+1. Open **Events** and find an event of the kind you no longer want
+2. Right click it and choose **Exclude app Name** (or **Exclude service**, **package**, **device**, **target**, **component**, **path**, **release**, **action** or **source**, depending on the event), or open its details and select the same button. Long names are shortened; the tooltip shows the full name
+3. In the **Exclude from events** dialog, check the **Pattern**. It starts with a pattern made from the event: the exact text, with the version folder of a program matched by any version so the exclusion survives an update. Edit it to cover more, for example a whole folder. The dialog shows the text the pattern is compared with and whether it **Matches this event**
+4. Choose **Exclude**
+
+The button then reads **App excluded**, **Service excluded** and so on. If the settings cannot be read, the dialog says "Exclusions unavailable" with the reason.
+
+
+### Edit or remove an exclusion
+
+Open the **Event types** tab. Each type with excludable events has a list titled "Excluded apps", "Excluded services", "Excluded packages", "Excluded devices", "Excluded targets", "Excluded components", "Excluded paths", "Excluded releases", "Excluded actions" or "Excluded sources". A collapsed type shows how many entries it has, for example "2 excluded".
+
+- Edit the pattern in the field on a row to change it. A message under the row says why a pattern is refused
+- **Add pattern** adds a row for a pattern you type, without starting from an event
+- Select the X on a row to remove it
+- **Reset to default** for the type and **Reset all to defaults** remove every exclusion
 
 ### Changes that need administrator rights
 
-Any user can turn event types on or off, change criticality, change the throughput thresholds, switch Ignore system processes and add or remove excluded entities of any kind. Two changes apply to the whole machine and need administrator rights, because they decide what the service reads and can hide tampering:
+Any user can turn event types on or off, change criticality, change the throughput thresholds, switch Ignore system processes and add, edit or remove exclusions for any event type except System file changed. Some changes apply to the whole machine and need administrator rights, because they decide what the service reads and can hide tampering:
 
 - Changing the watched files and folders (extra paths and ignored paths)
 - Turning System file changed off or lowering its criticality
+- Adding, editing or removing an exclusion of System file changed, and changing **When an event is excluded** in Settings while System file changed has exclusions. Excluding system file changes would hide tampering as much as turning the type off
 
 On Windows, start Arcane Uplink as administrator ("Run as administrator"), then repeat the change. On Linux, an administrator authorizes the change through polkit.
 
-Your other changes in the same edit are saved. If the administrator-only part is refused, the app puts the paths and the System file changed setting back to their old values and shows a message at the top of the window.
+Your other changes in the same edit are saved. If the administrator-only part is refused, the app puts the paths, the System file changed setting and its exclusions back to their old values and shows a message at the top of the window.
 
 ## Next steps
 
