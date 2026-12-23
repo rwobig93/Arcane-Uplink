@@ -25,8 +25,8 @@ pub mod virt;
 pub use net_link::{DefaultRoute, LinkRefresher, LinkTable, LinkTableSource};
 pub use persist::MetricSink;
 pub use process_usage::{
-    AppKey, AppKind, ProcessUsageAggregator, ProcessUsageRow, ProcessUsageTick, UsageMetric,
-    UsageTickRows,
+    AppKey, AppKind, GpuAverage, GpuTotals, GpuWindow, ProcessGpu, ProcessUsageAggregator,
+    ProcessUsageRow, ProcessUsageTick, UsageMetric, UsageTickRows,
 };
 pub use rate::CounterRates;
 pub use sampler::{metric_samples, MetricSample, ResourceSampler};

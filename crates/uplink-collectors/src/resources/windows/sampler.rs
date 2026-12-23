@@ -18,7 +18,7 @@ use sysinfo::{
 use uplink_core::collector::PrivilegeMode;
 use uplink_core::time::now_unix_ms;
 use uplink_proto::resources::{
-    CpuSensorStatus, CpuStats, CpuTempCause, DiskStats, InterfaceStats, MemoryStats,
+    CpuSensorStatus, CpuStats, CpuTempCause, DiskStats, GpuStats, InterfaceStats, MemoryStats,
     ProcessIoScope, ProcessSort, ProcessStats, ResourceCapabilities, ResourceSettings,
     ResourceSnapshot, SystemStats, TemperatureKind, TemperatureReading,
 };
@@ -38,7 +38,10 @@ use super::smbios::SmbiosTable;
 use super::thermal_zone::{unavailable_reason, ThermalZoneSource};
 use crate::error::SourceError;
 use crate::resources::common::virt::VirtualMachine;
-use crate::resources::common::{CounterRates, LinkRefresher, ProcessUsageTick, ResourceSampler};
+use crate::resources::common::{
+    CounterRates, GpuTotals, GpuWindow, LinkRefresher, ProcessGpu, ProcessUsageTick,
+    ResourceSampler,
+};
 use crate::service::{BuildError, PillarBuildContext};
 
 /// Disk/network cumulative-counter keys: `(instance name, "r"|"w"/"rx"|"tx")`.
@@ -72,6 +75,9 @@ pub struct WindowsResourceSampler {
     memory_speed_mts: Option<u32>,
     /// Per-process usage ticks and the live table's service/I/O context.
     process_usage: ProcessUsageSource,
+    /// GPU readings of the snapshot samples since the last usage tick, so the usage tick never
+    /// opens a PDH query of its own.
+    gpu_window: GpuWindow,
 }
 
 impl WindowsResourceSampler {
@@ -155,6 +161,7 @@ impl WindowsResourceSampler {
             physical_cores: System::physical_core_count().and_then(|n| u32::try_from(n).ok()),
             memory_speed_mts: smbios.and_then(|table| table.memory_speed_mts()),
             process_usage: ProcessUsageSource::new(),
+            gpu_window: GpuWindow::default(),
         })
     }
 
@@ -393,7 +400,21 @@ impl ResourceSampler for WindowsResourceSampler {
         // metrics instead, which the UI already renders as "-".
         let (gpus, per_process_gpu) = match &mut self.gpu {
             Some(gpu) => match gpu.sample() {
-                Ok(sampled) => sampled,
+                Ok(sampled) => {
+                    self.gpu_window.record(
+                        gpu_totals(&sampled.0),
+                        sampled.1.iter().map(|(pid, gpu)| {
+                            (
+                                *pid,
+                                ProcessGpu {
+                                    gpu_pct: gpu.gpu_pct,
+                                    memory_bytes: gpu.memory_bytes,
+                                },
+                            )
+                        }),
+                    );
+                    sampled
+                }
                 Err(err) => {
                     tracing::debug!(error = %err, "GPU sample failed; reporting unknown");
                     (gpu.unknown_snapshot(), HashMap::new())
@@ -496,9 +517,27 @@ impl ResourceSampler for WindowsResourceSampler {
     fn process_usage(&mut self) -> Result<Option<ProcessUsageTick>, SourceError> {
         self.system.refresh_memory();
         let logical_cpus = u32::try_from(self.system.cpus().len()).unwrap_or(u32::MAX);
-        self.process_usage
-            .tick(logical_cpus, self.system.used_memory())
-            .map(Some)
+        let mut tick = self
+            .process_usage
+            .tick(logical_cpus, self.system.used_memory())?;
+        if let Some(average) = self.gpu_window.take() {
+            average.apply(&mut tick.rows);
+            tick.gpu = Some(average.totals);
+        }
+        Ok(Some(tick))
+    }
+}
+
+/// Machine-wide GPU figures of one sample: the busiest adapter's utilisation and the dedicated
+/// memory summed over every adapter. Adapters that did not report are left out, and a figure
+/// no adapter reported stays unknown.
+fn gpu_totals(gpus: &[GpuStats]) -> GpuTotals {
+    GpuTotals {
+        util_pct: gpus.iter().filter_map(|gpu| gpu.util_pct).reduce(f64::max),
+        memory_bytes: gpus
+            .iter()
+            .filter_map(|gpu| gpu.memory_used_bytes)
+            .reduce(u64::saturating_add),
     }
 }
 
@@ -620,6 +659,7 @@ mod tests {
             physical_cores: None,
             memory_speed_mts: None,
             process_usage: ProcessUsageSource::new(),
+            gpu_window: GpuWindow::default(),
         }
     }
 
@@ -1114,6 +1154,97 @@ mod tests {
             .find(|process| process.pid == me)
             .expect("this process listed");
         assert_eq!(mine.gpu_pct, Some(37.5));
+    }
+
+    /// Wraps a scripted GPU source and counts how often it is read, which stands for opening a
+    /// PDH query.
+    struct CountingGpuSource {
+        inner: FakeGpuSource,
+        reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl GpuSource for CountingGpuSource {
+        fn sample(
+            &mut self,
+        ) -> Result<(Vec<GpuStats>, HashMap<u32, ProcessGpuUsage>), SourceError> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.sample()
+        }
+
+        fn unknown_snapshot(&self) -> Vec<GpuStats> {
+            self.inner.unknown_snapshot()
+        }
+
+        fn has_known_adapters(&self) -> bool {
+            self.inner.has_known_adapters()
+        }
+    }
+
+    #[test]
+    fn the_usage_tick_averages_cached_gpu_samples_without_reading_the_source() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let me = std::process::id();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut gpu = adapter("NVIDIA GeForce RTX 5090");
+        gpu.util_pct = Some(80.0);
+        gpu.memory_used_bytes = Some(4_000);
+        let mut sampler = sampler_with_gpu(Some(Box::new(CountingGpuSource {
+            inner: FakeGpuSource::reporting(
+                vec![gpu],
+                HashMap::from([(
+                    me,
+                    ProcessGpuUsage {
+                        gpu_pct: Some(30.0),
+                        memory_bytes: Some(1_000),
+                    },
+                )]),
+            ),
+            reads: Arc::clone(&reads),
+        })));
+        let settings = ResourceSettings::default();
+        for _ in 0..3 {
+            sampler.sample(&settings, false).expect("snapshot");
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+
+        let tick = sampler
+            .process_usage()
+            .expect("usage tick")
+            .expect("tick present");
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        assert_eq!(tick.gpu.and_then(|gpu| gpu.util_pct), Some(80.0));
+        assert_eq!(tick.gpu.and_then(|gpu| gpu.memory_bytes), Some(4_000));
+        let mine = tick
+            .rows
+            .iter()
+            .find(|row| row.pid == me)
+            .expect("this process listed");
+        assert_eq!(mine.gpu_pct, Some(30.0));
+        assert_eq!(mine.gpu_memory_bytes, Some(1_000));
+
+        let next = sampler
+            .process_usage()
+            .expect("usage tick")
+            .expect("tick present");
+        assert_eq!(next.gpu, None, "the window starts empty after a tick");
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn gpu_totals_take_the_busiest_adapter_and_sum_memory() {
+        let mut a = adapter("a");
+        a.util_pct = Some(20.0);
+        a.memory_used_bytes = Some(100);
+        let mut b = adapter("b");
+        b.util_pct = Some(70.0);
+        b.memory_used_bytes = Some(250);
+        let unknown = adapter("c");
+        let totals = gpu_totals(&[a, b, unknown]);
+        assert_eq!(totals.util_pct, Some(70.0));
+        assert_eq!(totals.memory_bytes, Some(350));
+        assert_eq!(gpu_totals(&[adapter("x")]), GpuTotals::default());
     }
 
     /// Test 3. A failed GPU read for one tick must stay distinguishable from

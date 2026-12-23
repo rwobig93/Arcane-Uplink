@@ -38,16 +38,29 @@ pub enum UsageMetric {
     Memory,
     /// Bytes per second read plus written.
     Io,
+    /// Percent of adapter time.
+    Gpu,
+    /// Dedicated GPU bytes.
+    GpuMemory,
 }
 
 impl UsageMetric {
-    pub const ALL: [Self; 3] = [Self::Cpu, Self::Memory, Self::Io];
+    pub const ALL: [Self; 5] = [
+        Self::Cpu,
+        Self::Memory,
+        Self::Io,
+        Self::Gpu,
+        Self::GpuMemory,
+    ];
 
     pub fn id(self) -> i64 {
         match self {
             Self::Cpu => 0,
             Self::Memory => 1,
             Self::Io => 2,
+            // The network metric is answered from the flow store and takes no id here.
+            Self::Gpu => 3,
+            Self::GpuMemory => 4,
         }
     }
 
@@ -329,7 +342,7 @@ fn load_app(conn: &rusqlite::Connection, id: i64) -> Result<Option<ProcessApp>, 
 
 /// Every [`UsageMetric::id`], so a statement over all metrics seeks the
 /// primary key (which leads with `metric`) instead of scanning the table.
-const METRIC_IDS_SQL: &str = "0, 1, 2";
+const METRIC_IDS_SQL: &str = "0, 1, 2, 3, 4";
 
 /// Finer rows of every metric in `[?1, ?2)`.
 fn roll_select_sql(from: &str) -> String {
@@ -826,6 +839,57 @@ mod tests {
             .query(UsageMetric::Cpu, range(ts, ts + 20_000), 10, 99)
             .unwrap();
         assert_eq!(all.apps.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn gpu_metrics_round_trip_without_mixing_with_other_metrics() {
+        let store = open_test_store().await;
+        let repo = store.process_usage();
+        let ts = floor_to(BASE, HOUR_MS);
+        repo.record_tick(
+            from_unix_ms(ts),
+            vec![
+                sample(UsageMetric::Gpu, UsageSubject::App(app("a")), 30.0),
+                sample(UsageMetric::Gpu, UsageSubject::Other, 10.0),
+                sample(UsageMetric::Gpu, UsageSubject::Total, 40.0),
+                sample(
+                    UsageMetric::GpuMemory,
+                    UsageSubject::App(app("a")),
+                    2_000_000.0,
+                ),
+                sample(UsageMetric::GpuMemory, UsageSubject::Total, 3_000_000.0),
+                sample(UsageMetric::Cpu, UsageSubject::Total, 7.0),
+            ],
+        )
+        .await
+        .unwrap();
+
+        let gpu = repo
+            .query(UsageMetric::Gpu, range(ts, ts + 20_000), 10, 10)
+            .unwrap();
+        assert_eq!(gpu.apps[0].values[0], Some(30.0));
+        assert_eq!(gpu.other[0], Some(10.0));
+        assert_eq!(gpu.total[0], Some(40.0));
+        let memory = repo
+            .query(UsageMetric::GpuMemory, range(ts, ts + 20_000), 10, 10)
+            .unwrap();
+        assert_eq!(memory.apps[0].values[0], Some(2_000_000.0));
+        assert_eq!(memory.total[0], Some(3_000_000.0));
+        let cpu = repo
+            .query(UsageMetric::Cpu, range(ts, ts + 20_000), 10, 10)
+            .unwrap();
+        assert!(cpu.apps.is_empty());
+        assert_eq!(cpu.total[0], Some(7.0));
+    }
+
+    #[test]
+    fn metric_ids_are_stable_and_round_trip() {
+        let ids: Vec<i64> = UsageMetric::ALL.iter().map(|m| m.id()).collect();
+        assert_eq!(ids, [0, 1, 2, 3, 4]);
+        for metric in UsageMetric::ALL {
+            assert_eq!(UsageMetric::from_id(metric.id()), Some(metric));
+        }
+        assert_eq!(UsageMetric::from_id(5), None);
     }
 
     #[tokio::test]

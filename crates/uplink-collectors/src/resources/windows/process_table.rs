@@ -377,6 +377,8 @@ impl<P: ProcessInfoProvider> ProcessAttribution<P> {
                 memory_bytes: process.working_set_bytes,
                 io_read_bytes: Some(process.read_bytes),
                 io_write_bytes: Some(process.write_bytes),
+                gpu_pct: None,
+                gpu_memory_bytes: None,
             });
         }
         self.images.retain(|key, _| live.contains(key));
@@ -414,6 +416,7 @@ impl ProcessUsageSource {
             rows: self.attribution.rows(processes, Instant::now()),
             memory_used_bytes,
             io_scope: ProcessIoScope::AllIo,
+            gpu: None,
         })
     }
 

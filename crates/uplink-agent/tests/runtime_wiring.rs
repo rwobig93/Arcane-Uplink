@@ -763,9 +763,12 @@ impl ResourceSampler for BusyAppSampler {
                 memory_bytes: 4096,
                 io_read_bytes: None,
                 io_write_bytes: None,
+                gpu_pct: None,
+                gpu_memory_bytes: None,
             }],
             memory_used_bytes: 8192,
             io_scope: resources::ProcessIoScope::Unavailable,
+            gpu: None,
         }))
     }
 }

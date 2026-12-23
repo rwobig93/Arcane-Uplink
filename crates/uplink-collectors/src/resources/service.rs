@@ -981,9 +981,12 @@ mod tests {
                     memory_bytes: 100,
                     io_read_bytes: Some(0),
                     io_write_bytes: Some(0),
+                    gpu_pct: None,
+                    gpu_memory_bytes: None,
                 }],
                 memory_used_bytes: 1_000,
                 io_scope: ProcessIoScope::Disk,
+                gpu: None,
             }))
         }
     }

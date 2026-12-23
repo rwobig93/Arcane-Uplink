@@ -422,6 +422,9 @@ impl ProcessUsageSource {
                     memory_bytes: sample.memory_bytes,
                     io_read_bytes: io.map(|counters| counters.read_bytes),
                     io_write_bytes: io.map(|counters| counters.write_bytes),
+                    // Per-process GPU history has no Linux feed yet.
+                    gpu_pct: None,
+                    gpu_memory_bytes: None,
                 }
             })
             .collect();
@@ -431,6 +434,7 @@ impl ProcessUsageSource {
             rows,
             memory_used_bytes,
             io_scope: self.reader.scope(),
+            gpu: None,
         })
     }
 

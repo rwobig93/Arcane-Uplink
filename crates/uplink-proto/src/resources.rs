@@ -301,6 +301,12 @@ pub enum UsageMetric {
     /// Bytes per second sent plus received. Answered from the network flow
     /// history, so it is not a stored per-app usage metric.
     Network,
+    /// Percent of adapter time, summed over an app's processes and capped at the busiest
+    /// adapter's utilisation.
+    Gpu,
+    /// Dedicated GPU memory in bytes, summed over an app's processes and capped at the
+    /// adapter-wide dedicated usage.
+    GpuMemory,
 }
 
 /// Request for the top apps of one metric over a range. Limits are refused,
@@ -1896,6 +1902,8 @@ mod tests {
             (UsageMetric::Memory, "Memory"),
             (UsageMetric::Io, "Io"),
             (UsageMetric::Network, "Network"),
+            (UsageMetric::Gpu, "Gpu"),
+            (UsageMetric::GpuMemory, "GpuMemory"),
         ] {
             let bytes = rmp_serde::to_vec_named(&metric).unwrap();
             assert_eq!(

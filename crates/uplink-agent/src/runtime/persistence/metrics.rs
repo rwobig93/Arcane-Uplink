@@ -468,6 +468,8 @@ impl UsageBridge {
                     CollectedMetric::Cpu => StoredMetric::Cpu,
                     CollectedMetric::Memory => StoredMetric::Memory,
                     CollectedMetric::Io => StoredMetric::Io,
+                    CollectedMetric::Gpu => StoredMetric::Gpu,
+                    CollectedMetric::GpuMemory => StoredMetric::GpuMemory,
                 },
                 subject: match row.app {
                     UsageApp::Other => UsageSubject::Other,
@@ -491,6 +493,8 @@ impl UsageBridge {
             UsageMetric::Cpu => Some(StoredMetric::Cpu),
             UsageMetric::Memory => Some(StoredMetric::Memory),
             UsageMetric::Io => Some(StoredMetric::Io),
+            UsageMetric::Gpu => Some(StoredMetric::Gpu),
+            UsageMetric::GpuMemory => Some(StoredMetric::GpuMemory),
             UsageMetric::Network => None,
         }
     }

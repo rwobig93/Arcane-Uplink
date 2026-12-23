@@ -33,6 +33,7 @@ pub const TURNED_OFF: &str = "Per-app history is turned off in Settings > Data s
 pub const NO_DATA: &str = "No per-app data recorded in this range";
 pub const OWN_PROCESSES_NOTE: &str =
     "Only processes of the Arcane Uplink service user report disk activity";
+pub const GPU_MEMORY_NOTE: &str = "Per-app GPU memory is dedicated usage summed per app. It can over-report on Windows (Microsoft KB4490156), so it is scaled down to keep the apps within the adapter-wide dedicated usage";
 
 /// What the chart body shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,8 +61,8 @@ enum Unit {
 impl Unit {
     fn of(metric: UsageMetric) -> Self {
         match metric {
-            UsageMetric::Cpu => Self::Percent,
-            UsageMetric::Memory => Self::Bytes,
+            UsageMetric::Cpu | UsageMetric::Gpu => Self::Percent,
+            UsageMetric::Memory | UsageMetric::GpuMemory => Self::Bytes,
             UsageMetric::Io | UsageMetric::Network => Self::BytesPerSecond,
         }
     }
@@ -71,6 +72,32 @@ impl Unit {
             Self::Percent => format!("{}%", format_resource_history_value(value)),
             Self::Bytes => format_size(Some(value.max(0.0) as u64)),
             Self::BytesPerSecond => format!("{}/s", format_size(Some(value.max(0.0) as u64))),
+        }
+    }
+}
+
+/// What the GPU chart plots; the other charts have one metric.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GpuView {
+    #[default]
+    Utilisation,
+    Memory,
+}
+
+impl GpuView {
+    pub const ALL: [Self; 2] = [Self::Utilisation, Self::Memory];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Utilisation => "Utilisation",
+            Self::Memory => "Memory",
+        }
+    }
+
+    const fn metric(self) -> UsageMetric {
+        match self {
+            Self::Utilisation => UsageMetric::Gpu,
+            Self::Memory => UsageMetric::GpuMemory,
         }
     }
 }
@@ -87,6 +114,7 @@ struct LegendEntry {
 #[derive(Debug)]
 pub struct ProcessUsageChart {
     companion: Companion,
+    gpu_view: GpuView,
     chart: ChartState,
     load: Load,
     /// Generation of the request last sent.
@@ -99,14 +127,10 @@ pub struct ProcessUsageChart {
 
 impl ProcessUsageChart {
     pub fn new(companion: Companion) -> Self {
-        let unit = Unit::of(companion.metric());
         let mut chart = Self {
             companion,
-            chart: ChartState::new(ChartKind::StackedBar)
-                .with_y_axis(YAxis::AutoFromZero)
-                .with_tooltip_order(TooltipOrder::ValueDesc)
-                .with_tooltip_total("Total")
-                .with_value_format(ValueFormat::new(move |v| unit.format(f64::from(v)))),
+            gpu_view: GpuView::default(),
+            chart: Self::chart_state(Unit::of(companion.metric())),
             load: Load::Loading,
             requested: None,
             history: None,
@@ -117,8 +141,44 @@ impl ProcessUsageChart {
         chart
     }
 
+    fn chart_state(unit: Unit) -> ChartState {
+        ChartState::new(ChartKind::StackedBar)
+            .with_y_axis(YAxis::AutoFromZero)
+            .with_tooltip_order(TooltipOrder::ValueDesc)
+            .with_tooltip_total("Total")
+            .with_value_format(ValueFormat::new(move |v| unit.format(f64::from(v))))
+    }
+
     pub fn companion(&self) -> Companion {
         self.companion
+    }
+
+    pub fn gpu_view(&self) -> GpuView {
+        self.gpu_view
+    }
+
+    /// The metric the chart asks for now.
+    pub fn metric(&self) -> UsageMetric {
+        match self.companion {
+            Companion::Gpu => self.gpu_view.metric(),
+            other => other.metric(),
+        }
+    }
+
+    /// Switches what the GPU chart plots. Returns whether it changed, in which case the data is
+    /// dropped (its unit no longer fits) and the chart must be requested again.
+    pub fn set_gpu_view(&mut self, view: GpuView) -> bool {
+        if self.companion != Companion::Gpu || self.gpu_view == view {
+            return false;
+        }
+        self.gpu_view = view;
+        self.chart = Self::chart_state(Unit::of(self.metric()));
+        self.history = None;
+        self.legend.clear();
+        self.load = Load::Loading;
+        self.requested = None;
+        self.refresh_search();
+        true
     }
 
     pub fn chart(&self) -> &ChartState {
@@ -139,13 +199,19 @@ impl ProcessUsageChart {
                 _ => "Disk activity by app",
             },
             Companion::Network => "Network by app",
+            Companion::Gpu => "GPU by app",
         }
     }
 
     /// Note shown under the chart when the OS cannot report every process.
     pub fn note(&self) -> Option<&'static str> {
-        (self.companion == Companion::Disk && self.io_scope() == ProcessIoScope::OwnProcessesOnly)
-            .then_some(OWN_PROCESSES_NOTE)
+        match self.companion {
+            Companion::Disk if self.io_scope() == ProcessIoScope::OwnProcessesOnly => {
+                Some(OWN_PROCESSES_NOTE)
+            }
+            Companion::Gpu if self.gpu_view == GpuView::Memory => Some(GPU_MEMORY_NOTE),
+            _ => None,
+        }
     }
 
     fn io_scope(&self) -> ProcessIoScope {
@@ -176,7 +242,7 @@ impl ProcessUsageChart {
     /// The request for `window` on a chart `width_px` wide, within the agent's limits.
     pub fn query(&self, window: TimeRange, width_px: f32) -> ProcessHistoryQuery {
         ProcessHistoryQuery {
-            metric: self.companion.metric(),
+            metric: self.metric(),
             range: window,
             max_buckets: ((width_px / BUCKET_PX) as u32).clamp(1, MAX_PROCESS_HISTORY_BUCKETS),
             top: TOP_APPS.min(MAX_PROCESS_HISTORY_TOP),
@@ -204,14 +270,14 @@ impl ProcessUsageChart {
         }
     }
 
-    /// A service older than the Network query refuses it as a bad request.
+    /// A service older than the Network and GPU queries refuses them as a bad request.
     fn failure_message(&self, failure: &Failure) -> String {
         match failure {
-            Failure::Rejected { code, .. }
-                if self.companion == Companion::Network && code == "BadRequest" =>
-            {
-                feature_unsupported("network history by app")
-            }
+            Failure::Rejected { code, .. } if code == "BadRequest" => match self.companion {
+                Companion::Network => feature_unsupported("network history by app"),
+                Companion::Gpu => feature_unsupported("GPU history by app"),
+                _ => failure.message(),
+            },
             _ => failure.message(),
         }
     }
@@ -487,6 +553,52 @@ mod tests {
         cpu.begin_load(1);
         cpu.apply(1, Err(refused()), WINDOW, &clock());
         assert_eq!(cpu.body(), Body::Message(refused().message()));
+    }
+
+    #[test]
+    fn gpu_by_app_toggles_between_utilisation_percent_and_memory_bytes() {
+        let mut chart = ProcessUsageChart::new(Companion::Gpu);
+        assert_eq!(chart.title(), "GPU by app");
+        assert_eq!(chart.query(WINDOW, 600.0).metric, UsageMetric::Gpu);
+        assert_eq!(chart.note(), None);
+        let mut reply = history(vec![app("Game", &[50.0, 50.0, 50.0])], true);
+        reply.metric = UsageMetric::Gpu;
+        loaded(&mut chart, reply);
+        assert_eq!(chart.legend[0].detail, "avg 50%  peak 50%");
+
+        assert!(chart.set_gpu_view(GpuView::Memory));
+        assert!(!chart.set_gpu_view(GpuView::Memory));
+        assert_eq!(chart.body(), Body::Loading);
+        assert!(chart.needs_load(1));
+        assert_eq!(chart.query(WINDOW, 600.0).metric, UsageMetric::GpuMemory);
+        assert_eq!(chart.note(), Some(GPU_MEMORY_NOTE));
+        let mut reply = history(vec![app("Game", &[2048.0, 2048.0, 2048.0])], true);
+        reply.metric = UsageMetric::GpuMemory;
+        loaded(&mut chart, reply);
+        assert_eq!(chart.legend[0].detail, "avg 2.0 KiB  peak 2.0 KiB");
+    }
+
+    #[test]
+    fn only_the_gpu_chart_has_a_view_to_switch() {
+        let mut chart = ProcessUsageChart::new(Companion::Cpu);
+        assert!(!chart.set_gpu_view(GpuView::Memory));
+        assert_eq!(chart.query(WINDOW, 600.0).metric, UsageMetric::Cpu);
+    }
+
+    #[test]
+    fn gpu_without_data_is_empty_and_an_older_service_asks_for_an_update() {
+        let mut chart = ProcessUsageChart::new(Companion::Gpu);
+        loaded(&mut chart, history(Vec::new(), true));
+        assert_eq!(chart.body(), Body::Message(NO_DATA.to_owned()));
+
+        let refused = Failure::rejected("BadRequest", "unknown variant `Gpu`");
+        let mut chart = ProcessUsageChart::new(Companion::Gpu);
+        chart.begin_load(1);
+        chart.apply(1, Err(refused), WINDOW, &clock());
+        assert_eq!(
+            chart.body(),
+            Body::Message(feature_unsupported("GPU history by app"))
+        );
     }
 
     #[test]

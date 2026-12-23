@@ -24,7 +24,7 @@ use self::combined::{reconcile, ChartGroup, Status};
 use self::groups::{group_series, GroupId, NO_TEMPERATURE_SENSORS_NOTE};
 use self::layout::{section_state_key, GroupSections, Layout, Section};
 use self::placement::{arrange, Companion, Slot};
-use self::process_chart::{Body, ProcessUsageChart};
+use self::process_chart::{Body, GpuView, ProcessUsageChart};
 use super::live::client::{Failure, ResourcesClient};
 use super::live::labels::estimate_metric_label;
 use crate::config::{NetworkRateUnit, UiConfig};
@@ -89,6 +89,8 @@ pub enum Message {
         companion: Companion,
         index: usize,
     },
+    /// Switches what the GPU per-app chart plots.
+    AppsView(GpuView),
     /// The pointer moved over a chart (`Some`) or left it; linked charts follow.
     Hover {
         chart: ChartId,
@@ -318,6 +320,18 @@ impl State {
                     chart.chart_mut().toggle_series(index, &ctx.clock);
                 }
                 Task::none()
+            }
+            Message::AppsView(view) => {
+                let changed = self
+                    .companions
+                    .get_mut(Companion::Gpu.index())
+                    .is_some_and(|chart| chart.set_gpu_view(view));
+                self.link_companion_search();
+                if changed {
+                    self.load_open()
+                } else {
+                    Task::none()
+                }
             }
             Message::Hover { chart, ts } => {
                 if self.hover.update(chart, ts) {
@@ -747,6 +761,20 @@ impl State {
             Body::Loading => muted("Loading...".to_owned()),
             Body::Message(message) => muted(message),
         };
+        let body = if companion == Companion::Gpu {
+            let toggle = row(GpuView::ALL.map(|view| {
+                let kind = if usage.gpu_view() == view {
+                    ButtonKind::Primary
+                } else {
+                    ButtonKind::Ghost
+                };
+                small_button(p, view.label(), kind, Some(Message::AppsView(view)))
+            }))
+            .spacing(4);
+            column![toggle, body].spacing(8).into()
+        } else {
+            body
+        };
         Panel::new(body)
             .title(usage.title())
             .width(Length::FillPortion(1))
@@ -1038,6 +1066,43 @@ mod tests {
                 .metric,
             uplink_proto::resources::UsageMetric::Network
         );
+    }
+
+    #[test]
+    fn gpu_by_app_sits_beside_the_utilisation_chart_and_the_toggle_requests_memory() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        let mut state = State::new(&ctx);
+        state.set_series(
+            vec![
+                descriptor(ResourceMetric::GpuMemoryUsedBytes, Some("0")),
+                descriptor(ResourceMetric::GpuUtilPct, Some("0")),
+            ],
+            &ctx.ui,
+        );
+        let anchor = state.anchors[Companion::Gpu.index()].expect("gpu anchor");
+        assert_eq!(state.charts[anchor].metric(), ResourceMetric::GpuUtilPct);
+        assert!(state.open_companions().contains(&Companion::Gpu));
+        let gpu = Companion::Gpu.index();
+        let window = TimeRange::new(0, 60_000);
+        assert_eq!(
+            state.companions[gpu].query(window, 600.0).metric,
+            uplink_proto::resources::UsageMetric::Gpu
+        );
+
+        state.companions[gpu].begin_load(1);
+        state.generation = 2;
+        assert!(state.companions[gpu].needs_load(2));
+        let _ = state.update(Message::AppsView(GpuView::Memory), &mut ctx);
+        assert_eq!(
+            state.companions[gpu].query(window, 600.0).metric,
+            uplink_proto::resources::UsageMetric::GpuMemory
+        );
+        assert!(
+            !state.companions[gpu].needs_load(2),
+            "the toggle requests the new metric"
+        );
+        assert_eq!(state.companions[gpu].gpu_view(), GpuView::Memory);
     }
 
     #[test]

@@ -12,10 +12,17 @@ pub enum Companion {
     Memory,
     Disk,
     Network,
+    Gpu,
 }
 
 impl Companion {
-    pub const ALL: [Self; 4] = [Self::Cpu, Self::Memory, Self::Disk, Self::Network];
+    pub const ALL: [Self; 5] = [
+        Self::Cpu,
+        Self::Memory,
+        Self::Disk,
+        Self::Network,
+        Self::Gpu,
+    ];
 
     pub const fn index(self) -> usize {
         match self {
@@ -23,15 +30,18 @@ impl Companion {
             Self::Memory => 1,
             Self::Disk => 2,
             Self::Network => 3,
+            Self::Gpu => 4,
         }
     }
 
+    /// The metric the chart asks for first; the GPU chart can switch to GPU memory.
     pub const fn metric(self) -> UsageMetric {
         match self {
             Self::Cpu => UsageMetric::Cpu,
             Self::Memory => UsageMetric::Memory,
             Self::Disk => UsageMetric::Io,
             Self::Network => UsageMetric::Network,
+            Self::Gpu => UsageMetric::Gpu,
         }
     }
 
@@ -42,6 +52,7 @@ impl Companion {
             Self::Memory => "memory",
             Self::Disk => "disk",
             Self::Network => "network",
+            Self::Gpu => "gpu",
         }
     }
 
@@ -52,6 +63,7 @@ impl Companion {
             Self::Memory => ResourceMetric::MemoryUsedBytes,
             Self::Disk => ResourceMetric::DiskBusyPct,
             Self::Network => ResourceMetric::NetRxBps,
+            Self::Gpu => ResourceMetric::GpuUtilPct,
         }
     }
 
@@ -205,6 +217,39 @@ mod tests {
     fn network_without_a_receive_chart_gets_no_companion() {
         let list = [ResourceMetric::NetTxBps];
         assert_eq!(arrange("network", &[0], metrics(&list)), [Slot::Chart(0)]);
+    }
+
+    #[test]
+    fn gpu_by_app_follows_the_utilisation_chart() {
+        let list = [
+            ResourceMetric::GpuMemoryUsedBytes,
+            ResourceMetric::GpuUtilPct,
+        ];
+        assert_eq!(
+            arrange("gpu", &[0, 1], metrics(&list)),
+            [Slot::Chart(1), Slot::Apps(Companion::Gpu), Slot::Chart(0)]
+        );
+        assert_eq!(Companion::Gpu.metric(), UsageMetric::Gpu);
+    }
+
+    #[test]
+    fn gpu_without_a_utilisation_chart_gets_no_companion() {
+        let list = [ResourceMetric::GpuMemoryUsedBytes];
+        assert_eq!(arrange("gpu", &[0], metrics(&list)), [Slot::Chart(0)]);
+    }
+
+    #[test]
+    fn the_five_companions_keep_their_order() {
+        assert_eq!(
+            Companion::ALL,
+            [
+                Companion::Cpu,
+                Companion::Memory,
+                Companion::Disk,
+                Companion::Network,
+                Companion::Gpu
+            ]
+        );
     }
 
     #[test]

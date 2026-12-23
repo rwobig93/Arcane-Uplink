@@ -322,6 +322,10 @@ fn usage_value(app: &DemoApp, metric: UsageMetric, ts: i64) -> f64 {
         UsageMetric::Cpu => app.cpu.at(ts).min(100.0),
         UsageMetric::Memory => app.memory_bytes(ts) as f64,
         UsageMetric::Io | UsageMetric::Network => app_io_bps(app, ts),
+        UsageMetric::Gpu => app.gpu.map_or(0.0, |gpu| gpu.percent_at(ts)),
+        UsageMetric::GpuMemory => app.gpu.map_or(0.0, |gpu| {
+            gpu.percent_at(ts) / 100.0 * GPU_MEMORY.at(ts) * GIB as f64
+        }),
     }
 }
 
@@ -349,6 +353,9 @@ fn process_history(query: &ProcessHistoryQuery) -> ProcessHistory {
     };
     let mut apps: Vec<ProcessHistoryApp> = APPS
         .iter()
+        .filter(|app| {
+            !matches!(query.metric, UsageMetric::Gpu | UsageMetric::GpuMemory) || app.gpu.is_some()
+        })
         .map(|app| {
             let values = series(app);
             let present: Vec<f64> = values.iter().flatten().copied().collect();
