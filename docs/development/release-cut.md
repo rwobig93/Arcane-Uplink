@@ -11,6 +11,7 @@ All of these must hold before the cutting merge:
 - All release work is merged and the final verification is green
 - User docs are final ([user docs](../user/README.md)) and the `main` pipeline passes
 - The signing variables exist (see [Signing variables](#signing-variables))
+- `WT_GITHUB_MIRROR_TOKEN` exists (masked, protected) and can write to `rwobig93/Arcane-Uplink` (see [updater and signing](../../packaging/updater/README.md#one-time-gitlab-setup))
 - The live checks are done or consciously accepted (see [Live checks](#live-checks-before-the-cut))
 - You have a go decision from the release owner
 
@@ -59,11 +60,13 @@ The child pipeline in [`release-pipeline.yml`](../../.gitlab/ci/release-pipeline
 | `release:manifest` | `latest.json` with the generated summary |
 | `release:publish` | Release guard, checksums, upload to the package registry |
 | `release:create` | Creates tag `v1.0.0` on the merge commit and the release page; fails loudly if the release exists |
+| `release:github` | Pushes tag `v1.0.0` to GitHub, uploads the same files plus the GitHub `latest.json` to a draft release and publishes it as latest. Required: a failure fails the pipeline |
 
 ## Check the result
 
 1. Tag `v1.0.0` exists and points at the merge commit.
 2. The release page lists the installers, `latest.json`, SBOM archives, PawnIO source archives, `.sha256` files and `.sig` files.
+   The [GitHub release](https://github.com/rwobig93/Arcane-Uplink/releases/latest) is `v1.0.0`, marked latest, with the same files. Its `latest.json` links GitHub downloads, the GitLab one GitLab downloads
 3. Verify each downloaded asset against the committed public key:
 
    ```powershell
@@ -80,6 +83,7 @@ Roll forward. Never republish different bytes under `1.0.0`.
 
 - A failure before `release:create`: retry the failed job. `release:publish` skips uploads when the registry already holds identical bytes and fails otherwise.
 - `release:sign` does not retry automatically; check the log before retrying it.
+- `release:github`: retry it. It reuses the tag, the draft and every intact asset, and replaces only missing or partial ones. It fails without changes if the GitHub tag points at another commit or a published GitHub release differs
 - A bad release: fix with a `fix:` commit on `main`, which releases `1.0.1`. Do not delete or move the tag.
 
 ## After the release

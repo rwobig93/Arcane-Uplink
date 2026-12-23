@@ -254,6 +254,15 @@ The trusted comment printed on success names the file it was made for
    match, so a rejected duplicate can never mask a different build.
    `release:create` exits 0 on a retry when the release exists with the same
    asset links and fails when they differ
+6. **GitHub release token** - CI/CD variable `WT_GITHUB_MIRROR_TOKEN`:
+   Masked, Protected, all environments, holding a GitHub token with
+   Contents read and write on `rwobig93/Arcane-Uplink`. Only `release:github`
+   uses it (checker-enforced): it pushes tag `v<V>` and publishes the GitHub
+   release (`scripts/ci/release-github.sh`). Protected means only
+   default-branch pipelines receive it. After rotating the token, update the
+   variable before the next release; an expired token fails `release:github`
+   and with it the release pipeline. Releases published before this job
+   existed have no GitHub release
 
 ## How the agent verifies
 

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Tests release-create.sh and release-publish.sh retry behaviour with fake
-# glab, git and curl executables on PATH. No network, no repository changes.
+# glab, git and curl executables on PATH, then runs release-github.sh's cases
+# (scripts/ci/tests/release-github.sh: fake git and a fake GitHub API).
+# No network, no repository changes.
 #
 # Usage: scripts/ci/tests/release-idempotency.sh
 set -euo pipefail
@@ -160,6 +162,14 @@ sbom_first="$(ci_release_sboms "$version" | head -n 1)"
 printf 'tampered\n' >"$work/dist/$sbom_first"
 run_publish FAKE_GIT_LSREMOTE=2
 check "publish: SBOM not matching its checksum fails" 1 "$rc"
+
+# release-github.sh: fresh run, interrupted draft retry, tag at another commit,
+# already published and the rest, against a stateful fake GitHub API.
+set +e
+bash "$here/scripts/ci/tests/release-github.sh"
+rc=$?
+set -e
+check "github: release-github.sh cases" 0 "$rc"
 
 [[ "$failures" -eq 0 ]] || { printf '%s test(s) failed\n' "$failures" >&2; exit 1; }
 printf 'all tests passed\n'

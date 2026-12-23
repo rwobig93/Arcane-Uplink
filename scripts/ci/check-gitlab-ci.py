@@ -28,6 +28,11 @@ before release-sign.sh makes the minisign signatures (rpmsign rewrites the rpm).
 cache and a sha256 dotenv. Every child-pipeline job runs without cache. Only the allow-listed `scripts/ci` files
 may name the keys.
 
+GitHub release: `release:github` exists once, in `.gitlab/ci/release-pipeline.yml`, is automatic and required (no
+`when: manual`, no `allow_failure`), needs `release:create` and `release:manifest` (whose artifacts keep
+`dist/github/latest.json`) and runs `scripts/ci/release-github.sh`. It is the only job, and that script the only
+`scripts/ci` file, that references `WT_GITHUB_MIRROR_TOKEN`.
+
 Supply chain: no pipeline builds or pushes an image. The CI image is pushed by hand
 (`scripts/publish-ui-build-image`), `UI_BUILD_IMAGE` is `$CI_REGISTRY_IMAGE/ui-build:$UI_BUILD_TAG@$UI_BUILD_DIGEST`
 and every other image and service is digest-pinned. `docker/ui-build/Dockerfile` pins its `rust` base by digest, its
@@ -137,6 +142,19 @@ SIGNING_JOB = "release:sign"
 SIGNER_BUILD_JOB = "build:xtask"
 SIGNER_BUILD_COMMAND = "cargo build --release --locked -p xtask"
 SIGNING_ENVIRONMENT = "release-signing"
+# The job that mirrors each release to GitHub: required, in the release child, after the GitLab release and the GitHub
+# manifest, and the only job (and script) that references the GitHub token.
+GITHUB_JOB = "release:github"
+GITHUB_SCRIPT = "scripts/ci/release-github.sh"
+GITHUB_TOKEN_PATTERN = re.compile(r"\bWT_GITHUB_MIRROR_TOKEN\b")
+GITHUB_NEEDS: tuple[str, ...] = ("release:create", "release:manifest")
+GITHUB_MANIFEST_JOB = "release:manifest"
+GITHUB_MANIFEST_ARTIFACT = "dist/github/latest.json"
+# scripts/ci files allowed to name the GitHub token, and why.
+GITHUB_TOKEN_SCRIPTS: dict[str, str] = {
+	GITHUB_SCRIPT: "publishes the GitHub release (run only by release:github)",
+	"scripts/ci/check-gitlab-ci.py": "this checker",
+}
 # The hand-pushed CI image: pinned through UI_BUILD_TAG and UI_BUILD_DIGEST instead of a literal reference.
 CI_IMAGE_VARIABLE = "UI_BUILD_IMAGE"
 CI_IMAGE_VALUE = "$CI_REGISTRY_IMAGE/ui-build:$UI_BUILD_TAG@$UI_BUILD_DIGEST"
@@ -154,6 +172,7 @@ FULL_HISTORY_SCRIPTS: dict[str, str] = {
 	"release-version.sh": "cargo xtask version next",
 	"release-manifest.sh": "latest.json notes (git-cliff)",
 	"release-publish.sh": "release page notes via release-notes.sh (git-cliff)",
+	"release-github.sh": "pushes tag v<V> with its history to GitHub (a shallow clone cannot)",
 	"version-check.sh": "the notes a merge would publish (git-cliff)",
 }
 FULL_HISTORY_HELPER = "ci_require_release_history"
@@ -764,6 +783,44 @@ class CiConfigChecker:
 		if rpm_index is not None and minisign_index is not None and rpm_index > minisign_index:
 			self.error(f"{where}: release-sign-rpm.sh must run before release-sign.sh (rpmsign rewrites the rpm the minisign .sig covers)")
 
+	def check_github_release(self) -> None:
+		"""`release:github` mirrors every release to GitHub: required, after the GitLab release, sole user of the GitHub token."""
+		found: list[tuple[Pipeline, dict[str, Any]]] = []
+		for pipeline in self.pipelines:
+			for name, job in pipeline.resolved.items():
+				where = f"{pipeline.entry}: job '{name}'"
+				if name == GITHUB_JOB:
+					found.append((pipeline, job))
+					continue
+				if GITHUB_TOKEN_PATTERN.search(yaml.safe_dump(job, default_flow_style=False)):
+					self.error(f"{where}: references WT_GITHUB_MIRROR_TOKEN - only {GITHUB_JOB} may")
+				if any(GITHUB_SCRIPT in line for line in self.script_lines(job)):
+					self.error(f"{where}: runs {GITHUB_SCRIPT} - only {GITHUB_JOB} may")
+			for key, value in (pipeline.config.get("variables") or {}).items():
+				if GITHUB_TOKEN_PATTERN.search(f"{key} {value}"):
+					self.error(f"{pipeline.entry}: global variable '{key}' names WT_GITHUB_MIRROR_TOKEN - it would reach every job")
+		if len(found) != 1 or found[0][0].entry != RELEASE_CHILD:
+			self.error(f"expected exactly one '{GITHUB_JOB}' job, in {RELEASE_CHILD}, found {[pipeline.entry for pipeline, _ in found]}")
+		for pipeline, job in found:
+			where = f"{pipeline.entry}: job '{GITHUB_JOB}'"
+			rules = [rule for rule in job.get("rules", []) or [] if isinstance(rule, dict)]
+			if job.get("when") == "manual" or job.get("allow_failure") or any(rule.get("when") == "manual" or rule.get("allow_failure") for rule in rules):
+				self.error(f"{where}: manual or allow_failure - a failed GitHub publish must fail the release pipeline")
+			needs = [need.get("job") if isinstance(need, dict) else need for need in job.get("needs", []) or []]
+			for need in GITHUB_NEEDS:
+				if need not in needs:
+					self.error(f"{where}: must need '{need}' (the GitLab release and the GitHub manifest come first)")
+			if not any(GITHUB_SCRIPT in line for line in self.script_lines(job)):
+				self.error(f"{where}: must run {GITHUB_SCRIPT}")
+		release_child = self.pipeline_for(RELEASE_CHILD)
+		manifest = release_child.resolved.get(GITHUB_MANIFEST_JOB) if release_child is not None else None
+		if manifest is not None and GITHUB_MANIFEST_ARTIFACT not in ((manifest.get("artifacts") or {}).get("paths") or []):
+			self.error(f"{RELEASE_CHILD}: job '{GITHUB_MANIFEST_JOB}' must keep {GITHUB_MANIFEST_ARTIFACT} as an artifact ({GITHUB_JOB} uploads it)")
+		for script in sorted((self.repo / "scripts" / "ci").glob("*")):
+			relative = script.relative_to(self.repo).as_posix()
+			if script.is_file() and relative not in GITHUB_TOKEN_SCRIPTS and GITHUB_TOKEN_PATTERN.search(script.read_text(encoding="utf-8", errors="replace")):
+				self.error(f"{relative}: names WT_GITHUB_MIRROR_TOKEN - only {sorted(GITHUB_TOKEN_SCRIPTS)} may")
+
 	def toolchain_channel(self) -> str | None:
 		toolchain = (self.repo / "rust-toolchain.toml").read_text(encoding="utf-8")
 		match = re.search(r'^\s*channel\s*=\s*"([^"]+)"', toolchain, re.MULTILINE)
@@ -1012,6 +1069,7 @@ class CiConfigChecker:
 		self.check_schedule()
 		self.check_timeouts_and_retry()
 		self.check_signing_isolation()
+		self.check_github_release()
 		self.check_signer_build()
 		self.check_release_caches()
 		self.check_target_cache()

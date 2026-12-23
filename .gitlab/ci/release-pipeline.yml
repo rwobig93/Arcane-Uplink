@@ -12,6 +12,11 @@
 # Tag-only: nothing is committed back; release:create makes tag v<V> at
 # $CI_COMMIT_SHA through the Releases API.
 #
+# GitHub: release:github then publishes the same release on GitHub
+# (rwobig93/Arcane-Uplink, the primary update source) with dist/github/latest.json
+# as its latest.json; see scripts/ci/release-github.sh. The GitLab release
+# stays complete on every release (the fallback source).
+#
 # Release notes: release:manifest (latest.json summary) and release:publish
 # (release page) render them with git-cliff from cliff.toml over
 # <previous v* tag>..$CI_COMMIT_SHA (`cargo xtask version notes`), so both
@@ -182,6 +187,7 @@ release:manifest:
   artifacts:
     paths:
       - dist/latest.json
+      - dist/github/latest.json
     expire_in: 14 days
 
 release:publish:
@@ -222,3 +228,26 @@ release:create:
     GIT_DEPTH: "1"
   script:
     - sh scripts/ci/release-create.sh release
+
+# Mirrors the release to GitHub: pushes tag v<V> at $CI_COMMIT_SHA, then a
+# draft release with the GitLab release's notes and files (downloaded from the
+# package registry) plus dist/github/latest.json, published once complete.
+# Required (no allow_failure): GitHub serves the updater's primary latest.json,
+# so a failed publish must fail the pipeline. Retry-safe at every step. The
+# only job that references WT_GITHUB_MIRROR_TOKEN (masked, protected, so only
+# default-branch pipelines receive it). For a dry run against another
+# repository set GITHUB_REPO here and GITHUB_RELEASE_URL on release:manifest.
+release:github:
+  extends: [.linux, .release:job]
+  stage: release
+  timeout: 30m
+  needs:
+    - job: release:version
+    - job: release:manifest
+    - job: release:publish
+    - job: release:create
+  variables:
+    # Full history: pushing the tag to GitHub carries every commit behind it.
+    GIT_DEPTH: "0"
+  script:
+    - bash scripts/ci/release-github.sh release dist/github/latest.json
