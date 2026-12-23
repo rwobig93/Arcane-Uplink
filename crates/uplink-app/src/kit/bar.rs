@@ -3,14 +3,14 @@
 use std::time::{Duration, Instant};
 
 use iced::mouse::Cursor;
-use iced::widget::canvas::{self, Frame, Geometry, Path};
+use iced::widget::canvas::{self, Action, Event, Frame, Geometry, Path};
 use iced::widget::Canvas;
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::kit::chart::{
     is_moving, AnimatedTone, ChartColors, KeyedCache, Tone, CHART_DURATION, CHART_EASING,
 };
-use crate::motion::{Animate, Animated, Easing, MotionClock};
+use crate::motion::{Animate, Animated, Easing, FramePace, MotionClock, PacedFrame};
 use crate::theme::Palette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -79,6 +79,7 @@ impl BarState {
             orientation: Orientation::Horizontal,
             thickness: 6.0,
             length: Length::Fill,
+            pace: None,
         }
     }
 }
@@ -105,9 +106,16 @@ pub struct Bar<'a> {
     orientation: Orientation,
     thickness: f32,
     length: Length,
+    pace: Option<FramePace>,
 }
 
 impl Bar<'_> {
+    /// Eases by redrawing its own window at `pace` instead of waiting for app frames.
+    pub fn paced(mut self, pace: Option<FramePace>) -> Self {
+        self.pace = pace;
+        self
+    }
+
     pub fn orientation(mut self, orientation: Orientation) -> Self {
         self.orientation = orientation;
         self
@@ -160,23 +168,33 @@ impl Bar<'_> {
 }
 
 impl<M> canvas::Program<M> for Bar<'_> {
-    type State = ();
+    type State = PacedFrame;
+
+    fn update(
+        &self,
+        state: &mut PacedFrame,
+        event: &Event,
+        _bounds: Rectangle,
+        _cursor: Cursor,
+    ) -> Option<Action<M>> {
+        state.on_event(self.pace, event, &self.clock, |clock| {
+            self.state.is_animating(clock)
+        })
+    }
 
     fn draw(
         &self,
-        _state: &(),
+        state: &PacedFrame,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: Cursor,
     ) -> Vec<Geometry> {
+        let clock = state.clock(&self.clock);
         let key = BarKey {
-            moving: self
-                .state
-                .is_animating(&self.clock)
-                .then(|| self.clock.now()),
-            fraction: self.state.fraction(&self.clock),
-            color: self.state.tone.color(&self.palette, &self.clock),
+            moving: self.state.is_animating(&clock).then(|| clock.now()),
+            fraction: self.state.fraction(&clock),
+            color: self.state.tone.color(&self.palette, &clock),
             track: ChartColors::from_palette(&self.palette).track,
             orientation: self.orientation,
         };
@@ -240,5 +258,34 @@ mod tests {
         assert_eq!(bar.target(), 1.0);
         bar.set(f32::INFINITY, Tone::Accent, &clock);
         assert_eq!(bar.target(), 0.0);
+    }
+
+    #[test]
+    fn a_paced_bar_redraws_its_window_only_while_it_moves() {
+        let t0 = Instant::now();
+        let mut g = BarState::new(0.0, Tone::Success);
+        g.set(0.8, Tone::Danger, &MotionClock::new(t0, false));
+        let clock = MotionClock::new(t0, false);
+        let pace = FramePace::new(Duration::from_millis(66));
+        let bar = g.view(&clock, &Palette::default()).paced(Some(pace));
+        let mut frame = PacedFrame::default();
+        let redraw = |bar: &Bar<'_>, frame: &mut PacedFrame, at: Instant| {
+            let event = Event::Window(iced::window::Event::RedrawRequested(at));
+            let bounds = Rectangle::with_size(iced::Size::new(100.0, 6.0));
+            canvas::Program::<()>::update(bar, frame, &event, bounds, Cursor::Unavailable)
+                .map(|action| action.into_inner().1)
+        };
+
+        let mid = t0 + Duration::from_millis(100);
+        assert_eq!(
+            redraw(&bar, &mut frame, mid),
+            Some(iced::window::RedrawRequest::At(mid + pace.interval()))
+        );
+        assert_eq!(
+            redraw(&bar, &mut frame, t0 + CHART_DURATION.as_duration()),
+            None
+        );
+        let unpaced = g.view(&clock, &Palette::default());
+        assert_eq!(redraw(&unpaced, &mut PacedFrame::default(), mid), None);
     }
 }

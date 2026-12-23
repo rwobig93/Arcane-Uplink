@@ -25,7 +25,6 @@ use self::tile::{Tile, Visual};
 use self::tiles::Feed;
 use crate::config::keys::OVERVIEW_ZEN;
 use crate::features::Route;
-use crate::motion::Animate;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
 
@@ -44,22 +43,14 @@ enum FrameDemand {
     None,
     /// Low-rate timer of its own that only keeps a loading skeleton pulsing.
     Slow,
-    /// The shell's frame stream.
-    Full,
 }
 
 impl FrameDemand {
-    fn decide(
-        visible: bool,
-        reduced: bool,
-        connected: bool,
-        loading: bool,
-        tiles_animating: bool,
-    ) -> Self {
+    /// Gauges, bars and sparklines ease on paced canvases that redraw their own window, so
+    /// they never ask for the shell's frame stream.
+    fn decide(visible: bool, reduced: bool, connected: bool, loading: bool) -> Self {
         if !visible || reduced {
             Self::None
-        } else if tiles_animating {
-            Self::Full
         } else if loading && connected {
             Self::Slow
         } else {
@@ -216,9 +207,10 @@ impl State {
         ])
     }
 
-    /// Whether a tile moves on screen; a loading skeleton alone pulses on its own timer.
-    pub fn wants_frames(&self, ctx: &AppCtx) -> bool {
-        self.frame_demand(ctx) == FrameDemand::Full
+    /// Whether the screen needs the shell's frame stream; tile easing is paced by the canvases
+    /// and a loading skeleton pulses on its own timer, so it never does.
+    pub fn wants_frames(&self, _ctx: &AppCtx) -> bool {
+        false
     }
 
     /// The screen is on the Overview route in a visible main window.
@@ -232,11 +224,6 @@ impl State {
             ctx.clock.reduced(),
             matches!(ctx.connection, ConnectionStatus::Connected { .. }),
             self.any_loading(),
-            // Zen hides every gauge, bar and sparkline, so nothing on screen moves.
-            !self.zen
-                && ctx
-                    .clock
-                    .any_active(self.tiles().map(|tile| tile as &dyn Animate)),
         )
     }
 
@@ -445,6 +432,7 @@ fn mode_changes(key: &(bool, bool)) -> impl Stream<Item = Message> + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::motion::{Animate, MotionClock};
 
     fn state() -> (tokio::runtime::Runtime, AppCtx, State) {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
@@ -562,7 +550,7 @@ mod tests {
     #[test]
     fn loading_without_an_agent_requests_no_frames() {
         assert_eq!(
-            FrameDemand::decide(true, false, false, true, false),
+            FrameDemand::decide(true, false, false, true),
             FrameDemand::None
         );
     }
@@ -570,7 +558,7 @@ mod tests {
     #[test]
     fn loading_with_an_agent_pulses_slowly() {
         assert_eq!(
-            FrameDemand::decide(true, false, true, true, false),
+            FrameDemand::decide(true, false, true, true),
             FrameDemand::Slow
         );
         assert!(SLOW_PULSE >= Duration::from_millis(250));
@@ -579,21 +567,60 @@ mod tests {
     #[test]
     fn reduced_motion_and_hidden_screens_request_no_frames() {
         assert_eq!(
-            FrameDemand::decide(true, true, true, true, true),
+            FrameDemand::decide(true, true, true, true),
             FrameDemand::None
         );
         assert_eq!(
-            FrameDemand::decide(false, false, true, true, true),
+            FrameDemand::decide(false, false, true, true),
             FrameDemand::None
         );
     }
 
     #[test]
-    fn moving_tiles_request_full_frames() {
-        assert_eq!(
-            FrameDemand::decide(true, false, true, false, true),
-            FrameDemand::Full
+    fn a_retargeted_tile_eases_without_the_shell_frame_stream() {
+        let (_runtime, mut ctx, mut state) = state();
+        ctx.route = Route::Overview;
+        ctx.main_visible = true;
+        let reading = |reading| tiles::TileView {
+            value: Some(format!("{reading}%")),
+            detail: None,
+            tone: crate::kit::badge::Tone::Neutral,
+            reason: None,
+            loading: false,
+            reading: Some(reading),
+        };
+        let clock = MotionClock::new(Instant::now(), false);
+        for tile in [&mut state.cpu, &mut state.space, &mut state.network_tile] {
+            tile.apply(reading(10.0), &clock);
+        }
+        let settled = MotionClock::new(clock.now() + Duration::from_secs(1), false);
+        for tile in [&mut state.cpu, &mut state.space, &mut state.network_tile] {
+            tile.apply(reading(80.0), &settled);
+        }
+        let mid = MotionClock::new(settled.now() + Duration::from_millis(100), false);
+        assert!(
+            state.tiles().any(|tile| tile.is_animating(&mid)),
+            "the retarget must be easing for this test to mean anything"
         );
+        ctx.clock = mid;
+        assert!(!state.wants_frames(&ctx));
+        assert_eq!(state.frame_demand(&ctx), FrameDemand::None);
+    }
+
+    #[test]
+    fn reduced_motion_snaps_the_tiles_to_the_target() {
+        let (_runtime, _ctx, mut state) = state();
+        let reduced = MotionClock::new(Instant::now(), true);
+        let view = tiles::TileView {
+            value: Some("80%".into()),
+            detail: None,
+            tone: crate::kit::badge::Tone::Danger,
+            reason: None,
+            loading: false,
+            reading: Some(80.0),
+        };
+        state.cpu.apply(view, &reduced);
+        assert!(!state.cpu.is_animating(&reduced));
     }
 
     #[test]

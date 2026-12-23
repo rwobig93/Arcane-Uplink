@@ -369,4 +369,33 @@ mod tests {
         assert_eq!(g.color(&p, &end), custom);
         assert!(!g.is_animating(&end));
     }
+
+    #[test]
+    fn a_paced_gauge_redraws_its_window_only_while_it_moves() {
+        let t0 = Instant::now();
+        let mut g = GaugeState::new(0.0, Tone::Success);
+        g.set(80.0, Tone::Danger, &MotionClock::new(t0, false));
+        let clock = MotionClock::new(t0, false);
+        let pace = FramePace::new(Duration::from_millis(66));
+        let gauge = g.view(&clock, &Palette::default()).paced(Some(pace));
+        let mut frame = PacedFrame::default();
+        let redraw = |gauge: &Gauge<'_>, frame: &mut PacedFrame, at: Instant| {
+            let event = Event::Window(iced::window::Event::RedrawRequested(at));
+            let bounds = Rectangle::with_size(iced::Size::new(68.0, 68.0));
+            canvas::Program::<()>::update(gauge, frame, &event, bounds, Cursor::Unavailable)
+                .map(|action| action.into_inner().1)
+        };
+
+        let mid = t0 + Duration::from_millis(100);
+        assert_eq!(
+            redraw(&gauge, &mut frame, mid),
+            Some(iced::window::RedrawRequest::At(mid + pace.interval()))
+        );
+        assert_eq!(
+            redraw(&gauge, &mut frame, t0 + Duration::from_millis(500)),
+            None
+        );
+        let unpaced = g.view(&clock, &Palette::default());
+        assert_eq!(redraw(&unpaced, &mut PacedFrame::default(), mid), None);
+    }
 }

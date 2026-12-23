@@ -144,3 +144,14 @@ Findings:
 - Linux (`measure-agent.sh`) was written but never run on a Linux desktop
 - The widget fallback feed (no agent) on the iced app
 - Anything after the storage, process-usage and reports work of the 1.0 cycle
+
+## Overview tile easing on paced canvases (2026-12-23)
+
+Overview gauges, bars and sparklines now ease on paced canvases (`PacedFrame`, `FramePace::for_chart()`) and the Overview no longer asks the shell for its frame stream while tiles ease. `Measure-UiPerf.ps1 -Route overview -Repeats 3 -Seconds 45`, release build, glass theme, tiny-skia (Microsoft Basic Render Driver) over RDP on an 8 core Xeon Platinum 8168 VM, installed service agent.
+
+| Run | Machine state | Visible CPU (median, min-max) | Peak working set | Hidden CPU |
+|---|---|---|---|---|
+| Before (HEAD without the change) | No `cargo` or `rustc` running when the build finished and the run started | 0.17% (0.14-0.24) | 41.8 MB | 0.24% |
+| After | Other agents' `cargo` and `rustc` running during the build, none while sampling; machine-wide CPU 23-32% just before the run | 0.17% (0.17-0.38) | 42.4 MB | 0.07% |
+
+Finding: no measurable change, and this harness cannot show one. `uplink-ui.log` records no pillar route or connection for either run, so the UI stayed disconnected, every tile stayed on its loading skeleton and no tile ever retargeted. The 0.17% is the idle disconnected Overview in both builds. A measurement that exercises tile easing needs a UI connected to a privileged agent (installed service or elevated `uplink-agent console --privileged`) so snapshots arrive at 1 Hz; repeat both builds there before claiming a CPU gain. The change is verified by unit tests only: a retargeted tile eases while `wants_frames` stays false, and paced gauges and bars request the next redraw at the pace interval only while they move.

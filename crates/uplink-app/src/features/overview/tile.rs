@@ -138,7 +138,11 @@ impl Tile {
         }
         match &self.visual {
             Visual::Bar(bar) => {
-                body = body.push(bar.view(clock, &p).thickness(6.0));
+                body = body.push(
+                    bar.view(clock, &p)
+                        .thickness(6.0)
+                        .paced(Some(FramePace::for_chart())),
+                );
             }
             Visual::Spark(spark) => {
                 body = body.push(
@@ -159,7 +163,8 @@ impl Tile {
                     .view(clock, &p)
                     .size(GAUGE_SIZE)
                     .thickness(GAUGE_THICKNESS)
-                    .loading(content.reading.is_none()),
+                    .loading(content.reading.is_none())
+                    .paced(Some(FramePace::for_chart())),
             );
         } else {
             line = line.push(space().width(0));
