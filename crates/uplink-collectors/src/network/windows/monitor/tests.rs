@@ -1,7 +1,7 @@
 use std::sync::atomic::Ordering;
 
 use tokio::sync::Semaphore;
-use uplink_proto::network::Direction;
+use uplink_proto::network::{ActivityEvent, Direction};
 
 use super::*;
 use crate::network::common::test_store::TestStore;
@@ -361,5 +361,105 @@ async fn a_failing_store_surfaces_the_persistence_note() {
         CollectorHealth::Degraded { reason } => assert!(reason.contains("persistence errors")),
         other => panic!("expected degraded health, got {other:?}"),
     }
+    harness.stop().await;
+}
+
+/// First `NewAppConnection` the pump announces for one connection by
+/// `pid`, with or without a live subscriber, plus the stored view's state.
+async fn announced_app(subscribed: bool, pid: u32) -> (ActivityEvent, bool, usize, usize) {
+    let harness = Harness::start(Arc::new(TestStore::default()), 64, 8);
+    let mut events = harness.inner.events.subscribe();
+    let _subscription = subscribed.then(|| LiveSubscription::new(&harness.inner));
+    harness
+        .send(
+            connection_at(pid, 443, unix_now_ms()),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+    let announced = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(Event::Activity(event @ ActivityEvent::NewAppConnection { .. })) =
+                events.recv().await
+            {
+                break event;
+            }
+        }
+    })
+    .await
+    .expect("the app is announced");
+    let settled = wait_until(
+        || {
+            let state = read(&harness.inner.state);
+            !state.live.apps.is_empty() && state.live_full == subscribed
+        },
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(settled, "a view with the app totals is stored");
+    let (full, apps, rows) = {
+        let state = read(&harness.inner.state);
+        (state.live_full, state.live.apps.len(), state.live.flows.len())
+    };
+    harness.stop().await;
+    (announced, full, apps, rows)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_subscriber_skips_flow_rows_but_the_detector_still_announces() {
+    let (without, full, apps, rows) = announced_app(false, 3_000).await;
+    assert!(!full);
+    assert_eq!((apps, rows), (1, 0), "totals kept, flow rows skipped");
+
+    let (with, full, apps, rows) = announced_app(true, 3_000).await;
+    assert!(full);
+    assert_eq!((apps, rows), (1, 1));
+
+    let (
+        ActivityEvent::NewAppConnection {
+            app: a,
+            remote: ra,
+            transport: ta,
+            ..
+        },
+        ActivityEvent::NewAppConnection {
+            app: b,
+            remote: rb,
+            transport: tb,
+            ..
+        },
+    ) = (without, with)
+    else {
+        unreachable!()
+    };
+    assert_eq!(a.app_identity_id, b.app_identity_id);
+    assert_eq!((ra, ta), (rb, tb));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_one_shot_read_without_subscribers_still_gets_flow_rows() {
+    let harness = Harness::start(Arc::new(TestStore::default()), 64, 8);
+    let mut events = harness.inner.events.subscribe();
+    harness
+        .send(
+            connection_at(3_100, 443, unix_now_ms()),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+    // Wait for a flush that skipped the rows.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(
+            events.recv().await,
+            Ok(Event::Activity(ActivityEvent::NewAppConnection { .. }))
+        ) {}
+    })
+    .await
+    .expect("the app is announced");
+    assert!(!read(&harness.inner.state).live_full);
+
+    let monitor = WindowsNetworkMonitor {
+        inner: Arc::clone(&harness.inner),
+    };
+    let view = monitor.live_view().await;
+    assert_eq!(view.flows.len(), 1);
     harness.stop().await;
 }

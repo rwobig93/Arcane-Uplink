@@ -495,6 +495,11 @@ impl<K: Hash + Eq + Borrow<str>> FirstSeenTracker<K> {
         self.seen.insert(key)
     }
 
+    /// `true` when [`Self::observe`] would report `key` as first seen.
+    pub fn is_new(&self, key: &str) -> bool {
+        key != UNKNOWN_PROCESS_ID && !self.seen.contains(key)
+    }
+
     pub fn len(&self) -> usize {
         self.seen.len()
     }

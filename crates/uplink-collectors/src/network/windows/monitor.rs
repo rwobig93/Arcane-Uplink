@@ -6,11 +6,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use tokio::sync::{broadcast, mpsc, watch, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, mpsc, watch, Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::{Interval, MissedTickBehavior};
 use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
@@ -109,11 +110,35 @@ fn immediate_interval(period: Duration) -> Interval {
     interval
 }
 
+/// How long a one-shot live read keeps the pump building full views.
+const LIVE_READ_DEMAND_MS: i64 = 5_000;
+/// Longest a one-shot live read waits for the pump to build a full view.
+const LIVE_READ_WAIT: Duration = Duration::from_secs(3);
+
+/// Decrements the live subscriber count when the push task ends.
+struct LiveSubscription(Arc<Inner>);
+
+impl LiveSubscription {
+    fn new(inner: &Arc<Inner>) -> Self {
+        inner.live_subscribers.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(inner))
+    }
+}
+
+impl Drop for LiveSubscription {
+    fn drop(&mut self) {
+        self.0.live_subscribers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct State {
-    live: LiveView,
+    live: Arc<LiveView>,
     /// `false` until the pump has flushed a real view: `live` is a placeholder
     /// before that and must not reach subscribers.
     live_flushed: bool,
+    /// `false` when the last flush skipped the flow rows because nobody
+    /// wanted them; such a view must not be served or pushed.
+    live_full: bool,
     capabilities: NetworkCapabilities,
     note: Option<String>,
     last_health: Option<CollectorHealth>,
@@ -150,6 +175,12 @@ struct Inner {
     running: AsyncMutex<Option<Running>>,
     /// Open-connection set handed from a stopped pump to the next one.
     carried_open: Mutex<Option<OpenFlows>>,
+    /// Open `Topic::Live` streams.
+    live_subscribers: AtomicUsize,
+    /// Unix ms until which a one-shot live read keeps full views coming.
+    live_read_until_ms: AtomicI64,
+    /// Signalled after every flush that stored a view.
+    live_published: Notify,
 }
 
 impl Inner {
@@ -157,7 +188,13 @@ impl Inner {
     /// timestamp (the age of the data): a start/stop must not blank the
     /// view, the next flush replaces it.
     fn restamp_live(&self, capabilities: &NetworkCapabilities) {
-        write(&self.state).live.capabilities = capabilities.clone();
+        Arc::make_mut(&mut write(&self.state).live).capabilities = capabilities.clone();
+    }
+
+    /// Whether the next flush must build the flow rows.
+    fn wants_full_live(&self, now_ms: i64) -> bool {
+        self.live_subscribers.load(Ordering::SeqCst) > 0
+            || now_ms < self.live_read_until_ms.load(Ordering::SeqCst)
     }
 
     fn health(&self) -> CollectorHealth {
@@ -225,8 +262,9 @@ impl WindowsNetworkMonitor {
                 selector: SourceSelector,
                 settings: RwLock::new(NetworkSettings::default()),
                 state: RwLock::new(State {
-                    live: empty_live(&capabilities),
+                    live: Arc::new(empty_live(&capabilities)),
                     live_flushed: false,
+                    live_full: true,
                     capabilities,
                     note: None,
                     last_health: None,
@@ -235,6 +273,9 @@ impl WindowsNetworkMonitor {
                 activity_lag: ActivityLag::default(),
                 running: AsyncMutex::new(None),
                 carried_open: Mutex::new(None),
+                live_subscribers: AtomicUsize::new(0),
+                live_read_until_ms: AtomicI64::new(0),
+                live_published: Notify::new(),
             }),
         }
     }
@@ -243,20 +284,41 @@ impl WindowsNetworkMonitor {
         read(&self.inner.state).capabilities.clone()
     }
 
-    pub fn live_view(&self) -> LiveView {
-        read(&self.inner.state).live.clone()
+    /// The latest full view. When the pump has been skipping flow rows, this
+    /// asks it for a full view and waits (bounded) for the next flush.
+    pub async fn live_view(&self) -> LiveView {
+        let inner = &self.inner;
+        let started = unix_now_ms();
+        inner
+            .live_read_until_ms
+            .store(started + LIVE_READ_DEMAND_MS, Ordering::SeqCst);
+        let deadline = tokio::time::Instant::now() + LIVE_READ_WAIT;
+        loop {
+            let published = inner.live_published.notified();
+            tokio::pin!(published);
+            published.as_mut().enable();
+            {
+                let state = read(&inner.state);
+                if state.live_full || !state.live_flushed {
+                    return state.live.as_ref().clone();
+                }
+            }
+            if tokio::time::timeout_at(deadline, published).await.is_err() {
+                return read(&inner.state).live.as_ref().clone();
+            }
+        }
     }
 
-    /// The flushed live view unless it equals the one last sent.
+    /// The flushed full live view unless it equals the one last sent.
     fn unsent_live(
         inner: &Inner,
         last_sent: &Option<(UnixMs, NetworkCapabilities)>,
-    ) -> Option<LiveView> {
+    ) -> Option<Arc<LiveView>> {
         let state = read(&inner.state);
         let unchanged = last_sent.as_ref().is_some_and(|(ts, capabilities)| {
             *ts == state.live.ts_unix_ms && *capabilities == state.live.capabilities
         });
-        (state.live_flushed && !unchanged).then(|| state.live.clone())
+        (state.live_flushed && state.live_full && !unchanged).then(|| Arc::clone(&state.live))
     }
 
     pub fn etw_session(&self) -> &Arc<EtwSession> {
@@ -427,7 +489,7 @@ impl PillarBackend for WindowsNetworkMonitor {
     ) -> Result<Response, RemoteError> {
         let inner = &self.inner;
         match command {
-            Command::Read(ReadCommand::Live) => Ok(Response::Live(self.live_view())),
+            Command::Read(ReadCommand::Live) => Ok(Response::Live(self.live_view().await)),
             Command::Read(ReadCommand::Flows {
                 query,
                 app_identity_id,
@@ -479,9 +541,11 @@ impl PillarBackend for WindowsNetworkMonitor {
             Topic::Live { interval_ms } => {
                 let (tx, rx) = mpsc::channel(4);
                 let inner = Arc::clone(&self.inner);
+                let subscription = LiveSubscription::new(&inner);
                 let period =
                     Duration::from_millis(u64::from(interval_ms.max(MIN_LIVE_INTERVAL_MS)));
                 tokio::spawn(async move {
+                    let _subscription = subscription;
                     let mut tick = tokio::time::interval(period);
                     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
                     // Sent only when the pump produced something new, so a
@@ -495,7 +559,7 @@ impl PillarBackend for WindowsNetworkMonitor {
                                     continue;
                                 };
                                 last_sent = Some((view.ts_unix_ms, view.capabilities.clone()));
-                                if tx.send(Event::Live(view)).await.is_err() {
+                                if tx.send(Event::Live(view.as_ref().clone())).await.is_err() {
                                     break;
                                 }
                             }
@@ -938,23 +1002,42 @@ impl Pump {
                 self.hosts.release_in_flight(&rejected);
             }
         }
-        let view = LiveViewBuilder.build_live(
-            &flows,
-            |key| self.app_ref(key),
-            &self.hosts,
-            &capabilities,
-            window_ms,
-            now,
-        );
+        let full = self.inner.wants_full_live(now);
+        let mut view = if full {
+            LiveViewBuilder.build_live(
+                &flows,
+                |key| self.app_ref(key),
+                &self.hosts,
+                &capabilities,
+                window_ms,
+                now,
+            )
+        } else {
+            let detector = &self.detector;
+            LiveViewBuilder.build_totals(
+                &flows,
+                |key| self.app_ref(key),
+                &self.hosts,
+                &capabilities,
+                window_ms,
+                now,
+                |app| detector.is_new_app(&app.app_identity_id),
+            )
+        };
         let settings = read(&self.inner.settings).clone();
         self.detector
             .set_watch_thresholds(self.inner.throughput_watch.thresholds());
         let activity = self.detector.detect(&view, &settings);
+        if !full {
+            view.flows = Vec::new();
+        }
         {
             let mut state = write(&self.inner.state);
-            state.live = view;
+            state.live = Arc::new(view);
             state.live_flushed = true;
+            state.live_full = full;
         }
+        self.inner.live_published.notify_waiters();
         for event in activity {
             let _ = self.inner.events.send(Event::Activity(event.clone()));
             self.inner.alerts.emit(AlertInput::Network(event));

@@ -64,9 +64,34 @@ impl LiveViewBuilder {
         window_ms: u32,
         ts_unix_ms: UnixMs,
     ) -> LiveView {
+        self.build_totals(
+            flows,
+            app_for,
+            hosts,
+            capabilities,
+            window_ms,
+            ts_unix_ms,
+            |_| true,
+        )
+    }
+
+    /// Per-app totals for every flow, but flow rows only for apps accepted by
+    /// `wants_rows`. This is what the activity detector reads when nobody is
+    /// subscribed to the full view; the kept rows keep their relative order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_totals(
+        &self,
+        flows: &[LiveFlow],
+        app_for: impl Fn(&ProcessKey) -> AppRef,
+        hosts: &HostResolver,
+        capabilities: &NetworkCapabilities,
+        window_ms: u32,
+        ts_unix_ms: UnixMs,
+        wants_rows: impl Fn(&AppRef) -> bool,
+    ) -> LiveView {
         let bytes = capabilities.byte_counts_available;
         let window = u64::from(window_ms);
-        let mut stats = Vec::with_capacity(flows.len());
+        let mut stats = Vec::new();
         let mut apps: HashMap<String, (AppRef, FlowCounters, u32)> = HashMap::new();
         for flow in flows {
             let (key, counters) = (&flow.key, &flow.counters);
@@ -84,6 +109,9 @@ impl LiveViewBuilder {
             }
             entry.1.merge(counters);
             entry.2 += 1;
+            if !wants_rows(&app) {
+                continue;
+            }
             stats.push(FlowStat {
                 app,
                 transport: key.transport,
@@ -188,6 +216,11 @@ impl ActivityDetector {
             self.above.retain(|(_, index), _| !is_watch_slot(*index));
             self.watch = watch;
         }
+    }
+
+    /// `true` while `app_identity_id` has not been announced yet.
+    pub fn is_new_app(&self, app_identity_id: &str) -> bool {
+        self.first_seen.is_new(app_identity_id)
     }
 
     pub fn detect(&mut self, view: &LiveView, settings: &NetworkSettings) -> Vec<ActivityEvent> {
