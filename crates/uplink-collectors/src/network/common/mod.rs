@@ -19,6 +19,7 @@
 //! Wire types are defined once in `uplink_proto::network` and re-exported.
 
 pub mod activity_forward;
+pub mod coalesce;
 pub mod dns;
 pub mod flow;
 pub mod persist;
@@ -30,10 +31,11 @@ pub mod source;
 pub mod test_store;
 
 pub use activity_forward::{forward_activity, ActivityLag};
+pub use coalesce::FlowCoalescer;
 pub use dns::{DnsCache, DnsObservation};
 pub use flow::{
-    FirstSeenTracker, FlowActivity, FlowAggregator, FlowBucket, FlowCounters, FlowEvent, FlowKey,
-    LiveFlow, OpenFlows,
+    FirstSeenTracker, FlowActivity, FlowAggregator, FlowBucket, FlowBurst, FlowCounters, FlowEvent,
+    FlowKey, LiveFlow, OpenFlows,
 };
 pub use persist::FlowPersistence;
 pub use persist_backlog::{HeldRowCap, PendingIdentities, MAX_HELD_ROWS};

@@ -15,7 +15,9 @@
 //!   [`query_session_stats`] calls `ControlTraceW(EVENT_TRACE_CONTROL_QUERY)`
 //!   by name.
 //! - Hot path: the callback returns early for ignored event ids, decodes
-//!   into a fixed-size [`FlowEvent`] and `try_send`s it; drops are counted.
+//!   into a fixed-size [`FlowEvent`], folds byte events per flow key in a
+//!   [`FlowCoalescer`] (flushed by age, count, a timer and on stop) and
+//!   `try_send`s the result; drops are counted per raw observation.
 //!   A pid's start time comes from its recorded start event, else from a
 //!   cache (one `OpenProcess` per new PID per revalidation window).
 //!   Attribution, service names, signer and enrichment run later on the
@@ -23,7 +25,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use ferrisetw::parser::Parser;
@@ -38,7 +40,7 @@ use windows::Win32::System::Diagnostics::Etw::{
     ControlTraceW, CONTROLTRACE_HANDLE, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_PROPERTIES,
 };
 
-use super::super::common::{DnsObservation, DnsObserver, FlowEvent, FlowSource};
+use super::super::common::{DnsObservation, DnsObserver, FlowCoalescer, FlowEvent, FlowSource};
 use super::events::{
     classify, decode_dns, decode_kernel_network, decode_kernel_process, filetime_to_unix_ms,
     kernel_network_event_ids, to_flow_event, ConnectionDirections, EventProperties,
@@ -99,6 +101,8 @@ struct Decoder {
 
 struct Shared {
     flows: Mutex<Option<mpsc::Sender<FlowEvent>>>,
+    /// Always locked after `flows`.
+    coalescer: Mutex<FlowCoalescer>,
     dns: Mutex<Option<mpsc::Sender<DnsObservation>>>,
     dns_attached: AtomicBool,
     decoder: Mutex<Decoder>,
@@ -180,9 +184,31 @@ impl Shared {
             to_flow_event(&decoded, process, direction, ts_unix_ms)
         };
         if let Some(event) = event {
-            if sender.try_send(event).is_err() {
-                self.channel_dropped.fetch_add(1, Ordering::Relaxed);
-            }
+            lock(&self.coalescer).push(event, now, |out| self.send_flow(sender, out));
+        }
+    }
+
+    /// Drops are counted per raw observation so health stays truthful when a
+    /// coalesced event is lost.
+    fn send_flow(&self, sender: &mpsc::Sender<FlowEvent>, event: FlowEvent) {
+        if sender.try_send(event).is_err() {
+            self.channel_dropped
+                .fetch_add(event.activity.observations(), Ordering::Relaxed);
+        }
+    }
+
+    /// Sends coalesced events that have waited long enough, or all of them
+    /// with `force`.
+    fn flush_flows(&self, force: bool) {
+        let flows = lock(&self.flows);
+        let Some(sender) = flows.as_ref() else {
+            return;
+        };
+        let mut coalescer = lock(&self.coalescer);
+        if force {
+            coalescer.flush(|out| self.send_flow(sender, out));
+        } else {
+            coalescer.flush_due(Instant::now(), |out| self.send_flow(sender, out));
         }
     }
 
@@ -224,6 +250,7 @@ impl EtwSession {
             name: name.into(),
             shared: Arc::new(Shared {
                 flows: Mutex::new(None),
+                coalescer: Mutex::new(FlowCoalescer::default()),
                 dns: Mutex::new(None),
                 dns_attached: AtomicBool::new(false),
                 decoder: Mutex::new(Decoder {
@@ -490,11 +517,18 @@ pub fn query_session_stats(name: &str) -> Result<SessionStats, SourceError> {
 /// Kernel-Network [`FlowSource`] on the shared session.
 pub struct EtwFlowSource {
     session: Arc<EtwSession>,
+    flusher: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl EtwFlowSource {
+    /// How often quiet coalesced events are checked for age.
+    const FLUSH_TICK: Duration = Duration::from_millis(50);
+
     pub fn new(session: Arc<EtwSession>) -> Self {
-        Self { session }
+        Self {
+            session,
+            flusher: Mutex::new(None),
+        }
     }
 }
 
@@ -518,11 +552,36 @@ impl FlowSource for EtwFlowSource {
     }
 
     async fn start(&self, events: mpsc::Sender<FlowEvent>) -> Result<(), SourceError> {
-        self.session.attach_flows(events).await
+        self.session.attach_flows(events).await?;
+        let shared = Arc::clone(&self.session.shared);
+        let handle = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Self::FLUSH_TICK);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                shared.flush_flows(false);
+            }
+        });
+        if let Some(previous) = lock(&self.flusher).replace(handle) {
+            previous.abort();
+        }
+        Ok(())
     }
 
     async fn stop(&self) -> Result<(), SourceError> {
-        *lock(&self.session.shared.flows) = None;
+        if let Some(flusher) = lock(&self.flusher).take() {
+            flusher.abort();
+        }
+        // Callbacks hold `flows` while they run, so nothing can slip in
+        // between the final flush and detaching the sender.
+        {
+            let mut flows = lock(&self.session.shared.flows);
+            if let Some(sender) = flows.as_ref() {
+                lock(&self.session.shared.coalescer)
+                    .flush(|out| self.session.shared.send_flow(sender, out));
+            }
+            *flows = None;
+        }
         self.session.release_blocking().await
     }
 }

@@ -41,6 +41,21 @@ pub enum FlowActivity {
     /// so one closed socket does not close a key with parallel sockets.
     /// Drops the flow from the live open set; counts nothing.
     Closed,
+    /// Several `Sent`/`Received` observations of one key folded into one
+    /// event; counts exactly as the observations it replaces.
+    Burst(FlowBurst),
+}
+
+/// Summed byte events of one key, see [`FlowActivity::Burst`]. The event's
+/// own timestamp is the last observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlowBurst {
+    pub sent_bytes: u64,
+    pub recv_bytes: u64,
+    pub sent_packets: u64,
+    pub recv_packets: u64,
+    /// Timestamp of the earliest folded observation.
+    pub first_ts_unix_ms: UnixMs,
 }
 
 impl FlowActivity {
@@ -49,8 +64,27 @@ impl FlowActivity {
     pub const fn is_activity(self) -> bool {
         matches!(
             self,
-            FlowActivity::Sent { .. } | FlowActivity::Received { .. } | FlowActivity::Connected
+            FlowActivity::Sent { .. }
+                | FlowActivity::Received { .. }
+                | FlowActivity::Connected
+                | FlowActivity::Burst(_)
         )
+    }
+
+    /// Number of raw observations this activity stands for.
+    pub const fn observations(self) -> u64 {
+        match self {
+            FlowActivity::Burst(burst) => burst.sent_packets + burst.recv_packets,
+            _ => 1,
+        }
+    }
+
+    /// Earliest observation time given the event timestamp.
+    const fn first_ts(self, ts_unix_ms: UnixMs) -> UnixMs {
+        match self {
+            FlowActivity::Burst(burst) => burst.first_ts_unix_ms,
+            _ => ts_unix_ms,
+        }
     }
 }
 
@@ -92,9 +126,15 @@ impl FlowCounters {
                 self.packets_recv = self.packets_recv.saturating_add(1);
             }
             FlowActivity::Connected => self.connections = self.connections.saturating_add(1),
+            FlowActivity::Burst(burst) => {
+                self.bytes_sent = self.bytes_sent.saturating_add(burst.sent_bytes);
+                self.bytes_recv = self.bytes_recv.saturating_add(burst.recv_bytes);
+                self.packets_sent = self.packets_sent.saturating_add(burst.sent_packets);
+                self.packets_recv = self.packets_recv.saturating_add(burst.recv_packets);
+            }
             FlowActivity::Seen | FlowActivity::Closed => {}
         }
-        self.first_seen_unix_ms = self.first_seen_unix_ms.min(ts_unix_ms);
+        self.first_seen_unix_ms = self.first_seen_unix_ms.min(activity.first_ts(ts_unix_ms));
         self.last_seen_unix_ms = self.last_seen_unix_ms.max(ts_unix_ms);
     }
 
@@ -153,7 +193,7 @@ impl OpenFlow {
     }
 
     fn observe(&mut self, activity: FlowActivity, ts_unix_ms: UnixMs) {
-        self.first_seen_unix_ms = self.first_seen_unix_ms.min(ts_unix_ms);
+        self.first_seen_unix_ms = self.first_seen_unix_ms.min(activity.first_ts(ts_unix_ms));
         self.last_seen_unix_ms = self.last_seen_unix_ms.max(ts_unix_ms);
         if activity.is_activity() {
             self.last_active_unix_ms = Some(
