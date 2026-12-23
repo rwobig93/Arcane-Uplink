@@ -4,6 +4,12 @@ Audience: contributors who change Arcane Uplink's code, scripts or documentation
 
 Start with the [development docs](docs/development/README.md) to build and run the project and the [architecture overview](docs/architecture/overview.md) for how the parts fit. Report security problems privately, as [SECURITY.md](SECURITY.md) describes.
 
+## Where things live
+
+- Source, merge requests and pipelines: GitLab, `https://gitlab.wobig.tech/applications/arcane-uplink`. Open merge requests there
+- Releases, issues and feature requests: GitHub, `https://github.com/rwobig93/Arcane-Uplink` (issues through `/issues/new/choose`)
+- The GitHub repository is a read-only mirror: pull requests opened there are not merged
+
 ## Parallel work rules
 
 Work is split so that several contributors can change the code at once, each

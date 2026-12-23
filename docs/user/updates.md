@@ -2,7 +2,9 @@
 
 Audience: people keeping Arcane Uplink up to date.
 
-The Arcane Uplink service checks the project's release page for a newer version. When one exists, the app tells you and, on most installs, can install it for you.
+The Arcane Uplink service checks the project's GitHub release page for a newer version. When one exists, the app tells you and, on most installs, can install it for you.
+
+The service contacts github.com and its release download host. Only if GitHub cannot be reached or returns an unusable answer does it ask the project's GitLab release page (gitlab.wobig.tech) instead. A package that fails to download is retried from the other source when both list the same version and checksum. Every package is verified with its checksum and signature before it installs, whichever source it came from.
 
 ## Check for updates
 

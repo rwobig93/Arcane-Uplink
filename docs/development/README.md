@@ -2,6 +2,8 @@
 
 Audience: developers who build, test, change or release Arcane Uplink.
 
+Source, merge requests and pipelines live on [GitLab](https://gitlab.wobig.tech/applications/arcane-uplink). Releases, issues and feature requests live on [GitHub](https://github.com/rwobig93/Arcane-Uplink), a read-only mirror: send merge requests to GitLab, because pull requests on the mirror are not merged.
+
 | Page | Audience and purpose |
 |---|---|
 | [Quick start](quick-start.md) | New contributors: clone, build, run the agent and the app, data and log locations, diagnostic environment variables |

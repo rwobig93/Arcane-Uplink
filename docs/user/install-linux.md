@@ -9,7 +9,7 @@ Arcane Uplink has two parts: the desktop app and the Arcane Uplink service, a ba
 - 64-bit Linux (x86_64) with systemd
 - A desktop session. The tray icon needs a host for StatusNotifierItem icons. GNOME needs the "AppIndicator and KStatusNotifierItem Support" extension, otherwise leave closing to the tray off (see [Tray icon](tray.md))
 - `ca-certificates`, so update checks and HTTPS notification channels work. Both packages depend on it
-- Download everything from the project's [releases page](https://gitlab.wobig.tech/applications/arcane-uplink/-/releases)
+- Download everything from the project's [releases page](https://github.com/rwobig93/Arcane-Uplink/releases)
 
 Release files:
 

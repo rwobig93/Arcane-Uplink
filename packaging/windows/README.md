@@ -280,8 +280,11 @@ the new binary path, marker and `store.db` intact (row counts with `-Sqlite3Path
 Users/Authenticated Users/Everyone on the install directory and `resources\scripts`, exactly the two route-trace
 firewall rules and no legacy ones, the PawnIO payload present, `uplink-ui.exe` started through `explorer.exe`
 unelevated, then a silent uninstall removing service, rules, binaries and the Add/Remove entry while keeping
-ProgramData. Fetch the published installers with `glab release download` or from
-`https://gitlab.wobig.tech/api/v4/projects/104/packages/generic/arcane-uplink/<version>/`, and verify them with
+ProgramData. Download the published installers from the GitHub release
+(`https://github.com/rwobig93/Arcane-Uplink/releases/tag/v<version>`), or with `glab release download` or from the GitLab generic
+package registry at
+`https://gitlab.wobig.tech/api/v4/projects/104/packages/generic/arcane-uplink/<version>/` (releases before the GitHub mirror exist only
+there), and verify them with
 `cargo xtask verify-signature` first.
 
 ### Manual in-app update leg (run once from 0.5.0)

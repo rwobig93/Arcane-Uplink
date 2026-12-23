@@ -28,7 +28,14 @@ Windows installers are not code signed, so SmartScreen and UAC show "Unknown pub
 - [Install on Windows](docs/user/install-windows.md)
 - [Install on Linux](docs/user/install-linux.md)
 
-Download installers from the project's [releases page](https://gitlab.wobig.tech/applications/arcane-uplink/-/releases). Each release page carries the changelog for that version.
+Download installers from the project's [releases page](https://github.com/rwobig93/Arcane-Uplink/releases). Each release page carries the changelog for that version.
+
+## Where things live
+
+- Source code, merge requests and pipelines: [GitLab](https://gitlab.wobig.tech/applications/arcane-uplink)
+- Releases, issues, feature requests and reports: [GitHub](https://github.com/rwobig93/Arcane-Uplink), where [new issues](https://github.com/rwobig93/Arcane-Uplink/issues/new/choose) start from a template
+
+The GitHub repository is a read-only mirror of GitLab.
 
 ## Documentation
 

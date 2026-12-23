@@ -33,7 +33,7 @@ How long history is kept is set in **Settings > Data storage** ([Settings](setti
 
 Arcane Uplink contacts the network only for these reasons:
 
-- Update checks: the service fetches a small file from the project's GitLab release page on the schedule in [Updates](updates.md). The request carries no data about your computer. Turn it off with "Check for updates automatically"
+- Update checks: the service fetches a small file from the project's GitHub release page (github.com and its release download host, and the project's GitLab release page at gitlab.wobig.tech only if GitHub fails) on the schedule in [Updates](updates.md). The request carries no data about your computer. Turn it off with "Check for updates automatically"
 - Update downloads, when you or the automatic install setting ask for one
 - Reachability targets and service checks: probes to the hosts you added
 - Notification channels: alert messages to the email server, Discord, Slack, ntfy, Gotify or web address you configured

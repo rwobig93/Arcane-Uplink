@@ -12,7 +12,7 @@ The installer sets up the desktop app and the Arcane Uplink service, a backgroun
 
 ## Install
 
-1. Download `arcane-uplink_<version>_windows_x86_64-setup.exe` from the project's [releases page](https://gitlab.wobig.tech/applications/arcane-uplink/-/releases).
+1. Download `arcane-uplink_<version>_windows_x86_64-setup.exe` from the project's [releases page](https://github.com/rwobig93/Arcane-Uplink/releases).
 2. Optional but recommended: [verify the download](#verify-the-download).
 3. Double-click the installer. If Windows shows "Windows protected your PC", follow [the SmartScreen steps](#windows-protected-your-pc) below.
 4. Accept the UAC prompt and finish the wizard.
