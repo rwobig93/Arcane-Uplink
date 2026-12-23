@@ -38,6 +38,14 @@ pub enum DownloadError {
     Verify(#[from] VerifyError),
 }
 
+impl DownloadError {
+    /// The package could not be fetched from this host (network, timeout or
+    /// HTTP error), as opposed to arriving and failing verification.
+    pub fn is_fetch_failure(&self) -> bool {
+        matches!(self, Self::Transport(_) | Self::HttpStatus(_))
+    }
+}
+
 /// A package on disk that passed sha256 + signature verification. Only
 /// [`PackageDownloader`] creates one; installers must still treat the path
 /// as theirs to protect (it lives in their secured staging directory).
@@ -333,6 +341,21 @@ mod tests {
             DownloadError::Verify(VerifyError::WrongFileName { .. })
         ));
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_fetch_failures_qualify_for_another_source() {
+        assert!(DownloadError::Transport("x".into()).is_fetch_failure());
+        assert!(DownloadError::HttpStatus(503).is_fetch_failure());
+        for other in [
+            DownloadError::Verify(VerifyError::ChecksumMismatch),
+            DownloadError::TooLarge(1),
+            DownloadError::Io("x".into()),
+            DownloadError::TlsUnavailable,
+            DownloadError::UnsafeFileName("x".into()),
+        ] {
+            assert!(!other.is_fetch_failure(), "{other:?}");
+        }
     }
 
     #[test]

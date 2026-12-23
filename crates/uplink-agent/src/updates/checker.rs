@@ -1,10 +1,12 @@
 //! [`ReleaseChecker`]: fetches the fixed `latest.json` manifest
-//! (`packaging/updater/`) and compares it with the running agent.
+//! (`packaging/updater/`) and compares it with the running agent. Sources are
+//! tried in order (GitHub, then GitLab); the first that fetches, parses and
+//! verifies wins and its URLs are the ones the download uses.
 //!
 //! Every failure - unreachable, timeout, non-2xx (404 before the first
 //! release), oversize, malformed, an asset URL off the release path - is a
 //! [`CheckError`], which the hub reports as unknown, never as up to date.
-//! The URL is a constant, so no caller-supplied destination exists (no SSRF).
+//! The URLs are constants, so no caller-supplied destination exists (no SSRF).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -18,11 +20,6 @@ use uplink_proto::updates::{ReleaseAsset, ReleaseInfo};
 use super::verify::ExpectedPackage;
 use crate::http_clients::{HttpClients, LazyClient, TLS_FIX};
 
-/// `latest.json` of the newest GitLab release.
-pub const MANIFEST_URL: &str = "https://gitlab.wobig.tech/applications/arcane-uplink/-/releases/permalink/latest/downloads/latest.json";
-/// Release pages and installer downloads live under `<base>v<V>`.
-pub const RELEASE_BASE_URL: &str =
-    "https://gitlab.wobig.tech/applications/arcane-uplink/-/releases/";
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 
@@ -66,42 +63,115 @@ pub enum CheckError {
     Malformed(String),
     #[error("The update information could not be read. Try again later, or download the installer from the release page.")]
     UntrustedAssetUrl(String),
+    #[error("{primary} (fallback source: {fallback})")]
+    AllSourcesFailed {
+        primary: Box<CheckError>,
+        fallback: Box<CheckError>,
+    },
 }
 
-/// Where the manifest and release assets live. [`Self::production`] is the
-/// only value the agent uses; [`Self::custom`] exists for tests.
+/// How a source lays out release pages and assets under its base URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlLayout {
+    /// `<base>tag/v<V>` and `<base>download/v<V>/<file>`.
+    GitHub,
+    /// `<base>v<V>` and `<base>v<V>/downloads/<file>`.
+    GitLab,
+}
+
+/// Where one source's manifest and release assets live. The agent only uses
+/// the values inside [`UpdateSource::production`]; [`Self::custom`] exists for
+/// tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseEndpoints {
     pub manifest_url: String,
     pub release_base_url: String,
     pub require_https: bool,
+    pub layout: UrlLayout,
 }
 
 impl ReleaseEndpoints {
-    pub fn production() -> Self {
-        Self {
-            manifest_url: MANIFEST_URL.into(),
-            release_base_url: RELEASE_BASE_URL.into(),
-            require_https: true,
-        }
-    }
-
-    /// Plain-HTTP endpoints under `base` (a local test server).
+    /// Plain-HTTP endpoints under `base` (a local test server), GitLab layout.
     pub fn custom(base: &str) -> Self {
         let base = base.trim_end_matches('/');
         Self {
             manifest_url: format!("{base}/latest.json"),
             release_base_url: format!("{base}/releases/"),
             require_https: false,
+            layout: UrlLayout::GitLab,
         }
     }
 
     pub fn release_page_url(&self, version: &semver::Version) -> String {
-        format!("{}v{version}", self.release_base_url)
+        match self.layout {
+            UrlLayout::GitHub => format!("{}tag/v{version}", self.release_base_url),
+            UrlLayout::GitLab => format!("{}v{version}", self.release_base_url),
+        }
     }
 
     pub fn asset_url(&self, version: &semver::Version, file_name: &str) -> String {
-        format!("{}v{version}/downloads/{file_name}", self.release_base_url)
+        match self.layout {
+            UrlLayout::GitHub => {
+                format!("{}download/v{version}/{file_name}", self.release_base_url)
+            }
+            UrlLayout::GitLab => {
+                format!("{}v{version}/downloads/{file_name}", self.release_base_url)
+            }
+        }
+    }
+}
+
+/// A named place releases are published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateSource {
+    pub name: &'static str,
+    pub endpoints: ReleaseEndpoints,
+}
+
+impl UpdateSource {
+    pub fn github() -> Self {
+        Self {
+            name: "github",
+            endpoints: ReleaseEndpoints {
+                manifest_url:
+                    "https://github.com/rwobig93/Arcane-Uplink/releases/latest/download/latest.json"
+                        .into(),
+                release_base_url: "https://github.com/rwobig93/Arcane-Uplink/releases/".into(),
+                require_https: true,
+                layout: UrlLayout::GitHub,
+            },
+        }
+    }
+
+    pub fn gitlab() -> Self {
+        Self {
+            name: "gitlab",
+            endpoints: ReleaseEndpoints {
+                manifest_url: "https://gitlab.wobig.tech/applications/arcane-uplink/-/releases/permalink/latest/downloads/latest.json".into(),
+                release_base_url:
+                    "https://gitlab.wobig.tech/applications/arcane-uplink/-/releases/".into(),
+                require_https: true,
+                layout: UrlLayout::GitLab,
+            },
+        }
+    }
+
+    /// Every source the agent uses, in the order they are tried.
+    pub fn production() -> Vec<Self> {
+        vec![Self::github(), Self::gitlab()]
+    }
+}
+
+/// A source paired with the fetcher that reads its manifest.
+#[derive(Clone)]
+pub struct ManifestSource {
+    pub source: UpdateSource,
+    pub fetcher: Arc<dyn ManifestFetcher>,
+}
+
+impl ManifestSource {
+    pub fn new(source: UpdateSource, fetcher: Arc<dyn ManifestFetcher>) -> Self {
+        Self { source, fetcher }
     }
 }
 
@@ -224,25 +294,25 @@ pub struct CheckedRelease {
     pub info: ReleaseInfo,
     /// `None` when notify-only or the manifest has no entry for us.
     pub package: Option<PackageSource>,
+    /// Name of the [`UpdateSource`] whose manifest produced this release.
+    pub source: &'static str,
 }
 
 pub struct ReleaseChecker {
-    fetcher: Arc<dyn ManifestFetcher>,
-    endpoints: ReleaseEndpoints,
+    sources: Vec<ManifestSource>,
     current: semver::Version,
     platform_key: Option<&'static str>,
 }
 
 impl ReleaseChecker {
+    /// `sources` are tried in order.
     pub fn new(
-        fetcher: Arc<dyn ManifestFetcher>,
-        endpoints: ReleaseEndpoints,
+        sources: Vec<ManifestSource>,
         current: semver::Version,
         platform_key: Option<&'static str>,
     ) -> Self {
         Self {
-            fetcher,
-            endpoints,
+            sources,
             current,
             platform_key,
         }
@@ -257,9 +327,84 @@ impl ReleaseChecker {
         &self.current
     }
 
+    /// The first source that fetches, parses and verifies wins. When every
+    /// source fails the error carries the first and the last failure.
     pub async fn check(&self) -> Result<CheckedRelease, CheckError> {
-        let bytes = self.fetcher.fetch().await?;
-        self.parse(&bytes)
+        let mut first: Option<CheckError> = None;
+        let mut last: Option<CheckError> = None;
+        for entry in &self.sources {
+            match self.check_source(entry).await {
+                Ok(release) => {
+                    if first.is_some() {
+                        tracing::info!(
+                            source = entry.source.name,
+                            "update manifest served by fallback source"
+                        );
+                    } else {
+                        tracing::debug!(source = entry.source.name, "update manifest served");
+                    }
+                    return Ok(release);
+                }
+                Err(err) => {
+                    tracing::warn!(source = entry.source.name, %err, "update source failed");
+                    first.get_or_insert_with(|| err.clone());
+                    last = Some(err);
+                }
+            }
+        }
+        match (first, last) {
+            (Some(CheckError::TlsUnavailable), Some(CheckError::TlsUnavailable)) => {
+                Err(CheckError::TlsUnavailable)
+            }
+            (Some(primary), Some(fallback)) if self.sources.len() > 1 => {
+                Err(CheckError::AllSourcesFailed {
+                    primary: Box::new(primary),
+                    fallback: Box::new(fallback),
+                })
+            }
+            (Some(err), _) => Err(err),
+            (None, _) => Err(CheckError::Unreachable(
+                "no update source configured".into(),
+            )),
+        }
+    }
+
+    async fn check_source(&self, entry: &ManifestSource) -> Result<CheckedRelease, CheckError> {
+        let bytes = entry.fetcher.fetch().await?;
+        self.parse(&entry.source, &bytes)
+    }
+
+    /// Another source's listing of the same package: same version and sha256
+    /// for this platform. Used only after the served source's download failed
+    /// in transit; signature verification still runs on the result.
+    pub async fn alternate_package(
+        &self,
+        served_by: &str,
+        version: &semver::Version,
+        sha256_hex: &str,
+    ) -> Option<(&'static str, PackageSource)> {
+        for entry in self.sources.iter().filter(|e| e.source.name != served_by) {
+            let release = match self.check_source(entry).await {
+                Ok(release) => release,
+                Err(err) => {
+                    tracing::warn!(source = entry.source.name, %err, "alternate update source unavailable");
+                    continue;
+                }
+            };
+            match release.package {
+                Some(package)
+                    if release.version == *version
+                        && package.expected.sha256_hex.eq_ignore_ascii_case(sha256_hex) =>
+                {
+                    return Some((entry.source.name, package));
+                }
+                _ => tracing::warn!(
+                    source = entry.source.name,
+                    "alternate update source lists a different package"
+                ),
+            }
+        }
+        None
     }
 
     /// The detail goes to the log; the error shown to users stays plain.
@@ -268,18 +413,18 @@ impl ReleaseChecker {
         CheckError::Malformed(detail)
     }
 
-    pub fn parse(&self, bytes: &[u8]) -> Result<CheckedRelease, CheckError> {
+    fn parse(&self, source: &UpdateSource, bytes: &[u8]) -> Result<CheckedRelease, CheckError> {
         let manifest: Manifest =
             serde_json::from_slice(bytes).map_err(|err| Self::malformed(err.to_string()))?;
         let version = semver::Version::parse(manifest.version.trim())
             .map_err(|err| Self::malformed(format!("version: {err}")))?;
-        let package = self.package(&manifest, &version)?;
+        let package = self.package(&source.endpoints, &manifest, &version)?;
         let info = ReleaseInfo {
             version: version.to_string(),
             pub_date_unix_ms: manifest.pub_date.as_deref().and_then(parse_rfc3339),
             notes: manifest.notes.unwrap_or_default(),
             update_available: version > self.current,
-            release_page_url: self.endpoints.release_page_url(&version),
+            release_page_url: source.endpoints.release_page_url(&version),
             asset: package.as_ref().map(|p| ReleaseAsset {
                 platform_key: p.platform_key.to_string(),
                 file_name: p.expected.file_name.clone(),
@@ -290,11 +435,13 @@ impl ReleaseChecker {
             version,
             info,
             package,
+            source: source.name,
         })
     }
 
     fn package(
         &self,
+        endpoints: &ReleaseEndpoints,
         manifest: &Manifest,
         version: &semver::Version,
     ) -> Result<Option<PackageSource>, CheckError> {
@@ -310,7 +457,7 @@ impl ReleaseChecker {
             .map_err(|err| Self::malformed(format!("platforms.{key}: {err}")))?;
         // The URL must be exactly the contract path for this version's asset,
         // so a manifest cannot point the agent anywhere else.
-        let url = self.endpoints.asset_url(version, &file_name);
+        let url = endpoints.asset_url(version, &file_name);
         if entry.url != url {
             tracing::debug!(platform = key, "release manifest asset url rejected");
             return Err(CheckError::UntrustedAssetUrl(key.to_string()));
@@ -364,22 +511,33 @@ pub(crate) mod test_support {
     use super::*;
 
     /// Returns a settable result.
-    pub struct StaticFetcher(parking_lot::Mutex<Result<Vec<u8>, CheckError>>);
+    pub struct StaticFetcher {
+        result: parking_lot::Mutex<Result<Vec<u8>, CheckError>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
 
     impl StaticFetcher {
         pub fn new(result: Result<Vec<u8>, CheckError>) -> Self {
-            Self(parking_lot::Mutex::new(result))
+            Self {
+                result: parking_lot::Mutex::new(result),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
         }
 
         pub fn set(&self, result: Result<Vec<u8>, CheckError>) {
-            *self.0.lock() = result;
+            *self.result.lock() = result;
+        }
+
+        pub fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
     #[async_trait]
     impl ManifestFetcher for StaticFetcher {
         async fn fetch(&self) -> Result<Vec<u8>, CheckError> {
-            self.0.lock().clone()
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.result.lock().clone()
         }
     }
 
@@ -409,22 +567,51 @@ mod tests {
         semver::Version::parse(s).unwrap()
     }
 
+    /// A checker over the GitHub source alone.
     fn checker(bytes: Result<Vec<u8>, CheckError>, key: Option<&'static str>) -> ReleaseChecker {
         ReleaseChecker::new(
-            Arc::new(StaticFetcher::new(bytes)),
-            ReleaseEndpoints::production(),
+            vec![ManifestSource::new(
+                UpdateSource::github(),
+                Arc::new(StaticFetcher::new(bytes)),
+            )],
             v("0.2.0"),
             key,
         )
     }
 
-    fn entry(version: &str) -> serde_json::Value {
+    /// A checker over both production sources with one fetcher each.
+    fn both(
+        github: Result<Vec<u8>, CheckError>,
+        gitlab: Result<Vec<u8>, CheckError>,
+    ) -> (ReleaseChecker, Arc<StaticFetcher>, Arc<StaticFetcher>) {
+        let github = Arc::new(StaticFetcher::new(github));
+        let gitlab = Arc::new(StaticFetcher::new(gitlab));
+        let checker = ReleaseChecker::new(
+            vec![
+                ManifestSource::new(UpdateSource::github(), github.clone()),
+                ManifestSource::new(UpdateSource::gitlab(), gitlab.clone()),
+            ],
+            v("0.2.0"),
+            Some(KEY),
+        );
+        (checker, github, gitlab)
+    }
+
+    fn entry_for(source: &UpdateSource, version: &str) -> serde_json::Value {
         let name = format!("arcane-uplink_{version}_windows_x86_64-setup.exe");
         json!({
-            "url": format!("{RELEASE_BASE_URL}v{version}/downloads/{name}"),
+            "url": source.endpoints.asset_url(&v(version), &name),
             "signature": "c2ln",
             "sha256": "ab".repeat(32),
         })
+    }
+
+    fn entry(version: &str) -> serde_json::Value {
+        entry_for(&UpdateSource::github(), version)
+    }
+
+    fn manifest_for(source: &UpdateSource, version: &str) -> Vec<u8> {
+        manifest(version, json!({ KEY: entry_for(source, version) }))
     }
 
     #[tokio::test]
@@ -443,8 +630,9 @@ mod tests {
             assert_eq!(release.info.version, latest);
             assert_eq!(
                 release.info.release_page_url,
-                format!("{RELEASE_BASE_URL}v{latest}")
+                format!("https://github.com/rwobig93/Arcane-Uplink/releases/tag/v{latest}")
             );
+            assert_eq!(release.source, "github");
             assert_eq!(release.info.pub_date_unix_ms, Some(1_789_992_000_000));
             assert_eq!(release.info.notes, "notes");
         }
@@ -539,17 +727,157 @@ mod tests {
     }
 
     #[test]
-    fn production_endpoints_are_the_contract_constants() {
-        let endpoints = ReleaseEndpoints::production();
+    fn production_sources_are_github_then_gitlab_with_exact_urls() {
+        let sources = UpdateSource::production();
         assert_eq!(
-            endpoints.manifest_url,
+            sources.iter().map(|s| s.name).collect::<Vec<_>>(),
+            ["github", "gitlab"]
+        );
+        let version = v("1.2.3");
+
+        let github = &sources[0].endpoints;
+        assert!(github.require_https);
+        assert_eq!(
+            github.manifest_url,
+            "https://github.com/rwobig93/Arcane-Uplink/releases/latest/download/latest.json"
+        );
+        assert_eq!(
+            github.release_page_url(&version),
+            "https://github.com/rwobig93/Arcane-Uplink/releases/tag/v1.2.3"
+        );
+        assert_eq!(
+            github.asset_url(&version, "f"),
+            "https://github.com/rwobig93/Arcane-Uplink/releases/download/v1.2.3/f"
+        );
+
+        let gitlab = &sources[1].endpoints;
+        assert!(gitlab.require_https);
+        assert_eq!(
+            gitlab.manifest_url,
             "https://gitlab.wobig.tech/applications/arcane-uplink/-/releases/permalink/latest/downloads/latest.json"
         );
-        assert!(endpoints.require_https);
         assert_eq!(
-            endpoints.asset_url(&v("1.0.0"), "f"),
-            "https://gitlab.wobig.tech/applications/arcane-uplink/-/releases/v1.0.0/downloads/f"
+            gitlab.release_page_url(&version),
+            "https://gitlab.wobig.tech/applications/arcane-uplink/-/releases/v1.2.3"
         );
+        assert_eq!(
+            gitlab.asset_url(&version, "f"),
+            "https://gitlab.wobig.tech/applications/arcane-uplink/-/releases/v1.2.3/downloads/f"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_github_success_never_asks_gitlab() {
+        let github = UpdateSource::github();
+        let (checker, github_fetcher, gitlab_fetcher) = both(
+            Ok(manifest_for(&github, "0.3.0")),
+            Ok(manifest_for(&UpdateSource::gitlab(), "0.3.0")),
+        );
+        let release = checker.check().await.unwrap();
+        assert_eq!(release.source, "github");
+        assert_eq!(
+            release.package.unwrap().url,
+            "https://github.com/rwobig93/Arcane-Uplink/releases/download/v0.3.0/arcane-uplink_0.3.0_windows_x86_64-setup.exe"
+        );
+        assert_eq!(github_fetcher.calls(), 1);
+        assert_eq!(gitlab_fetcher.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn every_github_failure_falls_back_to_gitlab_urls() {
+        let gitlab = UpdateSource::gitlab();
+        let wrong_host_url = {
+            let mut bad = entry_for(&UpdateSource::github(), "0.3.0");
+            bad["url"] = json!("https://example.test/a.exe");
+            manifest("0.3.0", json!({ KEY: bad }))
+        };
+        let failures = [
+            Err(CheckError::Unreachable("connection refused".into())),
+            Err(CheckError::TimedOut),
+            Err(CheckError::HttpStatus(500)),
+            Err(CheckError::HttpStatus(404)),
+            Err(CheckError::TooLarge),
+            Err(CheckError::TlsUnavailable),
+            Ok(b"not json".to_vec()),
+            Ok(wrong_host_url),
+            // A GitLab-shaped asset URL in the GitHub manifest is off-path.
+            Ok(manifest_for(&gitlab, "0.3.0")),
+        ];
+        for failure in failures {
+            let (checker, github_fetcher, gitlab_fetcher) =
+                both(failure.clone(), Ok(manifest_for(&gitlab, "0.3.0")));
+            let release = checker
+                .check()
+                .await
+                .unwrap_or_else(|e| panic!("{failure:?}: {e}"));
+            assert_eq!(release.source, "gitlab", "{failure:?}");
+            assert_eq!(
+                release.package.unwrap().url,
+                "https://gitlab.wobig.tech/applications/arcane-uplink/-/releases/v0.3.0/downloads/arcane-uplink_0.3.0_windows_x86_64-setup.exe"
+            );
+            assert_eq!(
+                release.info.release_page_url,
+                "https://gitlab.wobig.tech/applications/arcane-uplink/-/releases/v0.3.0"
+            );
+            assert_eq!(github_fetcher.calls(), 1);
+            assert_eq!(gitlab_fetcher.calls(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn both_sources_failing_reports_both_errors() {
+        let (checker, _, _) = both(Err(CheckError::HttpStatus(500)), Err(CheckError::TimedOut));
+        let err = checker.check().await.unwrap_err();
+        assert_eq!(
+            err,
+            CheckError::AllSourcesFailed {
+                primary: Box::new(CheckError::HttpStatus(500)),
+                fallback: Box::new(CheckError::TimedOut),
+            }
+        );
+        let text = err.to_string();
+        assert!(
+            text.contains("HTTP 500") && text.contains("timed out"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_certificate_store_is_surfaced_as_such() {
+        let (checker, _, _) = both(
+            Err(CheckError::TlsUnavailable),
+            Err(CheckError::TlsUnavailable),
+        );
+        assert_eq!(checker.check().await, Err(CheckError::TlsUnavailable));
+    }
+
+    #[tokio::test]
+    async fn the_alternate_package_needs_the_same_version_and_sha256() {
+        let github = UpdateSource::github();
+        let gitlab = UpdateSource::gitlab();
+        let expected_sha = "ab".repeat(32);
+        let cases = [
+            ("0.3.0", "ab".repeat(32), true),
+            ("0.3.0", "AB".repeat(32), true),
+            ("0.3.1", "ab".repeat(32), false),
+            ("0.3.0", "cd".repeat(32), false),
+        ];
+        for (version, sha, expect) in cases {
+            let mut other = entry_for(&gitlab, version);
+            other["sha256"] = json!(sha);
+            let (checker, _, _) = both(
+                Ok(manifest_for(&github, "0.3.0")),
+                Ok(manifest(version, json!({ KEY: other }))),
+            );
+            let found = checker
+                .alternate_package("github", &v("0.3.0"), &expected_sha)
+                .await;
+            assert_eq!(found.is_some(), expect, "{version} {sha}");
+            if let Some((name, package)) = found {
+                assert_eq!(name, "gitlab");
+                assert!(package.url.starts_with("https://gitlab.wobig.tech/"));
+            }
+        }
     }
 
     async fn served(template: ResponseTemplate) -> (MockServer, HttpManifestFetcher) {

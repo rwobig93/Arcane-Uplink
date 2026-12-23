@@ -1241,7 +1241,7 @@ mod tests {
     #[tokio::test]
     async fn the_hub_prepares_before_it_announces_installing() {
         use crate::updates::checker::test_support::manifest;
-        use crate::updates::checker::ReleaseEndpoints;
+        use crate::updates::checker::{ReleaseEndpoints, UpdateSource};
         use crate::updates::hub::test_support::{deps, TestClock};
         use crate::updates::UpdatesHub;
         use uplink_proto::updates::InstallState;
@@ -1252,8 +1252,13 @@ mod tests {
                 .respond_with(ResponseTemplate::new(200).set_body_bytes(fixtures::PACKAGE))
                 .mount(&server)
                 .await;
-            let endpoints = ReleaseEndpoints::custom(&server.uri());
-            let url = endpoints.asset_url(&semver::Version::new(9, 9, 9), fixtures::NAME);
+            let source = UpdateSource {
+                name: "test",
+                endpoints: ReleaseEndpoints::custom(&server.uri()),
+            };
+            let url = source
+                .endpoints
+                .asset_url(&semver::Version::new(9, 9, 9), fixtures::NAME);
             let bytes = manifest(
                 "9.9.9",
                 serde_json::json!({ MANIFEST_KEY: {
@@ -1270,7 +1275,7 @@ mod tests {
                 fail_prepare,
             });
             let clock = Arc::new(TestClock(AtomicI64::new(NOW)));
-            let hub = UpdatesHub::load(deps(Ok(bytes), probe.clone(), endpoints, clock)).await;
+            let hub = UpdatesHub::load(deps(Ok(bytes), probe.clone(), source, clock)).await;
             probe.status.set(hub.subscribe()).unwrap();
             hub.check_now().await;
             hub.install("9.9.9").await.unwrap();

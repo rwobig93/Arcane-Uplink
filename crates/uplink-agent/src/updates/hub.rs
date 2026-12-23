@@ -14,8 +14,8 @@ use uplink_proto::query::UnixMs;
 use uplink_proto::updates::{InstallState, UpdateSettings, UpdateStatus};
 
 use super::checker::{
-    CheckSchedule, CheckedRelease, HttpManifestFetcher, ManifestFetcher, PackageSource,
-    ReleaseChecker, ReleaseEndpoints,
+    CheckSchedule, CheckedRelease, HttpManifestFetcher, ManifestSource, PackageSource,
+    ReleaseChecker, UpdateSource,
 };
 use super::download::PackageDownloader;
 use super::installer::{InstallError, PlatformInstaller};
@@ -37,8 +37,8 @@ pub trait UpdateTick: Send + Sync + 'static {
 
 pub struct UpdatesDeps {
     pub settings: Arc<dyn SettingsStore>,
-    pub fetcher: Arc<dyn ManifestFetcher>,
-    pub endpoints: ReleaseEndpoints,
+    /// Tried in order; the first that serves a valid manifest wins.
+    pub sources: Vec<ManifestSource>,
     pub downloader: Arc<PackageDownloader>,
     pub installer: Arc<dyn PlatformInstaller>,
     pub clock: Arc<dyn WallClock>,
@@ -54,17 +54,22 @@ impl UpdatesDeps {
         local_clock: Arc<LocalClock>,
         clients: &HttpClients,
     ) -> anyhow::Result<Self> {
-        let endpoints = ReleaseEndpoints::production();
         let verifier = UpdateVerifier::embedded()?;
+        let sources = UpdateSource::production()
+            .into_iter()
+            .map(|source| {
+                let fetcher = HttpManifestFetcher::with_clients(&source.endpoints, clients);
+                ManifestSource::new(source, Arc::new(fetcher))
+            })
+            .collect();
         Ok(Self {
             settings,
-            fetcher: Arc::new(HttpManifestFetcher::with_clients(&endpoints, clients)),
+            sources,
             downloader: Arc::new(PackageDownloader::with_clients(
                 Arc::new(verifier),
-                endpoints.require_https,
+                true,
                 clients,
             )),
-            endpoints,
             installer: super::installer::platform_installer(),
             clock: Arc::new(SystemWallClock),
             local_clock,
@@ -109,7 +114,7 @@ impl UpdatesHub {
             settings_repo,
             settings_store,
             settings: RwLock::new(settings),
-            checker: ReleaseChecker::new(deps.fetcher, deps.endpoints, deps.current, platform_key),
+            checker: ReleaseChecker::new(deps.sources, deps.current, platform_key),
             downloader: deps.downloader,
             installer: deps.installer,
             clock: deps.clock,
@@ -286,16 +291,45 @@ impl UpdatesHub {
             return Err(bad_request("An update is already being installed."));
         }
         tracing::info!(version = %requested, "update install started");
-        tokio::spawn(Arc::clone(self).perform_install(requested, package));
+        tokio::spawn(Arc::clone(self).perform_install(requested, package, release.source));
         Ok(self.status())
     }
 
-    async fn perform_install(self: Arc<Self>, version: semver::Version, package: PackageSource) {
+    /// Downloads from the served source; when that host cannot be reached,
+    /// retries once from another source that lists the identical package.
+    async fn download_package(
+        &self,
+        package: &PackageSource,
+        version: &semver::Version,
+        served_by: &str,
+        dir: &std::path::Path,
+    ) -> Result<super::download::VerifiedPackage, super::download::DownloadError> {
+        let err = match self.downloader.download(package, version, dir).await {
+            Ok(verified) => return Ok(verified),
+            Err(err) if err.is_fetch_failure() => err,
+            Err(err) => return Err(err),
+        };
+        let Some((name, alternate)) = self
+            .checker
+            .alternate_package(served_by, version, &package.expected.sha256_hex)
+            .await
+        else {
+            return Err(err);
+        };
+        tracing::warn!(%version, from = served_by, to = name, %err, "package download failed; retrying from another source");
+        self.downloader.download(&alternate, version, dir).await
+    }
+
+    async fn perform_install(
+        self: Arc<Self>,
+        version: semver::Version,
+        package: PackageSource,
+        served_by: &'static str,
+    ) {
         let result = async {
             let dir = self.installer.staging_dir().map_err(|e| e.to_string())?;
             let verified = self
-                .downloader
-                .download(&package, &version, &dir)
+                .download_package(&package, &version, served_by, &dir)
                 .await
                 .map_err(|e| e.to_string())?;
             // Before `Installing`: UIs exit on it (relaunch marker).
@@ -354,15 +388,29 @@ pub(crate) mod test_support {
     pub fn deps(
         fetch: Result<Vec<u8>, CheckError>,
         installer: Arc<dyn PlatformInstaller>,
-        endpoints: ReleaseEndpoints,
+        source: UpdateSource,
+        clock: Arc<TestClock>,
+    ) -> UpdatesDeps {
+        deps_with_sources(
+            vec![ManifestSource::new(
+                source,
+                Arc::new(StaticFetcher::new(fetch)),
+            )],
+            installer,
+            clock,
+        )
+    }
+
+    pub fn deps_with_sources(
+        sources: Vec<ManifestSource>,
+        installer: Arc<dyn PlatformInstaller>,
         clock: Arc<TestClock>,
     ) -> UpdatesDeps {
         let verifier = UpdateVerifier::from_public_key_file(fixtures::PUBLIC_KEY).unwrap();
         UpdatesDeps {
             settings: Arc::new(MemorySettingsStore::default()),
-            fetcher: Arc::new(StaticFetcher::new(fetch)),
+            sources,
             downloader: Arc::new(PackageDownloader::new(Arc::new(verifier), false)),
-            endpoints,
             installer,
             clock,
             local_clock: Arc::new(LocalClock::utc()),
@@ -380,7 +428,7 @@ mod tests {
     use super::test_support::*;
     use super::*;
     use crate::updates::checker::test_support::{manifest, StaticFetcher};
-    use crate::updates::checker::CheckError;
+    use crate::updates::checker::{CheckError, ReleaseEndpoints};
     use crate::updates::download::VerifiedPackage;
     use crate::updates::verify::fixtures;
     use serde_json::json;
@@ -409,7 +457,7 @@ mod tests {
             let hub = UpdatesHub::load(deps(
                 Err(err.clone()),
                 notify_only(),
-                ReleaseEndpoints::production(),
+                UpdateSource::github(),
                 clock(),
             ))
             .await;
@@ -428,10 +476,11 @@ mod tests {
         let mut deps = deps(
             Ok(Vec::new()),
             notify_only(),
-            ReleaseEndpoints::production(),
+            UpdateSource::github(),
             clock(),
         );
-        deps.fetcher = Arc::new(HttpManifestFetcher::with_clients(&deps.endpoints, &clients));
+        let real = HttpManifestFetcher::with_clients(&deps.sources[0].source.endpoints, &clients);
+        deps.sources[0].fetcher = Arc::new(real);
         let hub = UpdatesHub::load(deps).await;
 
         let status = hub.check_now().await;
@@ -452,10 +501,10 @@ mod tests {
         let mut deps = deps(
             Ok(Vec::new()),
             notify_only(),
-            ReleaseEndpoints::production(),
+            UpdateSource::github(),
             clock(),
         );
-        deps.fetcher = fetcher.clone();
+        deps.sources[0].fetcher = fetcher.clone();
         let hub = UpdatesHub::load(deps).await;
         let events = hub.subscribe();
         let status = hub.check_now().await;
@@ -479,7 +528,7 @@ mod tests {
         let hub = UpdatesHub::load(deps(
             Ok(manifest("9.9.9", json!({}))),
             notify_only(),
-            ReleaseEndpoints::production(),
+            UpdateSource::github(),
             clock.clone(),
         ))
         .await;
@@ -511,7 +560,7 @@ mod tests {
         let hub = UpdatesHub::load(deps(
             Ok(manifest("9.9.9", json!({}))),
             notify_only(),
-            ReleaseEndpoints::production(),
+            UpdateSource::github(),
             clock.clone(),
         ))
         .await;
@@ -541,7 +590,7 @@ mod tests {
         let hub = UpdatesHub::load(deps(
             Ok(manifest("9.9.9", json!({}))),
             notify_only(),
-            ReleaseEndpoints::production(),
+            UpdateSource::github(),
             clock(),
         ))
         .await;
@@ -565,7 +614,7 @@ mod tests {
         let hub = UpdatesHub::load(deps(
             Ok(Vec::new()),
             notify_only(),
-            ReleaseEndpoints::production(),
+            UpdateSource::github(),
             clock(),
         ))
         .await;
@@ -589,7 +638,7 @@ mod tests {
         let hub = UpdatesHub::load(deps(
             Ok(manifest("9.9.9", json!({}))),
             notify_only(),
-            ReleaseEndpoints::production(),
+            UpdateSource::github(),
             clock(),
         ))
         .await;
@@ -631,9 +680,12 @@ mod tests {
         Arc<UpdatesHub>,
     ) {
         let server = MockServer::start().await;
-        let endpoints = ReleaseEndpoints::custom(&server.uri());
+        let source = UpdateSource {
+            name: "test",
+            endpoints: ReleaseEndpoints::custom(&server.uri()),
+        };
         let version = semver::Version::parse("9.9.9").unwrap();
-        let url = endpoints.asset_url(&version, fixtures::NAME);
+        let url = source.endpoints.asset_url(&version, fixtures::NAME);
         Mock::given(method("GET"))
             .and(path(format!(
                 "/releases/v9.9.9/downloads/{}",
@@ -655,8 +707,150 @@ mod tests {
             dir: dir.path().to_path_buf(),
             installed: Mutex::new(Vec::new()),
         });
-        let hub = UpdatesHub::load(deps(Ok(bytes), installer.clone(), endpoints, clock())).await;
+        let hub = UpdatesHub::load(deps(Ok(bytes), installer.clone(), source, clock())).await;
         (server, dir, installer, hub)
+    }
+
+    /// One hub over two hosts: the first serves the manifest that wins and a
+    /// package that answers `first_package`; the second lists
+    /// `second_version` with `second_sha` and serves the genuine package.
+    struct TwoHosts {
+        first: MockServer,
+        second: MockServer,
+        _dir: tempfile::TempDir,
+        installer: Arc<RecordingInstaller>,
+        hub: Arc<UpdatesHub>,
+    }
+
+    impl TwoHosts {
+        async fn new(
+            first_package: ResponseTemplate,
+            second_version: &str,
+            second_sha: &str,
+        ) -> Self {
+            let first = MockServer::start().await;
+            let second = MockServer::start().await;
+            let name = |version: &str| format!("arcane-uplink_{version}_windows_x86_64-setup.exe");
+            let genuine_sha = crate::updates::verify::sha256_hex(fixtures::PACKAGE);
+            let listings = [
+                (&first, "first", "9.9.9", genuine_sha.as_str()),
+                (&second, "second", second_version, second_sha),
+            ];
+            let sources: Vec<_> = listings
+                .into_iter()
+                .map(|(server, label, version, sha)| {
+                    let source = UpdateSource {
+                        name: label,
+                        endpoints: ReleaseEndpoints::custom(&server.uri()),
+                    };
+                    let v = semver::Version::parse(version).unwrap();
+                    let bytes = manifest(
+                        version,
+                        json!({ KEY: {
+                            "url": source.endpoints.asset_url(&v, &name(version)),
+                            "signature": fixtures::SIGNATURE,
+                            "sha256": sha,
+                        }}),
+                    );
+                    ManifestSource::new(source, Arc::new(StaticFetcher::new(Ok(bytes))))
+                })
+                .collect();
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/releases/v9.9.9/downloads/{}",
+                    name("9.9.9")
+                )))
+                .respond_with(first_package)
+                .mount(&first)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/releases/v{second_version}/downloads/{}",
+                    name(second_version)
+                )))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(fixtures::PACKAGE))
+                .mount(&second)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let installer = Arc::new(RecordingInstaller {
+                dir: dir.path().to_path_buf(),
+                installed: Mutex::new(Vec::new()),
+            });
+            let hub =
+                UpdatesHub::load(deps_with_sources(sources, installer.clone(), clock())).await;
+            Self {
+                first,
+                second,
+                _dir: dir,
+                installer,
+                hub,
+            }
+        }
+
+        async fn install(&self) -> InstallState {
+            let status = self.hub.check_now().await;
+            assert_eq!(status.latest.unwrap().version, "9.9.9");
+            self.hub.install("9.9.9").await.unwrap();
+            settled(&self.hub).await
+        }
+
+        async fn package_requests(server: &MockServer) -> usize {
+            server.received_requests().await.unwrap().len()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_host_falls_back_to_the_same_package_elsewhere() {
+        let sha = crate::updates::verify::sha256_hex(fixtures::PACKAGE);
+        for failing in [ResponseTemplate::new(503), ResponseTemplate::new(404)] {
+            let hosts = TwoHosts::new(failing, "9.9.9", &sha).await;
+            assert_eq!(
+                hosts.install().await,
+                InstallState::Installing {
+                    version: "9.9.9".into()
+                }
+            );
+            assert_eq!(hosts.installer.installed.lock().len(), 1);
+            assert_eq!(TwoHosts::package_requests(&hosts.first).await, 1);
+            assert_eq!(TwoHosts::package_requests(&hosts.second).await, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_different_sha256_or_version_never_falls_back() {
+        let sha = crate::updates::verify::sha256_hex(fixtures::PACKAGE);
+        for (version, other_sha) in [("9.9.9", "00".repeat(32)), ("9.9.10", sha.clone())] {
+            let hosts = TwoHosts::new(ResponseTemplate::new(503), version, &other_sha).await;
+            let InstallState::Failed { reason, .. } = hosts.install().await else {
+                panic!("a mismatching alternate must not install");
+            };
+            assert!(reason.contains("503"), "{reason}");
+            assert_eq!(
+                TwoHosts::package_requests(&hosts.second).await,
+                0,
+                "{version}"
+            );
+            assert!(hosts.installer.installed.lock().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_verification_failure_never_falls_back() {
+        let sha = crate::updates::verify::sha256_hex(fixtures::PACKAGE);
+        let mut tampered = fixtures::PACKAGE.to_vec();
+        tampered[3] ^= 0x20;
+        let hosts = TwoHosts::new(
+            ResponseTemplate::new(200).set_body_bytes(tampered),
+            "9.9.9",
+            &sha,
+        )
+        .await;
+        let InstallState::Failed { reason, .. } = hosts.install().await else {
+            panic!("a tampered package must fail");
+        };
+        assert!(reason.contains("sha256"), "{reason}");
+        assert_eq!(TwoHosts::package_requests(&hosts.second).await, 0);
+        assert!(hosts.installer.installed.lock().is_empty());
     }
 
     async fn settled(hub: &UpdatesHub) -> InstallState {

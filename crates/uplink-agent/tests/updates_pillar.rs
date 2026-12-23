@@ -14,7 +14,7 @@ use uplink_agent::authz::{Authorizer, AuthzDecision};
 use uplink_agent::dispatch::{Dispatcher, RequestContext};
 use uplink_agent::local_clock::LocalClock;
 use uplink_agent::updates::checker::{
-    asset_file_name, CheckError, ManifestFetcher, ReleaseEndpoints,
+    asset_file_name, CheckError, ManifestFetcher, ManifestSource, UpdateSource,
 };
 use uplink_agent::updates::download::{PackageDownloader, VerifiedPackage};
 use uplink_agent::updates::installer::{InstallError, NotifyOnlyInstaller, PlatformInstaller};
@@ -67,7 +67,9 @@ impl ManifestFetcher for StaticManifest {
 /// download (no network, nothing executed).
 fn manifest(version: &str) -> Vec<u8> {
     let v = semver::Version::parse(version).unwrap();
-    let url = ReleaseEndpoints::production().asset_url(&v, &asset_file_name(KEY, &v).unwrap());
+    let url = UpdateSource::github()
+        .endpoints
+        .asset_url(&v, &asset_file_name(KEY, &v).unwrap());
     serde_json::to_vec(&json!({
         "version": version,
         "notes": "",
@@ -111,8 +113,10 @@ impl Harness {
         let verifier = UpdateVerifier::embedded().unwrap();
         let hub = UpdatesHub::load(UpdatesDeps {
             settings: Arc::new(MemorySettingsStore::default()),
-            fetcher: manifest.clone(),
-            endpoints: ReleaseEndpoints::production(),
+            sources: vec![ManifestSource::new(
+                UpdateSource::github(),
+                manifest.clone(),
+            )],
             downloader: Arc::new(PackageDownloader::new(Arc::new(verifier), true)),
             installer,
             clock: Arc::new(SystemWallClock),

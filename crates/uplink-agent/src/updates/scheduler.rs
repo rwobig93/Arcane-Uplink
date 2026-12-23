@@ -137,7 +137,7 @@ mod tests {
     use super::*;
     use crate::local_clock::LocalClock;
     use crate::updates::checker::test_support::manifest;
-    use crate::updates::checker::{CheckError, ReleaseEndpoints};
+    use crate::updates::checker::{CheckError, UpdateSource};
     use crate::updates::download::VerifiedPackage;
     use crate::updates::hub::test_support::{deps, TestClock};
     use crate::updates::hub::UpdatesDeps;
@@ -205,10 +205,10 @@ mod tests {
     /// signature that is not valid minisign text), so `UpdatesHub::install`
     /// still claims and starts an attempt but it fails fast, without a
     /// network call.
-    fn unverifiable_manifest(endpoints: &ReleaseEndpoints, version: &str) -> Vec<u8> {
+    fn unverifiable_manifest(source: &UpdateSource, version: &str) -> Vec<u8> {
         let v = semver::Version::parse(version).unwrap();
         let file_name = crate::updates::checker::asset_file_name(KEY, &v).unwrap();
-        let url = endpoints.asset_url(&v, &file_name);
+        let url = source.endpoints.asset_url(&v, &file_name);
         manifest(
             version,
             json!({ KEY: {
@@ -244,7 +244,7 @@ mod tests {
         store: Arc<dyn SettingsStore>,
     ) -> (Arc<CountingInstaller>, Arc<UpdatesHub>) {
         let installer = CountingInstaller::new();
-        let endpoints = ReleaseEndpoints::production();
+        let endpoints = UpdateSource::github();
         let bytes = unverifiable_manifest(&endpoints, version);
         let mut d: UpdatesDeps = deps(Ok(bytes), installer.clone(), endpoints, clock);
         d.local_clock = Arc::new(local_clock);
@@ -404,7 +404,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_latest_does_nothing() {
         let installer = CountingInstaller::new();
-        let endpoints = ReleaseEndpoints::production();
+        let endpoints = UpdateSource::github();
         let mut d: UpdatesDeps = deps(
             Err(CheckError::TimedOut),
             installer.clone(),
