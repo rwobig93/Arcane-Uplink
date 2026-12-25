@@ -17,6 +17,7 @@ use uplink_host::widgets::desktop::{DisplayInfo, DisplayRect};
 use uplink_host::widgets::window_host::{position_on_screen, ScreenRect};
 use uplink_host::widgets::{DesktopLayer, DesktopStacking, DockRequest, WidgetManager};
 
+use super::bodies::memory_grid::MemoryReading;
 use super::bodies::Body;
 use super::kind::WidgetKind;
 use super::layout::{floored, frame_padding, FRAME_BORDER};
@@ -28,6 +29,7 @@ use crate::kit::context_area::ContextArea;
 use crate::kit::resize_edges::ResizeEdges;
 use crate::motion::{FramePace, MotionClock};
 use crate::platform::icon;
+use crate::shell::ctx::SecondaryTransparency;
 use crate::theme::color::with_alpha;
 use crate::theme::Palette;
 
@@ -113,9 +115,10 @@ pub fn creation_settings(
     level: Level,
     visible: bool,
     min_size: Size,
+    transparency: SecondaryTransparency,
 ) -> window::Settings {
     let geometry = config.geometry;
-    window::Settings {
+    let mut settings = window::Settings {
         size: Size::new(
             (geometry.width as f32).max(min_size.width),
             (geometry.height as f32).max(min_size.height),
@@ -125,13 +128,14 @@ pub fn creation_settings(
         visible,
         resizable: true,
         decorations: false,
-        transparent: false,
         level,
         icon: icon::window_icon(),
         exit_on_close_request: false,
         platform_specific: platform_specific(),
         ..window::Settings::default()
-    }
+    };
+    transparency.apply(&mut settings);
+    settings
 }
 
 #[cfg(windows)]
@@ -937,6 +941,17 @@ impl WidgetWindow {
     /// Whether the body draws the Network screen's live feed.
     pub fn reads_network(&self) -> bool {
         self.body.reads_network()
+    }
+
+    /// Whether the body draws the on-demand memory breakdown.
+    pub fn reads_memory(&self) -> bool {
+        self.body.reads_memory()
+    }
+
+    /// Takes a memory reading; bodies that do not draw it ignore it.
+    pub fn apply_memory(&mut self, reading: &Result<MemoryReading, String>, base: &MotionClock) {
+        let clock = self.clock(base);
+        self.body.apply_memory(reading, &clock);
     }
 
     /// Takes the Network screen's live feed; bodies that do not draw it ignore it.

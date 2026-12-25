@@ -179,8 +179,8 @@ fn an_estimated_work_area_snaps_to_the_monitor_the_window_is_on() {
     assert_eq!(known.left(-500.0), -1280.0);
 }
 
-fn strip() -> WidgetWindow {
-    let config = WidgetConfig {
+fn strip_config() -> WidgetConfig {
+    WidgetConfig {
         id: "a".into(),
         kind: "full".into(),
         mode: WidgetMode::Window,
@@ -192,9 +192,12 @@ fn strip() -> WidgetWindow {
         monitor: None,
         smooth_animations: true,
         name: None,
-    };
+    }
+}
+
+fn strip() -> WidgetWindow {
     WidgetWindow::new(
-        &config,
+        &strip_config(),
         window::Id::unique(),
         WidgetMode::Window,
         true,
@@ -469,4 +472,20 @@ fn a_widget_that_is_not_smooth_snaps_its_values_even_when_the_app_allows_motion(
 
     window.set_smooth(true);
     assert!(window.clock(&MotionClock::new(now, true)).reduced());
+}
+
+#[test]
+fn widget_windows_take_the_secondary_transparency_and_never_blur() {
+    let config = strip_config();
+    for transparent in [true, false] {
+        let settings = creation_settings(
+            &config,
+            Level::Normal,
+            true,
+            Size::new(100.0, 48.0),
+            SecondaryTransparency::new(true, transparent),
+        );
+        assert_eq!(settings.transparent, transparent);
+        assert!(!settings.blur);
+    }
 }

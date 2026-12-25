@@ -5,6 +5,7 @@ pub mod compact_horizontal;
 pub mod compact_vertical;
 pub mod full;
 pub mod gauges;
+pub mod memory_grid;
 pub mod network_map;
 pub mod per_core;
 pub mod strip;
@@ -15,6 +16,7 @@ use iced::{Color, Element, Length};
 use serde_json::Value;
 
 use self::gauges::{GaugeTile, GaugesBody};
+use self::memory_grid::{MemoryGridBody, MemoryReading};
 use self::network_map::NetworkMapBody;
 use self::per_core::PerCoreBody;
 use self::strip::StripBody;
@@ -33,6 +35,7 @@ pub enum Body {
     Strip(StripBody),
     Gauges(GaugesBody),
     PerCore(Box<PerCoreBody>),
+    MemoryGrid(Box<MemoryGridBody>),
     NetworkMap(Box<NetworkMapBody>),
     /// A kind this build does not know (e.g. written by a newer build).
     Unknown(String),
@@ -47,6 +50,9 @@ impl Body {
             (_, Some(spec)) => Self::Strip(StripBody::new(spec, settings)),
             (WidgetKind::Gauges, None) => Self::Gauges(GaugesBody::new(settings)),
             (WidgetKind::PerCore, None) => Self::PerCore(Box::default()),
+            (WidgetKind::MemoryGrid, None) => {
+                Self::MemoryGrid(Box::new(MemoryGridBody::new(settings)))
+            }
             (WidgetKind::NetworkMap, None) => Self::NetworkMap(Box::default()),
             (
                 WidgetKind::Full | WidgetKind::CompactHorizontal | WidgetKind::CompactVertical,
@@ -59,6 +65,7 @@ impl Body {
         match self {
             Self::Strip(body) => body.set_settings(settings),
             Self::Gauges(body) => body.set_settings(settings),
+            Self::MemoryGrid(body) => body.set_settings(settings),
             Self::PerCore(_) | Self::NetworkMap(_) | Self::Unknown(_) => {}
         }
     }
@@ -77,8 +84,20 @@ impl Body {
             Self::Strip(body) => body.apply(feed, unit, clock),
             Self::Gauges(body) => body.apply(feed, unit, clock),
             Self::PerCore(body) => body.apply(feed, clock),
-            Self::NetworkMap(_) | Self::Unknown(_) => {}
+            Self::MemoryGrid(_) | Self::NetworkMap(_) | Self::Unknown(_) => {}
         }
+    }
+
+    /// Takes a memory reading or why there is none; only the memory grid draws it.
+    pub fn apply_memory(&mut self, reading: &Result<MemoryReading, String>, clock: &MotionClock) {
+        if let Self::MemoryGrid(body) = self {
+            body.apply(reading, clock);
+        }
+    }
+
+    /// Whether this body draws the on-demand memory breakdown.
+    pub fn reads_memory(&self) -> bool {
+        matches!(self, Self::MemoryGrid(_))
     }
 
     /// Takes the Network screen's live feed; only the network map reads it.
@@ -93,11 +112,12 @@ impl Body {
         matches!(self, Self::NetworkMap(_))
     }
 
-    /// The feed problem the window badges: the live network feed's for the map, the resource
-    /// feed's for every other body.
+    /// The problem the window badges: the live network feed's for the map, the memory
+    /// request's for the memory grid, the resource feed's for every other body.
     pub fn problem<'a>(&'a self, feed: &'a FeedState) -> Option<&'a str> {
         match self {
             Self::NetworkMap(body) => body.problem(),
+            Self::MemoryGrid(body) => body.problem(),
             _ => feed.problem.as_deref(),
         }
     }
@@ -113,6 +133,7 @@ impl Body {
             Self::Strip(body) => body.view(palette, clock, pace),
             Self::Gauges(body) => body.view(palette, clock, pace),
             Self::PerCore(body) => body.view(palette, clock, pace),
+            Self::MemoryGrid(body) => body.view(palette, clock, pace),
             Self::NetworkMap(body) => body.view(palette, clock, pace),
             Self::Unknown(kind) => container(
                 text(format!("Unknown widget type \"{kind}\""))
@@ -131,6 +152,7 @@ impl Animate for Body {
             Self::Strip(body) => body.is_animating(clock),
             Self::Gauges(body) => body.is_animating(clock),
             Self::PerCore(body) => body.is_animating(clock),
+            Self::MemoryGrid(body) => body.is_animating(clock),
             // The map paces its own window while arcs grow in.
             Self::NetworkMap(_) | Self::Unknown(_) => false,
         }
@@ -214,6 +236,7 @@ mod tests {
         assert!(matches!(body(WidgetKind::NetworkMap), Body::NetworkMap(_)));
         assert!(matches!(body(WidgetKind::PerCore), Body::PerCore(_)));
         assert!(matches!(body(WidgetKind::Gauges), Body::Gauges(_)));
+        assert!(matches!(body(WidgetKind::MemoryGrid), Body::MemoryGrid(_)));
         for kind in [
             WidgetKind::Full,
             WidgetKind::CompactHorizontal,

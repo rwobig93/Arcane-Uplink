@@ -34,6 +34,7 @@ const TOOLTIP_TEXT: f32 = 12.0;
 const TOOLTIP_LINE: f32 = 17.0;
 const TOOLTIP_CHAR: f32 = 6.8;
 const TOP_CONTRIBUTORS: usize = 3;
+const LEGEND_GAP: f32 = 16.0;
 
 /// One category of the grid.
 #[derive(Debug, Clone)]
@@ -203,13 +204,50 @@ impl Layout {
     }
 }
 
-/// The tooltip text for a slice: name, size and share, process count and the largest members.
-pub fn tooltip_lines(slice: &Slice, total: u64) -> Vec<String> {
-    let share = if total == 0 {
+/// What each legend entry shows after the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LegendOptions {
+    /// Share of the grid's total.
+    pub percent: bool,
+    /// Size of the slice.
+    pub value: bool,
+}
+
+impl Default for LegendOptions {
+    fn default() -> Self {
+        Self {
+            percent: false,
+            value: true,
+        }
+    }
+}
+
+/// Percentage of `total` that the slice takes; 0 when there is no total.
+fn share_percent(slice: &Slice, total: u64) -> f64 {
+    if total == 0 {
         0.0
     } else {
         slice.bytes as f64 / total as f64 * 100.0
-    };
+    }
+}
+
+/// One legend entry: the name, then the size and the share as chosen. Shares are rounded one by
+/// one, so they need not add up to 100.
+pub fn legend_text(slice: &Slice, total: u64, options: LegendOptions) -> String {
+    let mut line = slice.label.clone();
+    if options.value {
+        line.push_str("  ");
+        line.push_str(&format_size(Some(slice.bytes)));
+    }
+    if options.percent {
+        line.push_str(&format!("  {:.1}%", share_percent(slice, total)));
+    }
+    line
+}
+
+/// The tooltip text for a slice: name, size and share, process count and the largest members.
+pub fn tooltip_lines(slice: &Slice, total: u64) -> Vec<String> {
+    let share = share_percent(slice, total);
     let mut lines = vec![
         slice.label.clone(),
         format!("{} ({share:.1}% of total)", format_size(Some(slice.bytes))),
@@ -306,24 +344,42 @@ impl MemoryGridState {
 
     /// Swatch, name and size of every slice, wrapped over as many lines as the width needs.
     pub fn legend<'a, M: 'a>(&'a self, palette: &Palette) -> Element<'a, M> {
+        self.legend_with(palette, LegendOptions::default())
+    }
+
+    /// [`Self::legend`] with a choice of what follows each name.
+    pub fn legend_with<'a, M: 'a>(
+        &'a self,
+        palette: &Palette,
+        options: LegendOptions,
+    ) -> Element<'a, M> {
+        self.legend_spaced(palette, options, LEGEND_GAP, LEGEND_GAP)
+    }
+
+    /// [`Self::legend_with`] with the gap between entries and between lines, for containers too
+    /// small for the roomy default.
+    pub fn legend_spaced<'a, M: 'a>(
+        &'a self,
+        palette: &Palette,
+        options: LegendOptions,
+        entry_gap: f32,
+        line_gap: f32,
+    ) -> Element<'a, M> {
         let palette = *palette;
         Row::with_children(self.slices.iter().map(|slice| {
             let swatch = container(space().width(10).height(10))
                 .style(palette.fill((slice.color)(&palette), 2.0));
-            let label = text(format!(
-                "{}  {}",
-                slice.label,
-                format_size(Some(slice.bytes))
-            ))
-            .size(12)
-            .color(palette.text_secondary);
+            let label = text(legend_text(slice, self.total, options))
+                .size(12)
+                .color(palette.text_secondary);
             row![swatch, label]
                 .spacing(6)
                 .align_y(Alignment::Center)
                 .into()
         }))
-        .spacing(16)
+        .spacing(entry_gap)
         .wrap()
+        .vertical_spacing(line_gap)
         .into()
     }
 
@@ -333,7 +389,8 @@ impl MemoryGridState {
             clock: *clock,
             palette: *palette,
             pace: None,
-            height: 150.0,
+            height: Length::Fixed(150.0),
+            hover_tooltip: true,
         }
     }
 }
@@ -351,7 +408,8 @@ pub struct MemoryGrid<'a> {
     clock: MotionClock,
     palette: Palette,
     pace: Option<FramePace>,
-    height: f32,
+    height: Length,
+    hover_tooltip: bool,
 }
 
 /// Canvas state: the redraw being drawn and where the cursor is over the grid.
@@ -368,8 +426,15 @@ impl MemoryGrid<'_> {
         self
     }
 
-    pub fn height(mut self, height: f32) -> Self {
-        self.height = height;
+    /// A fixed height, or [`Length::Fill`] to take what the container leaves.
+    pub fn height(mut self, height: impl Into<Length>) -> Self {
+        self.height = height.into();
+        self
+    }
+
+    /// Off for containers too small to hold the tooltip, which is drawn inside the canvas.
+    pub fn hover_tooltip(mut self, hover_tooltip: bool) -> Self {
+        self.hover_tooltip = hover_tooltip;
         self
     }
 
@@ -414,7 +479,7 @@ impl MemoryGrid<'_> {
         }
     }
 
-    fn tooltip(
+    fn paint_tooltip(
         &self,
         renderer: &Renderer,
         size: Size,
@@ -479,7 +544,7 @@ impl<M> canvas::Program<M> for MemoryGrid<'_> {
         cursor: Cursor,
     ) -> Option<Action<M>> {
         match event {
-            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+            Event::Mouse(mouse::Event::CursorMoved { .. }) if self.hover_tooltip => {
                 let at = cursor.position_in(bounds);
                 if at == pointer.hover {
                     return None;
@@ -531,8 +596,8 @@ impl<M> canvas::Program<M> for MemoryGrid<'_> {
                 self.paint_cells(f, &layout, &counts)
             }),
         ];
-        if let Some(cursor) = pointer.hover {
-            layers.extend(self.tooltip(renderer, size, &layout, &counts, cursor));
+        if let Some(cursor) = pointer.hover.filter(|_| self.hover_tooltip) {
+            layers.extend(self.paint_tooltip(renderer, size, &layout, &counts, cursor));
         }
         layers
     }
@@ -816,6 +881,84 @@ mod tests {
         let gone =
             canvas::Program::<()>::update(&grid, &mut pointer, &left, bounds, Cursor::Unavailable);
         assert!(gone.is_some());
+        assert_eq!(pointer.hover, None);
+    }
+
+    #[test]
+    fn legend_text_follows_the_value_and_percent_options() {
+        let apps = slice("Apps", 2_147_483_648);
+        let text =
+            |percent, value| legend_text(&apps, 8_589_934_592, LegendOptions { percent, value });
+        assert_eq!(text(false, false), "Apps");
+        assert_eq!(text(false, true), "Apps  2.0 GiB");
+        assert_eq!(text(true, false), "Apps  25.0%");
+        assert_eq!(text(true, true), "Apps  2.0 GiB  25.0%");
+    }
+
+    #[test]
+    fn a_zero_total_reads_as_zero_percent() {
+        let options = LegendOptions {
+            percent: true,
+            value: false,
+        };
+        assert_eq!(legend_text(&slice("Free", 0), 0, options), "Free  0.0%");
+    }
+
+    #[test]
+    fn a_filling_grid_fits_its_squares_into_whatever_height_is_left() {
+        let state = MemoryGridState::new();
+        let clock = clock_at(Instant::now(), 0, false);
+        let palette = Palette::default();
+        let grid = state.view(&clock, &palette).height(Length::Fill);
+        let element: Element<'_, ()> = grid.into();
+        assert_eq!(element.as_widget().size().height, Length::Fill);
+        for (w, h) in [(190.0, 24.0), (200.0, 60.0), (320.0, 180.0), (800.0, 600.0)] {
+            let layout = Layout::fit(Size::new(w, h));
+            let first = layout.cell_rect(0);
+            let last = layout.cell_rect(layout.len() - 1);
+            assert!(first.x >= 0.0 && first.y >= 0.0, "{w}x{h}");
+            assert!(
+                last.x + last.width <= w && last.y + last.height <= h,
+                "{w}x{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_defaults_keep_a_fixed_height_a_tooltip_and_sizes_only() {
+        let state = MemoryGridState::new();
+        let clock = clock_at(Instant::now(), 0, false);
+        let palette = Palette::default();
+        let grid = state.view(&clock, &palette);
+        assert_eq!(grid.height, Length::Fixed(150.0));
+        assert!(grid.hover_tooltip);
+        assert_eq!(
+            LegendOptions::default(),
+            LegendOptions {
+                percent: false,
+                value: true
+            }
+        );
+    }
+
+    #[test]
+    fn without_the_tooltip_the_cursor_schedules_no_redraw() {
+        let state = MemoryGridState::new();
+        let clock = clock_at(Instant::now(), 0, false);
+        let palette = Palette::default();
+        let grid = state.view(&clock, &palette).hover_tooltip(false);
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(200.0, 80.0));
+        let at = Point::new(50.0, 40.0);
+        let moved = Event::Mouse(mouse::Event::CursorMoved { position: at });
+        let mut pointer = GridPointer::default();
+        let action = canvas::Program::<()>::update(
+            &grid,
+            &mut pointer,
+            &moved,
+            bounds,
+            Cursor::Available(at),
+        );
+        assert!(action.is_none());
         assert_eq!(pointer.hover, None);
     }
 

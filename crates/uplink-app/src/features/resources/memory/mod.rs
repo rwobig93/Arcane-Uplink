@@ -4,10 +4,10 @@
 //! The process list and the memory breakdown are fetched together on a timer that only runs
 //! while the tab is on screen. The category totals add up to the machine's physical memory.
 
-mod client;
+pub(crate) mod client;
 mod columns;
-mod grid;
-mod model;
+pub(crate) mod grid;
+pub(crate) mod model;
 mod sort;
 
 use std::fmt;

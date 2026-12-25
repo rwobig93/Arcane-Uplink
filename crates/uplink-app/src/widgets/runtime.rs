@@ -15,6 +15,7 @@ use uplink_host::widgets::{WidgetFeed, WidgetFeedHub, WidgetManager};
 
 use super::host::{HostCommand, WidgetsHandle};
 use super::lib::feed::FeedFrame;
+use super::memory_feed::MemoryFeed;
 use super::menu::{confirm_click_through, WidgetMenu};
 use super::window::{
     can_fit_width, chain, creation_settings, destroy, dock_on_current_display, level_for,
@@ -61,6 +62,8 @@ pub struct Runtime {
     network: SharedLiveFeed,
     /// Feed version and home location the map windows last took.
     network_seen: Option<(u64, Option<HomeLocation>)>,
+    /// The one memory poll of all memory grid windows.
+    memory: MemoryFeed,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -90,6 +93,7 @@ impl Runtime {
             refresh_tag: 0,
             network: ctx.network_live.clone(),
             network_seen: None,
+            memory: MemoryFeed::new(ctx.host.clone()),
         }
     }
 
@@ -150,6 +154,7 @@ impl Runtime {
             }
         }
         self.follow_network(ctx);
+        tasks.push(self.follow_memory());
         Task::batch(tasks)
     }
 
@@ -174,6 +179,16 @@ impl Runtime {
         {
             entry.apply_network(&live, seen.1);
         }
+    }
+
+    /// Counts the memory grids showing, so the memory is only asked for while there is one.
+    fn follow_memory(&mut self) -> Task<Message> {
+        let shown = self
+            .windows
+            .values()
+            .filter(|entry| entry.visible && entry.reads_memory())
+            .count();
+        self.memory.follow(shown)
     }
 
     fn apply(
@@ -334,10 +349,19 @@ impl Runtime {
                 .manager()
                 .set_min_size(&config.id, to_min_size(wanted));
         }
-        let settings = creation_settings(&config, level, visible, min_size);
+        let settings = creation_settings(
+            &config,
+            level,
+            visible,
+            min_size,
+            ctx.secondary_transparency,
+        );
         entry.size = settings.size;
         let (window_id, opened) = window::open(settings);
         entry.window = window_id;
+        if entry.reads_memory() {
+            self.memory.opened();
+        }
         // A restored strip may no longer fit the displays it comes back to.
         let fit_width = entry.keep_fit_width(&desktop);
         shell_windows.insert(window_id, WindowKind::Widget(config.id.clone()));
@@ -384,6 +408,14 @@ impl Runtime {
                     entry.feed.reduce(&frame);
                     entry.refresh(unit, &ctx.clock);
                     follow_min_size(&manager, entry);
+                }
+                Task::none()
+            }
+            Message::MemoryPoll => self.memory.request(),
+            Message::MemoryLoaded(reading) => {
+                self.memory.finished();
+                for entry in self.windows.values_mut() {
+                    entry.apply_memory(&reading, &ctx.clock);
                 }
                 Task::none()
             }
@@ -510,19 +542,26 @@ impl Runtime {
     /// "Refresh now": the shared feed re-sends and re-reads for every window, and the asking
     /// widget shows "Refreshed" for a moment.
     fn refresh(&mut self, id: &str) -> Task<Message> {
-        if !self.hub.request_refresh() {
-            return Task::none();
-        }
+        let fed = self.hub.request_refresh();
         let Some(entry) = self.windows.get_mut(id) else {
             return Task::none();
         };
+        let reads_memory = entry.reads_memory();
+        if !fed && !reads_memory {
+            return Task::none();
+        }
         self.refresh_tag += 1;
         let tag = self.refresh_tag;
         entry.show_refreshed(tag);
         let id = id.to_owned();
-        Task::perform(tokio::time::sleep(REFRESHED_FOR), move |()| {
+        let expire = Task::perform(tokio::time::sleep(REFRESHED_FOR), move |()| {
             Message::NoticeExpired(id.clone(), tag)
-        })
+        });
+        if reads_memory {
+            Task::batch([self.memory.request(), expire])
+        } else {
+            expire
+        }
     }
 
     /// Serves a widget's request for a popup or the main window.
@@ -624,6 +663,7 @@ impl Runtime {
             Subscription::run_with(FeedSource(Arc::clone(&self.hub)), feed_frames)
                 .map(Message::Feed),
             event::listen_with(window_event).map(|(id, event)| Message::Window(id, event)),
+            self.memory.subscription(),
         ])
     }
 
@@ -705,6 +745,9 @@ mod tests {
     use uplink_host::widgets::NewWidget;
 
     use super::*;
+    use crate::kit::memory_grid::LegendOptions;
+    use crate::widgets::bodies::memory_grid::{MemoryGridBody, MemoryReading};
+    use crate::widgets::bodies::Body;
 
     fn scratch_ctx(runtime: &tokio::runtime::Runtime, name: &str) -> AppCtx {
         let mut ctx = AppCtx::detached(runtime.handle().clone());
@@ -1042,6 +1085,116 @@ mod tests {
             .problem(&entry.feed)
             .is_some_and(|problem| problem.contains("collector stopped")));
         assert!(plotted(&widgets, &map.id), "the last view stays");
+    }
+
+    fn memory_widget() -> NewWidget {
+        NewWidget {
+            kind: "memory-grid".into(),
+            mode: WidgetMode::AlwaysOnTop,
+            width: 440.0,
+            height: 220.0,
+            min_size: None,
+            settings: json!({ "showPercent": true, "showValue": true }),
+        }
+    }
+
+    fn memory_body<'a>(widgets: &'a Runtime, id: &str) -> &'a MemoryGridBody {
+        match widgets.windows[id].body() {
+            Body::MemoryGrid(body) => body,
+            other => panic!("not a memory body: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn memory_is_asked_for_only_while_a_memory_widget_shows_and_once_for_all_of_them() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let mut ctx = scratch_ctx(&runtime, "memory-demand");
+        let mut widgets = Runtime::new(&ctx);
+        let mut shell = HashMap::new();
+        ctx.widgets.manager().add(full_widget()).unwrap();
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        let _ = widgets.update(Message::MemoryPoll, &mut ctx);
+        assert!(!widgets.memory.polling());
+        assert_eq!(widgets.memory.requests(), 0, "no memory widget, no request");
+
+        let first = ctx.widgets.manager().add(memory_widget()).unwrap();
+        let second = ctx.widgets.manager().add(memory_widget()).unwrap();
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        assert!(widgets.memory.polling());
+        assert_eq!(widgets.memory.requests(), 1, "one request for both");
+        let _ = widgets.update(Message::MemoryPoll, &mut ctx);
+        let _ = widgets.update(Message::Refresh(first.id.clone()), &mut ctx);
+        assert_eq!(widgets.memory.requests(), 1, "never two at once");
+
+        let _ = widgets.update(Message::MemoryLoaded(Err("gone".into())), &mut ctx);
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        assert_eq!(widgets.memory.requests(), 1, "a sync alone asks nothing");
+        let _ = widgets.update(Message::Refresh(second.id.clone()), &mut ctx);
+        assert_eq!(widgets.memory.requests(), 2);
+        let _ = widgets.update(Message::MemoryLoaded(Err("gone".into())), &mut ctx);
+
+        ctx.widgets.manager().set_keep_open(false);
+        ctx.main_visible = true;
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        ctx.main_visible = false;
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        let _ = widgets.update(Message::MemoryPoll, &mut ctx);
+        assert!(!widgets.memory.polling(), "hidden widgets poll nothing");
+        assert_eq!(widgets.memory.requests(), 2);
+
+        ctx.main_visible = true;
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        assert_eq!(widgets.memory.requests(), 3, "shown again, read at once");
+
+        for id in [first.id, second.id] {
+            let _ = widgets.update(Message::Close(id), &mut ctx);
+        }
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        assert!(!widgets.memory.polling());
+    }
+
+    #[test]
+    fn memory_readings_problems_and_settings_reach_an_open_widget() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let mut ctx = scratch_ctx(&runtime, "memory-apply");
+        let mut widgets = Runtime::new(&ctx);
+        let mut shell = HashMap::new();
+        let view = ctx.widgets.manager().add(memory_widget()).unwrap();
+        let _ = widgets.sync(&mut ctx, &mut shell);
+
+        let _ = widgets.update(Message::MemoryLoaded(Err("old service".into())), &mut ctx);
+        let entry = &widgets.windows[&view.id];
+        assert_eq!(entry.body().problem(&entry.feed), Some("old service"));
+        assert!(!memory_body(&widgets, &view.id).loaded());
+
+        let reading = MemoryReading::sample();
+        let _ = widgets.update(Message::MemoryLoaded(Ok(reading)), &mut ctx);
+        let entry = &widgets.windows[&view.id];
+        assert_eq!(entry.body().problem(&entry.feed), None);
+        assert!(memory_body(&widgets, &view.id).loaded());
+
+        let _ = widgets.update(Message::MemoryLoaded(Err("lost".into())), &mut ctx);
+        let entry = &widgets.windows[&view.id];
+        assert_eq!(entry.body().problem(&entry.feed), Some("lost"));
+        assert!(
+            memory_body(&widgets, &view.id).loaded(),
+            "the last grid stays"
+        );
+
+        ctx.widgets
+            .manager()
+            .set_settings(&view.id, json!({ "showPercent": false }))
+            .unwrap();
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        assert_eq!(
+            memory_body(&widgets, &view.id).options(),
+            LegendOptions {
+                percent: false,
+                value: true
+            }
+        );
     }
 
     #[test]

@@ -22,6 +22,7 @@ Layouts:
 | Compact (vertical) | The same values stacked in a narrow column |
 | Gauges | Circular gauges for CPU load, memory and GPU load |
 | Per-core load | A labelled grid of each CPU core's current load |
+| Memory grid | Where RAM goes, as a colour-coded grid with a legend |
 | Network map | A world map of the servers this PC talks to |
 
 Window behavior:
@@ -51,6 +52,22 @@ Tiles stretch to fill their cells. The widget scrolls only when no grid fits. Th
 - **Per-core load:** the cells stretch to fill the widget
 
 Full, Compact (horizontal) and Compact (vertical) set the widget's default size and density when you add it. You can resize it freely afterwards.
+
+## Memory grid widget
+
+The Memory grid widget shows the same grid and seven categories as the [Memory tab](screens.md#memory) on the **Resources** page, with the legend below the grid.
+
+Expand the widget's row on the Widgets page to choose what the legend shows after each name. Both switches are on by default, and with both off the legend shows names only:
+
+- **Show percentage:** the category's share of the total physical memory of this PC. Each share is rounded on its own, so they need not add up to exactly 100%
+- **Show value:** the size of the category, such as 2.0 GiB
+
+Good to know:
+
+- The smallest size is 380 x 150, so it does not fit in a 48 px bar such as a docked strip
+- There are no details on hover. Open the Memory tab for them
+- The widget reads memory every 2 seconds, only while a memory grid widget is shown. All memory grid widgets share one reading. The Memory tab reads separately, so both read while both are shown
+- If memory data is unavailable, the widget keeps the last grid and shows why at the bottom
 
 ## Network map widget
 

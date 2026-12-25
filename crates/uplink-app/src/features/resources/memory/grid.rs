@@ -9,7 +9,7 @@ use crate::theme::color::with_alpha;
 use crate::theme::Palette;
 
 /// Order of the legend and of the squares, from the machine's own memory outwards.
-const ORDER: [MemoryCategory; 7] = [
+pub(crate) const ORDER: [MemoryCategory; 7] = [
     MemoryCategory::Kernel,
     MemoryCategory::System,
     MemoryCategory::Services,

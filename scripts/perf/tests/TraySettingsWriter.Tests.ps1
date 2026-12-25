@@ -58,7 +58,7 @@ Describe "WidgetRunPreflight.FeedRoute" {
 
 Describe "WidgetKindSizes" {
 	It "covers every widget kind the script accepts" {
-		foreach ($kind in @("full", "compact-horizontal", "compact-vertical", "gauges", "per-core")) {
+		foreach ($kind in @("full", "compact-horizontal", "compact-vertical", "gauges", "per-core", "network-map", "memory-grid")) {
 			[WidgetKindSizes]::Sizes.ContainsKey($kind) | Should Be $true
 		}
 	}

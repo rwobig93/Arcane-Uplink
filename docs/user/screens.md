@@ -62,6 +62,8 @@ The Memory tab shows how your RAM is used. A grid of rounded squares fills with 
 
 Hover a square to see its category, size, share of total memory, the number of processes behind it and the three largest contributors. The grid animates as readings change; with Reduced motion on, it updates without animation.
 
+The same grid and legend are available on your desktop as the [Memory grid widget](widgets.md#memory-grid-widget).
+
 The categories add up to your total RAM, so they differ from the "used" figure on the Overview tab. Pages that several processes share are counted once, under Shared/unaccounted, instead of once per process.
 
 The table below lists the same memory by name, largest first, with the columns Name, Category, Memory, % of total and Processes. It shows the 1000 largest processes, and a note says so when more ran. The memory of the rest is counted as Shared/unaccounted. A service too old to report memory shows "Update the service".

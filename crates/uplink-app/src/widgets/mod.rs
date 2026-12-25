@@ -2,9 +2,10 @@
 //!
 //! Each configured widget runs in its own frameless window fed only by the host's widget
 //! broadcast; widget windows never call the agent or open pillar subscriptions themselves.
-//! The network map is the one exception to the broadcast: it draws the Network screen's shared
+//! Two kinds are exceptions to the broadcast. The network map draws the Network screen's shared
 //! live feed ([`crate::features::network::SharedLiveFeed`]), whose one subscription the screen
-//! keeps open while a map shows.
+//! keeps open while a map shows. The memory grid needs the memory breakdown, which the broadcast
+//! does not carry, so [`memory_feed`] polls for it while a memory widget shows.
 //! The host [`uplink_host::widgets::WidgetManager`] owns config, modes and visibility and
 //! drives windows through [`host::QueuedWindowHost`]; [`Runtime`] turns its queued calls into
 //! window tasks after every update.
@@ -12,6 +13,7 @@
 //! - [`kind`]: the widget kinds and their sizes and capabilities.
 //! - [`bodies`]: what each kind draws, plus single-tile previews for the Widgets page.
 //! - [`lib`]: the tile catalogue, seed mapping, preview fixture, feed reducer and budget.
+//! - [`memory_feed`]: the on-demand memory poll shared by all memory widgets.
 //! - [`window`]: one window's settings, layering, geometry and frame.
 //! - [`menu`]: the right-click menu and the click-through confirmation.
 
@@ -20,6 +22,7 @@ pub mod host;
 pub mod kind;
 pub mod layout;
 pub mod lib;
+pub mod memory_feed;
 pub mod menu;
 pub mod runtime;
 pub mod window;
@@ -70,6 +73,10 @@ pub enum Message {
     },
     /// Makes every click-through widget interactive again (the tray's way back).
     ClearClickThrough,
+    /// The memory widgets' timer.
+    MemoryPoll,
+    /// The answer to the one memory request in flight.
+    MemoryLoaded(Result<bodies::memory_grid::MemoryReading, String>),
 }
 
 /// What a widget asks the shell for.

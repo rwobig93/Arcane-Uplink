@@ -28,6 +28,7 @@ use crate::kit::panel::Panel;
 use crate::kit::tooltip::Tooltip;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::{ButtonKind, Palette};
+use crate::widgets::bodies::memory_grid::{MemorySettings, SHOW_PERCENT, SHOW_VALUE};
 use crate::widgets::kind::WidgetKind;
 use crate::widgets::lib::tiles::{tile_label, ChartScale};
 
@@ -223,6 +224,9 @@ pub(super) fn widget_item<'a>(
     if let Some(editor) = tile_editor(state, widget, ctx) {
         body = body.push(editor);
     }
+    if let Some(switches) = memory_switches(widget, p) {
+        body = body.push(switches);
+    }
     let key = row_key(&widget.id);
     let open = ctx.config.ui_state_bool(&key, ROW_DEFAULT_OPEN);
     Collapsible::new(key, open, header, body).view(p, Message::Row)
@@ -362,6 +366,31 @@ fn smooth_animations_toggle<'a>(widget: &WidgetView, p: Palette) -> Element<'a, 
     ]
     .spacing(4)
     .into()
+}
+
+/// The legend switches of the memory grid; `None` for every other kind.
+pub(super) fn memory_switches<'a>(widget: &WidgetView, p: Palette) -> Option<Element<'a, Message>> {
+    if WidgetKind::from_id(&widget.kind) != Some(WidgetKind::MemoryGrid) {
+        return None;
+    }
+    let settings = MemorySettings::parse(&widget.settings);
+    let switch = |label: &'static str, key: &'static str, on: bool| {
+        let id = widget.id.clone();
+        toggler(on)
+            .label(label)
+            .size(18)
+            .text_size(13)
+            .style(p.toggler())
+            .on_toggle(move |on| Message::MemorySwitch(id.clone(), key, on))
+    };
+    Some(
+        column![
+            switch("Show percentage", SHOW_PERCENT, settings.show_percent),
+            switch("Show value", SHOW_VALUE, settings.show_value),
+        ]
+        .spacing(4)
+        .into(),
+    )
 }
 
 const XWAYLAND_TIP: &str = "Widgets can stay on top and be positioned, but fractional scaling may look blurry and input methods may behave differently.";

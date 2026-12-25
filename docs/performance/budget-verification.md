@@ -53,6 +53,7 @@ Measured 2026-09 to 2026-12 on a Windows 11 development machine (Ryzen 9 9950X3D
 | Widget CPU per widget, agent feed, `full` kind | <=1% | 0.47-0.94% in every window mode (N = 1 and 3), after fixing per-point clock reads in the feed update | Pass |
 | Widget private bytes per widget | <=80 MB | about 1-2 MB | Pass |
 | Disk scan throughput and memory | see budgets | Not measured | Harness added later: `Measure-DiskScan.ps1` |
+| Widget CPU and private bytes per widget, `memory-grid` kind | <=1% / <=80 MB | Not measured yet | Run `Measure-WidgetPerf.ps1 -Kind memory-grid` |
 
 Frame pacing on the `tron` theme with effects tier `high` (Overview route, agent attached): p50 15.0 ms, p95 33.6 ms, p99 34.1 ms, max 45.6 ms over 3304 frames. A detached baseline was not taken. Compare p95, p99 and max across runs, not the missed-frame share, which the 1.5x-median rule inflates.
 

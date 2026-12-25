@@ -6,7 +6,9 @@ use iced::Size;
 use serde_json::{json, Value};
 
 use super::bodies::strip::StripSpec;
-use super::bodies::{compact_horizontal, compact_vertical, full, gauges, network_map, per_core};
+use super::bodies::{
+    compact_horizontal, compact_vertical, full, gauges, memory_grid, network_map, per_core,
+};
 use super::layout::floored;
 
 /// Width of a strip tile preview in the picker: room for the label and value over a sparkline.
@@ -36,17 +38,19 @@ pub enum WidgetKind {
     CompactVertical,
     Gauges,
     PerCore,
+    MemoryGrid,
     NetworkMap,
 }
 
 impl WidgetKind {
     /// Picker order: by `order`, then label.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Full,
         Self::CompactHorizontal,
         Self::CompactVertical,
         Self::PerCore,
         Self::Gauges,
+        Self::MemoryGrid,
         Self::NetworkMap,
     ];
 
@@ -58,6 +62,7 @@ impl WidgetKind {
             Self::CompactVertical => "compact-vertical",
             Self::Gauges => "gauges",
             Self::PerCore => "per-core",
+            Self::MemoryGrid => "memory-grid",
             Self::NetworkMap => "network-map",
         }
     }
@@ -73,6 +78,7 @@ impl WidgetKind {
             Self::CompactVertical => "Compact (vertical)",
             Self::Gauges => "Gauges",
             Self::PerCore => "Per-core load",
+            Self::MemoryGrid => "Memory grid",
             Self::NetworkMap => "Network map",
         }
     }
@@ -84,6 +90,7 @@ impl WidgetKind {
             Self::CompactVertical => "The same values stacked in a narrow column",
             Self::Gauges => "Circular gauges for CPU load, memory and GPU load",
             Self::PerCore => "A labelled grid of each CPU core's current load",
+            Self::MemoryGrid => "Where RAM goes, as a colour-coded grid with a legend",
             Self::NetworkMap => "A world map of the servers this PC talks to",
         }
     }
@@ -95,6 +102,7 @@ impl WidgetKind {
             Self::CompactHorizontal => 110,
             Self::CompactVertical | Self::PerCore => 120,
             Self::Gauges => 130,
+            Self::MemoryGrid => 135,
             Self::NetworkMap => 140,
         }
     }
@@ -108,6 +116,7 @@ impl WidgetKind {
             Self::CompactVertical => compact_vertical::MIN_SIZE,
             Self::Gauges => gauges::MIN_SIZE,
             Self::PerCore => per_core::MIN_SIZE,
+            Self::MemoryGrid => memory_grid::MIN_SIZE,
             Self::NetworkMap => network_map::MIN_SIZE,
         })
     }
@@ -119,6 +128,7 @@ impl WidgetKind {
             Self::CompactHorizontal => compact_horizontal::DEFAULT_SIZE,
             Self::CompactVertical => compact_vertical::DEFAULT_SIZE,
             Self::NetworkMap => network_map::DEFAULT_SIZE,
+            Self::MemoryGrid => memory_grid::DEFAULT_SIZE,
             Self::Gauges | Self::PerCore => self.min_size(),
         }
     }
@@ -136,6 +146,7 @@ impl WidgetKind {
     pub fn default_settings(self) -> Value {
         match self {
             Self::PerCore | Self::NetworkMap => Value::Null,
+            Self::MemoryGrid => memory_grid::MemorySettings::default().to_value(),
             _ => json!({ "tiles": null }),
         }
     }
@@ -154,7 +165,7 @@ impl WidgetKind {
                 chart_scale_applies: false,
                 preview_size: Size::new(gauges::GAUGE_SIZE, gauges::GAUGE_SIZE),
             }),
-            Self::PerCore | Self::NetworkMap => None,
+            Self::PerCore | Self::MemoryGrid | Self::NetworkMap => None,
         };
         Capabilities { tile_picker }
     }
@@ -165,7 +176,7 @@ impl WidgetKind {
             Self::Full => Some(full::SPEC),
             Self::CompactHorizontal => Some(compact_horizontal::SPEC),
             Self::CompactVertical => Some(compact_vertical::SPEC),
-            Self::Gauges | Self::PerCore | Self::NetworkMap => None,
+            Self::Gauges | Self::PerCore | Self::MemoryGrid | Self::NetworkMap => None,
         }
     }
 
@@ -257,6 +268,21 @@ mod tests {
         assert!(map.strip().is_none());
         assert!(!map.expands_to_display_width());
         assert_eq!(WidgetKind::ALL.last(), Some(&map));
+    }
+
+    #[test]
+    fn the_memory_grid_is_a_plain_kind_with_both_legend_options_on() {
+        let kind = WidgetKind::from_id("memory-grid").expect("known");
+        assert_eq!(kind, WidgetKind::MemoryGrid);
+        assert_eq!(kind.label(), "Memory grid");
+        assert_eq!(
+            kind.default_settings(),
+            json!({ "showPercent": true, "showValue": true })
+        );
+        assert!(kind.capabilities().tile_picker.is_none());
+        assert!(kind.strip().is_none());
+        assert!(!kind.expands_to_display_width());
+        assert_eq!(kind.default_size(), memory_grid::DEFAULT_SIZE);
     }
 
     #[test]

@@ -24,6 +24,7 @@ use crate::kit::collapsible::UiStateToggle;
 use crate::kit::color_picker::{ColorPickerEvent, ColorPickerOutput, ColorPickerState};
 use crate::motion::Animate;
 use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::widgets::bodies::memory_grid::MemorySettings;
 use crate::widgets::bodies::TilePreview;
 use crate::widgets::kind::WidgetKind;
 use crate::widgets::lib::example_snapshot::example_snapshot_for_tile;
@@ -68,6 +69,8 @@ pub enum Message {
     SetMode(String, WidgetMode),
     SetClickThrough(String, bool),
     SetSmoothAnimations(String, bool),
+    /// A legend switch of a memory grid: `(widget, settings key, on)`.
+    MemorySwitch(String, &'static str, bool),
     /// The display a docked widget spans; `None` for the main display.
     SetMonitor(String, Option<String>),
     /// Edits the draft name of a widget's rename field.
@@ -209,6 +212,18 @@ impl State {
                     .set_smooth_animations(&id, enabled)
                     .map(|_| ());
                 self.finish(result, ctx);
+            }
+            Message::MemorySwitch(id, key, on) => {
+                let stored = self.overview.widgets.iter().find(|w| w.id == id);
+                if let Some(widget) = stored {
+                    let settings = MemorySettings::switched(&widget.settings, key, on);
+                    let result = ctx
+                        .widgets
+                        .manager()
+                        .set_settings(&id, settings)
+                        .map(|_| ());
+                    self.finish(result, ctx);
+                }
             }
             Message::SetMonitor(id, monitor) => {
                 let result = ctx.widgets.manager().set_monitor(&id, monitor).map(|_| ());
@@ -566,6 +581,60 @@ mod tests {
         assert_eq!(toasts[0].kind, ToastOptions::error("").kind);
         assert_eq!(toasts[0].message, "disk full");
     }
+    #[test]
+    fn only_the_memory_grid_has_legend_switches_and_each_saves_its_own_key() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut ctx, mut state) = page(&runtime, "memory-switches");
+        let _ = state.update(Message::PickMode(WidgetMode::Window), &mut ctx);
+        for kind in WidgetKind::ALL {
+            let _ = state.update(Message::PickKind(kind), &mut ctx);
+            let _ = state.update(Message::Add, &mut ctx);
+        }
+        let p = ctx.palette();
+        for widget in &state.overview.widgets {
+            assert_eq!(
+                view::memory_switches(widget, p).is_some(),
+                widget.kind == "memory-grid",
+                "{}",
+                widget.kind
+            );
+        }
+
+        let id = state
+            .overview
+            .widgets
+            .iter()
+            .find(|w| w.kind == "memory-grid")
+            .unwrap()
+            .id
+            .clone();
+        let stored = |ctx: &AppCtx| ctx.widgets.manager().view(&id).unwrap().settings;
+        ctx.widgets
+            .manager()
+            .set_settings(
+                &id,
+                json!({ "showPercent": true, "showValue": true, "later": 1 }),
+            )
+            .unwrap();
+        let _ = state.update(Message::Poll, &mut ctx);
+        let _ = state.update(
+            Message::MemorySwitch(id.clone(), "showPercent", false),
+            &mut ctx,
+        );
+        assert_eq!(
+            stored(&ctx),
+            json!({ "showPercent": false, "showValue": true, "later": 1 })
+        );
+        let _ = state.update(
+            Message::MemorySwitch(id.clone(), "showValue", false),
+            &mut ctx,
+        );
+        assert_eq!(
+            stored(&ctx),
+            json!({ "showPercent": false, "showValue": false, "later": 1 })
+        );
+    }
+
     #[test]
     fn adding_a_widget_lists_it_with_the_chosen_kind_and_mode() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
