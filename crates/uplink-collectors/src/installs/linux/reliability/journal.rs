@@ -343,9 +343,7 @@ fn unit_failure(entry: &JournalEntry) -> Option<ReliabilityEvent> {
     event.message = entry.field("MESSAGE");
     insert(&mut event.details, "Unit", Some(unit));
     insert(&mut event.details, "Result", result);
-    if entry.field("USER_UNIT").is_some() {
-        insert(&mut event.details, "User id", entry.field("_UID"));
-    }
+    mark_user_unit(entry, &mut event);
     Some(event)
 }
 
@@ -361,7 +359,16 @@ fn oomd_kill(entry: &JournalEntry) -> Option<ReliabilityEvent> {
     event.message = entry.field("MESSAGE");
     insert(&mut event.details, "Unit", Some(unit));
     insert(&mut event.details, "Reason", entry.field("REASON"));
+    mark_user_unit(entry, &mut event);
     Some(event)
+}
+
+/// The owner is kept for user units only: it is how the UI tells them from system units, whose
+/// journal entries are looked up differently.
+fn mark_user_unit(entry: &JournalEntry, event: &mut ReliabilityEvent) {
+    if entry.field("USER_UNIT").is_some() {
+        insert(&mut event.details, "User id", entry.field("_UID"));
+    }
 }
 
 fn classify_kernel(entry: &JournalEntry) -> Option<JournalRecord> {
@@ -550,6 +557,20 @@ mod tests {
             batch.cursor.as_deref(),
             Some("s=6c3e0b1a;i=2a05;b=3f1c9a7e2b5d4c6e8f0a1b2c3d4e5f60;m=6a00000;t=643a8b2000000;x=5")
         );
+    }
+
+    #[test]
+    fn oomd_kills_keep_the_owner_of_user_units_only() {
+        let line = |unit_field: &str| {
+            format!(
+                r#"{{"__CURSOR":"c","__REALTIME_TIMESTAMP":"1765000000000000","_UID":"1000","MESSAGE_ID":"{}","{unit_field}":"app.service"}}"#,
+                message_id::UNIT_OOMD_KILL
+            )
+        };
+        let user = JournalReliability::parse_line(&line("USER_UNIT")).unwrap();
+        assert_eq!(user.details["User id"], "1000");
+        let system = JournalReliability::parse_line(&line("UNIT")).unwrap();
+        assert!(!system.details.contains_key("User id"));
     }
 
     #[test]

@@ -42,17 +42,46 @@ pub fn event_viewer_path(event: &ReliabilityEvent) -> String {
     path
 }
 
-/// A `journalctl` command that shows the journal around the record.
+/// Lines shown from the end of a boot that stopped without a clean shutdown.
+const BOOT_TAIL_LINES: u32 = 200;
+
+/// A `journalctl` command that finds the record's entries in the journal.
 pub fn journalctl_command(event: &ReliabilityEvent) -> String {
+    let shutdown = event.kind == ReliabilityKind::UnexpectedShutdown;
+    // The end of the boot that stopped says more than the minute around its last entry.
+    if let Some(boot) = shutdown.then(|| boot_id(event)).flatten() {
+        return format!(
+            "journalctl --utc --no-pager -b {} -n {BOOT_TAIL_LINES}",
+            quote(boot)
+        );
+    }
     let secs = event.ts_unix_ms.div_euclid(1000);
     let mut command = format!(
         "journalctl --utc --no-pager --since {} --until {}",
         quote(&utc_stamp(secs - JOURNAL_WINDOW_SECS)),
         quote(&utc_stamp(secs + JOURNAL_WINDOW_SECS)),
     );
+    if shutdown {
+        return command;
+    }
     let unit = event.details.get("Unit").filter(|u| !u.is_empty());
-    if let Some(unit) = unit {
-        command.push_str(&format!(" -u {}", quote(unit)));
+    // A desktop app's unit is the whole user manager, and the core dump record is written by
+    // systemd-coredump, so only the two process id fields find both sides of a crash.
+    let pid = (event.kind == ReliabilityKind::Crash)
+        .then(|| process_id(event))
+        .flatten();
+    if let Some(pid) = pid {
+        command.push_str(&format!(
+            " {} + {}",
+            quote(&format!("_PID={pid}")),
+            quote(&format!("COREDUMP_PID={pid}"))
+        ));
+    } else if let Some(unit) = unit {
+        // `-u` never matches units of a user manager.
+        let user_unit = matches!(event.provider.as_str(), "systemd" | "systemd-oomd")
+            && event.details.contains_key("User id");
+        let option = if user_unit { "--user-unit" } else { "-u" };
+        command.push_str(&format!(" {option} {}", quote(unit)));
     } else if matches!(event.kind, ReliabilityKind::Crash | ReliabilityKind::Hang)
         && !event.app_name.is_empty()
     {
@@ -63,15 +92,24 @@ pub fn journalctl_command(event: &ReliabilityEvent) -> String {
     command
 }
 
+/// The record's process id, only when it is purely numeric.
+fn process_id(event: &ReliabilityEvent) -> Option<&str> {
+    let pid = event.details.get("Process id")?.trim();
+    (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())).then_some(pid)
+}
+
+/// The record's boot id, only when it has the 32 hex digit form `-b` accepts.
+fn boot_id(event: &ReliabilityEvent) -> Option<&str> {
+    let id = event.details.get("Boot id")?;
+    (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
+}
+
 /// `coredumpctl info <pid>` for a journal record of a crashed process. Only a purely numeric
 /// process id is used, so the command can never carry anything else.
 pub fn coredumpctl_command(event: &ReliabilityEvent) -> Option<String> {
-    let pid = event.details.get("Process id")?.trim();
-    (is_journal_record(event)
-        && !pid.is_empty()
-        && pid.bytes().all(|b| b.is_ascii_digit())
-        && event.details.contains_key("Signal"))
-    .then(|| format!("coredumpctl info {pid}"))
+    let pid = process_id(event)?;
+    (is_journal_record(event) && event.details.contains_key("Signal"))
+        .then(|| format!("coredumpctl info {pid}"))
 }
 
 /// One POSIX shell token: single quoted, control characters dropped, embedded quotes escaped.
@@ -80,11 +118,12 @@ fn quote(value: &str) -> String {
     format!("'{}'", clean.replace('\'', r"'\''"))
 }
 
+/// journalctl reads a time without a zone as local time, so the zone is spelled out.
 fn utc_stamp(secs: i64) -> String {
     let at =
         time::OffsetDateTime::from_unix_timestamp(secs).unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
     format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
         at.year(),
         u8::from(at.month()),
         at.day(),
@@ -127,25 +166,95 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_command_covers_a_window_around_the_record() {
+    const WINDOW: &str = "journalctl --utc --no-pager --since '2023-11-14 22:12:20 UTC' --until '2023-11-14 22:14:20 UTC'";
+    const BOOT: &str = "3f1c9a7e2b5d4c6e8f0a1b2c3d4e5f60";
+
+    fn journal_event(
+        kind: ReliabilityKind,
+        provider: &str,
+        details: &[(&str, &str)],
+    ) -> ReliabilityEvent {
         let mut event = reliability(1_700_000_000_000);
-        event.kind = ReliabilityKind::ServiceFailure;
-        event.provider = "systemd".into();
-        event.details.insert("Unit".into(), "backup.service".into());
+        event.kind = kind;
+        event.provider = provider.into();
+        for (key, value) in details {
+            event.details.insert((*key).into(), (*value).into());
+        }
+        event
+    }
+
+    #[test]
+    fn unit_records_filter_on_the_unit_of_the_right_manager() {
+        for (kind, provider) in [
+            (ReliabilityKind::ServiceFailure, "systemd"),
+            (ReliabilityKind::OutOfMemory, "systemd"),
+            (ReliabilityKind::OutOfMemory, "systemd-oomd"),
+        ] {
+            let mut event = journal_event(kind, provider, &[("Unit", "backup.service")]);
+            assert_eq!(
+                journalctl_command(&event),
+                format!("{WINDOW} -u 'backup.service'")
+            );
+            event.details.insert("User id".into(), "1000".into());
+            assert_eq!(
+                journalctl_command(&event),
+                format!("{WINDOW} --user-unit 'backup.service'")
+            );
+        }
+    }
+
+    #[test]
+    fn a_crash_with_a_process_id_matches_the_process_and_its_core_dump() {
+        let mut event = journal_event(
+            ReliabilityKind::Crash,
+            "systemd-coredump",
+            &[
+                ("Unit", "user@1000.service"),
+                ("User id", "1000"),
+                ("Process id", "4242"),
+            ],
+        );
         assert_eq!(
             journalctl_command(&event),
-            "journalctl --utc --no-pager --since '2023-11-14 22:12:20' --until '2023-11-14 22:14:20' -u 'backup.service'"
+            format!("{WINDOW} '_PID=4242' + 'COREDUMP_PID=4242'")
+        );
+        event.details.insert("Process id".into(), "42; rm".into());
+        assert_eq!(
+            journalctl_command(&event),
+            format!("{WINDOW} -u 'user@1000.service'")
+        );
+        event.details.remove("Unit");
+        assert_eq!(
+            journalctl_command(&event),
+            format!("{WINDOW} '_COMM=Widget'")
         );
     }
 
     #[test]
-    fn a_crash_filters_on_the_process_name_and_others_on_the_provider() {
-        let mut event = reliability(0);
-        assert!(journalctl_command(&event).ends_with(" '_COMM=Widget'"));
-        event.kind = ReliabilityKind::SystemCrash;
-        event.provider = "kernel".into();
-        assert!(journalctl_command(&event).ends_with(" -t 'kernel'"));
+    fn kernel_records_filter_on_the_identifier() {
+        for kind in [ReliabilityKind::SystemCrash, ReliabilityKind::OutOfMemory] {
+            let event = journal_event(kind, "kernel", &[("Process id", "77")]);
+            assert_eq!(journalctl_command(&event), format!("{WINDOW} -t 'kernel'"));
+        }
+    }
+
+    #[test]
+    fn an_unexpected_shutdown_shows_the_end_of_the_boot_that_stopped() {
+        let mut event = journal_event(
+            ReliabilityKind::UnexpectedShutdown,
+            "systemd-journald",
+            &[("Boot id", BOOT)],
+        );
+        assert_eq!(
+            journalctl_command(&event),
+            format!("journalctl --utc --no-pager -b '{BOOT}' -n 200")
+        );
+        for bad in ["abc", "3f1c9a7e2b5d4c6e8f0a1b2c3d4e5f6g"] {
+            event.details.insert("Boot id".into(), bad.into());
+            assert_eq!(journalctl_command(&event), WINDOW);
+        }
+        event.details.remove("Boot id");
+        assert_eq!(journalctl_command(&event), WINDOW);
     }
 
     #[test]
