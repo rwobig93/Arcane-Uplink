@@ -3,7 +3,8 @@
 
 use std::collections::HashMap;
 
-use iced::widget::{column, container, row, space, text};
+use iced::widget::text::Wrapping;
+use iced::widget::{column, container, row, space, text, Row};
 use iced::{Alignment, Background, Border, Element, Font, Length};
 use time::UtcOffset;
 use uplink_host::shell_actions::UrlBuilder;
@@ -327,8 +328,15 @@ pub fn view<'a>(
             let sections = reliability_sections(event);
             body = body
                 .push(
-                    Section::new("What happened", text(sections.hint).size(13).color(p.text))
-                        .view(p),
+                    Section::new(
+                        "What happened",
+                        text(sections.hint)
+                            .size(13)
+                            .color(p.text)
+                            .width(Length::Fill)
+                            .wrapping(Wrapping::WordOrGlyph),
+                    )
+                    .view(p),
                 )
                 .push(Section::new("Summary", field_rows(sections.summary.clone(), p)).view(p));
             if let Some(cause) = &sections.likely_cause {
@@ -384,6 +392,7 @@ fn command_line<'a>(command: &str, copy: Message, p: Palette) -> Element<'a, Mes
                 .font(Font::MONOSPACE)
                 .size(13)
                 .color(p.text)
+                .wrapping(Wrapping::WordOrGlyph)
         )
         .padding([6, 10])
         .width(Length::Fill)
@@ -423,9 +432,7 @@ fn lookup<'a>(
     }
 
     let actions = detail.actions();
-    let mut buttons = row![space().width(LABEL_WIDTH + COLUMN_GAP)]
-        .spacing(8)
-        .align_y(Alignment::Center);
+    let mut buttons = Row::new().spacing(8).align_y(Alignment::Center);
     let mut any = false;
     if actions.event_viewer.is_some() {
         any = true;
@@ -459,7 +466,8 @@ fn lookup<'a>(
         });
     }
     if any {
-        list = list.push(buttons);
+        // Indented to the value column, including for buttons that wrap onto a further line.
+        list = list.push(row![space().width(LABEL_WIDTH + COLUMN_GAP), buttons.wrap()].spacing(8));
     }
     list.into()
 }
@@ -505,6 +513,7 @@ mod tests {
 
     use super::*;
     use crate::features::installs::lib::fixtures::{event, package, reliability};
+    use crate::kit::modal::test_layout::{height_of, unbroken};
     use uplink_proto::installs::PackageRecord;
 
     fn value(detail: &Detail, label: &str) -> Option<String> {
@@ -718,6 +727,17 @@ mod tests {
         let detail = Detail::Reliability(event);
         assert_eq!(detail.search_query(), None);
         assert!(!detail.copy_text().contains("Likely cause:"));
+    }
+
+    #[test]
+    fn a_command_without_spaces_wraps_beside_its_copy_button() {
+        let height = |command: &str| {
+            height_of(
+                command_line(command, Message::CopyCommand, Palette::default()),
+                500.0,
+            )
+        };
+        assert!(height(&unbroken()) > 1.5 * height("a"));
     }
 
     #[test]

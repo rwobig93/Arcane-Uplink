@@ -1,6 +1,7 @@
 //! Label and value rows for detail dialogs, usually placed inside a `Section`.
 
-use iced::widget::{column, row, text};
+use iced::widget::text::Wrapping;
+use iced::widget::{column, row, text, Text};
 use iced::{Alignment, Element, Length};
 
 use crate::theme::Palette;
@@ -58,7 +59,7 @@ impl FieldList {
                     .size(13)
                     .color(p.text_secondary)
                     .width(LABEL_WIDTH),
-                text(value).size(13).color(p.text).width(Length::Fill),
+                value_text(value, p),
             ]
             .spacing(COLUMN_GAP)
             .align_y(Alignment::Center);
@@ -69,6 +70,15 @@ impl FieldList {
         }
         list.into()
     }
+}
+
+/// A value wraps inside unbroken paths and hashes instead of running past its section.
+fn value_text<'a>(value: String, p: Palette) -> Text<'a> {
+    text(value)
+        .size(13)
+        .color(p.text)
+        .width(Length::Fill)
+        .wrapping(Wrapping::WordOrGlyph)
 }
 
 /// One label and value row.
@@ -82,10 +92,7 @@ pub fn field_row<'a, M: 'a>(
             .size(13)
             .color(p.text_secondary)
             .width(LABEL_WIDTH),
-        text(value.into())
-            .size(13)
-            .color(p.text)
-            .width(Length::Fill),
+        value_text(value.into(), p),
     ]
     .spacing(COLUMN_GAP)
     .into()
@@ -94,6 +101,19 @@ pub fn field_row<'a, M: 'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kit::modal::test_layout::{height_of, unbroken};
+
+    #[test]
+    fn a_value_without_spaces_wraps_in_both_row_kinds() {
+        let p = Palette::default();
+        let row = |value: String| field_row::<()>("Path", value, p);
+        assert!(height_of(row(unbroken()), 500.0) > 1.5 * height_of(row("a".into()), 500.0));
+
+        let list = |value: String| {
+            FieldList::new([("Path", value)]).view_with::<()>(p, |_| vec![text("x").into()])
+        };
+        assert!(height_of(list(unbroken()), 500.0) > 1.5 * height_of(list("a".into()), 500.0));
+    }
 
     #[test]
     fn one_row_is_kept_per_pair() {

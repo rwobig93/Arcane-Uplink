@@ -328,10 +328,23 @@ pub fn view<'a>(
     p: Palette,
 ) -> Element<'a, Message> {
     let mut body = column![header(record, p)].spacing(12);
-    body = body.push(text(&record.summary).size(14).color(p.text));
+    body = body.push(
+        text(&record.summary)
+            .size(14)
+            .color(p.text)
+            .wrapping(text::Wrapping::WordOrGlyph),
+    );
     if let Some(details) = record.details.as_deref().filter(|d| !d.trim().is_empty()) {
-        body =
-            body.push(Section::new("Details", text(details.trim()).size(13).color(p.text)).view(p));
+        body = body.push(
+            Section::new(
+                "Details",
+                text(details.trim())
+                    .size(13)
+                    .color(p.text)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            )
+            .view(p),
+        );
     }
     let rows = fields::rows(record);
     if !rows.is_empty() {

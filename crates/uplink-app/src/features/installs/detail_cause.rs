@@ -1,7 +1,8 @@
 //! The "Likely cause" section of the reliability dialog: headline, explanation, numbered steps,
 //! a confidence badge and the button that searches the web for the cause.
 
-use iced::widget::{column, row, space, text};
+use iced::widget::text::Wrapping;
+use iced::widget::{column, row, space, text, Column, Text};
 use iced::{Alignment, Element, Length};
 use uplink_host::shell_actions::{LookupLink, UrlBuilder};
 
@@ -45,6 +46,14 @@ impl<'a> CauseSection<'a> {
     }
 
     pub fn view<'b>(&self, p: Palette) -> Element<'b, Message> {
+        let body = self
+            .findings(p)
+            .push(row![space().width(Length::Fill), self.search_button(p)]);
+        Section::new("Likely cause", body).view(p)
+    }
+
+    /// Everything above the search button.
+    fn findings<'b>(&self, p: Palette) -> Column<'b, Message> {
         let cause = self.cause;
         let mut steps = column![].spacing(2);
         for (index, step) in cause.steps.iter().enumerate() {
@@ -54,26 +63,24 @@ impl<'a> CauseSection<'a> {
                         .size(13)
                         .color(p.text_muted)
                         .width(20),
-                    text(step.clone()).size(13).color(p.text),
+                    wrapped(step, 13.0, p),
                 ]
                 .spacing(4),
             );
         }
-        let mut body = column![
+        column![
             row![
                 Badge::new(cause.confidence.label())
                     .tone(cause.confidence.tone())
                     .view(p),
-                text(cause.headline.clone()).size(14).color(p.text),
+                wrapped(&cause.headline, 14.0, p),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
-            text(cause.explanation.clone()).size(13).color(p.text),
+            wrapped(&cause.explanation, 13.0, p),
             steps,
         ]
-        .spacing(8);
-        body = body.push(row![space().width(Length::Fill), self.search_button(p)]);
-        Section::new("Likely cause", body).view(p)
+        .spacing(8)
     }
 
     fn search_button<'b>(&self, p: Palette) -> Element<'b, Message> {
@@ -92,12 +99,22 @@ impl<'a> CauseSection<'a> {
     }
 }
 
+/// Cause text quotes module names and paths, so it wraps inside them too.
+fn wrapped<'a>(content: &str, size: f32, p: Palette) -> Text<'a> {
+    text(content.to_owned())
+        .size(size)
+        .color(p.text)
+        .width(Length::Fill)
+        .wrapping(Wrapping::WordOrGlyph)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
     use crate::features::installs::lib::fixtures::reliability;
+    use crate::kit::modal::test_layout::{height_of, unbroken};
     use uplink_core::LookupProviders;
 
     fn crash() -> uplink_proto::installs::ReliabilityEvent {
@@ -110,6 +127,29 @@ mod tests {
             ("Process id".into(), "0x95c".into()),
         ]);
         crash
+    }
+
+    #[test]
+    fn a_headline_explanation_and_step_without_spaces_wrap() {
+        let urls = UrlBuilder::new(&LookupProviders::default());
+        let height = |cause: &LikelyCause| {
+            let findings = CauseSection::new(cause, &urls).findings(Palette::default());
+            height_of(findings.into(), 500.0)
+        };
+        let mut short = LikelyCause::for_event(&crash()).expect("a cause");
+        short.headline = "a".into();
+        short.explanation = "a".into();
+        short.steps = vec!["a".into()];
+        let base = height(&short);
+        for field in 0..3 {
+            let mut long = short.clone();
+            match field {
+                0 => long.headline = unbroken(),
+                1 => long.explanation = unbroken(),
+                _ => long.steps = vec![unbroken()],
+            }
+            assert!(height(&long) > base + 13.0, "field {field}");
+        }
     }
 
     #[test]

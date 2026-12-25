@@ -5,15 +5,24 @@
 //! delivered by the owner (see [`is_escape`]) because iced widgets receive keys only through
 //! subscriptions or focus.
 
+use iced::advanced::text::{Paragraph as _, Renderer as TextRenderer, Text};
+use iced::advanced::widget::{tree, Tree, Widget};
+use iced::advanced::{layout, mouse, renderer};
 use iced::keyboard::key::Named;
 use iced::keyboard::Key;
 use iced::widget::scrollable::{Direction, Scrollbar};
+use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::{column, container, mouse_area, opaque, row, scrollable, space, stack, text};
-use iced::{Alignment, Background, Border, Element, Length, Size, Theme};
+use iced::{
+    alignment, Alignment, Background, Border, Color, Element, Length, Pixels, Rectangle, Size,
+    Theme,
+};
 
+use crate::format::text::truncate_chars;
 use crate::kit::focus_button::{focus_button, inert};
 use crate::kit::focus_reveal::MODAL_BODY;
 use crate::kit::scroll::GUTTER;
+use crate::kit::tooltip::{Position, Tooltip};
 use crate::theme::style::glow_shadow;
 use crate::theme::Palette;
 
@@ -100,8 +109,15 @@ const PANEL_PADDING: f32 = 22.0;
 const SECTION_SPACING: f32 = 14.0;
 /// Scrim margin around a panel whose window width is known (see [`panel_sizing`]).
 const SIZED_MARGIN: f32 = 24.0;
-/// Title row height: the 18 px title and the close button.
-const HEADER_HEIGHT: f32 = 32.0;
+const TITLE_SIZE: f32 = 18.0;
+/// A longer title is cut with an ellipsis so it cannot push the footer out of the window.
+const TITLE_LINES: f32 = 2.0;
+/// Titles beyond this many characters can be cut in the narrowest dialog, so they get a tooltip.
+const TITLE_TOOLTIP_CHARS: usize = 40;
+/// Longest run without a space that fits one line of the tooltip bubble, which wraps by word only.
+const TOOLTIP_RUN: usize = 28;
+/// Title row height: two lines of the title, rounded up.
+const HEADER_HEIGHT: f32 = 47.0;
 /// Button row height of a footer.
 const FOOTER_HEIGHT: f32 = 40.0;
 /// A capped body never gets smaller than this, so it stays usable in very short windows.
@@ -137,6 +153,132 @@ fn divider<'a, M: 'a>(p: Palette) -> Element<'a, M> {
             ..container::Style::default()
         })
         .into()
+}
+
+/// The dialog title: fills the header beside the close button, wraps inside unbroken names and
+/// ends in an ellipsis after [`TITLE_LINES`] lines. Measured at layout time because only then are
+/// the available width and the renderer's font known.
+struct Title {
+    title: String,
+    color: Color,
+}
+
+type Paragraph = <iced::Renderer as TextRenderer>::Paragraph;
+
+impl Title {
+    fn paragraph(content: &str, width: f32, renderer: &iced::Renderer) -> Paragraph {
+        Paragraph::with_text(Text {
+            content,
+            bounds: Size::new(width, f32::INFINITY),
+            size: Pixels(TITLE_SIZE),
+            line_height: LineHeight::default(),
+            font: renderer.default_font(),
+            align_x: iced::advanced::text::Alignment::Default,
+            align_y: alignment::Vertical::Top,
+            shaping: iced::advanced::text::Shaping::Auto,
+            wrapping: Wrapping::WordOrGlyph,
+        })
+    }
+
+    /// The whole title, or the longest start of it that fits with an ellipsis.
+    fn clamped(&self, width: f32, renderer: &iced::Renderer) -> Paragraph {
+        let line = LineHeight::default().to_absolute(Pixels(TITLE_SIZE)).0;
+        let fits = |p: &Paragraph| p.min_height() <= TITLE_LINES * line + 0.5;
+        let whole = Self::paragraph(&self.title, width, renderer);
+        if fits(&whole) {
+            return whole;
+        }
+        let (mut low, mut high) = (1, self.title.chars().count());
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            if fits(&Self::paragraph(
+                &truncate_chars(&self.title, mid),
+                width,
+                renderer,
+            )) {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        Self::paragraph(&truncate_chars(&self.title, low), width, renderer)
+    }
+}
+
+impl<M> Widget<M, Theme, iced::Renderer> for Title {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Paragraph>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(Paragraph::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Shrink)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let width = limits.max().width;
+        let paragraph = self.clamped(width, renderer);
+        let height = paragraph.min_height();
+        *tree.state.downcast_mut::<Paragraph>() = paragraph;
+        layout::Node::new(limits.resolve(Length::Fill, Length::Shrink, Size::new(width, height)))
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: layout::Layout<'_>,
+        _cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        renderer.fill_paragraph(
+            tree.state.downcast_ref::<Paragraph>(),
+            layout.position(),
+            self.color,
+            *viewport,
+        );
+    }
+}
+
+/// Adds line breaks inside long runs without spaces so the tooltip bubble does not overflow.
+fn breakable(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut run = 0;
+    for c in label.chars() {
+        if c.is_whitespace() {
+            run = 0;
+        } else if run == TOOLTIP_RUN {
+            out.push('\n');
+            run = 1;
+        } else {
+            run += 1;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn title_view<'a, M: 'a>(title: &str, p: Palette) -> Element<'a, M> {
+    let text = Element::new(Title {
+        title: title.to_owned(),
+        color: p.text,
+    });
+    if title.chars().count() <= TITLE_TOOLTIP_CHARS {
+        return text;
+    }
+    Tooltip::new(text, breakable(title))
+        .position(Position::Bottom)
+        .view(p)
 }
 
 pub struct Modal<'a, M> {
@@ -246,9 +388,10 @@ impl<'a, M: Clone + 'a> Modal<'a, M> {
         if self.title.is_some() || self.dismissible {
             let mut header = row![].align_y(Alignment::Center);
             if let Some(title) = &self.title {
-                header = header.push(text(title.clone()).size(18).color(p.text));
+                header = header.push(title_view(title, p));
+            } else {
+                header = header.push(space().width(Length::Fill));
             }
-            header = header.push(space().width(Length::Fill));
             if let Some(close) = self.dismiss_message(DismissSource::CloseButton) {
                 header = header.push(
                     focus_button(p, text("\u{00d7}").size(18).color(p.text_secondary))
@@ -314,9 +457,103 @@ impl<'a, M: Clone + 'a> Modal<'a, M> {
     }
 }
 
+/// Real text layout for tests; the null renderer measures all text as zero.
+#[cfg(test)]
+pub(crate) mod test_layout {
+    use std::borrow::Cow;
+
+    use iced::advanced::graphics::text::font_system;
+    use iced::advanced::layout::{Limits, Node};
+    use iced::advanced::renderer::Headless;
+    use iced::advanced::widget::Tree;
+    use iced::{Element, Pixels, Size};
+
+    use crate::theme::fonts;
+
+    /// A 200-character value with nowhere for word wrapping to break.
+    pub(crate) fn unbroken() -> String {
+        "abcdefghij".repeat(20)
+    }
+
+    /// Lays `element` out within `width` by `height` on the software renderer.
+    pub(crate) fn lay_out<M>(mut element: Element<'_, M>, width: f32, height: f32) -> Node {
+        for font in fonts::bundled() {
+            font_system()
+                .write()
+                .expect("font system")
+                .load_font(Cow::Owned(font.into_owned()));
+        }
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime")
+            .block_on(<iced::Renderer as Headless>::new(
+                fonts::font_for("Inter"),
+                Pixels(14.0),
+                Some("tiny-skia"),
+            ))
+            .expect("headless renderer");
+        let mut tree = Tree::new(&element);
+        element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &Limits::new(Size::ZERO, Size::new(width, height)),
+        )
+    }
+
+    pub(crate) fn height_of<M>(element: Element<'_, M>, width: f32) -> f32 {
+        lay_out(element, width, 2000.0).size().height
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_layout::{lay_out, unbroken};
     use super::*;
+
+    /// Sizes of the title and close button, and the bottom of the footer, in a 1000 x 700 window.
+    fn header_layout(title: &str) -> (Size, Size, f32) {
+        let p = Palette::default();
+        // The stack takes its size from the page under the dialog.
+        let page = space().width(Length::Fill).height(Length::Fill);
+        let dialog = Modal::new(page, body(p, space().height(2000)), Close)
+            .title(title)
+            .size(ModalSize::Standard)
+            .window_size(Some(Size::new(1000.0, 700.0)))
+            .footer(space().height(FOOTER_HEIGHT))
+            .view(p);
+        let root = lay_out(dialog, 1000.0, 700.0);
+        // stack > scrim > panel > dialog column
+        let scrim = &root.children()[1];
+        let panel = &scrim.children()[0];
+        let column = &panel.children()[0];
+        let header = &column.children()[0];
+        let footer = &column.children()[2];
+        let bottom = panel.bounds().y + column.bounds().y + footer.bounds().y;
+        (
+            header.children()[0].size(),
+            header.children()[1].size(),
+            bottom + footer.size().height,
+        )
+    }
+
+    #[test]
+    fn a_long_title_takes_two_lines_and_keeps_the_close_button_and_footer() {
+        let (short, close, _) = header_layout("Widget");
+        let (long, long_close, footer_bottom) = header_layout(&unbroken().repeat(3));
+        assert!(long.height > short.height * 1.5, "{long:?} {short:?}");
+        assert!(long.height <= HEADER_HEIGHT, "{long:?}");
+        assert!(long.width + long_close.width <= ModalSize::Standard.bounds().1);
+        assert_eq!(long_close, close);
+        assert!(footer_bottom <= 700.0, "{footer_bottom}");
+    }
+
+    #[test]
+    fn the_tooltip_label_breaks_long_runs_only() {
+        assert_eq!(breakable("a short title"), "a short title");
+        let broken = breakable(&unbroken());
+        assert!(broken.lines().all(|line| line.len() <= TOOLTIP_RUN));
+        assert_eq!(broken.replace('\n', ""), unbroken());
+    }
 
     #[derive(Debug, Clone, PartialEq)]
     struct Close;
@@ -410,8 +647,8 @@ mod tests {
         assert!(body_max_height(600.0, false, true) > short);
         assert_eq!(body_max_height(100.0, true, true), MIN_BODY_HEIGHT);
         assert_eq!(body_max_height(0.0, false, false), MIN_BODY_HEIGHT);
-        // 600 - 48 - 44 - 32 - 40 - 28
-        assert_eq!(short, 408.0);
+        // 600 - 48 - 44 - 47 - 40 - 28
+        assert_eq!(short, 393.0);
     }
 
     #[test]

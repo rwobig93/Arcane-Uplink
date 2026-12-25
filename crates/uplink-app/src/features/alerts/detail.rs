@@ -221,7 +221,12 @@ pub fn view<'a>(
             .align_y(Alignment::Center),
         );
     }
-    body = body.push(text(model.summary.clone()).size(14).color(p.text));
+    body = body.push(
+        text(model.summary.clone())
+            .size(14)
+            .color(p.text)
+            .wrapping(text::Wrapping::WordOrGlyph),
+    );
     if model.suppressed {
         body = body.push(text(SUPPRESSED_NOTICE).size(12).color(p.text_muted));
     }
