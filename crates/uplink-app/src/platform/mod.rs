@@ -13,6 +13,7 @@ pub mod single_instance;
 pub mod tray;
 pub mod ui_thread;
 pub mod uninstall;
+pub mod wayland_activation;
 pub mod window_shape;
 
 /// Wayland app id / X11 class; must match `StartupWMClass` in `uplink-ui.desktop`.

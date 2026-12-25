@@ -2,16 +2,26 @@ use super::super::features::FeatureId;
 use super::super::routing::ROUTES;
 use super::*;
 
-fn app(runtime: &tokio::runtime::Runtime) -> App {
-    let _guard = runtime.enter();
-    let ctx = AppCtx::detached(runtime.handle().clone());
-    let bridge = HostBridge::new();
-    let (app, _task) = App::new(Boot {
+mod no_window;
+mod raise;
+
+fn launch(ctx: AppCtx, session: Session) -> (App, Task<Message>) {
+    let boot = Boot {
         ctx,
         themes: ThemeSource::detached(),
-        host_events: bridge.slot,
-    });
-    app
+        host_events: HostBridge::new().slot,
+    };
+    App::new(boot, session)
+}
+
+/// A shell whose window can be hidden, as on Windows and X11.
+fn app(runtime: &tokio::runtime::Runtime) -> App {
+    let _guard = runtime.enter();
+    let session = Session {
+        hide: HideStrategy::SetHidden,
+        create_tray: |ctx| ctx.startup.set_tray_created(true),
+    };
+    launch(AppCtx::detached(runtime.handle().clone()), session).0
 }
 
 #[test]
@@ -362,6 +372,78 @@ fn a_popup_registers_its_window_and_forgets_it_once_closed() {
         let _ = app.update(Message::WindowClosed(window));
         assert!(!app.popup.is_open());
         assert!(!app.windows.contains_key(&window));
+    }
+}
+
+#[test]
+fn secondary_windows_are_transparent_only_on_x11_under_a_transparent_main_window() {
+    for (x11, main, expected) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+        (false, false, false),
+    ] {
+        let mut settings = window::Settings {
+            transparent: !expected,
+            ..window::Settings::default()
+        };
+        SecondaryTransparency::new(x11, main).apply(&mut settings);
+        assert_eq!(settings.transparent, expected, "x11={x11} main={main}");
+    }
+}
+
+#[test]
+fn widget_and_popup_windows_paint_opaque_in_every_builtin_theme() {
+    use crate::theme::{ThemeRegistry, ThemeRuntime};
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut app = app(&runtime);
+    let widget = window::Id::unique();
+    let popup = window::Id::unique();
+    app.windows
+        .insert(widget, WindowKind::Widget("strip".into()));
+    app.windows.insert(popup, WindowKind::Popup);
+    let registry = ThemeRegistry::builtin();
+    for spec in registry.all() {
+        app.ctx.theme = ThemeRuntime::new(registry.clone(), &spec.id, app.ctx.clock.now());
+        for id in [widget, popup] {
+            let background = app.theme(id).palette().background;
+            assert_eq!(background.a, 1.0, "{}", spec.id);
+        }
+    }
+}
+
+#[test]
+fn a_translucent_custom_base_colour_stays_opaque_in_transparent_widget_and_popup_windows() {
+    use crate::theme::{ThemeLoader, ThemeRegistry, ThemeRuntime};
+    let dir = std::env::temp_dir().join(format!("uplink-app-translucent-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("t.json"),
+        r##"{"id":"t","extends":"glass","palette":{"base":"#10203080"}}"##,
+    )
+    .unwrap();
+    let mut registry = ThemeRegistry::builtin();
+    let report = ThemeLoader::new(&dir).load(&registry);
+    registry.set_custom(report);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut app = app(&runtime);
+    app.ctx.theme = ThemeRuntime::new(registry, "t", app.ctx.clock.now());
+    let (widget, popup) = (window::Id::unique(), window::Id::unique());
+    app.windows
+        .insert(widget, WindowKind::Widget("strip".into()));
+    app.windows.insert(popup, WindowKind::Popup);
+    let base = app.ctx.palette().base;
+    assert!(base.a < 1.0);
+    for id in [widget, popup] {
+        app.ctx.secondary_transparency = SecondaryTransparency::new(true, true);
+        assert_eq!(
+            app.theme(id).palette().background,
+            iced::Color { a: 1.0, ..base }
+        );
+        app.ctx.secondary_transparency = SecondaryTransparency::default();
+        assert_eq!(app.theme(id).palette().background, base);
     }
 }
 

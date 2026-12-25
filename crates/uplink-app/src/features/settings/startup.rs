@@ -1,4 +1,4 @@
-//! OS tab: launch at login, running as administrator, close to tray, the tray and notification
+//! OS tab: launch at login and whether it shows the window, running as administrator, close to tray, the tray and notification
 //! click target, and resetting saved preferences.
 
 use std::path::{Path, PathBuf};
@@ -35,6 +35,7 @@ const DELETE_WAITS: &str = "Arcane Uplink keeps starting as administrator at sig
 #[derive(Debug, Clone)]
 pub enum Message {
     Autostart(bool),
+    ShowWindowAtSignIn(bool),
     RunElevated(bool),
     TrayVisibleConfirmed(bool),
     CloseToTray(bool),
@@ -322,6 +323,11 @@ impl State {
                 self.autostart_error = None;
                 self.sync_and_report(Some(enabled), ctx);
             }
+            Message::ShowWindowAtSignIn(show) => {
+                if self.starts_at_sign_in() {
+                    ctx.update_config(|c| c.show_window_at_sign_in = show);
+                }
+            }
             Message::RunElevated(enabled) => {
                 if self.offers_run_elevated() {
                     ctx.update_config(|c| c.run_elevated = enabled);
@@ -371,6 +377,10 @@ impl State {
         Task::none()
     }
 
+    fn starts_at_sign_in(&self) -> bool {
+        self.autostart == Some(true)
+    }
+
     /// Whether the page shows "Always run as administrator".
     pub fn offers_run_elevated(&self) -> bool {
         self.admin.offers_run_elevated()
@@ -407,12 +417,21 @@ impl State {
 
     pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
         let p = ctx.palette;
-        let mut login = column![switch(
-            "Start Arcane Uplink when I sign in",
-            self.autostart.unwrap_or(false),
-            self.autostart.is_some().then_some(Message::Autostart),
-            p,
-        )]
+        let mut login = column![
+            switch(
+                "Start Arcane Uplink when I sign in",
+                self.autostart.unwrap_or(false),
+                self.autostart.is_some().then_some(Message::Autostart),
+                p,
+            ),
+            switch(
+                "Show the window when it starts at sign-in",
+                ctx.config.show_window_at_sign_in,
+                self.starts_at_sign_in()
+                    .then_some(Message::ShowWindowAtSignIn),
+                p,
+            ),
+        ]
         .spacing(6);
         if let Some(error) = &self.autostart_error {
             login = login.push(Badge::new(error.clone()).tone(Tone::Danger).view(p));
@@ -902,6 +921,22 @@ mod tests {
         assert!(ctx.ui.run_elevated);
         let _ = state.update(Message::RunElevated(false), &mut ctx);
         assert!(!ctx.ui.run_elevated);
+    }
+
+    #[test]
+    fn show_window_at_sign_in_is_saved_only_while_sign_in_start_is_on() {
+        let (_rt, mut ctx) = ctx();
+        let (mut state, _) = state(&ctx, false);
+        let _ = state.update(Message::ShowWindowAtSignIn(true), &mut ctx);
+        assert!(!state.starts_at_sign_in());
+        assert!(!ctx.ui.show_window_at_sign_in);
+
+        let _ = state.update(Message::Autostart(true), &mut ctx);
+        assert!(state.starts_at_sign_in());
+        let _ = state.update(Message::ShowWindowAtSignIn(true), &mut ctx);
+        assert!(ctx.ui.show_window_at_sign_in);
+        let _ = state.update(Message::ShowWindowAtSignIn(false), &mut ctx);
+        assert!(!ctx.ui.show_window_at_sign_in);
     }
 
     #[test]

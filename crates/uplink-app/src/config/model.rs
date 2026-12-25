@@ -173,6 +173,8 @@ pub struct UiConfig {
     pub smooth_chart_scroll: bool,
     /// Windows: relaunch elevated through a UAC prompt at start when not already elevated.
     pub run_elevated: bool,
+    /// Show the main window on a sign-in start instead of keeping it in the tray.
+    pub show_window_at_sign_in: bool,
     /// IANA zone id (`Europe/Berlin`) every timestamp is shown in; `None` follows the system zone.
     pub time_zone: Option<String>,
     /// 24-hour or 12-hour clock for every displayed time.
@@ -211,6 +213,7 @@ impl Default for UiConfig {
             use_xwayland: false,
             smooth_chart_scroll: true,
             run_elevated: false,
+            show_window_at_sign_in: false,
             time_zone: None,
             time_format: ClockStyle::default(),
             rounded_corners: false,

@@ -3,6 +3,7 @@
 
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+use crate::platform::wayland_activation::ActivationToken;
 use crate::shell::popup::{ScreenPoint, ScreenRect};
 use iced::futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 use iced::futures::{Stream, StreamExt};
@@ -27,8 +28,12 @@ pub enum BridgeEvent {
         state: TrayButtonState,
         position: ScreenPoint,
         rect: ScreenRect,
+        token: Option<ActivationToken>,
     },
-    Menu(String),
+    Menu {
+        id: String,
+        token: Option<ActivationToken>,
+    },
 }
 
 struct Channel {
@@ -90,11 +95,15 @@ impl Bridge {
                         rect.size.width,
                         rect.size.height,
                     ),
+                    token: ActivationToken::of_tray_event(),
                 });
             }
         }));
         MenuEvent::set_event_handler(Some(std::sync::Arc::new(|event: MenuEvent| {
-            Bridge::send(BridgeEvent::Menu(event.id.0));
+            Bridge::send(BridgeEvent::Menu {
+                id: event.id.0,
+                token: ActivationToken::of_tray_event(),
+            });
         })));
     }
 

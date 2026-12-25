@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use iced::Size;
+use iced::{window, Size};
 use tokio::runtime::Handle;
 use uplink_host::ipc::HostHandle;
 use uplink_host::paths;
@@ -73,6 +73,36 @@ impl WindowSize {
     }
 }
 
+/// The `transparent` flag every widget and popup window is created with.
+///
+/// iced_wgpu reuses the first surface's composite alpha mode for every later surface, so on X11
+/// (XWayland included) with Vulkan an opaque window after a transparent main window panics in
+/// `Surface::configure`. There the flags must match the main window's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SecondaryTransparency(bool);
+
+impl SecondaryTransparency {
+    pub fn new(x11: bool, main_transparent: bool) -> Self {
+        Self(x11 && main_transparent)
+    }
+
+    pub fn for_session(main_transparent: bool) -> Self {
+        #[cfg(target_os = "linux")]
+        // The rule winit picks its backend by; the session type can say Wayland for an app that was
+        // started without a Wayland display.
+        let x11 = !["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+            .iter()
+            .any(|name| std::env::var(name).is_ok_and(|value| !value.is_empty()));
+        #[cfg(not(target_os = "linux"))]
+        let x11 = false;
+        Self::new(x11, main_transparent)
+    }
+
+    pub fn apply(self, settings: &mut window::Settings) {
+        settings.transparent = self.0;
+    }
+}
+
 pub struct AppCtx {
     pub host: Arc<HostHandle>,
     pub runtime: Handle,
@@ -103,6 +133,8 @@ pub struct AppCtx {
     pub main_visible: bool,
     /// Size of the main window, kept current by the effects host.
     pub window_size: WindowSize,
+    /// Fixed once the main window's settings are built.
+    pub secondary_transparency: SecondaryTransparency,
     pub startup: StartupState,
     pub chrome: ChromeState,
     pub tray: tray::State,
@@ -162,6 +194,7 @@ impl AppCtx {
             tray_settings,
             main_visible: false,
             window_size,
+            secondary_transparency: SecondaryTransparency::default(),
             startup: StartupState::default(),
             chrome: ChromeState::default(),
             tray: tray::State::default(),

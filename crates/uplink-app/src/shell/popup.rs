@@ -22,6 +22,7 @@ use iced::{event, Element, Event, Length, Point, Size, Subscription, Task};
 use uplink_host::widgets::window_host::{clamp_to_monitor, WorkArea};
 
 use super::app::{Message, WindowKind};
+use super::ctx::SecondaryTransparency;
 use crate::kit::context_menu::{ContextMenu, MenuFrame, MenuKey, MenuMessage};
 use crate::platform::icon;
 use crate::theme::Palette;
@@ -201,6 +202,7 @@ pub enum PopupEvent {
 pub struct PopupEnv<'a> {
     pub main: window::Id,
     pub windows: &'a mut HashMap<window::Id, WindowKind>,
+    pub transparency: SecondaryTransparency,
 }
 
 /// How popups are shown. Each platform picks one at runtime; all are compiled everywhere so their
@@ -479,7 +481,11 @@ impl PopupHost {
         };
         let shown = match self.strategy {
             Strategy::Physical => {
-                let (id, opened) = open_window(popup.menu.size(), window::Position::Default);
+                let (id, opened) = open_window(
+                    popup.menu.size(),
+                    window::Position::Default,
+                    env.transparency,
+                );
                 env.windows.insert(id, WindowKind::Popup);
                 popup.surface = Surface::Window(id);
                 let target = physical_anchor(anchor);
@@ -522,7 +528,7 @@ impl PopupHost {
             Prefer::AboveLeft => Point::new(at.x - size.width, at.y - size.height),
             Prefer::BelowRight => at,
         };
-        let (id, opened) = open_window(size, window::Position::Specific(origin));
+        let (id, opened) = open_window(size, window::Position::Specific(origin), env.transparency);
         env.windows.insert(id, WindowKind::Popup);
         popup.surface = Surface::Window(id);
         opened.map(|window| {
@@ -661,21 +667,34 @@ fn owner_of(
 }
 
 /// Creates the popup window hidden at `size`; it is shown once placed.
-fn open_window(size: Size, position: window::Position) -> (window::Id, Task<window::Id>) {
-    window::open(window::Settings {
+fn open_window(
+    size: Size,
+    position: window::Position,
+    transparency: SecondaryTransparency,
+) -> (window::Id, Task<window::Id>) {
+    window::open(window_settings(size, position, transparency))
+}
+
+fn window_settings(
+    size: Size,
+    position: window::Position,
+    transparency: SecondaryTransparency,
+) -> window::Settings {
+    let mut settings = window::Settings {
         size,
         position,
         visible: false,
         resizable: false,
         minimizable: false,
         decorations: false,
-        transparent: false,
         level: Level::AlwaysOnTop,
         icon: icon::window_icon(),
         exit_on_close_request: false,
         platform_specific: platform_specific(),
         ..window::Settings::default()
-    })
+    };
+    transparency.apply(&mut settings);
+    settings
 }
 
 #[cfg(windows)]

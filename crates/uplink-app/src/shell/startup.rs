@@ -12,7 +12,8 @@ use super::destination::Destination;
 use crate::features::Route;
 use crate::platform::elevation::AdminAccess;
 
-/// Argument the autostart entry launches the app with; such a launch stays in the tray.
+/// Argument the autostart entry launches the app with; such a launch stays in the tray unless the
+/// user asked to see the window at sign-in.
 pub const AUTOSTART_ARG: &str = "--autostart";
 /// Argument naming where a launch wants to land: `--route <route>[/<tab>][?<key>=<value>&...]`
 /// or the `=` form.
@@ -227,8 +228,13 @@ pub struct StartupPlan {
 
 impl StartupPlan {
     /// `hidden_at_update_exit` is the already consumed relaunch flag.
-    pub fn compute(args: LaunchArgs, hidden_at_update_exit: bool, tray_created: bool) -> Self {
-        let stay_hidden = args.autostart || hidden_at_update_exit;
+    pub fn compute(
+        args: LaunchArgs,
+        show_window_at_sign_in: bool,
+        hidden_at_update_exit: bool,
+        tray_created: bool,
+    ) -> Self {
+        let stay_hidden = (args.autostart && !show_window_at_sign_in) || hidden_at_update_exit;
         Self {
             show_main: should_show_main_window_at_startup(stay_hidden, tray_created),
         }
@@ -249,9 +255,16 @@ pub fn plan(ctx: &AppCtx) -> StartupPlan {
             .tray_settings
             .as_ref()
             .is_some_and(|store| store.take_hidden_at_update_exit());
-        let plan = StartupPlan::compute(ctx.startup.args.clone(), hidden, ctx.startup.tray_created);
+        let show_at_sign_in = ctx.ui.show_window_at_sign_in;
+        let plan = StartupPlan::compute(
+            ctx.startup.args.clone(),
+            show_at_sign_in,
+            hidden,
+            ctx.startup.tray_created,
+        );
         HostLog::record(format_args!(
-            "startup: autostart={} hidden_at_update_exit={hidden} tray={} show_main={}",
+            "startup: autostart={} show_window_at_sign_in={show_at_sign_in} \
+             hidden_at_update_exit={hidden} tray={} show_main={}",
             ctx.startup.args.autostart, ctx.startup.tray_created, plan.show_main
         ));
         plan
@@ -291,6 +304,7 @@ pub enum HideStrategy {
     SetHidden,
     /// Close the window and open a new one when it is shown again. Wayland compositors give a
     /// client no way to unmap a toplevel, so a hidden-mode request leaves the window on screen.
+    /// Nor can a window be created hidden there, so a hidden start creates none.
     CloseWindow,
 }
 
@@ -308,6 +322,15 @@ impl HideStrategy {
             cfg!(target_os = "linux"),
             SessionType::detect() == SessionType::Wayland,
         )
+    }
+
+    /// Whether the main window can be created without appearing, so the startup plan may be
+    /// applied once it is open.
+    pub fn creates_hidden_window(self) -> bool {
+        match self {
+            Self::SetHidden => true,
+            Self::CloseWindow => false,
+        }
     }
 }
 
@@ -537,6 +560,23 @@ mod tests {
             HideStrategy::for_session(false, false),
             HideStrategy::SetHidden
         );
+    }
+
+    #[test]
+    fn only_a_wayland_session_on_linux_cannot_create_the_window_hidden() {
+        for (linux, wayland, hidden) in [
+            (true, true, false),
+            (true, false, true),
+            (false, true, true),
+            (false, false, true),
+        ] {
+            let strategy = HideStrategy::for_session(linux, wayland);
+            assert_eq!(
+                strategy.creates_hidden_window(),
+                hidden,
+                "linux={linux} wayland={wayland}"
+            );
+        }
     }
 
     #[test]

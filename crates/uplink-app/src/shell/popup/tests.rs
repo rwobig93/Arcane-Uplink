@@ -282,6 +282,7 @@ impl Shell {
         PopupEnv {
             main: self.main,
             windows: &mut self.windows,
+            transparency: SecondaryTransparency::default(),
         }
     }
 
@@ -612,4 +613,17 @@ fn the_inline_scrim_dismisses_the_menu() {
     assert!(host.overlay(shell.main, Palette::default()).is_none());
     let _ = host.update_at(PopupMessage::Dismiss, shell.env(), now);
     assert!(!host.is_open());
+}
+
+#[test]
+fn popup_windows_take_the_secondary_transparency_and_never_blur() {
+    for transparent in [true, false] {
+        let settings = window_settings(
+            Size::new(100.0, 80.0),
+            window::Position::Default,
+            SecondaryTransparency::new(true, transparent),
+        );
+        assert_eq!(settings.transparent, transparent);
+        assert!(!settings.blur);
+    }
 }

@@ -17,7 +17,7 @@ use uplink_host::update_exit::UpdateExit;
 
 use super::bridge::{HostBridge, ReceiverSlot};
 use super::chrome;
-use super::ctx::{AppCtx, ViewCtx};
+use super::ctx::{AppCtx, SecondaryTransparency, ViewCtx};
 use super::degraded::{self, GuidanceBlocks, GuidanceMessage, Platform};
 use super::destination::Destination;
 use super::features::Features;
@@ -40,7 +40,9 @@ use crate::motion::frames;
 use crate::platform::elevation::{AdminAccess, ElevatedChild, Elevation, ElevationError};
 use crate::platform::frame_probe::{self, WorkKind};
 use crate::platform::relaunch::{self, RelaunchedChild};
+use crate::platform::wayland_activation::ActivationToken;
 use crate::platform::{display_server, icon, notifications, renderer, single_instance, tray};
+use crate::theme::color::with_alpha;
 use crate::theme::fonts;
 use crate::theme::glass::{GlassEvent, GlassPlatform, GlassState, SurfaceAlphaProbe};
 use crate::theme::Palette;
@@ -82,7 +84,16 @@ pub enum Message {
     /// The route and tab of a deep link are showing, so its selection may be applied.
     SelectionArmed,
     ShowMain,
+    /// [`Message::ShowMain`] asked for by a click the desktop sent an activation token with.
+    ShowMainWithToken(ActivationToken),
     HideMain,
+    /// The main window gained or lost the keyboard focus; sent on native Wayland only.
+    MainFocus {
+        window: window::Id,
+        focused: bool,
+    },
+    /// The desktop could not be asked to raise this main window.
+    MainNotRaised(window::Id),
     Feature(Box<FeatureMessage>),
     Sidebar(sidebar::Message),
     Toast(ToastMessage),
@@ -144,6 +155,13 @@ pub enum Message {
     EntityFacts(Box<crate::entity::EntityFacts>),
 }
 
+impl Message {
+    /// Shows the main window, with the activation token of the click that asked for it, if any.
+    pub fn show_main(token: Option<ActivationToken>) -> Self {
+        token.map_or(Self::ShowMain, Self::ShowMainWithToken)
+    }
+}
+
 /// Starts this executable elevated with the given arguments.
 type Relaunch = fn(&[String]) -> Result<ElevatedChild, ElevationError>;
 
@@ -190,6 +208,18 @@ fn geometry_event(event: iced::Event, _status: event::Status, id: window::Id) ->
         ) if crate::motion::is_main_window(id) => Some(Message::GeometryChanged(id)),
         _ => None,
     }
+}
+
+fn main_focus_event(event: iced::Event, _status: event::Status, id: window::Id) -> Option<Message> {
+    let focused = match event {
+        iced::Event::Window(window::Event::Focused) => true,
+        iced::Event::Window(window::Event::Unfocused) => false,
+        _ => return None,
+    };
+    crate::motion::is_main_window(id).then_some(Message::MainFocus {
+        window: id,
+        focused,
+    })
 }
 
 fn focus_move_for_event(
@@ -249,8 +279,29 @@ pub struct App {
     /// A replacement main window was opened after the previous one was closed to hide it;
     /// it is revealed once it reports open.
     main_reopening: bool,
+    /// The first main window reported open, so glass and rounded corners know the surface alpha.
+    main_surface_confirmed: bool,
+    main_focus: windows::MainFocus,
+    session: Session,
     /// How many times the main page was built; tests read it to see hidden frames skip it.
     main_page_builds: std::cell::Cell<u64>,
+}
+
+/// What the shell takes from the desktop session it runs in; tests pick their own.
+#[derive(Clone, Copy)]
+struct Session {
+    hide: HideStrategy,
+    /// Creates the tray icon unless that was already tried, and records whether one exists.
+    create_tray: fn(&mut AppCtx),
+}
+
+impl Session {
+    fn current() -> Self {
+        Self {
+            hide: HideStrategy::current(),
+            create_tray: tray::ensure_created,
+        }
+    }
 }
 
 /// Start-up work held back while a relaunch as administrator at start hands over, so the
@@ -306,7 +357,7 @@ pub fn run(startup_warning: Option<String>) -> iced::Result {
     let mut daemon = iced::daemon(
         move || {
             let boot = boot.borrow_mut().take().expect("the shell boots once");
-            App::new(boot)
+            App::new(boot, Session::current())
         },
         App::update,
         App::view,
@@ -389,7 +440,7 @@ fn main_window_settings(
 }
 
 impl App {
-    fn new(boot: Boot) -> (Self, Task<Message>) {
+    fn new(boot: Boot, session: Session) -> (Self, Task<Message>) {
         let Boot {
             mut ctx,
             themes,
@@ -403,13 +454,10 @@ impl App {
             RoundedSurface::detect_compositing(renderer_info),
             glass.support().is_transparent(),
         );
-        let (main, open) = window::open(main_window_settings(&ctx, &glass, &rounded));
-        frame_probe::register_main(main);
-        crate::motion::set_main_window(main);
+        let settings = main_window_settings(&ctx, &glass, &rounded);
+        ctx.secondary_transparency = SecondaryTransparency::for_session(settings.transparent);
         let features = Features::new(&ctx);
         let sidebar = SidebarState::new(&ctx);
-        let mut windows = HashMap::new();
-        windows.insert(main, WindowKind::Main);
         let admin = AdminAccess::current();
         ctx.can_request_elevation = startup::can_request_elevation(admin, ctx.startup.args());
 
@@ -419,6 +467,24 @@ impl App {
             super::events_feed::init(&mut ctx),
             single_instance::init(&mut ctx),
         ]);
+        // Only after the single-instance check: a launch that just forwards to a running instance
+        // exits there and must not flash a tray icon.
+        let opens_main = session.hide.creates_hidden_window() || {
+            // The plan depends on whether a tray exists, so it has to be attempted first.
+            (session.create_tray)(&mut ctx);
+            startup::plan(&ctx).show_main
+        };
+        let mut windows = HashMap::new();
+        let (main, open) = if opens_main {
+            let (main, open) = window::open(settings);
+            windows.insert(main, WindowKind::Main);
+            (main, open)
+        } else {
+            // An id without a window, which `show_main` replaces with a real one.
+            (window::Id::unique(), Task::none())
+        };
+        frame_probe::register_main(main);
+        crate::motion::set_main_window(main);
         let applied_theme = ctx.ui.theme_id.clone();
         let effects = EffectsHost::for_main_window(&EffectsInputs::from_ctx(&ctx));
         let mut widgets = widgets::Runtime::new(&ctx);
@@ -453,8 +519,15 @@ impl App {
             geometry_generation: 0,
             pending_selection: None,
             main_reopening: false,
+            main_surface_confirmed: false,
+            main_focus: windows::MainFocus::default(),
+            session,
             main_page_builds: std::cell::Cell::new(0),
         };
+        if !opens_main {
+            // No window will report open, so the icon gets its native menu here.
+            tray::refresh(&mut app.ctx);
+        }
         // Unit tests share a detached `ui.json` and must never reach a real UAC prompt.
         let elevating = if cfg!(test) {
             Task::none()
@@ -510,7 +583,9 @@ impl App {
 
     /// The main window carries the glass surface palette, so its backdrop can be translucent
     /// over a confirmed material; widget windows never get an OS material. A rounded main window
-    /// clears to transparent and paints its own rounded background.
+    /// clears to transparent and paints its own rounded background. Widget and popup windows
+    /// created transparent (X11) must still look opaque, also with a custom theme whose base
+    /// colour is translucent.
     fn theme(&self, id: window::Id) -> Theme {
         match self.windows.get(&id) {
             Some(WindowKind::Main) => {
@@ -520,6 +595,14 @@ impl App {
                 } else {
                     theme
                 }
+            }
+            _ if self.ctx.secondary_transparency != SecondaryTransparency::default() => {
+                let palette = self.ctx.palette();
+                Palette {
+                    base: with_alpha(palette.base, 1.0),
+                    ..palette
+                }
+                .to_theme()
             }
             _ => self.ctx.theme.iced_theme(self.ctx.clock.now()),
         }
@@ -572,6 +655,11 @@ impl App {
             window::close_events().map(Message::WindowClosed),
             chrome::subscription(),
             event::listen_with(geometry_event),
+            if self.session.hide == HideStrategy::CloseWindow {
+                event::listen_with(main_focus_event)
+            } else {
+                Subscription::none()
+            },
             self.features.subscription(ctx),
             tray::subscription(ctx).map(Message::Tray),
             notifications::subscription(ctx).map(Message::Notifications),
@@ -612,7 +700,20 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
-        frame_probe::timed(WorkKind::Update, || self.update_untimed(message))
+        let task = frame_probe::timed(WorkKind::Update, || self.update_untimed(message));
+        if self.main_repaints() {
+            task
+        } else {
+            run_through_the_event_loop(task)
+        }
+    }
+
+    /// Whether the main window is sure to be painted soon, which wakes the event loop. A Wayland
+    /// compositor stops painting a covered or minimised window, and winit does not wake the loop
+    /// again for a redraw it is already waiting to deliver, so there only a focused window counts.
+    fn main_repaints(&self) -> bool {
+        self.windows.contains_key(&self.main)
+            && (self.session.hide != HideStrategy::CloseWindow || self.main_focus.focused)
     }
 
     fn update_untimed(&mut self, message: Message) -> Task<Message> {
@@ -667,7 +768,13 @@ impl App {
                 }
                 Task::none()
             }
-            Message::ShowMain => self.show_main(),
+            Message::ShowMain => self.show_main(None),
+            Message::ShowMainWithToken(token) => self.show_main(Some(token)),
+            Message::MainFocus { window, focused } => {
+                self.on_main_focus(window, focused);
+                Task::none()
+            }
+            Message::MainNotRaised(window) => self.on_main_not_raised(window),
             Message::HideMain => self.hide_main(),
             Message::Feature(message) => self.features.update(*message, &mut self.ctx),
             Message::Sidebar(message) => {
@@ -762,6 +869,7 @@ impl App {
                 PopupEnv {
                     main: self.main,
                     windows: &mut self.windows,
+                    transparency: self.ctx.secondary_transparency,
                 },
             ),
             Message::Guidance(open) => {
@@ -1061,6 +1169,18 @@ impl App {
     }
 }
 
+/// Makes `task` report "pending" once before it yields anything.
+///
+/// iced polls a new task at once and queues a message that is ready without waking the event
+/// loop: it counts on the redraw it requests from every open window. Without a window that is
+/// being painted the message would wait for some unrelated event. A task that is pending on its
+/// first poll is spawned on the runtime instead, whose messages do wake the loop. The step has to
+/// be the outermost one, because [`Task::batch`] may absorb the pending poll of a task inside it.
+fn run_through_the_event_loop(task: Task<Message>) -> Task<Message> {
+    // `Task::done` is pending on its first poll.
+    Task::done(()).discard().chain(task)
+}
+
 fn guidance_escape(
     event: iced::Event,
     _status: event::Status,
@@ -1124,7 +1244,10 @@ fn toast_action_message(kind: ToastActionKind) -> Message {
 fn is_animation_tick(message: &Message) -> bool {
     matches!(
         message,
-        Message::Frame(_) | Message::ToastTick(_) | Message::GeometryChanged(_)
+        Message::Frame(_)
+            | Message::ToastTick(_)
+            | Message::GeometryChanged(_)
+            | Message::MainFocus { .. }
     )
 }
 

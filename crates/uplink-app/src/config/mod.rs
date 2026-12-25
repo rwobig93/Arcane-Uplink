@@ -45,9 +45,21 @@ impl ConfigHandle {
     /// configuration when no config directory exists.
     pub fn load() -> Self {
         match ConfigStore::default_location() {
-            Some(store) => Self::with_store(store, WRITE_DEBOUNCE),
+            Some(store) => Self::for_app(store, WRITE_DEBOUNCE),
             None => Self::from_parts(UiConfig::default(), None, WRITE_DEBOUNCE),
         }
+    }
+
+    /// Like [`Self::with_store`], but a new install starts with the per-core section open.
+    fn for_app(store: ConfigStore, debounce: Duration) -> Self {
+        // Checked before loading, which renames a corrupt file away. The stored flag cannot
+        // tell "never touched" from "closed", so only a missing file may open the section.
+        let new_install = matches!(store.path().try_exists(), Ok(false));
+        let mut config = store.load();
+        if new_install {
+            config.set_ui_state_bool(keys::RESOURCES_LIVE_CORES_OPEN, true, false);
+        }
+        Self::from_parts(config, Some(store), debounce)
     }
 
     pub fn with_store(store: ConfigStore, debounce: Duration) -> Self {
@@ -156,6 +168,39 @@ mod tests {
         assert_eq!(store.load(), UiConfig::default());
     }
 
+    fn cores_open(handle: &ConfigHandle) -> bool {
+        handle
+            .get()
+            .ui_state_bool(keys::RESOURCES_LIVE_CORES_OPEN, false)
+    }
+
+    #[test]
+    fn a_new_install_opens_the_cores_until_they_are_closed() {
+        let dir = scratch("new-install");
+        let store = ConfigStore::new(dir.join(FILE_NAME));
+        let handle = ConfigHandle::for_app(store.clone(), Duration::from_millis(10));
+        assert!(cores_open(&handle));
+        handle.update(|c| c.set_ui_state_bool(keys::RESOURCES_LIVE_CORES_OPEN, false, false));
+        handle.flush();
+        assert!(!cores_open(&ConfigHandle::for_app(
+            store,
+            Duration::from_millis(10)
+        )));
+    }
+
+    #[test]
+    fn an_existing_or_corrupt_file_keeps_the_cores_closed() {
+        for (name, contents) in [
+            ("existing-closed", &br#"{"theme_id":"x"}"#[..]),
+            ("corrupt-closed", b"{ not json"),
+        ] {
+            let path = scratch(name).join(FILE_NAME);
+            fs::write(&path, contents).unwrap();
+            let handle = ConfigHandle::for_app(ConfigStore::new(path), Duration::from_millis(10));
+            assert!(!cores_open(&handle), "{name}");
+        }
+    }
+
     #[test]
     fn corrupt_file_recovers_and_is_kept() {
         let dir = scratch("corrupt");
@@ -256,6 +301,22 @@ mod tests {
         };
         store.save(&on).unwrap();
         assert!(store.load().run_elevated);
+    }
+
+    #[test]
+    fn show_window_at_sign_in_defaults_off_for_an_older_file_and_round_trips_on() {
+        let dir = scratch("show-window-at-sign-in");
+        let path = dir.join(FILE_NAME);
+        fs::write(&path, br#"{"version":1,"theme_id":"x","renderer":"gpu"}"#).unwrap();
+        let store = ConfigStore::new(path);
+        assert!(!UiConfig::default().show_window_at_sign_in);
+        assert!(!store.load().show_window_at_sign_in);
+        let on = UiConfig {
+            show_window_at_sign_in: true,
+            ..UiConfig::default()
+        };
+        store.save(&on).unwrap();
+        assert!(store.load().show_window_at_sign_in);
     }
 
     #[test]

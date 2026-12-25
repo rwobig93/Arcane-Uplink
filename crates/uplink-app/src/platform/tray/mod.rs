@@ -1,6 +1,7 @@
 //! Platform integration: tray icon, menu and unread badge.
 //!
-//! The tray is created once the first window exists. Click and menu callbacks arrive on
+//! The tray is created once the first window exists, or before any window on native Wayland, where
+//! a start that stays in the tray opens none. Click and menu callbacks arrive on
 //! arbitrary threads and reach [`update`] through the bridge. The unread count comes from
 //! `ctx.sidebar.events_unread`, so whichever feature owns that slot also drives the badge;
 //! [`State::set_unread`] overrides it for manual checks.
@@ -24,6 +25,7 @@ use self::stats::{collector_counts, ConnState};
 use crate::config::ClickTarget;
 use crate::features::events::unread::UnreadWatch;
 use crate::features::Route;
+use crate::platform::wayland_activation::ActivationToken;
 use crate::shell::ctx::AppCtx;
 use crate::shell::popup::{Anchor, PopupKind, PopupRequest};
 use crate::shell::routing::click_navigation;
@@ -93,6 +95,22 @@ pub enum Message {
     Sync,
 }
 
+#[cfg(test)]
+impl Message {
+    /// A released left click on the icon, with the token the desktop sent along.
+    pub(crate) fn left_click(token: Option<ActivationToken>) -> Self {
+        use crate::shell::popup::{ScreenPoint, ScreenRect};
+        use uplink_host::startup::{TrayButton, TrayButtonState};
+        Self::Bridge(BridgeEvent::Click {
+            button: TrayButton::Left,
+            state: TrayButtonState::Up,
+            position: ScreenPoint::rounded(0.0, 0.0),
+            rect: ScreenRect::rounded(0.0, 0.0, 0, 0),
+            token,
+        })
+    }
+}
+
 /// Runs once after the shell context exists.
 pub fn init(_ctx: &mut AppCtx) -> Task<crate::shell::Message> {
     Task::none()
@@ -132,9 +150,10 @@ pub fn update(message: Message, ctx: &mut AppCtx) -> Task<crate::shell::Message>
             state,
             position,
             rect,
+            token,
         }) => match dispatch_tray_click(button, state, ctx.main_visible) {
             TrayClickAction::ShowAndFocus => Task::batch(
-                click_messages(ctx.ui.click_target, ctx.route)
+                click_messages(ctx.ui.click_target, ctx.route, token)
                     .into_iter()
                     .map(Task::done),
             ),
@@ -148,24 +167,32 @@ pub fn update(message: Message, ctx: &mut AppCtx) -> Task<crate::shell::Message>
             }
             TrayClickAction::Delegate => Task::none(),
         },
-        Message::Bridge(BridgeEvent::Menu(id)) => on_menu(&id, ctx),
+        Message::Bridge(BridgeEvent::Menu { id, token }) => on_menu(&id, token, ctx),
     }
 }
 
 /// Messages a left click sends: reveal the main window, then show the configured view.
-fn click_messages(target: ClickTarget, current: Route) -> [crate::shell::Message; 2] {
+fn click_messages(
+    target: ClickTarget,
+    current: Route,
+    token: Option<ActivationToken>,
+) -> [crate::shell::Message; 2] {
     [
-        crate::shell::Message::ShowMain,
+        crate::shell::Message::show_main(token),
         click_navigation(target, current),
     ]
 }
 
-fn on_menu(id: &str, ctx: &mut AppCtx) -> Task<crate::shell::Message> {
+fn on_menu(
+    id: &str,
+    token: Option<ActivationToken>,
+    ctx: &mut AppCtx,
+) -> Task<crate::shell::Message> {
     match id {
-        ids::SHOW => Task::done(crate::shell::Message::ShowMain),
+        ids::SHOW => Task::done(crate::shell::Message::show_main(token)),
         ids::HIDE => Task::done(crate::shell::Message::HideMain),
         ids::EVENTS => Task::batch([
-            Task::done(crate::shell::Message::ShowMain),
+            Task::done(crate::shell::Message::show_main(token)),
             Task::done(crate::shell::Message::NavigateFresh(Route::Events)),
         ]),
         ids::WIDGETS_TOGGLE => {
@@ -177,9 +204,22 @@ fn on_menu(id: &str, ctx: &mut AppCtx) -> Task<crate::shell::Message> {
             ctx.config.flush();
             iced::exit()
         }
-        native => {
-            menu::native_action(native, &menu_inputs(ctx)).map_or_else(Task::none, Task::done)
+        native => menu::native_action(native, &menu_inputs(ctx))
+            .map_or_else(Task::none, |action| Task::done(with_token(action, token))),
+    }
+}
+
+/// Hands the token of a click on a native menu row to the action behind the row.
+fn with_token(
+    action: crate::shell::Message,
+    token: Option<ActivationToken>,
+) -> crate::shell::Message {
+    match action {
+        crate::shell::Message::ShowMain => crate::shell::Message::show_main(token),
+        crate::shell::Message::Tray(Message::Bridge(BridgeEvent::Menu { id, .. })) => {
+            crate::shell::Message::Tray(Message::Bridge(BridgeEvent::Menu { id, token }))
         }
+        other => other,
     }
 }
 
@@ -269,7 +309,7 @@ mod tests {
             (ClickTarget::LastView, Route::Network, Route::Network),
         ];
         for (target, current, expected) in cases {
-            let [show, navigate] = click_messages(target, current);
+            let [show, navigate] = click_messages(target, current, None);
             assert!(matches!(show, Shell::ShowMain));
             if target == ClickTarget::LastView {
                 assert!(matches!(navigate, Shell::Navigate(r) if r == expected));
@@ -277,6 +317,32 @@ mod tests {
                 assert!(matches!(navigate, Shell::NavigateFresh(r) if r == expected));
             }
         }
+    }
+
+    #[test]
+    fn the_token_of_a_click_travels_with_its_request() {
+        let token = ActivationToken::new("kwin-7".to_owned());
+        let [show, _] = click_messages(ClickTarget::LastView, Route::About, token.clone());
+        assert!(matches!(show, Shell::ShowMainWithToken(sent) if Some(&sent) == token.as_ref()));
+
+        let inputs = MenuInputs {
+            conn: ConnState::Connected,
+            collectors_total: 0,
+            collectors_degraded: 0,
+            unread: 0,
+            widgets: WidgetsState::None,
+            click_through: false,
+        };
+        let row = |index| menu::native_action(&format!("entry:{index}"), &inputs).unwrap();
+        assert!(matches!(
+            with_token(row(1), token.clone()),
+            Shell::ShowMainWithToken(sent) if Some(&sent) == token.as_ref()
+        ));
+        assert!(matches!(
+            with_token(row(3), token.clone()),
+            Shell::Tray(Message::Bridge(BridgeEvent::Menu { id, token: sent }))
+                if id == ids::EVENTS && sent == token
+        ));
     }
 
     #[test]

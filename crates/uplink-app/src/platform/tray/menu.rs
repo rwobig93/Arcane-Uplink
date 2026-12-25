@@ -35,7 +35,10 @@ pub struct MenuInputs {
 
 /// The action of a menu item that the tray handles itself.
 pub fn tray_action(id: &'static str) -> Message {
-    Message::Tray(TrayMessage::Bridge(BridgeEvent::Menu(id.to_owned())))
+    Message::Tray(TrayMessage::Bridge(BridgeEvent::Menu {
+        id: id.to_owned(),
+        token: None,
+    }))
 }
 
 fn events_label(unread: u32) -> String {
