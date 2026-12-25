@@ -211,7 +211,7 @@ struct Metric {
     /// Replies of the current load, `some` then `full`.
     loaded: [Option<Result<SeriesHistory, Failure>>; 2],
     wanted: [bool; 2],
-    explanation_hidden: bool,
+    explanation_shown: bool,
 }
 
 impl Metric {
@@ -228,7 +228,7 @@ impl Metric {
             history: History::Loading,
             loaded: [None, None],
             wanted: [true, kind.full_metric().is_some()],
-            explanation_hidden: false,
+            explanation_shown: false,
         }
     }
 }
@@ -360,7 +360,7 @@ impl State {
             }
             Message::ToggleExplanation(index) => {
                 if let Some(gauge) = self.gauges.get_mut(index) {
-                    gauge.explanation_hidden = !gauge.explanation_hidden;
+                    gauge.explanation_shown = !gauge.explanation_shown;
                 }
                 Task::none()
             }
@@ -475,7 +475,7 @@ impl State {
             gauge.bar.view(clock, &p).thickness(8.0),
         ]
         .spacing(8);
-        if !gauge.explanation_hidden {
+        if gauge.explanation_shown {
             body = body.push(text(explanation).size(11).color(p.text_muted));
         }
         if let Some(detail) = &self.detail {
@@ -610,11 +610,12 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let ctx = crate::shell::ctx::AppCtx::detached(runtime.handle().clone());
         let client = ResourcesClient::new(ctx.host.clone());
+        assert!(state.gauges.iter().all(|g| !g.explanation_shown));
         let _ = state.update(Message::ToggleExplanation(1), &client, &clock());
-        assert!(!state.gauges[0].explanation_hidden);
-        assert!(state.gauges[1].explanation_hidden);
+        assert!(!state.gauges[0].explanation_shown);
+        assert!(state.gauges[1].explanation_shown);
         let _ = state.update(Message::ToggleExplanation(1), &client, &clock());
-        assert!(!state.gauges[1].explanation_hidden);
+        assert!(!state.gauges[1].explanation_shown);
     }
 
     #[test]
