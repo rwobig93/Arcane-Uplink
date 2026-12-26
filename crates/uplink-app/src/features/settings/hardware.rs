@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use iced::widget::{column, container, pick_list, row, text, text_input};
+use iced::widget::{column, container, row, text, text_input};
 use iced::{Alignment, Element, Length, Task};
 use uplink_proto::resources::{DiskStats, InterfaceStats, LinkSpeedSource, ResourceSettings};
 
@@ -15,6 +15,7 @@ use super::validation::{
     bps_to_mbps_text, format_mbps_number, validate_override_mbps, BPS_PER_MBPS,
 };
 use crate::kit::badge::{Badge, Tone};
+use crate::kit::dropdown::dropdown;
 use crate::kit::form::action_button;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::{ButtonKind, Palette};
@@ -263,13 +264,11 @@ impl State {
                 .find(|c| c.mount.as_deref() == selected)
                 .cloned();
             body = body.push(
-                pick_list(options, current, |choice: DiskChoice| {
+                dropdown(p, options, current, |choice: DiskChoice| {
                     Message::Disk(choice.mount)
                 })
                 .text_size(13)
-                .padding([6, 10])
-                .style(p.pick_list())
-                .menu_style(p.menu()),
+                .padding([6, 10]),
             );
         }
         panel("Disk shown on Overview", body, p)

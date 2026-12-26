@@ -8,10 +8,12 @@
 //! ring; any pointer press clears it, the same way a text input loses focus.
 //!
 //! [`inert`] wraps content that must not take keyboard input or focus, such as the page under a
-//! modal dialog.
+//! modal dialog. [`share_escape`] lets the owner of a dialog see an Escape press that a text field
+//! inside it used to lose focus.
 
 use iced::advanced::layout::{self, Layout};
-use iced::advanced::widget::operation::{Focusable, Outcome, Scrollable, TextInput};
+use iced::advanced::widget::operation::focusable::Count;
+use iced::advanced::widget::operation::{self, Focusable, Outcome, Scrollable, TextInput};
 use iced::advanced::widget::{tree, Id, Operation, Tree};
 use iced::advanced::{mouse, overlay, renderer, Clipboard, Shell, Widget};
 use iced::keyboard::{self, key::Named, Key, Modifiers};
@@ -69,11 +71,10 @@ impl FocusState {
             self.focused = false;
             return KeyAction::Blur;
         }
-        let chorded = modifiers.control() || modifiers.alt() || modifiers.logo();
         if is_context_key(key, modifiers) {
             return KeyAction::OpenContext;
         }
-        if !is_activation_key(key) || chorded {
+        if !is_activation(key, modifiers) {
             KeyAction::Ignore
         } else if repeat {
             KeyAction::Swallow
@@ -104,7 +105,7 @@ impl Focusable for FocusState {
 
 /// Shift+F10 or the dedicated Menu key, without Ctrl, Alt or the logo key.
 pub fn is_context_key(key: &Key, modifiers: Modifiers) -> bool {
-    if modifiers.control() || modifiers.alt() || modifiers.logo() {
+    if is_chord(modifiers) {
         return false;
     }
     match key {
@@ -114,7 +115,16 @@ pub fn is_context_key(key: &Key, modifiers: Modifiers) -> bool {
     }
 }
 
-fn is_activation_key(key: &Key) -> bool {
+/// Whether a modifier that turns a key into a shortcut is held.
+pub(crate) fn is_chord(modifiers: Modifiers) -> bool {
+    modifiers.control() || modifiers.alt() || modifiers.logo()
+}
+
+/// Enter or Space without a shortcut modifier.
+pub(crate) fn is_activation(key: &Key, modifiers: Modifiers) -> bool {
+    if is_chord(modifiers) {
+        return false;
+    }
     match key {
         Key::Named(named) => matches!(named, Named::Enter | Named::Space),
         Key::Character(c) => c.as_str() == " ",
@@ -252,12 +262,34 @@ where
     }
 }
 
-fn is_pointer_press(event: &Event) -> bool {
+pub(crate) fn is_pointer_press(event: &Event) -> bool {
     matches!(
         event,
         Event::Mouse(mouse::Event::ButtonPressed(_))
             | Event::Touch(touch::Event::FingerPressed { .. })
     )
+}
+
+/// Draws the focus ring of `palette` inside `bounds`.
+///
+/// Border only: the ring quad sits above the control, so the palette ring's glow shadow would tint
+/// its face. The border is drawn inside the bounds, which keeps it clear of scrollable clipping.
+pub(crate) fn draw_focus_ring<Renderer: iced::advanced::Renderer>(
+    renderer: &mut Renderer,
+    theme: &Theme,
+    palette: Palette,
+    bounds: Rectangle,
+    radius: f32,
+) {
+    let border = (palette.focus_ring(radius))(theme).border;
+    renderer.fill_quad(
+        renderer::Quad {
+            bounds,
+            border,
+            ..renderer::Quad::default()
+        },
+        Background::Color(Color::TRANSPARENT),
+    );
 }
 
 impl<'a, M, Renderer> Widget<M, Theme, Renderer> for FocusButton<'a, M, Renderer>
@@ -417,17 +449,12 @@ where
         {
             return;
         }
-        // Border only: the ring quad sits above the button, so the palette ring's glow shadow
-        // would tint the button face. The border is drawn inside the bounds, which keeps it clear
-        // of scrollable clipping.
-        let border = (self.palette.focus_ring(self.ring_radius))(theme).border;
-        renderer.fill_quad(
-            renderer::Quad {
-                bounds: layout.bounds(),
-                border,
-                ..renderer::Quad::default()
-            },
-            Background::Color(Color::TRANSPARENT),
+        draw_focus_ring(
+            renderer,
+            theme,
+            self.palette,
+            layout.bounds(),
+            self.ring_radius,
         );
     }
 
@@ -482,16 +509,72 @@ where
     Th: 'a,
     Renderer: iced::advanced::Renderer + 'a,
 {
-    Element::new(Inert {
+    inert_when(true, content)
+}
+
+/// [`inert`] while `inert` holds, a plain wrapper otherwise. Keep it around content that a dialog
+/// covers from time to time: the widget tree then has the same shape with and without the dialog,
+/// so scroll offsets, charts and text cursors survive opening and closing it.
+pub fn inert_when<'a, M, Th, Renderer>(
+    inert: bool,
+    content: impl Into<Element<'a, M, Th, Renderer>>,
+) -> Element<'a, M, Th, Renderer>
+where
+    M: 'a,
+    Th: 'a,
+    Renderer: iced::advanced::Renderer + 'a,
+{
+    Element::new(KeyFilter {
         content: content.into(),
+        keys: if inert {
+            Keys::Blocked
+        } else {
+            Keys::Delivered
+        },
     })
 }
 
-struct Inert<'a, M, Th, Renderer> {
-    content: Element<'a, M, Th, Renderer>,
+/// Reports an Escape press that a widget in `content` captured as not captured, so the dialog
+/// around it can still close: an iced text field captures Escape only to lose focus. Open menus
+/// receive keys as overlays, which this does not touch, so an Escape that closes a menu stays
+/// captured.
+pub fn share_escape<'a, M, Th, Renderer>(
+    content: impl Into<Element<'a, M, Th, Renderer>>,
+) -> Element<'a, M, Th, Renderer>
+where
+    M: 'a,
+    Th: 'a,
+    Renderer: iced::advanced::Renderer + 'a,
+{
+    Element::new(KeyFilter {
+        content: content.into(),
+        keys: Keys::EscapeShared,
+    })
 }
 
-impl<M, Th, Renderer> Widget<M, Th, Renderer> for Inert<'_, M, Th, Renderer>
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keys {
+    Delivered,
+    Blocked,
+    EscapeShared,
+}
+
+struct KeyFilter<'a, M, Th, Renderer> {
+    content: Element<'a, M, Th, Renderer>,
+    keys: Keys,
+}
+
+fn is_escape_press(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Escape),
+            ..
+        })
+    )
+}
+
+impl<M, Th, Renderer> Widget<M, Th, Renderer> for KeyFilter<'_, M, Th, Renderer>
 where
     Renderer: iced::advanced::Renderer,
 {
@@ -533,12 +616,16 @@ where
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        self.content.as_widget_mut().operate(
-            &mut tree.children[0],
-            layout,
-            renderer,
-            &mut WithoutFocus(operation),
-        );
+        let mut without_focus;
+        let operation: &mut dyn Operation = if self.keys == Keys::Blocked {
+            without_focus = WithoutFocus(operation);
+            &mut without_focus
+        } else {
+            operation
+        };
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
     }
 
     fn update(
@@ -552,19 +639,33 @@ where
         shell: &mut Shell<'_, M>,
         viewport: &Rectangle,
     ) {
-        if matches!(event, Event::Keyboard(_) | Event::InputMethod(_)) {
+        if self.keys == Keys::Blocked && matches!(event, Event::Keyboard(_) | Event::InputMethod(_))
+        {
             return;
         }
-        self.content.as_widget_mut().update(
-            &mut tree.children[0],
-            event,
-            layout,
-            cursor,
-            renderer,
-            clipboard,
-            shell,
-            viewport,
+        let tree = &mut tree.children[0];
+        let content = self.content.as_widget_mut();
+        if self.keys != Keys::EscapeShared || !is_escape_press(event) {
+            content.update(
+                tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+            );
+            return;
+        }
+        let mut messages = Vec::new();
+        let mut inner = Shell::new(&mut messages);
+        content.update(
+            tree, event, layout, cursor, renderer, clipboard, &mut inner, viewport,
         );
+        if inner.is_layout_invalid() {
+            shell.invalidate_layout();
+        }
+        if inner.are_widgets_invalid() {
+            shell.invalidate_widgets();
+        }
+        for message in messages {
+            shell.publish(message);
+        }
+        shell.request_redraw();
     }
 
     fn draw(
@@ -623,6 +724,52 @@ where
     }
 }
 
+/// Moves keyboard focus one control on, or back when `backwards`, going round at the ends.
+/// iced's own `focus_next` and `focus_previous` leave nothing focused for one press there.
+pub fn move_focus<T: Send + 'static>(backwards: bool) -> Box<dyn Operation<T>> {
+    let step: fn(Count) -> FocusAt = if backwards {
+        |count| {
+            FocusAt::new(
+                count.focused.unwrap_or(0) + count.total.saturating_sub(1),
+                count,
+            )
+        }
+    } else {
+        |count| FocusAt::new(count.focused.map_or(0, |focused| focused + 1), count)
+    };
+    Box::new(operation::then(operation::focusable::count(), step))
+}
+
+/// Focuses the control at one position in traversal order and unfocuses the others.
+struct FocusAt {
+    target: usize,
+    current: usize,
+}
+
+impl FocusAt {
+    fn new(target: usize, count: Count) -> Self {
+        Self {
+            target: target % count.total.max(1),
+            current: 0,
+        }
+    }
+}
+
+impl<T> Operation<T> for FocusAt {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
+        operate(self);
+    }
+
+    fn focusable(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn Focusable) {
+        if self.current == self.target {
+            state.focus();
+        } else {
+            state.unfocus();
+        }
+        self.current += 1;
+    }
+}
+
 /// Forwards an operation, except that focusable widgets are unfocused rather than offered to it.
 struct WithoutFocus<'o>(&'o mut dyn Operation);
 
@@ -673,7 +820,6 @@ impl Operation for WithoutFocus<'_> {
 mod tests {
     use super::*;
     use iced::advanced::clipboard;
-    use iced::advanced::widget::operation::focusable;
     use iced::keyboard::key::{NativeCode, Physical};
     use iced::keyboard::Location;
     use iced::widget::{column, text_input};
@@ -740,11 +886,11 @@ mod tests {
         }
 
         fn tab(&mut self) {
-            self.run(focusable::focus_next::<()>());
+            self.run(move_focus::<()>(false));
         }
 
         fn shift_tab(&mut self) {
-            self.run(focusable::focus_previous::<()>());
+            self.run(move_focus::<()>(true));
         }
 
         /// Ids of the focused widgets, in tree order.
@@ -920,6 +1066,18 @@ mod tests {
         assert_eq!(ui.focused(), vec![id_text("last")]);
         ui.shift_tab();
         assert_eq!(ui.focused(), vec![id_text("input")]);
+    }
+
+    #[test]
+    fn focus_goes_round_at_both_ends_without_a_step_outside() {
+        let root: TestElement<'_> = column![named("a", Some("a")), named("b", Some("b"))].into();
+        let mut ui = Harness::new(root);
+        ui.shift_tab();
+        assert_eq!(ui.focused(), vec![id_text("b")]);
+        ui.tab();
+        assert_eq!(ui.focused(), vec![id_text("a")]);
+        ui.shift_tab();
+        assert_eq!(ui.focused(), vec![id_text("b")]);
     }
 
     #[test]

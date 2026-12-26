@@ -695,12 +695,10 @@ fn editor_key_pressed(
     status: iced::event::Status,
     _window: iced::window::Id,
 ) -> Option<Message> {
+    if modal::escape_pressed(&event, status) {
+        return Some(Message::Escape);
+    }
     match event {
-        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. })
-            if modal::is_escape(&key) =>
-        {
-            Some(Message::Escape)
-        }
         iced::Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(keyboard::key::Named::Enter),
             ..

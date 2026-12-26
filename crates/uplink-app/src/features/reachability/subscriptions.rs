@@ -228,17 +228,10 @@ fn hop_key_pressed(
 
 fn escape_pressed(
     event: iced::Event,
-    _status: iced::event::Status,
+    status: iced::event::Status,
     _window: iced::window::Id,
 ) -> Option<Message> {
-    match event {
-        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. })
-            if modal::is_escape(&key) =>
-        {
-            Some(Message::Escape)
-        }
-        _ => None,
-    }
+    modal::escape_pressed(&event, status).then_some(Message::Escape)
 }
 
 /// Emits the activity once when the subscription starts and again whenever it flips.

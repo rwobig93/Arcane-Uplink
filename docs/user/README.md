@@ -34,7 +34,7 @@ Everything is stored on your computer. See [Privacy and permissions](privacy-and
 
 ## Accessibility
 
-Arcane Uplink does not support screen readers. The graphics toolkit it uses (iced 0.14) exposes no accessibility tree, so assistive technology cannot read the app. The app can be used from the keyboard: Tab and Shift+Tab move between buttons and fields, Enter or Space presses the focused button, and Escape closes dialogs. Settings > Appearance can turn animations off.
+Arcane Uplink does not support screen readers. The graphics toolkit it uses (iced 0.14) exposes no accessibility tree, so assistive technology cannot read the app. The app can be used from the keyboard: Tab and Shift+Tab move between buttons, switches, dropdowns, sliders and fields. Enter or Space presses the focused button, flips a switch or opens a dropdown. The arrow keys, Home and End choose in an open dropdown and move a slider. Escape closes an open dropdown first, then the dialog. Settings > Appearance can turn animations off.
 
 ## Development
 

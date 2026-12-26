@@ -1,6 +1,6 @@
 //! Settings > Updates: version and check status, install, and the automatic-update form.
 
-use iced::widget::{column, row, space, text, text_input, toggler};
+use iced::widget::{column, row, space, text, text_input};
 use iced::{Alignment, Element, Length};
 
 use super::validation::{validate_interval_input, validate_time_input};
@@ -9,6 +9,7 @@ use crate::kit::badge::{Badge, Tone};
 use crate::kit::form::action_button;
 use crate::kit::last_updated::format_absolute;
 use crate::kit::panel::Panel;
+use crate::kit::toggle::toggle;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::ButtonKind;
 
@@ -165,17 +166,15 @@ pub fn form<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let editable = state.settings.is_some() && !state.save_pending;
     let settings = state.settings.unwrap_or_default();
 
-    let check = toggler(settings.check_enabled)
+    let check = toggle(p, settings.check_enabled)
         .label("Check for updates automatically")
         .size(18)
         .text_size(13)
-        .style(p.toggler())
         .on_toggle_maybe(editable.then_some(Message::SetCheckEnabled));
-    let auto = toggler(settings.auto_update)
+    let auto = toggle(p, settings.auto_update)
         .label("Install updates automatically")
         .size(18)
         .text_size(13)
-        .style(p.toggler())
         .on_toggle_maybe(editable.then_some(Message::SetAutoUpdate));
 
     let (start, end) = state.hours_text();

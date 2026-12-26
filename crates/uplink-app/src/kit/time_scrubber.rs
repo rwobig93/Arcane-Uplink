@@ -4,7 +4,7 @@
 use iced::keyboard::key::Named;
 use iced::keyboard::Key;
 use iced::widget::text::Wrapping;
-use iced::widget::{column, container, row, slider, space, stack, text, Row};
+use iced::widget::{column, container, row, space, stack, text, Row};
 use iced::{Alignment, Element, Length};
 use time::{OffsetDateTime, UtcOffset};
 
@@ -13,6 +13,7 @@ use crate::format::time::format_clock;
 use crate::kit::badge::Tone;
 use crate::kit::focus_button::focus_button;
 use crate::kit::icon::Icon;
+use crate::kit::slider::focus_slider;
 use crate::kit::sparkline::{SparkRange, SparklineState};
 use crate::kit::status_glyph::StatusGlyph;
 use crate::kit::tooltip::{Position, Tooltip};
@@ -534,12 +535,13 @@ impl<'a, M: Clone + 'a> TimeScrubber<'a, M> {
             let (start, end) = state.window();
             let total = ((end - start) as f32 / STEP_MS as f32).max(1.0);
             let value = state.fraction() * total;
-            let mut cursor = slider(0.0..=total, value, move |minutes| {
+            let mut cursor = focus_slider(p, 0.0..=total, value, move |minutes| {
                 on_drag(start + (minutes * STEP_MS as f32) as i64)
             })
             .step(1.0f32)
             .height(BAR_HEIGHT)
-            .style(p.scrubber_slider());
+            .style(p.scrubber_slider())
+            .ring_inside();
             if let Some(commit) = self.on_commit {
                 cursor = cursor.on_release(commit);
             }

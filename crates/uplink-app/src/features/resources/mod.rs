@@ -204,6 +204,15 @@ impl State {
         .into()
     }
 
+    /// The action dialog of the shown tab, which the shell draws over the whole window.
+    pub fn dialog<'a>(&'a self, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
+        Some(match self.selected() {
+            Tab::Processes => self.processes.dialog(ctx)?.map(Message::Processes),
+            Tab::Storage => self.storage.dialog(ctx)?.map(Message::Storage),
+            _ => return None,
+        })
+    }
+
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
         let active = Self::feed_wanted(ctx);
         Subscription::batch([

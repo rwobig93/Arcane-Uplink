@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use iced::event::{self, Event, Status as EventStatus};
 use iced::keyboard;
-use iced::widget::{column, container, row, space, stack, text};
+use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Element, Length, Subscription, Task};
 use uplink_proto::resources::{
     Command, ProcessIoScope, ProcessSort, ProcessStats, ReadCommand, Response, MAX_PROCESS_LIMIT,
@@ -330,14 +330,16 @@ impl State {
             }
         };
 
-        let page = column![controls, body]
+        column![controls, body]
             .spacing(12)
             .width(Length::Fill)
-            .height(Length::Fill);
-        match self.flow.view(ctx) {
-            Some(dialog) => stack![page, dialog.map(Message::Flow)].into(),
-            None => page.into(),
-        }
+            .height(Length::Fill)
+            .into()
+    }
+
+    /// The open action dialog, which the shell draws over the whole window.
+    pub fn dialog<'a>(&'a self, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
+        Some(self.flow.view(ctx)?.map(Message::Flow))
     }
 
     /// Tells the tab whether it is on screen; showing it requests a fresh listing.
@@ -514,15 +516,8 @@ fn key_message(event: Event, status: EventStatus, _window: iced::window::Id) -> 
     }
 }
 
-fn flow_escape(event: Event, _status: EventStatus, _window: iced::window::Id) -> Option<Message> {
-    match event {
-        Event::Keyboard(keyboard::Event::KeyPressed { key, .. })
-            if crate::kit::modal::is_escape(&key) =>
-        {
-            Some(Message::FlowEscape)
-        }
-        _ => None,
-    }
+fn flow_escape(event: Event, status: EventStatus, _window: iced::window::Id) -> Option<Message> {
+    crate::kit::modal::escape_pressed(&event, status).then_some(Message::FlowEscape)
 }
 
 /// The listing, plus what the I/O counters cover when `read_scope` asks; a failed capability

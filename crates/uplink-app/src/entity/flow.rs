@@ -692,7 +692,8 @@ impl EntityActionFlow {
         Some(dialog)
     }
 
-    /// The dialog for the current stage, to layer above the page and below the toasts.
+    /// The dialog for the current stage, to layer above the page and below the toasts. It holds
+    /// only the scrim and the panel, so the host makes everything underneath inert.
     pub fn view<'a>(&'a self, ctx: &ViewCtx<'_>) -> Option<Element<'a, FlowMessage>> {
         let session = self.session.as_ref()?;
         let p = ctx.palette;

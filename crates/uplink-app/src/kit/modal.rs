@@ -2,14 +2,15 @@
 //!
 //! The scrim swallows pointer input meant for the page, and the page is inert while the dialog is
 //! open: it gets no key presses and Tab / Shift+Tab only cycle through the dialog. Escape is
-//! delivered by the owner (see [`is_escape`]) because iced widgets receive keys only through
+//! delivered by the owner (see [`escape_pressed`]) because iced widgets receive keys only through
 //! subscriptions or focus.
 
 use iced::advanced::text::{Paragraph as _, Renderer as TextRenderer, Text};
 use iced::advanced::widget::{tree, Tree, Widget};
 use iced::advanced::{layout, mouse, renderer};
+use iced::event::{Event, Status};
 use iced::keyboard::key::Named;
-use iced::keyboard::Key;
+use iced::keyboard::{self, Key};
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::{column, container, mouse_area, opaque, row, scrollable, space, stack, text};
@@ -19,7 +20,7 @@ use iced::{
 };
 
 use crate::format::text::truncate_chars;
-use crate::kit::focus_button::{focus_button, inert};
+use crate::kit::focus_button::{focus_button, inert, share_escape};
 use crate::kit::focus_reveal::MODAL_BODY;
 use crate::kit::scroll::GUTTER;
 use crate::kit::tooltip::{Position, Tooltip};
@@ -42,6 +43,16 @@ pub fn allows_dismiss(dismissible: bool, _source: DismissSource) -> bool {
 
 pub fn is_escape(key: &Key) -> bool {
     matches!(key, Key::Named(Named::Escape))
+}
+
+/// Whether `event` is an Escape press meant for the open dialog. One that closed a dropdown menu
+/// is captured and is not; one that a text field in the dialog used to lose focus still is.
+pub fn escape_pressed(event: &Event, status: Status) -> bool {
+    status == Status::Ignored
+        && matches!(
+            event,
+            Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) if is_escape(key)
+        )
 }
 
 /// Space kept between the dialog and each window edge.
@@ -445,7 +456,7 @@ impl<'a, M: Clone + 'a> Modal<'a, M> {
             });
 
         let mut scrim = mouse_area(
-            container(opaque(panel))
+            container(opaque(share_escape(panel)))
                 .center(Length::Fill)
                 .padding(margin)
                 .style(p.scrim()),
@@ -481,7 +492,7 @@ pub(crate) mod test_layout {
     }
 
     /// The software renderer and fonts, loaded once for tests that lay out many times.
-    pub(crate) struct Layouter(iced::Renderer);
+    pub(crate) struct Layouter(pub(crate) iced::Renderer);
 
     impl Layouter {
         pub(crate) fn new() -> Self {

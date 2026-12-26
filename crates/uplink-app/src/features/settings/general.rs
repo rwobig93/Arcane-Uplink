@@ -3,12 +3,13 @@
 use std::fmt;
 use std::sync::OnceLock;
 
-use iced::widget::{column, pick_list};
+use iced::widget::column;
 use iced::Element;
 
 use super::form::{choices, hint, panel, setting_row};
 use crate::config::{EffectsTier, ReducedMotion};
 use crate::format::time::{ClockStyle, TimeZoneSetting};
+use crate::kit::dropdown::dropdown;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 
 /// One entry of the time zone list; `id` is `None` for the system zone.
@@ -115,11 +116,9 @@ pub fn view<'a>(ctx: &ViewCtx) -> Element<'a, Message> {
     );
     let zones = zone_choices();
     let selected = zones.iter().find(|c| c.id == ctx.config.time_zone).cloned();
-    let picker = pick_list(zones, selected, |c: ZoneChoice| Message::TimeZone(c.id))
+    let picker = dropdown(p, zones, selected, |c: ZoneChoice| Message::TimeZone(c.id))
         .text_size(13)
-        .padding([6, 10])
-        .style(p.pick_list())
-        .menu_style(p.menu());
+        .padding([6, 10]);
     let zone_panel = panel(
         "Time zone",
         column![

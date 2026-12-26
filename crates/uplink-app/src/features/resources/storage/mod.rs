@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use iced::event::{self, Event, Status as EventStatus};
 use iced::keyboard::{self, key::Named, Key};
-use iced::widget::{column, container, row, space, stack, text};
+use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Element, Length, Subscription, Task};
 use uplink_osops::attribution::{KnownLocations, PackageOwners, ServiceLocations};
 use uplink_osops::scan::{DirId, ScanTree, SizeMode};
@@ -426,10 +426,6 @@ impl State {
             page = page.push(self.detail(view, p));
         }
         let page: Element<'a, Message> = crate::kit::scroll::ScrollPage::new(page).view(p);
-        let page = match self.flow.view(ctx) {
-            Some(dialog) => stack![page, dialog.map(Message::Flow)].into(),
-            None => page,
-        };
         let page = match &self.cleanup {
             Some(hint) => Modal::new(
                 page,
@@ -454,6 +450,11 @@ impl State {
             .view(p),
             None => page,
         }
+    }
+
+    /// The open action dialog, which the shell draws over the whole window.
+    pub fn dialog<'a>(&'a self, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
+        Some(self.flow.view(ctx)?.map(Message::Flow))
     }
 
     fn update_uninstall(&mut self, message: UninstallMessage, ctx: &mut AppCtx) -> Task<Message> {
@@ -1012,15 +1013,8 @@ fn key_message(event: Event, status: EventStatus, _window: iced::window::Id) -> 
     }
 }
 
-fn flow_escape(event: Event, _status: EventStatus, _window: iced::window::Id) -> Option<Message> {
-    match event {
-        Event::Keyboard(keyboard::Event::KeyPressed { key, .. })
-            if crate::kit::modal::is_escape(&key) =>
-        {
-            Some(Message::FlowEscape)
-        }
-        _ => None,
-    }
+fn flow_escape(event: Event, status: EventStatus, _window: iced::window::Id) -> Option<Message> {
+    crate::kit::modal::escape_pressed(&event, status).then_some(Message::FlowEscape)
 }
 
 /// Whether the debug-only folder source replaces the machine's drives; its

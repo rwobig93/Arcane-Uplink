@@ -14,7 +14,7 @@ mod view;
 use std::collections::HashMap;
 
 use iced::futures::{stream, Stream, StreamExt};
-use iced::{keyboard, Element, Subscription, Task};
+use iced::{Element, Subscription, Task};
 use uplink_host::shell_actions::{Outcome, ShellActionError, ShellActions};
 use uplink_proto::client::ConnectionStatus;
 use uplink_proto::events::{Criticality, Event, EventListQuery, EventRecord, EventSettings};
@@ -1022,17 +1022,10 @@ fn set_all_sections(ctx: &mut AppCtx, open: bool) {
 
 fn escape_pressed(
     event: iced::Event,
-    _status: iced::event::Status,
+    status: iced::event::Status,
     _window: iced::window::Id,
 ) -> Option<Message> {
-    match event {
-        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. })
-            if modal::is_escape(&key) =>
-        {
-            Some(Message::Escape)
-        }
-        _ => None,
-    }
+    modal::escape_pressed(&event, status).then_some(Message::Escape)
 }
 
 /// Emits the connection state once when the subscription starts and again whenever it flips.

@@ -10,7 +10,7 @@ mod path_history;
 pub(super) mod status;
 mod targets;
 
-use iced::widget::{column, pick_list, row, space, text};
+use iced::widget::{column, row, space, text};
 use iced::{Alignment, Element, Length};
 use uplink_proto::reachability::ProbeMode;
 
@@ -18,6 +18,7 @@ use super::{
     Message, State, TargetChoice, HISTORY_TAB, INCIDENTS_TAB, PATH_TAB, STATUS_TAB, TARGETS_TAB,
 };
 use crate::kit::badge::{Badge, Tone};
+use crate::kit::dropdown::dropdown;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::form::{action_button, muted_text};
 use crate::kit::modal::{Modal, ModalSize};
@@ -175,7 +176,8 @@ fn target_picker<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
         .as_ref()
         .and_then(|id| state.target_choices.iter().find(|c| &c.id == id))
         .cloned();
-    let picker = pick_list(
+    let picker = dropdown(
+        p,
         state.target_choices.as_slice(),
         selected,
         |choice: TargetChoice| Message::SelectChoice(choice),
@@ -183,8 +185,6 @@ fn target_picker<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
     .placeholder("Select a target")
     .text_size(13)
     .padding([6, 10])
-    .style(p.pick_list())
-    .menu_style(p.menu())
     .width(Length::Fixed(260.0));
     row![text("Target").size(13).color(p.text_secondary), picker]
         .spacing(8)

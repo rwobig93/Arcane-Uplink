@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use iced::widget::{column, container, pick_list, row, text};
+use iced::widget::{column, container, row, text};
 use iced::{Alignment, Element, Length};
 use uplink_proto::alerts::{ChannelView, Comparison, ExclusionField, RuleKind, Severity};
 use uplink_proto::installs::PackageSourceKind;
@@ -21,6 +21,7 @@ use super::super::Message;
 use super::{RuleEdit, RuleEditor};
 use crate::copy;
 use crate::kit::combobox::Combobox;
+use crate::kit::dropdown::dropdown;
 use crate::kit::form::{
     action_button, caption, chip, error_text, field, input, muted_text, small_button, switch,
     warning_text,
@@ -104,7 +105,8 @@ impl RuleEditor {
         }
         body = body.push(name);
 
-        let severity = pick_list(
+        let severity = dropdown(
+            p,
             SEVERITIES,
             SEVERITIES
                 .iter()
@@ -113,9 +115,7 @@ impl RuleEditor {
             |c: Choice<Severity>| Message::Rule(RuleEdit::Severity(c.value)),
         )
         .text_size(13)
-        .padding([6, 10])
-        .style(p.pick_list())
-        .menu_style(p.menu());
+        .padding([6, 10]);
         let mut cooldown = column![field(
             p,
             "Wait between alerts (seconds)",
@@ -141,15 +141,14 @@ impl RuleEditor {
             .align_y(Alignment::Start),
         );
 
-        let kind_picker = pick_list(
+        let kind_picker = dropdown(
+            p,
             RuleKindTag::ALL,
             Some(RuleKindTag::of(&self.form.draft().kind)),
             |tag: RuleKindTag| Message::Rule(RuleEdit::Kind(tag)),
         )
         .text_size(13)
-        .padding([6, 10])
-        .style(p.pick_list())
-        .menu_style(p.menu());
+        .padding([6, 10]);
         body = body.push(field(
             p,
             "Rule type",
@@ -239,15 +238,14 @@ impl RuleEditor {
                 }
                 fields = fields.push(series_field);
 
-                let comparison_picker = pick_list(
+                let comparison_picker = dropdown(
+                    p,
                     COMPARISONS,
                     COMPARISONS.iter().copied().find(|c| c.value == *comparison),
                     |c: Choice<Comparison>| Message::Rule(RuleEdit::Comparison(c.value)),
                 )
                 .text_size(13)
-                .padding([6, 10])
-                .style(p.pick_list())
-                .menu_style(p.menu());
+                .padding([6, 10]);
                 fields = fields.push(
                     row![
                         field(
@@ -454,13 +452,11 @@ impl RuleEditor {
         if !options.contains(&current) {
             options.push(current.clone());
         }
-        pick_list(options, Some(current), |choice: SourceChoice| {
+        dropdown(p, options, Some(current), |choice: SourceChoice| {
             Message::Rule(RuleEdit::InstallSource(choice.value))
         })
         .text_size(13)
         .padding([6, 10])
-        .style(p.pick_list())
-        .menu_style(p.menu())
         .into()
     }
 
@@ -499,7 +495,8 @@ fn exclusions_editor<'a>(
 ) -> Element<'a, Message> {
     let mut group = column![caption(p, "Skip these", None)].spacing(6);
     for (index, entry) in exclude.iter().enumerate() {
-        let field_picker = pick_list(
+        let field_picker = dropdown(
+            p,
             fields,
             fields.iter().copied().find(|c| c.value == entry.field),
             move |c: Choice<ExclusionField>| {
@@ -507,9 +504,7 @@ fn exclusions_editor<'a>(
             },
         )
         .text_size(13)
-        .padding([6, 10])
-        .style(p.pick_list())
-        .menu_style(p.menu());
+        .padding([6, 10]);
         let mut line = column![row![
             field_picker,
             input(

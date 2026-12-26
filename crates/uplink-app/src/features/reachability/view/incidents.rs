@@ -1,7 +1,7 @@
 //! Incidents tab: the incidents of the loaded range with how each outage ended, filters by target
 //! and kind, and per-incident HTML/PDF reports rendered by the agent.
 
-use iced::widget::{column, pick_list, row, space, text, Row};
+use iced::widget::{column, row, space, text, Row};
 use iced::{Alignment, Element, Length};
 use uplink_proto::reachability::ReachabilityEventKind;
 
@@ -14,6 +14,7 @@ use crate::features::alerts::rule_preview::spoken_duration;
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::context_area::ContextTrigger;
 use crate::kit::context_row::ContextRow;
+use crate::kit::dropdown::dropdown;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::export::ExportButtons;
 use crate::kit::form::{chip, error_text, muted_text, small_button};
@@ -84,13 +85,11 @@ fn target_filter<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
         .as_ref()
         .and_then(|id| options.iter().find(|c| &c.id == id).cloned())
         .or(Some(all));
-    let picker = pick_list(options, selected, |choice: TargetChoice| {
+    let picker = dropdown(p, options, selected, |choice: TargetChoice| {
         Message::IncidentTarget((!choice.id.is_empty()).then_some(choice.id))
     })
     .text_size(13)
     .padding([6, 10])
-    .style(p.pick_list())
-    .menu_style(p.menu())
     .width(Length::Fixed(220.0));
     row![text("Target").size(13).color(p.text_secondary), picker]
         .spacing(8)

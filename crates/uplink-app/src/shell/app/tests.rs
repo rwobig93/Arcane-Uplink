@@ -2,6 +2,7 @@ use super::super::features::FeatureId;
 use super::super::routing::ROUTES;
 use super::*;
 
+mod dialog_layer;
 mod no_window;
 mod raise;
 

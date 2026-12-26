@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use iced::widget::{column, container, pick_list, row, text_editor};
+use iced::widget::{column, container, row, text_editor};
 use iced::{Alignment, Background, Border, Element, Length, Theme};
 use uplink_proto::reachability::{DnsRecordType, HttpMethod, ProbeModes, Target};
 
@@ -17,6 +17,7 @@ use super::model::check_form::{
 use super::model::field_errors::FieldErrors;
 use super::model::limits::ProbeBounds;
 use super::model::target_form::{ProtocolKind, TargetField, TargetFormValues};
+use crate::kit::dropdown::dropdown;
 use crate::kit::form::{
     action_button, caption, error_slot, error_text, field, input, muted_text, switch, warning_text,
 };
@@ -573,15 +574,14 @@ impl TargetEditor {
                 p,
                 "Method",
                 None,
-                pick_list(
+                dropdown(
+                    p,
                     methods,
                     Some(MethodChoice(check.method)),
                     TargetEdit::CheckMethod,
                 )
                 .text_size(13)
                 .padding([6, 10])
-                .style(p.pick_list())
-                .menu_style(p.menu())
                 .width(Length::Fill),
             ));
         }
@@ -592,15 +592,14 @@ impl TargetEditor {
                 p,
                 "Record type",
                 None,
-                pick_list(
+                dropdown(
+                    p,
                     records,
                     Some(RecordChoice(check.record)),
                     TargetEdit::CheckRecord,
                 )
                 .text_size(13)
                 .padding([6, 10])
-                .style(p.pick_list())
-                .menu_style(p.menu())
                 .width(Length::Fill),
             ));
         }
@@ -679,12 +678,15 @@ impl TargetEditor {
     ) -> Element<'a, TargetEdit> {
         let v = self.form.draft();
         let errors = v.validate(modes);
-        let kinds = pick_list(CheckKindId::ALL, Some(v.check.kind), TargetEdit::CheckKind)
-            .text_size(13)
-            .padding([6, 10])
-            .style(p.pick_list())
-            .menu_style(p.menu())
-            .width(Length::Fill);
+        let kinds = dropdown(
+            p,
+            CheckKindId::ALL,
+            Some(v.check.kind),
+            TargetEdit::CheckKind,
+        )
+        .text_size(13)
+        .padding([6, 10])
+        .width(Length::Fill);
         let mut bar = row![
             switch(p, ENABLED_LABEL, v.enabled, TargetEdit::Enabled),
             field(p, "Check type", None, kinds),
@@ -701,11 +703,9 @@ impl TargetEditor {
                 })
                 .collect();
             let selected = choices.iter().copied().find(|c| c.kind == v.protocol);
-            let protocol = pick_list(choices, selected, TargetEdit::Protocol)
+            let protocol = dropdown(p, choices, selected, TargetEdit::Protocol)
                 .text_size(13)
                 .padding([6, 10])
-                .style(p.pick_list())
-                .menu_style(p.menu())
                 .width(Length::Fill);
             bar = bar.push(with_error(
                 p,

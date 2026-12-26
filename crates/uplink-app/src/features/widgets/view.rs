@@ -3,9 +3,7 @@
 use std::fmt;
 
 use iced::widget::text::Wrapping;
-use iced::widget::{
-    column, container, mouse_area, pick_list, row, scrollable, text, toggler, Column, Row,
-};
+use iced::widget::{column, container, mouse_area, row, scrollable, text, Column, Row};
 use iced::{Alignment, Element, Length, Padding};
 use uplink_host::widgets::manager::WIDGET_NAME_MAX_CHARS;
 use uplink_host::widgets::{WidgetMode, WidgetView};
@@ -21,10 +19,12 @@ use crate::kit::chart::Tone as ChartTone;
 use crate::kit::collapsible::Collapsible;
 use crate::kit::color_picker::{swatch_button, ColorPicker, ColorPickerState};
 use crate::kit::disclosure::Disclosure;
+use crate::kit::dropdown::dropdown;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::focus_button::focus_button;
 use crate::kit::form;
 use crate::kit::panel::Panel;
+use crate::kit::toggle::toggle;
 use crate::kit::tooltip::Tooltip;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::{ButtonKind, Palette};
@@ -110,13 +110,11 @@ fn mode_select<'a>(
 
 fn add_section<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
     let kinds: Vec<KindChoice> = WidgetKind::ALL.into_iter().map(KindChoice).collect();
-    let picker = pick_list(kinds, Some(KindChoice(state.add_kind)), |choice| {
+    let picker = dropdown(p, kinds, Some(KindChoice(state.add_kind)), |choice| {
         Message::PickKind(choice.0)
     })
     .text_size(13)
-    .padding([6, 10])
-    .style(p.pick_list())
-    .menu_style(p.menu());
+    .padding([6, 10]);
     let body = column![
         row![
             text("Layout").size(13).color(p.text_secondary),
@@ -288,13 +286,11 @@ fn display_picker<'a>(state: &State, widget: &WidgetView, p: Palette) -> Element
     let options = DisplayChoice::options(&state.displays, widget.monitor.as_deref());
     let selected = DisplayChoice::selected(&options, widget.monitor.as_deref());
     let id = widget.id.clone();
-    let picker = pick_list(options, selected, move |choice: DisplayChoice| {
+    let picker = dropdown(p, options, selected, move |choice: DisplayChoice| {
         Message::SetMonitor(id.clone(), choice.id)
     })
     .text_size(13)
-    .padding([6, 10])
-    .style(p.pick_list())
-    .menu_style(p.menu());
+    .padding([6, 10]);
     column![
         row![text("Display").size(13).color(p.text_secondary), picker]
             .spacing(10)
@@ -334,11 +330,10 @@ fn widget_actions<'a>(widget: &WidgetView, p: Palette) -> Element<'a, Message> {
 fn click_through_toggle<'a>(widget: &WidgetView, p: Palette) -> Element<'a, Message> {
     let id = widget.id.clone();
     column![
-        toggler(widget.click_through)
+        toggle(p, widget.click_through)
             .label("Let clicks pass through to windows below")
             .size(18)
             .text_size(13)
-            .style(p.toggler())
             .on_toggle(move |enabled| Message::SetClickThrough(id.clone(), enabled)),
         hint(
             "Right-click stops working on the widget while this is on",
@@ -352,11 +347,10 @@ fn click_through_toggle<'a>(widget: &WidgetView, p: Palette) -> Element<'a, Mess
 fn smooth_animations_toggle<'a>(widget: &WidgetView, p: Palette) -> Element<'a, Message> {
     let id = widget.id.clone();
     column![
-        toggler(widget.smooth_animations)
+        toggle(p, widget.smooth_animations)
             .label("Smooth animations")
             .size(18)
             .text_size(13)
-            .style(p.toggler())
             .on_toggle(move |enabled| Message::SetSmoothAnimations(id.clone(), enabled)),
         hint(
             "Eases rings and scrolls charts. Off shows values as they arrive and uses less CPU. \
@@ -376,11 +370,10 @@ pub(super) fn memory_switches<'a>(widget: &WidgetView, p: Palette) -> Option<Ele
     let settings = MemorySettings::parse(&widget.settings);
     let switch = |label: &'static str, key: &'static str, on: bool| {
         let id = widget.id.clone();
-        toggler(on)
+        toggle(p, on)
             .label(label)
             .size(18)
             .text_size(13)
-            .style(p.toggler())
             .on_toggle(move |on| Message::MemorySwitch(id.clone(), key, on))
     };
     Some(
@@ -398,11 +391,10 @@ const XWAYLAND_TIP: &str = "Widgets can stay on top and be positioned, but fract
 /// The switch that runs the app through XWayland, with its trade-off in a tooltip and the
 /// restart it needs.
 fn xwayland_option<'a>(offer: XWaylandOffer, p: Palette) -> Element<'a, Message> {
-    let switch = toggler(offer.enabled)
+    let switch = toggle(p, offer.enabled)
         .label("Use XWayland so widgets can stay on top")
         .size(18)
         .text_size(13)
-        .style(p.toggler())
         .on_toggle_maybe(offer.can_toggle().then_some(Message::UseXWayland));
     let mut option = column![Tooltip::new(switch, XWAYLAND_TIP).view(p)].spacing(4);
     if !offer.available {
@@ -535,11 +527,10 @@ fn tile_editor<'a>(
         let line = row![
             grip,
             preview,
-            toggler(true)
+            toggle(p, true)
                 .label(label)
                 .size(18)
                 .text_size(13)
-                .style(p.toggler())
                 .on_toggle({
                     let (id, tile) = (id.clone(), tile.clone());
                     move |_| Message::Tiles(id.clone(), TileEdit::Toggle(tile.clone()))
@@ -596,11 +587,10 @@ fn tile_editor<'a>(
         let mut addable = column![hint("Items you can add", p)].spacing(4);
         for tile in &editor.addable {
             addable = addable.push(
-                toggler(false)
+                toggle(p, false)
                     .label(tile_label(tile, snapshot))
                     .size(18)
                     .text_size(13)
-                    .style(p.toggler())
                     .on_toggle({
                         let (id, tile) = (id.clone(), tile.clone());
                         move |_| Message::Tiles(id.clone(), TileEdit::Toggle(tile.clone()))
@@ -713,11 +703,10 @@ fn color_picker<'a>(
 
 fn keep_open_section<'a>(state: &'a State, ctx: &ViewCtx, p: Palette) -> Element<'a, Message> {
     let mut body = column![
-        toggler(state.overview.keep_open_when_main_closed)
+        toggle(p, state.overview.keep_open_when_main_closed)
             .label("Keep widgets open while the app is in the tray")
             .size(18)
             .text_size(13)
-            .style(p.toggler())
             .on_toggle(Message::KeepOpen),
         hint(
             "Widgets stay open after you close the window only when \"Closing the window keeps \

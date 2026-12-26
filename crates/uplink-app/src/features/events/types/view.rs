@@ -1,6 +1,6 @@
 //! Rendering for the event types tab.
 
-use iced::widget::{column, container, row, space, text, text_input, toggler};
+use iced::widget::{column, container, row, space, text, text_input};
 use iced::{Alignment, Element, Length};
 use uplink_proto::events::{
     Criticality, EntityExclusion, EventKind, ExclusionPattern, ExclusionSubject,
@@ -24,6 +24,7 @@ use crate::kit::form::small_button;
 use crate::kit::panel::{Panel, Section};
 use crate::kit::scroll::ScrollPage;
 use crate::kit::search_field::{self, SearchField};
+use crate::kit::toggle::toggle;
 use crate::kit::tooltip::Tooltip;
 use crate::theme::{ButtonKind, Palette};
 
@@ -171,12 +172,11 @@ fn ignore_system<'a>(
         "app"
     };
     let toggle_kind = kind.clone();
-    let switch = toggler(state.draft.ignores_system(kind))
+    let switch = toggle(p, state.draft.ignores_system(kind))
         .size(18)
         .on_toggle_maybe(
             editable.then_some(move |on| Message::IgnoreSystem(toggle_kind.clone(), on)),
-        )
-        .style(p.toggler());
+        );
     column![
         row![
             switch,
@@ -278,10 +278,9 @@ fn kind_row(row_data: &Row, editable: bool, p: Palette) -> Element<'static, Mess
     let setting = row_data.setting;
 
     let toggle_kind = kind.clone();
-    let switch = toggler(setting.enabled)
+    let switch = toggle(p, setting.enabled)
         .size(18)
-        .on_toggle_maybe(editable.then_some(move |on| Message::Toggle(toggle_kind.clone(), on)))
-        .style(p.toggler());
+        .on_toggle_maybe(editable.then_some(move |on| Message::Toggle(toggle_kind.clone(), on)));
 
     let mut labels = column![
         text(event_kind_label(&kind))
@@ -497,10 +496,9 @@ fn direction_row(
 ) -> Element<'_, Message> {
     let input_state = &state.thresholds[direction_slot(direction)];
     let enabled = state.draft.watch(direction).enabled;
-    let switch = toggler(enabled)
+    let switch = toggle(p, enabled)
         .size(18)
-        .on_toggle_maybe(editable.then_some(move |on| Message::ThresholdEnabled(direction, on)))
-        .style(p.toggler());
+        .on_toggle_maybe(editable.then_some(move |on| Message::ThresholdEnabled(direction, on)));
     let input = text_input("1000", &input_state.text)
         .on_input_maybe(editable.then_some(move |text| Message::Threshold(direction, text)))
         .size(13)

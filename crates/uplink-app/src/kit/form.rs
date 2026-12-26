@@ -1,10 +1,11 @@
 //! Small form building blocks shared by editors and list views: fields, inputs, switches, cards
 //! and buttons.
 
-use iced::widget::{column, container, row, space, text, text_input, toggler};
+use iced::widget::{column, container, row, space, text, text_input};
 use iced::{Alignment, Border, Element, Length, Theme};
 
 use crate::kit::focus_button::focus_button;
+use crate::kit::toggle::toggle;
 use crate::kit::tooltip::Tooltip;
 use crate::theme::color::with_alpha;
 use crate::theme::{ButtonKind, Palette};
@@ -150,12 +151,11 @@ pub fn switch<'a, M: 'a>(
     value: bool,
     on_toggle: impl Fn(bool) -> M + 'a,
 ) -> Element<'a, M> {
-    toggler(value)
+    toggle(p, value)
         .label(label)
         .size(18)
         .text_size(13)
         .on_toggle(on_toggle)
-        .style(p.toggler())
         .into()
 }
 

@@ -8,9 +8,10 @@
 use std::fmt;
 use std::rc::Rc;
 
-use iced::widget::{column, pick_list, row, space, text, text_input};
+use iced::widget::{column, row, space, text, text_input};
 use iced::{Alignment, Element, Length};
 
+use crate::kit::dropdown::dropdown;
 use crate::kit::form;
 use crate::kit::modal::{self, Modal, ModalSize};
 use crate::theme::{ButtonKind, Palette};
@@ -257,14 +258,13 @@ impl<'a, M: Clone + 'a> SnoozeDialog<'a, M> {
                 input = input.on_submit(self.on_confirm.clone());
             }
             let on_unit = Rc::clone(&emit);
-            let unit = pick_list(
+            let unit = dropdown(
+                p,
                 SnoozeUnit::ALL,
                 Some(self.draft.unit),
                 move |u: SnoozeUnit| on_unit(SnoozeMessage::Unit(u)),
             )
-            .text_size(13)
-            .style(p.pick_list())
-            .menu_style(p.menu());
+            .text_size(13);
             content = content.push(row![input, unit].spacing(8).align_y(Alignment::Center));
             match &result {
                 Err(error) => {

@@ -3,7 +3,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use iced::widget::{column, container, row, scrollable, space, text, toggler};
+use iced::widget::{column, container, row, scrollable, space, text};
 use iced::{Alignment, Element, Length, Rectangle};
 use uplink_proto::network::{AppRef, FlowStat};
 
@@ -29,6 +29,7 @@ use crate::kit::range_picker::{RangePicker, TimeRangePreset};
 use crate::kit::search_field::{matches, SearchField};
 use crate::kit::tabs::Tabs;
 use crate::kit::timeline::group_by_day;
+use crate::kit::toggle::toggle;
 use crate::kit::tooltip::Tooltip;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::{ButtonKind, Palette};
@@ -192,14 +193,13 @@ fn geoip_hint<'a>(hint: Hint, p: Palette) -> Element<'a, Message> {
     .width(Length::Fill);
     let mut line = row![text_block].spacing(16).align_y(Alignment::Center);
     if let Some(controls) = hint.controls {
-        let toggle = controls.toggle;
+        let on_toggle = controls.toggle;
         line = line.push(
-            toggler(controls.automatic)
+            toggle(p, controls.automatic)
                 .label("Automatic download")
                 .size(18)
                 .text_size(13)
-                .on_toggle(toggle)
-                .style(p.toggler()),
+                .on_toggle(on_toggle),
         );
         line = line.push(
             focus_button(p, text(controls.refresh_label).size(12))

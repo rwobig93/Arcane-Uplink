@@ -7,10 +7,11 @@
 
 use std::rc::Rc;
 
-use iced::widget::{column, container, row, slider, space, text, text_input, Row};
+use iced::widget::{column, container, row, space, text, text_input, Row};
 use iced::{Alignment, Color, Element, Length, Theme};
 
 use crate::kit::focus_button::focus_button;
+use crate::kit::slider::focus_slider;
 use crate::kit::tooltip::Tooltip;
 use crate::theme::color::{parse_opaque_hex, to_hex};
 use crate::theme::hsv::{Channel, Hsv};
@@ -197,14 +198,14 @@ impl<'a, M: Clone + 'a> ColorPicker<'a, M> {
             sliders = sliders.push(
                 row![
                     text(channel.label()).size(12).color(p.text_secondary),
-                    slider(
+                    focus_slider(
+                        p,
                         0.0..=channel.max(),
                         self.state.hsv.get(channel),
                         move |value| on_event(ColorPickerEvent::Channel(channel, value)),
                     )
                     .on_release((self.on_event)(ColorPickerEvent::Released))
                     .step(step)
-                    .style(p.slider())
                     .width(Length::Fixed(SLIDER_WIDTH)),
                 ]
                 .spacing(6)

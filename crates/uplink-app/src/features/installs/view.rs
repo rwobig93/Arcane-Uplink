@@ -1,6 +1,6 @@
 //! Rendering for the software screen.
 
-use iced::widget::{column, container, row, space, text, text_input, toggler, Column, Row};
+use iced::widget::{column, container, row, space, text, text_input, Column, Row};
 use iced::{Alignment, Element, Length};
 
 use super::client::EVENT_LIMIT;
@@ -27,6 +27,7 @@ use crate::kit::search_field::SearchField;
 use crate::kit::skeleton::Skeleton;
 use crate::kit::table::table;
 use crate::kit::tabs::Tabs;
+use crate::kit::toggle::toggle;
 use crate::kit::uninstall_dialog::{UninstallDialog, UninstallMessage};
 use crate::motion::MotionClock;
 use crate::shell::ctx::ViewCtx;
@@ -359,12 +360,11 @@ fn timeline_tab<'a>(state: &'a State, p: Palette, clock: &MotionClock) -> Elemen
     )
     .view();
     let overlay: Element<'a, Message> = if reliability_available {
-        toggler(timeline.show_reliability())
+        toggle(p, timeline.show_reliability())
             .label("Show crashes and hangs on the chart")
             .size(18)
             .text_size(13)
             .on_toggle(Message::ToggleReliability)
-            .style(p.toggler())
             .into()
     } else {
         text("Crash and hang information is not available because no reliability source on this device could be read.")

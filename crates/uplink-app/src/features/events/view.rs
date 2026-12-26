@@ -1,6 +1,6 @@
 //! Rendering for the events screen.
 
-use iced::widget::{column, container, row, space, text, text_input, toggler, Column};
+use iced::widget::{column, container, row, space, text, text_input, Column};
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 use uplink_proto::events::{Criticality, EventRecord};
 
@@ -24,6 +24,7 @@ use crate::kit::range_picker::{RangePicker, TimeRangePreset};
 use crate::kit::scroll::ScrollPage;
 use crate::kit::skeleton::Skeleton;
 use crate::kit::tabs::Tabs;
+use crate::kit::toggle::toggle;
 use crate::motion::MotionClock;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::color::with_alpha;
@@ -143,12 +144,11 @@ fn filters(state: &State, p: Palette) -> Element<'_, Message> {
         .padding([6, 10])
         .width(260)
         .style(p.text_input());
-    let unread_only = toggler(filter.unread_only)
+    let unread_only = toggle(p, filter.unread_only)
         .label("Unread only")
         .size(18)
         .text_size(13)
-        .on_toggle(Message::UnreadOnly)
-        .style(p.toggler());
+        .on_toggle(Message::UnreadOnly);
 
     let mut second = row![search, criticality, unread_only]
         .spacing(18)

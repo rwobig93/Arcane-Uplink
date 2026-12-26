@@ -309,17 +309,10 @@ impl State {
 /// Escape dismisses the restart confirmation.
 fn restart_escape(
     event: iced::Event,
-    _status: iced::event::Status,
+    status: iced::event::Status,
     _window: iced::window::Id,
 ) -> Option<Message> {
-    match event {
-        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, .. })
-            if modal::is_escape(&key) =>
-        {
-            Some(Message::Agent(agent::Message::RestartCancel))
-        }
-        _ => None,
-    }
+    modal::escape_pressed(&event, status).then_some(Message::Agent(agent::Message::RestartCancel))
 }
 
 /// Emits [`Message::Entered`] when the subscription starts, i.e. whenever Settings is shown or

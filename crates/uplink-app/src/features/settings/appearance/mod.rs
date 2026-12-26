@@ -10,8 +10,7 @@ mod view;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use iced::keyboard::Event as KeyEvent;
-use iced::{Element, Event, Subscription, Task};
+use iced::{Element, Subscription, Task};
 use serde_json::Value;
 
 use self::draft::{with_custom, without_custom, ParentIndex, ThemeDraft};
@@ -320,11 +319,8 @@ impl State {
     pub fn subscription(&self, _ctx: &AppCtx) -> Subscription<Message> {
         let mut subscriptions = Vec::new();
         if self.editor.is_some() || self.confirm_delete.is_some() {
-            subscriptions.push(iced::event::listen_with(|event, _, _| match event {
-                Event::Keyboard(KeyEvent::KeyPressed { key, .. }) if modal::is_escape(&key) => {
-                    Some(Message::Escape)
-                }
-                _ => None,
+            subscriptions.push(iced::event::listen_with(|event, status, _| {
+                modal::escape_pressed(&event, status).then_some(Message::Escape)
             }));
         }
         Subscription::batch(subscriptions)

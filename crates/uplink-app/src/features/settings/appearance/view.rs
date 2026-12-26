@@ -2,9 +2,7 @@
 
 use std::borrow::Cow;
 
-use iced::widget::{
-    column, container, row, scrollable, slider, space, text, text_input, toggler, Row,
-};
+use iced::widget::{column, container, row, scrollable, space, text, text_input, Row};
 use iced::{Alignment, Background, Border, Color, Element, Length, Size, Theme};
 
 use super::hsv::Channel;
@@ -17,6 +15,8 @@ use crate::kit::focus_button::focus_button;
 use crate::kit::icon::Icon;
 use crate::kit::modal::{self, Modal, ModalSize};
 use crate::kit::panel::Panel;
+use crate::kit::slider::focus_slider;
+use crate::kit::toggle::toggle;
 use crate::kit::tooltip::Tooltip;
 use crate::platform::renderer::RendererInfo;
 use crate::platform::window_shape::CornerSupport;
@@ -457,9 +457,8 @@ fn window_panel<'a>(state: &State, ctx: &ViewCtx, p: Palette) -> Element<'a, Mes
             setting_row(
                 "Smooth chart scrolling",
                 "Main window charts glide between samples; turn off to save CPU. Widgets have their own setting",
-                toggler(ctx.config.smooth_chart_scroll)
+                toggle(p, ctx.config.smooth_chart_scroll)
                     .size(18)
-                    .style(p.toggler())
                     .on_toggle(Message::SmoothChartScroll)
                     .into(),
                 p
@@ -521,7 +520,7 @@ fn corners_detail(
 fn corners_row<'a>(ctx: &ViewCtx, p: Palette) -> Element<'a, Message> {
     const TITLE: &str = "Rounded window corners";
     let config = ctx.config;
-    let toggle = toggler(config.rounded_corners).size(18).style(p.toggler());
+    let toggle = toggle(p, config.rounded_corners).size(18);
     let support = RoundedSurface::support(config);
     let detail = corners_detail(
         support,
@@ -543,13 +542,13 @@ fn corners_row<'a>(ctx: &ViewCtx, p: Palette) -> Element<'a, Message> {
     }
     let radius = config.effective_corner_radius();
     let slider = row![
-        slider(
-            UiConfig::CORNER_RADIUS_MIN..=UiConfig::CORNER_RADIUS_MAX,
-            radius,
-            Message::CornerRadius
+        focus_slider(
+            p,
+            f32::from(UiConfig::CORNER_RADIUS_MIN)..=f32::from(UiConfig::CORNER_RADIUS_MAX),
+            f32::from(radius),
+            |radius| Message::CornerRadius(radius.round() as u8)
         )
-        .step(1u8)
-        .style(p.slider())
+        .step(1.0)
         .width(Length::Fixed(160.0)),
         text(format!("{radius} px")).size(13).color(p.text),
     ]
@@ -777,11 +776,10 @@ fn role_row<'a>(editor: &'a Editor, role: Role, p: Palette) -> Element<'a, Messa
         sliders = sliders.push(
             row![
                 text(channel.label()).size(12).color(p.text_secondary),
-                slider(0.0..=channel.max(), hsv.get(channel), move |v| {
+                focus_slider(p, 0.0..=channel.max(), hsv.get(channel), move |v| {
                     Message::Hsv(role, channel, v)
                 })
                 .step(step)
-                .style(p.slider())
                 .width(Length::Fixed(110.0)),
             ]
             .spacing(6)
@@ -811,9 +809,9 @@ fn value_slider<'a>(
         ]
         .spacing(2)
         .width(Length::Fixed(260.0)),
-        slider(0.0..=max, value, change)
+        focus_slider(p, 0.0..=max, value, change)
+            .enabled(enabled)
             .step(0.01_f32)
-            .style(p.slider())
             .width(Length::Fixed(220.0)),
         text(format!("{value:.2}")).size(13).color(tone),
     ]

@@ -1,12 +1,13 @@
 //! View helpers shared by the settings sections.
 
-use iced::widget::{column, container, row, text, text_input, toggler, Row};
+use iced::widget::{column, container, row, text, text_input, Row};
 use iced::{Alignment, Element, Length};
 
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::focus_button::focus_button;
 use crate::kit::panel::Panel;
 use crate::kit::scroll::ScrollPage;
+use crate::kit::toggle::toggle;
 use crate::shell::ctx::AppCtx;
 use crate::theme::{ButtonKind, Palette};
 
@@ -129,11 +130,10 @@ pub fn switch<'a, M: 'a>(
     on_toggle: Option<impl Fn(bool) -> M + 'a>,
     p: Palette,
 ) -> Element<'a, M> {
-    toggler(value)
+    toggle(p, value)
         .label(label)
         .size(18)
         .text_size(13)
-        .style(p.toggler())
         .on_toggle_maybe(on_toggle)
         .into()
 }

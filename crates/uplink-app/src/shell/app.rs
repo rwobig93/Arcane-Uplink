@@ -881,12 +881,8 @@ impl App {
                 .update(message, &mut self.ctx)
                 .map(Message::GuidanceBlock),
             Message::FocusMove(backwards) => {
-                let moved = if backwards {
-                    iced::widget::operation::focus_previous()
-                } else {
-                    iced::widget::operation::focus_next()
-                };
-                moved.chain(crate::kit::focus_reveal::reveal_focused())
+                iced::advanced::widget::operate(crate::kit::focus_button::move_focus(backwards))
+                    .chain(crate::kit::focus_reveal::reveal_focused())
             }
         }
     }
@@ -1183,41 +1179,29 @@ fn run_through_the_event_loop(task: Task<Message>) -> Task<Message> {
 
 fn guidance_escape(
     event: iced::Event,
-    _status: event::Status,
+    status: event::Status,
     _window: window::Id,
 ) -> Option<Message> {
-    match event {
-        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. })
-            if crate::kit::modal::is_escape(&key) =>
-        {
-            Some(Message::Guidance(false))
-        }
-        _ => None,
-    }
+    crate::kit::modal::escape_pressed(&event, status).then_some(Message::Guidance(false))
 }
 
 fn entity_flow_escape(
     event: iced::Event,
-    _status: event::Status,
+    status: event::Status,
     _window: window::Id,
 ) -> Option<Message> {
-    match event {
-        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. })
-            if crate::kit::modal::is_escape(&key) =>
-        {
-            Some(Message::EntityFlowEscape)
-        }
-        _ => None,
-    }
+    crate::kit::modal::escape_pressed(&event, status).then_some(Message::EntityFlowEscape)
 }
 
 fn restart_escape(
     event: iced::Event,
-    _status: event::Status,
+    status: event::Status,
     _window: window::Id,
 ) -> Option<Message> {
     match event {
-        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) => {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. })
+            if status == event::Status::Ignored =>
+        {
             RestartPrompt::on_key(&key, Message::RestartLater)
         }
         _ => None,

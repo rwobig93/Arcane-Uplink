@@ -6,11 +6,12 @@
 //! first, previous, numbered pages with ellipses, next and last. Place it under a
 //! [`super::list`] or [`super::table`] container, or use [`PagerView::bare`] outside one.
 
-use iced::widget::{column, container, pick_list, row, space, text};
+use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Element, Length};
 
 use super::focus_button::focus_button;
 use super::tooltip::{Position, Tooltip};
+use crate::kit::dropdown::dropdown;
 use crate::theme::Palette;
 
 /// Numbered buttons shown around the current page.
@@ -318,13 +319,11 @@ impl<'a, M: Clone + 'a> PagerView<'a, M> {
         .align_y(Alignment::Center);
         if let (true, Some(on_page_size)) = (self.has_size_picker(), self.on_page_size) {
             footer = footer.push(
-                pick_list(self.page_sizes, Some(state.page_size()), move |size| {
+                dropdown(p, self.page_sizes, Some(state.page_size()), move |size| {
                     on_page_size(size)
                 })
                 .text_size(12)
-                .padding([3, 8])
-                .style(p.pick_list())
-                .menu_style(p.menu()),
+                .padding([3, 8]),
             );
         }
         let footer = footer.push(buttons);

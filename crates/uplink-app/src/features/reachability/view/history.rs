@@ -1,11 +1,12 @@
 //! History tab: round-trip latency and loss for the selected target, plus one hop's history.
 
-use iced::widget::{column, pick_list, row, space, text};
+use iced::widget::{column, row, space, text};
 use iced::{Alignment, Element, Length};
 
 use super::super::{HopChoice, Loadable, Message, State};
 use super::target_picker;
 use crate::kit::chart::ChartState;
+use crate::kit::dropdown::dropdown;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::export::ExportButtons;
 use crate::kit::panel::Section;
@@ -69,7 +70,8 @@ pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Messa
     if state.hop_choices.is_empty() {
         body = body.push(EmptyState::new("No hop data yet to chart per-hop history").view(p));
     } else {
-        let picker = pick_list(
+        let picker = dropdown(
+            p,
             state.hop_choices.as_slice(),
             state.history_hop,
             |choice: HopChoice| Message::HistoryHop(choice),
@@ -77,8 +79,6 @@ pub fn tab<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Messa
         .placeholder("Choose a hop")
         .text_size(13)
         .padding([6, 10])
-        .style(p.pick_list())
-        .menu_style(p.menu())
         .width(Length::Fixed(260.0));
         body = body.push(
             row![

@@ -232,6 +232,19 @@ impl Features {
         }
     }
 
+    /// The action dialog the screen of `route` has open. It blocks the whole window, so the shell
+    /// layers it over the sidebar as well as the page.
+    pub fn dialog<'a>(&'a self, route: Route, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
+        match route {
+            Route::Resources => Some(
+                self.resources
+                    .dialog(ctx)?
+                    .map(|m| wrap(FeatureMessage::Resources(m))),
+            ),
+            _ => None,
+        }
+    }
+
     /// The updates feature's compact view for the sidebar footer.
     pub fn footer<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
         self.updates

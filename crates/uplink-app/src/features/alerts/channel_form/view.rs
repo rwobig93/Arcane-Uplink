@@ -1,6 +1,6 @@
 //! Channel editor rendering.
 
-use iced::widget::{column, container, pick_list, row, text};
+use iced::widget::{column, container, row, text};
 use iced::{Alignment, Element};
 use uplink_proto::alerts::{ChannelKind, SmtpTls};
 
@@ -9,6 +9,7 @@ use super::super::client::Failure;
 use super::super::rule_kinds::Choice;
 use super::PORT_INVALID;
 use super::{ChannelEdit, ChannelForm};
+use crate::kit::dropdown::dropdown;
 use crate::kit::form::{action_button, error_text, field, input, small_button, switch};
 use crate::kit::panel::Section;
 use crate::theme::{ButtonKind, Palette};
@@ -112,15 +113,14 @@ impl ChannelForm {
                             p,
                             "Encryption",
                             None,
-                            pick_list(
+                            dropdown(
+                                p,
                                 SMTP_TLS_OPTIONS,
                                 SMTP_TLS_OPTIONS.iter().copied().find(|c| c.value == *tls),
                                 move |c: Choice<SmtpTls>| wrap(ChannelEdit::SmtpTls(c.value)),
                             )
                             .text_size(13)
                             .padding([6, 10])
-                            .style(p.pick_list())
-                            .menu_style(p.menu())
                         ))
                         .width(260),
                     ]
@@ -171,15 +171,14 @@ impl ChannelForm {
         p: Palette,
         wrap: fn(ChannelEdit) -> super::super::Message,
     ) -> Element<'a, super::super::Message> {
-        let picker = pick_list(
+        let picker = dropdown(
+            p,
             ChannelKindTag::ALL,
             Some(self.tag()),
             move |tag: ChannelKindTag| wrap(ChannelEdit::Kind(tag)),
         )
         .text_size(13)
-        .padding([6, 10])
-        .style(p.pick_list())
-        .menu_style(p.menu());
+        .padding([6, 10]);
         if self.is_new {
             field(p, "Type", None, picker)
         } else {

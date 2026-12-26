@@ -3,6 +3,7 @@
 use iced::widget::{column, container, row, space, stack};
 
 use super::*;
+use crate::kit::focus_button::inert_when;
 use crate::kit::visibility_gate::VisibilityGate;
 
 impl App {
@@ -100,9 +101,16 @@ impl App {
             .toasts
             .view(p, &self.ctx.clock, chrome::title_bar_inset(ctx.config))
             .map(Message::Toast);
-        match self.entity_flow.view(&ctx) {
-            Some(dialog) => stack![framed, dialog.map(Message::EntityFlow), toasts].into(),
-            None => stack![framed, toasts].into(),
-        }
+        let dialog = match self.entity_flow.view(&ctx) {
+            Some(dialog) => Some(dialog.map(Message::EntityFlow)),
+            None => self.features.dialog(self.ctx.route, &ctx),
+        };
+        // Always the same three layers: the window under a dialog keeps its widget state, such as
+        // scroll offsets, only while its place in the tree does not change. A void layer would be
+        // dropped by `stack!`, so the empty one fills the window.
+        let framed = inert_when(dialog.is_some(), framed);
+        let dialog =
+            dialog.unwrap_or_else(|| space().width(Length::Fill).height(Length::Fill).into());
+        stack![framed, dialog, toasts].into()
     }
 }

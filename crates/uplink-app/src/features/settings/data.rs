@@ -412,7 +412,7 @@ impl State {
             .push(storage_field(
                 "Event log kept for (days)",
                 range_help(
-                    "How long events, alert history and reachability incidents are listed.",
+                    "How long events, alert history, software changes, reliability records and reachability incidents are listed.",
                     &EVENT_LOG_DAYS,
                     "days",
                     defaults.event_log_days,

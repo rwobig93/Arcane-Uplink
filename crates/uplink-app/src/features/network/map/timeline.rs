@@ -1,12 +1,13 @@
 //! Widgets of the map's history mode: the timeline bar with its window control, the banner
 //! above a historical map and the empty state for a time with no recorded connections.
 
-use iced::widget::{column, container, pick_list, row, text};
+use iced::widget::{column, container, row, text};
 use iced::{Alignment, Element, Length};
 
 use super::history::{MapHistory, Phase, SnapshotWindow};
 use super::{Message, Scrub};
 use crate::format::time::{format_absolute_local, LocalOffset};
+use crate::kit::dropdown::dropdown;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::focus_button::focus_button;
 use crate::kit::spinner::{Spinner, SpinnerSize};
@@ -29,13 +30,11 @@ pub fn bar<'a>(history: &'a MapHistory, ctx: &ViewCtx) -> Element<'a, Message> {
             .on_live(Message::Scrub(Scrub::Live))
             .on_span(|span| Message::Scrub(Scrub::Span(span)))
             .into();
-    let window = pick_list(WINDOWS, Some(history.window()), |window| {
+    let window = dropdown(p, WINDOWS, Some(history.window()), |window| {
         Message::Scrub(Scrub::Window(window))
     })
     .text_size(12)
-    .padding([3, 8])
-    .style(p.pick_list())
-    .menu_style(p.menu());
+    .padding([3, 8]);
     let window = Tooltip::new(
         window,
         "How much traffic before the chosen time the map shows",
