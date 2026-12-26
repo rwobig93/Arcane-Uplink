@@ -67,6 +67,17 @@ fn column_widths(widths: &[ColumnWidth], available: f32) -> Vec<f32> {
     }
 }
 
+/// Width of the header and body in `available` space: exactly that while the columns fit, so
+/// rounding in their sum never brings up a horizontal scrollbar, otherwise what they need.
+fn grid_width(widths: &[f32], available: f32) -> f32 {
+    let total = widths.iter().sum::<f32>() + GUTTER;
+    if total <= available + 0.5 {
+        available
+    } else {
+        total
+    }
+}
+
 /// Builds the table: a sticky header above a virtualised scrollable body.
 ///
 /// `rows` must be the slice last passed to [`TableState::apply`]. `tree` supplies the indent and
@@ -86,7 +97,6 @@ where
     let content = responsive(move |size| {
         let requested: Vec<_> = columns.iter().map(|col| state.width_of(col)).collect();
         let widths = column_widths(&requested, size.width - GUTTER);
-        let total = widths.iter().sum::<f32>() + GUTTER;
         let grid = column![
             header(state, columns, &widths, palette, wrap),
             container(space().height(1))
@@ -94,7 +104,7 @@ where
                 .style(palette.fill(palette.border, 0.0)),
             body(state, rows, columns, &widths, palette, tree, wrap),
         ]
-        .width(total.max(size.width))
+        .width(grid_width(&widths, size.width))
         .height(Length::Fill);
         // Always present, so resizing the window never rebuilds the body's scroll state.
         scrollable(grid)
@@ -335,9 +345,9 @@ pub(crate) fn assert_headers_do_not_overlap<R, M: Clone + 'static>(
     let state = TableState::default();
     let requested: Vec<_> = columns.iter().map(|col| state.width_of(col)).collect();
     let widths = column_widths(&requested, width - GUTTER);
-    let total = widths.iter().sum::<f32>() + GUTTER;
+    let total = grid_width(&widths, width);
     let element = header(&state, columns, &widths, Palette::default(), wrap);
-    let root = crate::kit::modal::test_layout::lay_out(element, total.max(width), 200.0);
+    let root = crate::kit::modal::test_layout::lay_out(element, total, 200.0);
     let cells = root.children()[0].children();
     assert_eq!(cells.len(), columns.len());
     let mut end = 0.0;
@@ -370,6 +380,41 @@ mod tests {
         assert_eq!(squeezed, [MIN_FILL_WIDTH, 500.0 - MIN_FILL_WIDTH]);
         let overflowing = column_widths(&[Fill(1), Fill(2), Fill(1)], 100.0);
         assert_eq!(overflowing, [MIN_FILL_WIDTH; 3]);
+    }
+
+    #[test]
+    fn the_grid_overflows_only_when_the_minimum_widths_do() {
+        use ColumnWidth::{Fill, Fixed};
+        let layouts: [&[ColumnWidth]; 3] = [
+            &[Fill(4), Fill(1), Fill(2), Fill(2)],
+            &[Fixed(90.0), Fill(1), Fill(2), Fill(3)],
+            &[
+                Fill(3),
+                Fill(3),
+                Fill(1),
+                Fixed(133.3),
+                Fill(2),
+                Fill(1),
+                Fill(3),
+            ],
+        ];
+        for columns in layouts {
+            let minimum = columns.iter().map(|column| match column {
+                Fixed(w) => *w,
+                Fill(_) => MIN_FILL_WIDTH,
+            });
+            let needed = minimum.sum::<f32>() + GUTTER;
+            for step in 0..4600 {
+                let available = 300.0 + step as f32 * 0.37;
+                let widths = column_widths(columns, available - GUTTER);
+                let content = grid_width(&widths, available);
+                if needed <= available {
+                    assert_eq!(content, available, "{columns:?}");
+                } else if needed > available + 0.5 {
+                    assert!(content > available, "{columns:?} at {available}");
+                }
+            }
+        }
     }
 
     #[test]
