@@ -432,7 +432,7 @@ async fn shutting_down_does_not_wait_for_a_taken_pipe_name() {
     let host = AgentHost::builder().build().unwrap();
     let running = host.start(&dev_transport(), &endpoint).await.unwrap();
 
-    tokio::time::timeout(Duration::from_secs(2), running.shutdown())
+    tokio::time::timeout(TIMEOUT, running.shutdown())
         .await
         .expect("stops while retrying")
         .unwrap();

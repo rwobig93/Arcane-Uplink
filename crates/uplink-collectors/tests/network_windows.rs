@@ -49,7 +49,7 @@ use uplink_proto::network::{
     ActivityEvent, ActivityPoint, AppRef, BandwidthThreshold, CollectionMode, Command,
     ConfigureCommand, Direction, FlowRollup, HostSource, LiveView, MapActivity, MapActivityQuery,
     MapSnapshot, MapSnapshotQuery, NetworkCapabilities, NetworkSettings, ReadCommand, Response,
-    Topic, TrafficHistory, Transport,
+    Topic, TrafficHistory, Transport, MAX_LIVE_INTERVAL_MS,
 };
 use uplink_proto::query::{EventQuery, HistoryQuery, TimeRange};
 
@@ -1510,6 +1510,21 @@ async fn degraded_monitor_restart_keeps_the_live_view_and_takes_the_idle_thresho
     }
     assert!(own(&view), "own listener visible after start");
 
+    // The restarted collector gets the longest live period, so that only the
+    // immediate first flush can arrive within the wait below.
+    let ack = backend
+        .handle(
+            Command::Configure(ConfigureCommand::SetSettings(NetworkSettings {
+                live_interval_ms: MAX_LIVE_INTERVAL_MS,
+                live_idle_prune_secs: 1,
+                ..NetworkSettings::default()
+            })),
+            &bctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ack, Response::Ack);
+
     collector.stop().await.unwrap();
     let stopped = live_view(&backend, &bctx).await;
     assert!(own(&stopped), "stop keeps the last flows");
@@ -1518,12 +1533,9 @@ async fn degraded_monitor_restart_keeps_the_live_view_and_takes_the_idle_thresho
     collector.start().await.unwrap();
     let restarted = live_view(&backend, &bctx).await;
     assert!(own(&restarted), "restart does not blank the view");
-    // The live period is 1s: a flush well inside it can only be the
-    // immediate first one.
     let started = Instant::now();
     let mut flushed = restarted;
-    while flushed.ts_unix_ms == stopped.ts_unix_ms && started.elapsed() < Duration::from_millis(700)
-    {
+    while flushed.ts_unix_ms == stopped.ts_unix_ms && started.elapsed() < Duration::from_secs(20) {
         tokio::time::sleep(Duration::from_millis(10)).await;
         flushed = live_view(&backend, &bctx).await;
     }
@@ -1593,8 +1605,12 @@ async fn a_blocked_enricher_does_not_stop_the_live_view_advancing() {
     );
 
     let blocked_at = live_view(&backend, &bctx).await.ts_unix_ms;
-    tokio::time::sleep(Duration::from_millis(2_200)).await;
-    let later = live_view(&backend, &bctx).await.ts_unix_ms;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut later = blocked_at;
+    while later < blocked_at + 1_500 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        later = live_view(&backend, &bctx).await.ts_unix_ms;
+    }
     assert!(
         later >= blocked_at + 1_500,
         "live view stalled behind enrichment: {blocked_at} -> {later}"

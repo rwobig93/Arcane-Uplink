@@ -823,7 +823,8 @@ mod tests {
         assert_eq!(agent.calls().len(), 2);
     }
 
-    #[tokio::test]
+    // A paused clock keeps the backoff from running out before the unsubscribe.
+    #[tokio::test(start_paused = true)]
     async fn unsubscribing_during_resubscribe_backoff_stops_the_subscription() {
         let (router, agent, _fallback, _connected) = router(true);
         let (sink, mut rx) = sink();

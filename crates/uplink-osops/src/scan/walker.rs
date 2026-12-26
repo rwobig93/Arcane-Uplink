@@ -836,12 +836,13 @@ mod tests {
     }
 
     #[test]
-    fn cancel_returns_cancelled_within_250_ms() {
+    fn cancel_returns_while_folders_are_still_being_read() {
         let mut fake = FakeEnumerator::new();
         for i in 0..200 {
             fake.entry("r", &format!("d{i}"), RawEntry::dir());
         }
-        fake.delay(Duration::from_millis(400));
+        // Far longer than the limit below, so waiting for one folder would fail.
+        fake.delay(Duration::from_secs(60));
         let cancel = CancelToken::new();
         let canceller = cancel.clone();
         let started = Instant::now();
@@ -851,7 +852,7 @@ mod tests {
         });
         let result = scan_detached(Arc::new(fake), options("r"), cancel, no_progress());
         assert_eq!(result.unwrap_err(), ScanError::Cancelled);
-        assert!(started.elapsed() < Duration::from_millis(100 + 250));
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     #[test]

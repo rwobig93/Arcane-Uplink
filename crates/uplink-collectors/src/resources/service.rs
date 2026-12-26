@@ -914,14 +914,12 @@ mod tests {
         let runtime = runtime(&calls);
         let backend = RuntimeBackend(runtime.clone());
         let ctx = BackendContext::in_process();
-        // The first read starts the background loop (whose own tick gathers no
-        // processes) and samples once itself; the sample interval is far longer
-        // than this test, so every later read must come from the cache.
-        backend
-            .handle(Command::Read(ReadCommand::Snapshot), &ctx)
-            .await
-            .expect("snapshot");
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Saving starts the background loop, whose own tick gathers no processes.
+        // Once that tick is done the first read samples with processes, and the
+        // interval is far longer than this test, so every later read must come
+        // from the cache.
+        save(&runtime, MAX_SAMPLE_INTERVAL_MS).await.unwrap();
+        wait_for_first_sample(&runtime).await;
         backend
             .handle(Command::Read(ReadCommand::Snapshot), &ctx)
             .await
@@ -1013,7 +1011,7 @@ mod tests {
     }
 
     async fn settle(samples: &AtomicU32, expected: u32) {
-        for _ in 0..200 {
+        for _ in 0..20_000 {
             if samples.load(Ordering::SeqCst) >= expected {
                 break;
             }
@@ -1021,6 +1019,20 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(samples.load(Ordering::SeqCst), expected);
+    }
+
+    /// Waits for the background loop to finish its first tick, which is what
+    /// takes the health out of `Starting`.
+    async fn wait_for_first_sample(runtime: &ResourceRuntime) {
+        // Real sleeps, so a paused clock does not move while waiting.
+        for _ in 0..20_000 {
+            if runtime.health() != CollectorHealth::Starting {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            tokio::task::yield_now().await;
+        }
+        assert_ne!(runtime.health(), CollectorHealth::Starting);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1033,6 +1045,8 @@ mod tests {
         save(&runtime, MAX_SAMPLE_INTERVAL_MS).await.unwrap();
         runtime.start().await.unwrap();
         settle(&samples, 1).await;
+        // The interval runs from the end of the reading, not from its start.
+        wait_for_first_sample(&runtime).await;
 
         tokio::time::advance(Duration::from_secs(5)).await;
         save(&runtime, 1_000).await.unwrap();
@@ -1102,15 +1116,18 @@ mod tests {
     async fn cpu_sensor_probes_inside_the_window_share_one_probe() {
         let probes = Arc::new(AtomicU32::new(0));
         let runtime = probing_runtime(&probes, true);
-        let window = Duration::from_millis(300);
+        let window = Duration::from_secs(60);
 
         let first = runtime.probe_cpu_sensor(window).await.expect("probe");
         let second = runtime.probe_cpu_sensor(window).await.expect("probe");
         assert_eq!(probes.load(Ordering::SeqCst), 1);
         assert_eq!(first, second);
 
-        tokio::time::sleep(window + Duration::from_millis(50)).await;
-        let third = runtime.probe_cpu_sensor(window).await.expect("probe");
+        // An empty window has always passed.
+        let third = runtime
+            .probe_cpu_sensor(Duration::ZERO)
+            .await
+            .expect("probe");
         assert_eq!(probes.load(Ordering::SeqCst), 2);
         assert_eq!(third.detail, "probe 2");
     }

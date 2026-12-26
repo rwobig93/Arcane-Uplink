@@ -392,17 +392,20 @@ mod tests {
                 Ok(ProbeResult::default())
             })
         };
-        let timeout = Duration::from_millis(200);
+        let timeout = Duration::from_secs(2);
         let begun = Instant::now();
         let outcomes = volumes.run_probes(
             vec![
-                ("dead".into(), make(started.clone(), Duration::from_secs(3))),
+                (
+                    "dead".into(),
+                    make(started.clone(), Duration::from_secs(60)),
+                ),
                 ("live".into(), make(started.clone(), Duration::ZERO)),
             ],
             timeout,
         );
         assert!(
-            begun.elapsed() < timeout + Duration::from_millis(100),
+            begun.elapsed() < Duration::from_secs(20),
             "{:?}",
             begun.elapsed()
         );

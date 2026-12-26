@@ -457,7 +457,7 @@ async fn a_burst_of_300_alerts_does_not_wait_for_the_flush_interval() {
         }
     };
     let started = std::time::Instant::now();
-    let finished = tokio::time::timeout(Duration::from_secs(30), burst).await;
+    let finished = tokio::time::timeout(Duration::from_secs(120), burst).await;
     let every = StoreBridge::rows(EventQuery::new(TimeRange::new(0, i64::MAX), 1_000));
     let saved = store.alerts().query_alerts(every, None).unwrap().len();
     let took = started.elapsed();

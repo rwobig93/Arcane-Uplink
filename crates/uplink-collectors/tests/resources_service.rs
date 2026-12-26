@@ -317,6 +317,15 @@ async fn a_stopped_collector_stops_reporting_healthy() {
     );
 }
 
+/// Waits, with a bound, until the sampler's log satisfies `done`; the caller
+/// asserts on the log afterwards.
+async fn wait_for_log(log: &Mutex<Vec<bool>>, done: impl Fn(&[bool]) -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !done(&log.lock().unwrap()) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// The widget feed (and any other subscriber that only wants a
 /// subset of a `ResourceSnapshot`) must not cause `top_processes` to be
 /// enumerated when it opts out via `Topic::Snapshot::include_processes`. The
@@ -350,7 +359,7 @@ async fn snapshot_subscriptions_only_gather_processes_while_wanted() {
         .await
         .expect("an opted-out subscription is accepted");
 
-    tokio::time::sleep(INTERVAL + Duration::from_millis(200)).await;
+    wait_for_log(&gathered, |log| !log.is_empty()).await;
     {
         let log = gathered.lock().unwrap();
         assert!(
@@ -377,7 +386,7 @@ async fn snapshot_subscriptions_only_gather_processes_while_wanted() {
         .await
         .expect("a process-wanting subscription is accepted");
     gathered.lock().unwrap().clear();
-    tokio::time::sleep(INTERVAL + Duration::from_millis(200)).await;
+    wait_for_log(&gathered, |log| log.iter().any(|&g| g)).await;
     assert!(
         gathered.lock().unwrap().iter().any(|&g| g),
         "an active subscriber wanted processes, but the loop never gathered them: {:?}",
@@ -388,11 +397,12 @@ async fn snapshot_subscriptions_only_gather_processes_while_wanted() {
     // the loop goes back to skipping enumeration for the opted-out one.
     drop(wants_processes);
     gathered.lock().unwrap().clear();
-    tokio::time::sleep(INTERVAL + Duration::from_millis(500)).await;
+    wait_for_log(&gathered, |log| log.len() >= 3).await;
+    // The first sample may already have been in flight at the release.
+    let released = gathered.lock().unwrap().clone();
     assert!(
-        gathered.lock().unwrap().iter().all(|&g| !g),
-        "demand was released, but the loop kept gathering processes: {:?}",
-        gathered.lock().unwrap()
+        released.len() >= 3 && released[1..].iter().all(|&g| !g),
+        "demand was released, but the loop kept gathering processes: {released:?}"
     );
 
     drop(opted_out);

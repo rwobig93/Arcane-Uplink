@@ -296,7 +296,8 @@ mod tests {
 
     async fn wait_for(hub: &UpdatesHub, reached: impl FnMut(&UpdateStatus) -> bool) {
         let mut rx = hub.subscribe();
-        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(reached))
+        // Some attempts download and verify a real package.
+        tokio::time::timeout(Duration::from_secs(60), rx.wait_for(reached))
             .await
             .unwrap()
             .unwrap();

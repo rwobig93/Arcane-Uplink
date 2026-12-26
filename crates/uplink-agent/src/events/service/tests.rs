@@ -746,6 +746,7 @@ async fn a_burst_of_appends_collapses_into_one_recount() {
         .expect("sub");
     assert_eq!(next(&mut count).await, Event::UnreadCount(0));
 
+    let started = std::time::Instant::now();
     for index in 0..5 {
         fixture
             .hub
@@ -756,13 +757,18 @@ async fn a_burst_of_appends_collapses_into_one_recount() {
             .await
             .expect("stored");
     }
+    // A slow burst spans more than one interval, each allowed its own recount.
+    let intervals = started.elapsed().as_millis() / UNREAD_COUNT_MIN_INTERVAL.as_millis();
 
     let mut seen = Vec::new();
     while let Ok(Some(event)) = tokio::time::timeout(QUIET, count.recv()).await {
         seen.push(event);
     }
     assert_eq!(seen.last(), Some(&Event::UnreadCount(5)), "{seen:?}");
-    assert!(seen.len() <= 2, "one recount per interval: {seen:?}");
+    assert!(
+        seen.len() as u128 <= 2 + intervals,
+        "one recount per interval: {seen:?}"
+    );
 }
 
 #[tokio::test]

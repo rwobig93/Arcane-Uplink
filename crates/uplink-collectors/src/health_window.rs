@@ -230,10 +230,10 @@ mod tests {
 
     #[test]
     fn a_new_event_after_recovery_counts_again() {
-        let tally = WindowedTally::with_window(Duration::from_millis(40));
+        let tally = WindowedTally::with_window(Duration::from_secs(2));
         tally.record();
         assert_eq!(tally.recent(Instant::now()), 1);
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(2_100));
         assert_eq!(tally.recent(Instant::now()), 0);
         tally.record();
         assert_eq!(tally.recent(Instant::now()), 1);
