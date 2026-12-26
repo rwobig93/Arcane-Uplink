@@ -2334,11 +2334,14 @@ mod tests {
         hub.record(titled(EventKind::InstallAdded, "a")).await;
         hub.record(titled(EventKind::InstallAdded, "b")).await;
         block.release();
+        // Held back by hand: on a slow machine the real delay can pass before the next record.
+        hub.pending.lock().retry_at = Some(Instant::now() + Duration::from_secs(3600));
         let newer = hub.record(titled(EventKind::InstallAdded, "c")).await;
         assert!(
             newer.is_some_and(|record| record.id < 0),
             "a newer batch queues behind rows whose retry is not due yet"
         );
+        hub.pending.lock().retry_at = Some(Instant::now());
 
         let shutdown = CancellationToken::new();
         let (sink, drafts) = EventSink::channel(8);
