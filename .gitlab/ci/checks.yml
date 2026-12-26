@@ -10,7 +10,8 @@
 
 .check:
   stage: check
-  timeout: 30m
+  # Healthy runs take 3-21 min; a cold cache on a busy runner can need over 30.
+  timeout: 60m
   interruptible: true
   rules: !reference [.rules:mr, rules]
 
