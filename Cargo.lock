@@ -7114,7 +7114,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "uplink-agent"
-version = "0.5.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7159,7 +7159,7 @@ dependencies = [
 
 [[package]]
 name = "uplink-app"
-version = "0.5.0"
+version = "1.4.0"
 dependencies = [
  "auto-launch",
  "dirs",
@@ -7200,7 +7200,7 @@ dependencies = [
 
 [[package]]
 name = "uplink-collectors"
-version = "0.5.0"
+version = "1.4.0"
 dependencies = [
  "async-trait",
  "aya",
@@ -7239,7 +7239,7 @@ dependencies = [
 
 [[package]]
 name = "uplink-core"
-version = "0.5.0"
+version = "1.4.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -7256,7 +7256,7 @@ dependencies = [
 
 [[package]]
 name = "uplink-enrich"
-version = "0.5.0"
+version = "1.4.0"
 dependencies = [
  "async-trait",
  "flate2",
@@ -7278,7 +7278,7 @@ dependencies = [
 
 [[package]]
 name = "uplink-host"
-version = "0.5.0"
+version = "1.4.0"
 dependencies = [
  "async-trait",
  "dirs",
@@ -7301,7 +7301,7 @@ dependencies = [
 
 [[package]]
 name = "uplink-osops"
-version = "0.5.0"
+version = "1.4.0"
 dependencies = [
  "crossbeam-channel",
  "libc",
@@ -7318,11 +7318,12 @@ dependencies = [
 
 [[package]]
 name = "uplink-proto"
-version = "0.5.0"
+version = "1.4.0"
 dependencies = [
  "async-trait",
  "nix 0.31.4",
  "regex",
+ "regex-automata",
  "rmp-serde",
  "serde",
  "serde_bytes",
@@ -7337,7 +7338,7 @@ dependencies = [
 
 [[package]]
 name = "uplink-store"
-version = "0.5.0"
+version = "1.4.0"
 dependencies = [
  "directories",
  "r2d2",
@@ -8620,7 +8621,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.5.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "minisign",

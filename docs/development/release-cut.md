@@ -42,7 +42,7 @@ For a full dry run of the pipeline, merge a throwaway change on a scratch GitLab
    ```
 
    The value must be a plain `X.Y.Z` strictly above the latest tag (`v0.5.0`). `commits:conventional` rejects a malformed footer and `version next` ignores one that is not above the tag. If a `feat` or `!` commit already landed, the footer still wins over the table.
-2. Open the merge request. The title is linted as a Conventional Commit, and merges keep every commit (no squash), so each subject becomes release-note text.
+2. Open the merge request. The title is linted as a Conventional Commit, and merges keep every commit (no squash), so each subject becomes release-note text: write it for someone using the app.
 3. Confirm `version:check` and `scan:secrets` pass on the MR (see [First secret scan](#first-secret-scan)).
 4. Merge. The `release:plan` job on `main` selects the release child pipeline.
 
@@ -88,7 +88,7 @@ Roll forward. Never republish different bytes under `1.0.0`.
 
 ## After the release
 
-1. The declared version in `Cargo.toml` stays `0.5.0` by design. So local builds report 1.0.0, resync it in a `chore:` commit (no release is planned for `chore`):
+1. Releases do not change the declared version in `Cargo.toml`, and a local build that declares an older version offers the release as an update. Resync it in a `chore:` commit (no release is planned for `chore`); `cargo xtask version check` warns while it is behind the newest `v*` tag:
 
    ```powershell
    cargo xtask version write 1.0.0

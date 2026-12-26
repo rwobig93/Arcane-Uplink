@@ -316,6 +316,18 @@ impl VersionPlanner {
         }
     }
 
+    /// The highest `vX.Y.Z` among `tags` when `declared` is below it. Other
+    /// tag shapes are ignored.
+    pub fn newer_release<'a>(
+        declared: Version,
+        tags: impl IntoIterator<Item = &'a str>,
+    ) -> Option<Version> {
+        tags.into_iter()
+            .filter_map(|tag| Version::parse(tag.strip_prefix('v')?).ok())
+            .max()
+            .filter(|newest| *newest > declared)
+    }
+
     /// `version lint`'s check: which `(label, subject)` pairs are not
     /// Conventional Commits, formatted as `"<label>: <subject>"`. Merge
     /// commits are expected to already be excluded by the caller (via `git
@@ -497,6 +509,19 @@ impl GitHistory<'_> {
         }
         let tag = String::from_utf8_lossy(&output.stdout).trim().to_string();
         Ok((!tag.is_empty()).then_some(tag))
+    }
+
+    /// Every `v*` tag in the repository, one per line; empty when git cannot
+    /// list them.
+    fn release_tags(&self) -> String {
+        Command::new("git")
+            .args(["tag", "--list", "v[0-9]*"])
+            .current_dir(self.repo_root)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default()
     }
 
     /// Commits in `range` (e.g. `"v1.2.3..HEAD"`), merge commits excluded
@@ -771,6 +796,15 @@ pub fn run(repo_root: &Path, args: &[String]) -> Result<i32> {
         Some("check") => {
             let version = workspace.check()?;
             eprintln!("version check: all declared versions agree on {version}");
+            // A warning only: a clone without tags cannot tell.
+            let tags = git.release_tags();
+            if let Some(newest) = VersionPlanner::newer_release(version, tags.lines()) {
+                eprintln!(
+                    "warning: declared version {version} is behind the newest release tag \
+                     v{newest}, so local builds offer it as an update - run \
+                     `cargo xtask version write {newest}`"
+                );
+            }
             Ok(0)
         }
         Some("notes") => {
@@ -1171,6 +1205,18 @@ mod tests {
     }
 
     // -- lint output -------------------------------------------------------
+
+    #[test]
+    fn newer_release_names_the_highest_tag_above_the_declared_version() {
+        let tags = ["v0.9.0", "v1.10.0", "v1.9.0", "v2.0.0-rc.1", "nightly"];
+        assert_eq!(
+            VersionPlanner::newer_release(v(0, 5, 0), tags),
+            Some(v(1, 10, 0))
+        );
+        assert_eq!(VersionPlanner::newer_release(v(1, 10, 0), tags), None);
+        assert_eq!(VersionPlanner::newer_release(v(2, 0, 0), tags), None);
+        assert_eq!(VersionPlanner::newer_release(v(0, 5, 0), []), None);
+    }
 
     #[test]
     fn non_conforming_lists_only_offending_subjects() {
