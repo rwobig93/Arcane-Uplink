@@ -252,12 +252,13 @@ mod tests {
 
     /// Reads permissions only; nothing is registered for removal.
     #[test]
-    fn system_folders_pass_and_the_users_own_folders_do_not() {
+    fn system_folders_pass_and_folders_users_can_write_do_not() {
         let system_root = std::env::var("SystemRoot").unwrap();
         let mut guard = RestartGuard::default();
         assert!(guard.allows(&format!(r"{system_root}\System32\drivers\etc\hosts")));
-        let temp = std::env::temp_dir().join("uplink-restart-guard.txt");
-        assert!(!guard.allows(temp.to_str().unwrap()));
+        // Not the temp folder: only administrators can write to that of the system account.
+        let public = std::env::var("PUBLIC").unwrap();
+        assert!(!guard.allows(&format!(r"{public}\uplink-restart-guard.txt")));
         assert!(!guard.allows(&format!(r"{system_root}\no-such-folder\x")));
     }
 }

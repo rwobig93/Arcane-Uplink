@@ -385,6 +385,8 @@ mod tests {
     use std::time::SystemTime;
 
     const WINDOW: Duration = Duration::from_millis(400);
+    /// Ample time for the watcher to take up new paths.
+    const ARM: Duration = Duration::from_millis(1_500);
 
     struct Harness {
         root: PathBuf,
@@ -408,7 +410,7 @@ mod tests {
             let emitter = ChangeEmitter::new(AlertSink::new(tx));
             let shutdown = trigger.shutdown();
             let task = tokio::spawn(async move { watcher.run(receiver, emitter, shutdown).await });
-            sleep(Duration::from_millis(300)).await;
+            sleep(ARM).await;
             Self {
                 root,
                 settings,
@@ -429,6 +431,22 @@ mod tests {
                 extra_paths: text(extra),
                 ignore_paths: text(ignore),
             });
+        }
+
+        /// The changes that follow, up to a pause. Waits long for the first one, so a busy
+        /// machine only makes the test slower. Folders are left out: Windows may report one
+        /// whose content changed.
+        async fn next_changes(&mut self) -> Vec<(String, FileChangeKind)> {
+            let mut seen = Vec::new();
+            let limit = tokio::time::Instant::now() + Duration::from_secs(20);
+            while seen.is_empty() && tokio::time::Instant::now() < limit {
+                seen = self.changes_within(WINDOW).await;
+                seen.retain(|(path, _)| !Path::new(path).is_dir());
+            }
+            let pause = WINDOW + Duration::from_millis(600);
+            seen.extend(self.changes_within(pause).await);
+            seen.retain(|(path, _)| !Path::new(path).is_dir());
+            seen
         }
 
         /// Every change that arrives within `wait`.
@@ -524,21 +542,20 @@ mod tests {
         })
         .await;
         let listed = harness.root.join("listed");
-        let settle = WINDOW + Duration::from_millis(1_200);
 
         std::fs::write(harness.root.join("sibling"), "x").unwrap();
         std::fs::write(&listed, "one").unwrap();
-        let seen = harness.changes_within(settle).await;
+        let seen = harness.next_changes().await;
         assert_eq!(only(&seen, "listed"), FileChangeKind::Created);
 
         std::fs::write(&listed, "two").unwrap();
-        let seen = harness.changes_within(settle).await;
+        let seen = harness.next_changes().await;
         assert_eq!(only(&seen, "listed"), FileChangeKind::Modified);
 
         let temp = harness.root.join("listed.tmp");
         std::fs::write(&temp, "three").unwrap();
         std::fs::rename(&temp, &listed).unwrap();
-        let seen = harness.changes_within(settle).await;
+        let seen = harness.next_changes().await;
         assert!(
             seen.iter().all(|(path, _)| path.ends_with("listed")),
             "{seen:?}"
@@ -546,7 +563,7 @@ mod tests {
         assert_eq!(seen.len(), 1, "{seen:?}");
 
         std::fs::remove_file(&listed).unwrap();
-        let seen = harness.changes_within(settle).await;
+        let seen = harness.next_changes().await;
         assert_eq!(only(&seen, "listed"), FileChangeKind::Removed);
 
         harness.stop().await;
@@ -560,9 +577,7 @@ mod tests {
         for step in 0..20 {
             std::fs::write(&listed, format!("write {step}")).unwrap();
         }
-        let seen = harness
-            .changes_within(WINDOW + Duration::from_millis(1_200))
-            .await;
+        let seen = harness.next_changes().await;
         assert_eq!(seen.len(), 1, "{seen:?}");
         harness.stop().await;
     }
@@ -582,15 +597,13 @@ mod tests {
             .is_empty());
 
         harness.set(&[&extra], &[]);
-        sleep(Duration::from_millis(300)).await;
+        sleep(ARM).await;
         std::fs::write(nested.join("after"), "x").unwrap();
-        let seen = harness
-            .changes_within(WINDOW + Duration::from_millis(1_200))
-            .await;
+        let seen = harness.next_changes().await;
         assert_eq!(only(&seen, "after"), FileChangeKind::Created);
 
         harness.set(&[], &[]);
-        sleep(Duration::from_millis(300)).await;
+        sleep(ARM).await;
         std::fs::write(nested.join("unwatched"), "x").unwrap();
         assert!(harness
             .changes_within(WINDOW + Duration::from_millis(600))
@@ -604,14 +617,12 @@ mod tests {
         let mut harness = Harness::start("late", |_| Vec::new()).await;
         let late = harness.root.join("late");
         harness.set(&[&late], &[]);
-        sleep(Duration::from_millis(300)).await;
+        sleep(ARM).await;
 
         std::fs::create_dir(&late).unwrap();
-        sleep(Duration::from_millis(700)).await;
+        sleep(ARM).await;
         std::fs::write(late.join("file"), "x").unwrap();
-        let seen = harness
-            .changes_within(WINDOW + Duration::from_millis(1_200))
-            .await;
+        let seen = harness.next_changes().await;
         assert_eq!(only(&seen, "file"), FileChangeKind::Created);
         harness.stop().await;
     }
@@ -622,13 +633,11 @@ mod tests {
         let watched = harness.root.join("watched");
         std::fs::create_dir(&watched).unwrap();
         harness.set(&[&watched], &[&watched.join("skip*")]);
-        sleep(Duration::from_millis(700)).await;
+        sleep(ARM).await;
 
         std::fs::write(watched.join("skip-me"), "x").unwrap();
         std::fs::write(watched.join("keep-me"), "x").unwrap();
-        let seen = harness
-            .changes_within(WINDOW + Duration::from_millis(1_200))
-            .await;
+        let seen = harness.next_changes().await;
         assert_eq!(only(&seen, "keep-me"), FileChangeKind::Created);
         harness.stop().await;
     }
@@ -641,14 +650,12 @@ mod tests {
         .await;
         let watched = harness.root.join("watched");
         std::fs::create_dir(&watched).unwrap();
-        sleep(Duration::from_millis(700)).await;
+        sleep(ARM).await;
         harness.set(&[], &[&watched, &harness.root]);
-        sleep(Duration::from_millis(300)).await;
+        sleep(ARM).await;
 
         std::fs::write(watched.join("still-seen"), "x").unwrap();
-        let seen = harness
-            .changes_within(WINDOW + Duration::from_millis(1_200))
-            .await;
+        let seen = harness.next_changes().await;
         assert_eq!(only(&seen, "still-seen"), FileChangeKind::Created);
         harness.stop().await;
     }
@@ -667,7 +674,7 @@ mod tests {
             watched.file_name().unwrap().to_string_lossy()
         ));
         harness.set(&[&dotted], &[]);
-        sleep(Duration::from_millis(700)).await;
+        sleep(ARM).await;
 
         std::fs::write(watched.join("unseen"), "x").unwrap();
         assert!(harness

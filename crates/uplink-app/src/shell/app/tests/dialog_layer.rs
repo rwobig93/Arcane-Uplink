@@ -27,7 +27,9 @@ impl OwnFile {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
-        let path = std::env::temp_dir().join(name);
+        // Beside the test program: the temp folder of the Windows system account, which build
+        // servers use, is a system folder whose files cannot be deleted.
+        let path = std::env::current_exe().unwrap().with_file_name(name);
         std::fs::write(&path, b"x").unwrap();
         Self(path)
     }
