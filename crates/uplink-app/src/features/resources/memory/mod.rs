@@ -25,6 +25,7 @@ use crate::kit::memory_grid::MemoryGridState;
 use crate::kit::table::{table, Column, SortDirection, TableMessage, TableState};
 use crate::motion::{Animate, FramePace, MotionClock, ScrollGate};
 use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::theme::Palette;
 
 /// Reading up to 1000 processes is the heaviest read of the screen, so not faster than this.
 const REFRESH: Duration = Duration::from_secs(2);
@@ -158,10 +159,18 @@ impl State {
         if self.grid.is_empty() {
             return space().height(Length::Shrink).into();
         }
+        self.legend_and_grid(&ctx.palette, ctx.clock)
+    }
+
+    fn legend_and_grid<'a>(
+        &'a self,
+        palette: &Palette,
+        clock: &MotionClock,
+    ) -> Element<'a, Message> {
         column![
-            self.grid.legend(&ctx.palette),
+            self.grid.legend(palette),
             self.grid
-                .view(ctx.clock, &ctx.palette)
+                .view(clock, palette)
                 .paced(Some(FramePace::for_chart())),
         ]
         .spacing(8)
@@ -263,6 +272,8 @@ mod tests {
 
     use super::model::tests::process;
     use super::*;
+    use crate::kit::memory_grid::test_readings;
+    use crate::kit::modal::test_layout::Layouter;
 
     fn state() -> (tokio::runtime::Runtime, AppCtx, State) {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
@@ -356,6 +367,26 @@ mod tests {
         assert!(!state.animating_under(&ctx.clock, closed), "unfocused");
         let _ = state.set_visible(false);
         assert!(!state.animating_under(&ctx.clock, open), "tab hidden");
+    }
+
+    #[test]
+    fn the_grid_stays_put_whatever_the_reading_says() {
+        let (_rt, _ctx, mut state) = state();
+        let clock = MotionClock::new(std::time::Instant::now(), true);
+        let palette = Palette::default();
+        let layouter = Layouter::new();
+        let base = grid::slices(&build(&sample().processes, &sample().breakdown));
+        let readings = test_readings(&base);
+        for width in (560..=1800).step_by(10) {
+            let mut first = None;
+            for (slices, total) in &readings {
+                state.grid.set(slices.clone(), *total, &clock);
+                let element = state.legend_and_grid(&palette, &clock);
+                let root = layouter.lay_out(element, width as f32, 900.0);
+                let grid = root.children()[1].bounds();
+                assert_eq!(*first.get_or_insert(grid), grid, "{width} wide");
+            }
+        }
     }
 
     #[test]

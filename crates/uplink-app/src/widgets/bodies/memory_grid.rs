@@ -16,7 +16,7 @@ pub const MIN_SIZE: Size = Size::new(380.0, 150.0);
 /// A new widget opens larger than its minimum, so the grid has room.
 pub const DEFAULT_SIZE: Size = Size::new(440.0, 240.0);
 /// Gaps tighter than the Memory tab's, so the legend leaves the grid its room.
-const ENTRY_GAP: f32 = 10.0;
+const ENTRY_GAP: f32 = 8.0;
 const LINE_GAP: f32 = 2.0;
 const GRID_GAP: f32 = 6.0;
 
@@ -191,7 +191,8 @@ impl Animate for MemoryGridBody {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kit::modal::test_layout::lay_out;
+    use crate::kit::memory_grid::{test_readings, Layout};
+    use crate::kit::modal::test_layout::{lay_out, Layouter};
     use crate::widgets::layout::{CHROME_HEIGHT, CHROME_WIDTH};
 
     /// The smallest grid that still reads as one.
@@ -231,10 +232,57 @@ mod tests {
     }
 
     #[test]
+    fn the_grid_keeps_its_squares_whatever_the_reading_says() {
+        let clock = MotionClock::new(std::time::Instant::now(), true);
+        let layouter = Layouter::new();
+        let readings = test_readings(&MemoryReading::sample().slices);
+        for (percent, value) in [(false, false), (false, true), (true, false), (true, true)] {
+            let settings = json!({ SHOW_PERCENT: percent, SHOW_VALUE: value });
+            let mut body = MemoryGridBody::new(&settings);
+            for width in (380..=1000).step_by(10) {
+                for height in [150, 240, 320] {
+                    let mut first = None;
+                    for (slices, total) in &readings {
+                        let reading = MemoryReading {
+                            slices: slices.clone(),
+                            total: *total,
+                        };
+                        body.apply(&Ok(reading), &clock);
+                        let element: Element<'_, ()> = body.view(&Palette::default(), &clock, None);
+                        let root = layouter.lay_out(
+                            element,
+                            width as f32 - CHROME_WIDTH,
+                            height as f32 - CHROME_HEIGHT,
+                        );
+                        let canvas = root.children()[0].size();
+                        let found = (canvas, Layout::fit(canvas));
+                        assert_eq!(
+                            *first.get_or_insert(found),
+                            found,
+                            "{width}x{height} {settings}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_minimum_and_default_sizes_show_the_grid_and_every_legend_entry() {
-        let body = widest();
-        for size in [MIN_SIZE, DEFAULT_SIZE] {
-            let (grid, entries) = parts(&body, size);
+        let mut mib = widest();
+        let mut reading = MemoryReading::sample();
+        for slice in &mut reading.slices {
+            slice.bytes = 10_239 * (1 << 20) / 10;
+        }
+        mib.apply(
+            &Ok(reading),
+            &MotionClock::new(std::time::Instant::now(), true),
+        );
+        for (body, size) in [widest(), mib]
+            .iter()
+            .flat_map(|body| [MIN_SIZE, DEFAULT_SIZE].map(|size| (body, size)))
+        {
+            let (grid, entries) = parts(body, size);
             assert!(grid >= GRID_FLOOR, "grid {grid} at {size:?}");
             assert_eq!(entries.len(), 7);
             for entry in entries {

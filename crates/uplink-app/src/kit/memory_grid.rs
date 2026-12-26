@@ -15,6 +15,7 @@ use iced::{Alignment, Color, Element, Length, Point, Rectangle, Renderer, Size, 
 
 use crate::format::units::format_size;
 use crate::kit::chart::{ChartColors, EasedPoints, KeyedCache, CHART_DURATION, CHART_EASING};
+use crate::kit::reserved_width::ReservedWidth;
 use crate::motion::{Animate, FramePace, MotionClock, PacedFrame, ScrollGate};
 use crate::theme::color::with_alpha;
 use crate::theme::Palette;
@@ -28,8 +29,9 @@ const MIN_PITCH: f32 = 4.0;
 const MAX_PITCH: f32 = 48.0;
 /// Squares from the edge over which the fade ramps up to full strength.
 const FALLOFF_CELLS: f32 = 3.0;
-/// Strength of the outermost squares.
-const EDGE_ALPHA: f32 = 0.25;
+/// Strength of the outermost squares; high enough that the faintest category still shows the
+/// grid's full outline.
+const EDGE_ALPHA: f32 = 0.7;
 const TOOLTIP_TEXT: f32 = 12.0;
 const TOOLTIP_LINE: f32 = 17.0;
 const TOOLTIP_CHAR: f32 = 6.8;
@@ -234,13 +236,37 @@ fn share_percent(slice: &Slice, total: u64) -> f64 {
 /// One legend entry: the name, then the size and the share as chosen. Shares are rounded one by
 /// one, so they need not add up to 100.
 pub fn legend_text(slice: &Slice, total: u64, options: LegendOptions) -> String {
-    let mut line = slice.label.clone();
-    if options.value {
-        line.push_str("  ");
-        line.push_str(&format_size(Some(slice.bytes)));
+    let size = options.value.then(|| format_size(Some(slice.bytes)));
+    let share = options
+        .percent
+        .then(|| format!("{:.1}%", share_percent(slice, total)));
+    legend_line(&slice.label, size.as_deref(), share.as_deref())
+}
+
+/// Texts at least as wide as any [`legend_text`] can be for this name. The longest size is just
+/// under the next unit (1023.9 MiB) and the longest share 100.0%; each digit in turn fills the
+/// free places, because the font's digits differ in width.
+fn widest_legend_texts(slice: &Slice, options: LegendOptions) -> Vec<String> {
+    if !options.value && !options.percent {
+        return Vec::new();
     }
-    if options.percent {
-        line.push_str(&format!("  {:.1}%", share_percent(slice, total)));
+    ('0'..='9')
+        .map(|digit| {
+            let size = format!("10{digit}{digit}.{digit} MiB");
+            legend_line(
+                &slice.label,
+                options.value.then_some(size.as_str()),
+                options.percent.then_some("100.0%"),
+            )
+        })
+        .collect()
+}
+
+fn legend_line(label: &str, size: Option<&str>, share: Option<&str>) -> String {
+    let mut line = label.to_owned();
+    for part in [size, share].into_iter().flatten() {
+        line.push_str("  ");
+        line.push_str(part);
     }
     line
 }
@@ -262,6 +288,11 @@ pub fn tooltip_lines(slice: &Slice, total: u64) -> Vec<String> {
         }
     }
     lines
+}
+
+/// The empty square drawn under every category.
+pub(crate) fn well_color(palette: &Palette) -> Color {
+    with_alpha(palette.text_muted, 0.14)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -357,7 +388,8 @@ impl MemoryGridState {
     }
 
     /// [`Self::legend_with`] with the gap between entries and between lines, for containers too
-    /// small for the roomy default.
+    /// small for the roomy default. Entries keep one width whatever the reading, so the legend
+    /// never rewraps and moves the grid when values change.
     pub fn legend_spaced<'a, M: 'a>(
         &'a self,
         palette: &Palette,
@@ -369,9 +401,11 @@ impl MemoryGridState {
         Row::with_children(self.slices.iter().map(|slice| {
             let swatch = container(space().width(10).height(10))
                 .style(palette.fill((slice.color)(&palette), 2.0));
-            let label = text(legend_text(slice, self.total, options))
-                .size(12)
-                .color(palette.text_secondary);
+            let line = |content| text(content).size(12).color(palette.text_secondary);
+            let label = ReservedWidth::new(
+                line(legend_text(slice, self.total, options)),
+                widest_legend_texts(slice, options).into_iter().map(line),
+            );
             row![swatch, label]
                 .spacing(6)
                 .align_y(Alignment::Center)
@@ -446,7 +480,7 @@ impl MemoryGrid<'_> {
     }
 
     fn paint_wells(&self, frame: &mut Frame, layout: &Layout) {
-        let well = with_alpha(self.palette.text_muted, 0.14);
+        let well = well_color(&self.palette);
         for cell in 0..layout.len() {
             let rect = layout.cell_rect(cell);
             frame.fill(
@@ -459,6 +493,12 @@ impl MemoryGrid<'_> {
     fn paint_cells(&self, frame: &mut Frame, layout: &Layout, counts: &[usize]) {
         let mut slice = 0;
         let mut end = counts.first().copied().unwrap_or(0);
+        let colors: Vec<Color> = self
+            .state
+            .slices
+            .iter()
+            .map(|owner| (owner.color)(&self.palette))
+            .collect();
         for cell in 0..layout.len() {
             while cell >= end && slice + 1 < counts.len() {
                 slice += 1;
@@ -467,10 +507,9 @@ impl MemoryGrid<'_> {
             if cell >= end {
                 break;
             }
-            let Some(owner) = self.state.slices.get(slice) else {
+            let Some(&color) = colors.get(slice) else {
                 break;
             };
-            let color = (owner.color)(&self.palette);
             let rect = layout.cell_rect(cell);
             frame.fill(
                 &Path::rounded_rectangle(rect.position(), rect.size(), (rect.width * 0.25).into()),
@@ -608,6 +647,35 @@ impl<'a, M: 'a> From<MemoryGrid<'a>> for Element<'a, M> {
         let height = grid.height;
         Canvas::new(grid).width(Length::Fill).height(height).into()
     }
+}
+
+/// Readings of a 32 GiB machine that cross every change of legend text length: MiB to GiB,
+/// 9.9% to 10.0% and 99.9% to 100.0%, with narrow and wide digits.
+#[cfg(test)]
+pub(crate) fn test_readings(slices: &[Slice]) -> Vec<(Vec<Slice>, u64)> {
+    const MIB: u64 = 1 << 20;
+    const TOTAL: u64 = 32 << 30;
+    let values = [
+        0,
+        999 * MIB,
+        10_239 * MIB / 10,
+        1024 * MIB,
+        TOTAL * 99 / 1000,
+        TOTAL / 10,
+        11_377 * MIB / 10,
+        4_549 * MIB,
+        TOTAL * 999 / 1000,
+        TOTAL,
+    ];
+    (0..values.len())
+        .map(|shift| {
+            let mut reading = slices.to_vec();
+            for (index, slice) in reading.iter_mut().enumerate() {
+                slice.bytes = values[(shift + index) % values.len()];
+            }
+            (reading, TOTAL)
+        })
+        .collect()
 }
 
 #[cfg(test)]

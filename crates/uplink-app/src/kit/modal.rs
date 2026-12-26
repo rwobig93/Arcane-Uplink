@@ -476,28 +476,46 @@ pub(crate) mod test_layout {
     }
 
     /// Lays `element` out within `width` by `height` on the software renderer.
-    pub(crate) fn lay_out<M>(mut element: Element<'_, M>, width: f32, height: f32) -> Node {
-        for font in fonts::bundled() {
-            font_system()
-                .write()
-                .expect("font system")
-                .load_font(Cow::Owned(font.into_owned()));
+    pub(crate) fn lay_out<M>(element: Element<'_, M>, width: f32, height: f32) -> Node {
+        Layouter::new().lay_out(element, width, height)
+    }
+
+    /// The software renderer and fonts, loaded once for tests that lay out many times.
+    pub(crate) struct Layouter(iced::Renderer);
+
+    impl Layouter {
+        pub(crate) fn new() -> Self {
+            for font in fonts::bundled() {
+                font_system()
+                    .write()
+                    .expect("font system")
+                    .load_font(Cow::Owned(font.into_owned()));
+            }
+            let renderer = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime")
+                .block_on(<iced::Renderer as Headless>::new(
+                    fonts::font_for("Inter"),
+                    Pixels(14.0),
+                    Some("tiny-skia"),
+                ))
+                .expect("headless renderer");
+            Self(renderer)
         }
-        let renderer = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("runtime")
-            .block_on(<iced::Renderer as Headless>::new(
-                fonts::font_for("Inter"),
-                Pixels(14.0),
-                Some("tiny-skia"),
-            ))
-            .expect("headless renderer");
-        let mut tree = Tree::new(&element);
-        element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &Limits::new(Size::ZERO, Size::new(width, height)),
-        )
+
+        pub(crate) fn lay_out<M>(
+            &self,
+            mut element: Element<'_, M>,
+            width: f32,
+            height: f32,
+        ) -> Node {
+            let mut tree = Tree::new(&element);
+            element.as_widget_mut().layout(
+                &mut tree,
+                &self.0,
+                &Limits::new(Size::ZERO, Size::new(width, height)),
+            )
+        }
     }
 
     pub(crate) fn height_of<M>(element: Element<'_, M>, width: f32) -> f32 {
