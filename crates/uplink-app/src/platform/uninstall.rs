@@ -5,11 +5,13 @@
 
 use uplink_core::entity_policy::{NormalPath, OsFlavor};
 use uplink_core::DisplayPath;
-use uplink_proto::installs::{PackageRecord, PackageSourceKind};
+use uplink_proto::installs::{InstallScope, PackageRecord, PackageSourceKind};
 
 pub const NOT_FOUND: &str = "The uninstaller listed for this app was not found";
 pub const NOT_LOCAL: &str = "The uninstaller listed for this app is not a program on this computer";
 pub const OS_MANAGED: &str = "Windows manages this component";
+pub const OTHER_USER: &str = "This app was installed for another user, who has to uninstall it";
+pub const OWNER_UNKNOWN: &str = "Could not confirm which user this app was installed for";
 pub const NO_COMMAND: &str = "No removal command is known for this kind of package";
 pub const DESKTOP_ENTRY_NOTE: &str = "Also remove its desktop entry if you created one";
 
@@ -19,6 +21,8 @@ pub trait UninstallEnv {
     fn file_exists(&self, path: &str) -> bool;
     /// The Windows folder from the machine registry, never from the environment.
     fn system_root(&self) -> Option<String>;
+    /// The SID of the user the app runs as.
+    fn current_user_sid(&self) -> Option<String>;
 }
 
 /// This machine.
@@ -39,6 +43,17 @@ impl UninstallEnv for SystemEnv {
             crate::platform::elevated_request::windows_dir()
                 .ok()
                 .map(|dir| dir.to_string_lossy().into_owned())
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    fn current_user_sid(&self) -> Option<String> {
+        #[cfg(windows)]
+        {
+            crate::platform::elevation::Elevation::current_user_sid().ok()
         }
         #[cfg(not(windows))]
         {
@@ -106,10 +121,28 @@ impl UninstallEntry {
 
     /// [`Self::for_record`] against injected machine facts.
     pub fn for_record_in(record: &PackageRecord, env: &dyn UninstallEnv) -> Self {
-        if env.windows() {
-            Self::for_windows(record, env)
-        } else {
-            Self::for_linux(record)
+        if !env.windows() {
+            return Self::for_linux(record);
+        }
+        let entry = Self::for_windows(record, env);
+        match (&entry, Self::run_refusal(&record.scope, env)) {
+            (Self::Run(_), Some(reason)) => Self::not_available(reason),
+            _ => entry,
+        }
+    }
+
+    /// Why the viewer must not start this record's uninstaller: any user can write their own
+    /// uninstall entry, and it would run as the viewer. `current` marks the app's own hive.
+    fn run_refusal(scope: &InstallScope, env: &dyn UninstallEnv) -> Option<&'static str> {
+        let InstallScope::User { user } = scope else {
+            return None;
+        };
+        match env.current_user_sid() {
+            Some(sid) if !user.is_empty() => {
+                let own = user == "current" || user.eq_ignore_ascii_case(&sid);
+                (!own).then_some(OTHER_USER)
+            }
+            _ => Some(OWNER_UNKNOWN),
         }
     }
 
@@ -141,10 +174,7 @@ impl UninstallEntry {
     }
 
     fn for_linux(record: &PackageRecord) -> Self {
-        let user = matches!(
-            record.scope,
-            uplink_proto::installs::InstallScope::User { .. }
-        );
+        let user = matches!(record.scope, InstallScope::User { .. });
         match RemoveCommand::for_source(
             &record.source,
             &record.name,
@@ -371,7 +401,7 @@ fn shell_open(_file: &str, _parameters: &str) -> Result<(), UninstallError> {
 mod tests {
     use std::collections::HashSet;
 
-    use uplink_proto::installs::{InstallScope, PackageKey};
+    use uplink_proto::installs::PackageKey;
 
     use super::*;
 
@@ -379,7 +409,11 @@ mod tests {
         windows: bool,
         files: HashSet<String>,
         root: Option<String>,
+        sid: Option<String>,
     }
+
+    const OWN_SID: &str = "S-1-5-21-1-2-3-1001";
+    const OTHER_SID: &str = "S-1-5-21-1-2-3-1002";
 
     impl FakeEnv {
         fn windows(files: &[&str]) -> Self {
@@ -387,6 +421,7 @@ mod tests {
                 windows: true,
                 files: files.iter().map(|f| (*f).to_owned()).collect(),
                 root: Some(r"C:\Windows".into()),
+                sid: Some(OWN_SID.into()),
             }
         }
     }
@@ -402,6 +437,10 @@ mod tests {
 
         fn system_root(&self) -> Option<String> {
             self.root.clone()
+        }
+
+        fn current_user_sid(&self) -> Option<String> {
+            self.sid.clone()
         }
     }
 
@@ -532,6 +571,51 @@ mod tests {
         assert_eq!(reason, NOT_LOCAL);
     }
 
+    fn owned_by(user: &str) -> PackageRecord {
+        let mut record = with_string(r"C:\x\unins.exe");
+        record.scope = InstallScope::User { user: user.into() };
+        record
+    }
+
+    #[test]
+    fn only_system_and_own_records_run_their_uninstaller() {
+        let env = FakeEnv::windows(&[r"C:\x\unins.exe"]);
+        for record in [
+            with_string(r"C:\x\unins.exe"),
+            owned_by(OWN_SID),
+            owned_by(&OWN_SID.to_ascii_lowercase()),
+            owned_by("current"),
+        ] {
+            run(UninstallEntry::for_record_in(&record, &env));
+        }
+        for (user, reason) in [(OTHER_SID, OTHER_USER), ("", OWNER_UNKNOWN)] {
+            assert_eq!(
+                UninstallEntry::for_record_in(&owned_by(user), &env),
+                UninstallEntry::NotAvailable {
+                    reason: reason.into()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_viewer_runs_no_per_user_uninstaller() {
+        let mut env = FakeEnv::windows(&[r"C:\x\unins.exe"]);
+        env.sid = None;
+        for user in [OWN_SID, "current"] {
+            assert_eq!(
+                UninstallEntry::for_record_in(&owned_by(user), &env),
+                UninstallEntry::NotAvailable {
+                    reason: OWNER_UNKNOWN.into()
+                }
+            );
+        }
+        run(UninstallEntry::for_record_in(
+            &with_string(r"C:\x\unins.exe"),
+            &env,
+        ));
+    }
+
     #[test]
     fn a_registry_app_without_an_uninstall_string_opens_installed_apps() {
         let env = FakeEnv::windows(&[]);
@@ -573,6 +657,7 @@ mod tests {
             windows: false,
             files: HashSet::new(),
             root: None,
+            sid: None,
         }
     }
 

@@ -182,11 +182,11 @@ Under Where to look next, Windows event log records have an Open in Event Viewer
 Select a row and press Shift+F10 or the Menu key, or right-click it, on the Inventory and Reliability tables, and right-click a row of the Timeline list:
 
 - **Inventory row, and an install row of the Timeline** - Show details, Show in timeline, Open install folder, Search the web, and Copy for the name, version, install path, package key and all details. The Inventory menu also has Uninstall...
-- **Uninstall...** - on Windows it opens the app's own uninstaller after you confirm, or Windows Settings when the app has none. On Linux it shows the removal command for the package format, such as `sudo apt remove <name>`, to copy and run in a terminal. Nothing is removed by Arcane Uplink itself.
+- **Uninstall...** - on Windows it opens the app's own uninstaller after you confirm, or Windows Settings when the app has none. The confirmation shows the full path of the program. An uninstaller is offered only for apps installed for everyone or for you, not for another user's apps. On Linux it shows the removal command for the package format, such as `sudo apt remove <name>`, to copy and run in a terminal. Nothing is removed by Arcane Uplink itself.
 - **Reliability row, and a crash or hang row of the Timeline** - Show details, Show app timeline (when the application is in the inventory), Open in Event Viewer (Windows event log records), Show the dump, report, core or program file in your file manager, Search the web for the likely cause, Copy details and Copy journal command (Linux journal records). A failed service also offers Restart service, which needs administrator approval.
 - **A field in a details dialog** - Copy value, or Copy label and value.
 
-Items that do not apply right now are greyed out with the reason, for example when the install folder is not known or no longer exists. A failure to open a folder, Event Viewer or the browser shows a message.
+Items that do not apply right now are greyed out with the reason, for example when the install folder is not known, no longer exists or is on the network. A failure to open a folder, Event Viewer or the browser shows a message.
 
 ![The right-click menu on an Inventory row](images/software-context-menu.png)
 
@@ -257,7 +257,7 @@ Items for the app come first:
 |---|---|
 | Show in folder | Shows the app's program in your file manager. Greyed out with "Binary path unknown" or "File no longer exists" |
 | Open Services console | Windows only, for apps that run as a Windows service. Opens the Services console; the hint names the service to find |
-| Copy service status command | Linux only, for apps that run as a systemd service. Copies `systemctl status <unit>`. When a graphical service manager is installed, an "Open in ..." item opens it |
+| Copy service status command | Linux only, for apps that run as a systemd service. Copies `systemctl status <unit>`, quoting a unit name that needs it. When a graphical service manager is installed, an "Open in ..." item opens it |
 | Copy path | Copies the program path |
 | Copy process name | Copies the app's name |
 

@@ -342,7 +342,13 @@ fn absorb(primary: &mut PackageRecord, other: PackageRecord) {
     primary.app_identity_id = primary.app_identity_id.take().or(other.app_identity_id);
     primary.size_bytes = primary.size_bytes.or(other.size_bytes);
     primary.hidden = primary.hidden && other.hidden;
+    let same_scope = primary.scope == other.scope;
     for (key, value) in other.extra {
+        // The command runs with the trust of the record's scope, so another scope's entry
+        // must not supply it.
+        if key == "uninstall_string" && !same_scope {
+            continue;
+        }
         primary.extra.entry(key).or_insert(value);
     }
 }
@@ -362,6 +368,20 @@ mod tests {
 
     fn registry(key: &str, version: &str) -> PackageRecord {
         pkg(key, Some(version), PackageSourceKind::WindowsRegistry)
+    }
+
+    #[test]
+    fn an_uninstall_command_never_crosses_scopes() {
+        let system = registry("app", "2.0");
+        let mut user = registry("app", "1.0");
+        user.scope = uplink_proto::installs::InstallScope::User {
+            user: "S-1-5-21-1".into(),
+        };
+        user.extra
+            .insert("uninstall_string".into(), "evil.exe".into());
+        let merged = InventoryDiff::merge([system, user]);
+        assert_eq!(merged.len(), 1);
+        assert!(!merged[0].extra.contains_key("uninstall_string"));
     }
 
     /// Registry record whose identity is the stable uninstall key name.

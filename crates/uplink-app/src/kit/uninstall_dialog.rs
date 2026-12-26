@@ -1,6 +1,7 @@
 //! Dialog for an app's "Uninstall..." entry: the removal command to copy on Linux, the
 //! confirmation before an uninstaller starts on Windows, or a note when there is nothing to open.
 
+use iced::widget::text::Wrapping;
 use iced::widget::{column, row, space, text};
 use iced::{Element, Length};
 
@@ -96,9 +97,9 @@ impl UninstallDialog {
     /// The line above the buttons.
     pub fn explanation(&self) -> String {
         match &self.entry {
-            UninstallEntry::Run(_) => format!(
-                "{}'s own uninstaller opens. It may remove the app straight away, and it asks for administrator approval itself if it needs it",
-                self.app
+            UninstallEntry::Run(command) => format!(
+                "{}'s own uninstaller opens. It may remove the app straight away, and it asks for administrator approval itself if it needs it\n\nProgram: {}",
+                self.app, command.program
             ),
             UninstallEntry::OpenSettings(SettingsTarget::InstalledApps) => {
                 "Windows Settings opens on Installed apps. Find the app there and choose Uninstall"
@@ -120,7 +121,11 @@ impl UninstallDialog {
     }
 
     pub fn body<'a>(&'a self, p: Palette) -> Element<'a, UninstallMessage> {
-        let mut body = column![text(self.explanation()).size(14).color(p.text)].spacing(12);
+        let explanation = text(self.explanation())
+            .size(14)
+            .color(p.text)
+            .wrapping(Wrapping::WordOrGlyph);
+        let mut body = column![explanation].spacing(12);
         for (index, block) in self.blocks.iter().enumerate() {
             body = body.push(
                 block
@@ -217,6 +222,12 @@ mod tests {
             dialog.update(UninstallMessage::Close),
             UninstallAction::Close
         );
+    }
+
+    #[test]
+    fn the_confirmation_shows_the_full_program_path() {
+        let dialog = UninstallDialog::new("Firefox", run_entry());
+        assert!(dialog.explanation().contains(r"C:\x\unins.exe"));
     }
 
     #[test]

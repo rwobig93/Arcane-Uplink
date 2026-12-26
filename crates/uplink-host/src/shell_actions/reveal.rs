@@ -17,6 +17,16 @@ impl Reveal {
         Self::validate_for(path, cfg!(windows))
     }
 
+    /// Whether `path` names another machine (or a device), so that even checking it exists can
+    /// send the user's credentials there. For paths the user did not choose; [`Self::validate`]
+    /// accepts shares.
+    pub fn is_network(path: &str) -> bool {
+        let path = DisplayPath::normalise(path.trim().trim_matches('"').trim());
+        let mut chars = path.chars();
+        let separator = |c: Option<char>| matches!(c, Some('\\' | '/'));
+        separator(chars.next()) && separator(chars.next())
+    }
+
     fn validate_for(path: &str, windows: bool) -> Result<PathBuf, ShellActionError> {
         let path = path.trim();
         if path.is_empty() || path.contains('"') || path.chars().any(char::is_control) {
@@ -226,6 +236,22 @@ mod tests {
                 Err(ShellActionError::NotLocal),
                 "{bad}"
             );
+        }
+    }
+
+    #[test]
+    fn network_paths_are_told_apart_from_local_ones() {
+        for network in [
+            r"\\server\share",
+            r"\\?\UNC\server\share\file",
+            "//server/share",
+            r"\/server\share",
+            r#" "\\server\share" "#,
+        ] {
+            assert!(Reveal::is_network(network), "{network}");
+        }
+        for local in [r"C:\App", r"\\?\C:\App", "D:/tools", "/opt/app", ""] {
+            assert!(!Reveal::is_network(local), "{local}");
         }
     }
 

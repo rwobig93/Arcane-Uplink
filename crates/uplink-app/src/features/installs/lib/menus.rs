@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use uplink_host::shell_actions::Reveal;
 use uplink_proto::installs::{
     InstallEvent, PackageRecord, PackageSourceKind, ReliabilityEvent, ReliabilityKind,
 };
@@ -21,6 +22,7 @@ use crate::shell::entity_menu::{EntityAction, EntityRef, PrivilegedAction};
 const APPROVAL_HINT: &str = "Needs administrator approval";
 const SEARCH_SETTINGS_INVALID: &str = "The lookup address in Settings is not valid";
 const NO_FOLDER: &str = "No install location is known";
+const NETWORK_FOLDER: &str = "The install location is on the network";
 const PATH_GONE: &str = "The path no longer exists";
 
 /// What the Software page itself does for a chosen item.
@@ -123,7 +125,8 @@ impl PackageMenu {
             .map(str::trim)
             .filter(|l| !l.is_empty())
         {
-            return Some(display_path(location));
+            // Checking or opening a share would sign in to whatever server the record names.
+            return (!Reveal::is_network(location)).then(|| display_path(location));
         }
         match UninstallEntry::for_record_in(record, env) {
             UninstallEntry::Run(command) => {
@@ -180,13 +183,21 @@ impl PackageMenu {
 
     fn folder_item(record: &PackageRecord, facts: &MenuFacts<'_>) -> MenuItem<MenuAction> {
         let Some(folder) = Self::install_folder(record, facts.env) else {
+            let on_network = record
+                .install_location
+                .as_deref()
+                .is_some_and(Reveal::is_network);
             return disabled(
                 shell(
                     "Open install folder",
                     EntityAction::OpenFolder(Default::default()),
                 )
                 .icon(Icon::FileText),
-                NO_FOLDER,
+                if on_network {
+                    NETWORK_FOLDER
+                } else {
+                    NO_FOLDER
+                },
             );
         };
         // An AppImage's install location is the file itself.
@@ -428,6 +439,10 @@ mod tests {
         fn system_root(&self) -> Option<String> {
             self.windows.then(|| r"C:\Windows".to_owned())
         }
+
+        fn current_user_sid(&self) -> Option<String> {
+            self.windows.then(|| "S-1-5-21-1-2-3-1001".to_owned())
+        }
     }
 
     fn windows() -> Env {
@@ -527,6 +542,25 @@ mod tests {
         let folder = find(&entries, "Open install folder");
         assert!(!folder.enabled);
         assert_eq!(folder.hint.as_deref(), Some(PATH_GONE));
+    }
+
+    #[test]
+    fn a_network_install_location_is_neither_checked_nor_opened() {
+        let env = windows();
+        for location in [
+            r"\\server\share\Widget",
+            r"\\?\UNC\server\share\Widget",
+            "//server/share/Widget",
+            r#""\\server\share\Widget""#,
+        ] {
+            let mut record = registry_package();
+            record.install_location = Some(location.into());
+            assert!(PackageMenu::paths(&record, &env).is_empty(), "{location}");
+            let entries = PackageMenu::for_record(&record, &facts(&env));
+            let folder = find(&entries, "Open install folder");
+            assert!(!folder.enabled, "{location}");
+            assert_eq!(folder.hint.as_deref(), Some(NETWORK_FOLDER));
+        }
     }
 
     #[test]

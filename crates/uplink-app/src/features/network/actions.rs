@@ -16,6 +16,7 @@ use super::{HistoryScope, Message};
 use crate::features::FeatureMessage;
 use crate::kit::context_menu::{ContextMenu, MenuEntry, MenuItem};
 use crate::kit::icon::Icon;
+use crate::platform::uninstall::shell_quote;
 use crate::shell::app::Message as ShellMessage;
 use crate::shell::entity_menu::{EntityAction, EntityRef, LookupLabels, PrivilegedAction};
 
@@ -237,7 +238,7 @@ impl NetworkMenu {
                     MenuItem::new(
                         "Copy service status command",
                         NetworkAction::Copy {
-                            text: format!("systemctl status {unit}"),
+                            text: Self::status_command(unit),
                             label: "service status command",
                         },
                     )
@@ -285,6 +286,15 @@ impl NetworkMenu {
             .icon(Icon::Copy),
         );
         group
+    }
+
+    /// The unit name comes from a cgroup folder that another user can choose, and the command
+    /// is pasted into a shell.
+    fn status_command(unit: &str) -> String {
+        let unit: String = unit.chars().filter(|c| !c.is_control()).collect();
+        // A leading dash would be read as an option.
+        let end_of_options = if unit.starts_with('-') { "-- " } else { "" };
+        format!("systemctl status {end_of_options}{}", shell_quote(&unit))
     }
 
     fn host_group(host: &HostTarget, cx: &MenuContext) -> Vec<MenuItem<NetworkAction>> {
@@ -678,6 +688,35 @@ mod tests {
     fn a_cluster_row_has_no_menu() {
         let entries = NetworkMenu::for_app_and_host(None, None, &context(Surface::Map, true));
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn the_status_command_quotes_a_hostile_unit_name() {
+        let copied = |unit: &str| {
+            let mut target = app();
+            target.systemd_unit = Some(unit.into());
+            let entries =
+                NetworkMenu::for_app_and_host(Some(&target), None, &context(Surface::Live, false));
+            items(&entries)
+                .into_iter()
+                .find(|item| item.label == "Copy service status command")
+                .map(|item| item.action.clone())
+        };
+        for (unit, command) in [
+            ("curl.service", "systemctl status curl.service"),
+            ("x;id;.service", "systemctl status 'x;id;.service'"),
+            ("x\n\u{1b}id.service", "systemctl status xid.service"),
+            ("-Hme@host.service", "systemctl status -- -Hme@host.service"),
+        ] {
+            assert_eq!(
+                copied(unit),
+                Some(NetworkAction::Copy {
+                    text: command.into(),
+                    label: "service status command",
+                }),
+                "{unit:?}"
+            );
+        }
     }
 
     #[test]

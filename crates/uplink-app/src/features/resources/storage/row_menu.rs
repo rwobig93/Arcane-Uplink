@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use iced::Task;
+use uplink_host::shell_actions::Reveal;
 use uplink_osops::attribution::{KnownLocation, ServiceLocation, ServiceLocations, ServiceRuntime};
 use uplink_osops::scan::{DirFlags, DirId, NodeRef, ScanSource, ScanTree};
 use uplink_proto::actions::{JobResult, KillMode};
@@ -400,7 +401,10 @@ impl State {
                     .map(PathFacts::known);
                 Some(Subject::App {
                     name: app.name.clone(),
-                    install: install.map(PathFacts::known),
+                    // A share named by a package record must not be opened.
+                    install: install
+                        .filter(|path| !Reveal::is_network(path))
+                        .map(PathFacts::known),
                     program,
                     package_key: record.map(|record| record.key.0.clone()),
                     processes,
