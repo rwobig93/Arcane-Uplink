@@ -579,7 +579,12 @@ impl State {
 
     /// Loads the page; the shell keeps the live subscriptions across reconnects.
     fn on_connected(&mut self) -> Task<Message> {
-        self.resync()
+        let types = if self.tabs.selected() == TYPES_TAB {
+            self.types.on_show(&self.client).map(Message::Types)
+        } else {
+            Task::none()
+        };
+        Task::batch([self.resync(), types])
     }
 
     /// Re-reads the rows and the unread count, e.g. after missed stream messages.

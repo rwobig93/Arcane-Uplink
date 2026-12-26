@@ -224,6 +224,9 @@ impl State {
     }
 
     pub(super) fn close_editors(&mut self) {
+        if self.pending_delete.take().is_some() {
+            return;
+        }
         if self.snooze_dialog.take().is_some() {
             self.snooze_for = None;
             return;

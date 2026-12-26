@@ -4,8 +4,8 @@
 
 use std::time::Duration;
 
-use iced::widget::{column, container, row, space, text};
-use iced::{Alignment, Element, Length, Theme};
+use iced::widget::{column, container, row, space, text, Id};
+use iced::{Alignment, Element, Length, Task, Theme};
 use uplink_proto::actions::{HolderKind, HolderPolicy, JobProgress, LockHolder};
 
 use crate::entity::plan::Approval;
@@ -15,6 +15,7 @@ use crate::kit::bar::BarState;
 use crate::kit::checkbox;
 use crate::kit::focus_button::focus_button;
 use crate::kit::form;
+use crate::kit::modal::{Modal, ModalSize};
 use crate::kit::spinner::{Spinner, SpinnerSize};
 use crate::motion::MotionClock;
 use crate::theme::{ButtonKind, Palette};
@@ -224,6 +225,31 @@ impl ConfirmDialog {
             body = body.push(text(info.clone()).size(13).color(p.accent));
         }
         body.into()
+    }
+
+    /// Focuses Cancel; return it from the update that opens the dialog.
+    pub fn focus_cancel<M: Send + 'static>() -> Task<M> {
+        iced::widget::operation::focus(Id::new(CANCEL_ID))
+    }
+
+    /// The dialog over `page`, for a confirmation that asks for no ticks. Escape is delivered
+    /// by the owner.
+    pub fn over<'a, M: Clone + 'a>(
+        &self,
+        page: Element<'a, M>,
+        p: Palette,
+        window_size: Option<iced::Size>,
+        on_cancel: M,
+        on_confirm: M,
+    ) -> Element<'a, M> {
+        let unused = on_cancel.clone();
+        let body = self.body(p, move |_, _| unused.clone());
+        Modal::new(page, body, on_cancel.clone())
+            .title(self.title.clone())
+            .footer(self.footer(p, on_cancel, on_confirm))
+            .size(ModalSize::Narrow)
+            .window_size(window_size)
+            .view(p)
     }
 
     /// Cancel first and focused; the destructive button is disabled until every tick is set.
@@ -622,6 +648,28 @@ mod tests {
         let mut dialog = ConfirmDialog::new("Delete a.txt?", "Delete permanently");
         dialog.irreversible = Some(crate::entity::messages::PERMANENT_DELETE_WINDOWS.to_owned());
         dialog
+    }
+
+    #[test]
+    fn a_confirmation_over_a_page_is_used_by_keyboard_with_cancel_first() {
+        use crate::kit::test_screen::Screen;
+        use iced::advanced::widget::operation::focusable::focus;
+        use iced::keyboard::key::Named;
+
+        let view = || {
+            ConfirmDialog::new("Delete rule CPU?", "Delete rule").over(
+                space().width(Length::Fill).height(Length::Fill).into(),
+                Palette::default(),
+                None,
+                "cancel",
+                "delete",
+            )
+        };
+        let mut screen = Screen::new(800.0, 600.0);
+        screen.operate(view(), focus(Id::new(CANCEL_ID)));
+        assert_eq!(screen.press(view(), Named::Enter).1, ["cancel"]);
+        screen.tab(view(), false);
+        assert_eq!(screen.press(view(), Named::Enter).1, ["delete"]);
     }
 
     fn holder(policy: HolderPolicy) -> LockHolder {

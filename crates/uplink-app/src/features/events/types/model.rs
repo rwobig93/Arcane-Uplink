@@ -1,5 +1,7 @@
 //! Pure model of the event type settings: grouped rows and the editable draft.
 
+use std::collections::BTreeSet;
+
 use uplink_proto::events::{
     Criticality, DirectionWatch, EntityExclusion, EventKind, EventSettings, EventSettingsError,
     ExclusionList, ExclusionMatcher, ExclusionProblem, KindSetting, NetworkFirstSeenOptions,
@@ -200,8 +202,8 @@ pub struct Row {
     pub setting: KindSetting,
     pub default: KindSetting,
     /// The kind's ignore-system-processes option, if it has one, is at its
-    /// default and it excludes no apps; "Reset to default" restores both with
-    /// the setting.
+    /// default; "Reset to default" restores it with the setting and keeps the
+    /// exclusions.
     pub options_default: bool,
     /// Labels of the entities excluded from this kind, in list order.
     pub excluded: Vec<String>,
@@ -238,8 +240,7 @@ pub fn effective_rows(settings: &EventSettings) -> Vec<Row> {
                     setting: settings.effective(&kind),
                     default: KindSetting::default_for(&kind),
                     options_default: settings.network_first_seen.ignores_system(&kind)
-                        == default_options.ignores_system(&kind)
-                        && settings.exclusions_for(&kind).is_empty(),
+                        == default_options.ignores_system(&kind),
                     excluded: settings
                         .exclusions_for(&kind)
                         .iter()
@@ -331,19 +332,17 @@ impl Draft {
     }
 
     /// Drops the override so the shipped default applies again, including
-    /// the kind's ignore-system-processes option and its excluded apps.
+    /// the kind's ignore-system-processes option. Exclusions stay.
     pub fn reset_kind(&mut self, kind: &EventKind) {
         self.settings.kinds.remove(kind);
         let default = NetworkFirstSeenOptions::default().ignores_system(kind);
         self.set_ignore_system(kind, default);
-        self.settings.exclusions.remove(kind);
     }
 
     /// Resets every kind this build defines; overrides for unknown kinds stay.
     pub fn reset_all(&mut self) {
         let unknown = |kind: &EventKind| matches!(kind, EventKind::Other(_));
         self.settings.kinds.retain(|kind, _| unknown(kind));
-        self.settings.exclusions.retain(|kind, _| unknown(kind));
         self.settings.network_first_seen = NetworkFirstSeenOptions::default();
         self.reset_threshold();
     }
@@ -378,8 +377,80 @@ impl Draft {
         changed
     }
 
-    pub fn exclusions_are_default(&self, kind: &EventKind) -> bool {
-        self.exclusions(kind).is_empty()
+    /// Moves the edits made since `base` onto `fresh`: whatever the user did not change takes
+    /// the value of `fresh`, so changes made elsewhere survive the next save.
+    pub fn rebase(&mut self, base: &EventSettings, fresh: &EventSettings) {
+        let edited = std::mem::replace(&mut self.settings, fresh.clone());
+        let out = &mut self.settings;
+
+        let kinds: BTreeSet<&EventKind> = base.kinds.keys().chain(edited.kinds.keys()).collect();
+        for kind in kinds {
+            if edited.effective(kind) != base.effective(kind) {
+                match edited.kinds.get(kind) {
+                    Some(setting) => out.kinds.insert(kind.clone(), *setting),
+                    None => out.kinds.remove(kind),
+                };
+            }
+        }
+
+        let paths = &mut out.system_files;
+        rebase_paths(
+            &mut paths.extra_paths,
+            &base.system_files.extra_paths,
+            &edited.system_files.extra_paths,
+        );
+        rebase_paths(
+            &mut paths.ignore_paths,
+            &base.system_files.ignore_paths,
+            &edited.system_files.ignore_paths,
+        );
+
+        let watch = &mut out.network_throughput;
+        for (target, before, after) in [
+            (
+                &mut watch.combined,
+                base.network_throughput.combined,
+                edited.network_throughput.combined,
+            ),
+            (
+                &mut watch.inbound,
+                base.network_throughput.inbound,
+                edited.network_throughput.inbound,
+            ),
+            (
+                &mut watch.outbound,
+                base.network_throughput.outbound,
+                edited.network_throughput.outbound,
+            ),
+        ] {
+            keep_edit(&mut target.enabled, before.enabled, after.enabled);
+            keep_edit(
+                &mut target.threshold_mbps,
+                before.threshold_mbps,
+                after.threshold_mbps,
+            );
+        }
+
+        let options = &mut out.network_first_seen;
+        keep_edit(
+            &mut options.ignore_system_apps,
+            base.network_first_seen.ignore_system_apps,
+            edited.network_first_seen.ignore_system_apps,
+        );
+        keep_edit(
+            &mut options.ignore_system_services,
+            base.network_first_seen.ignore_system_services,
+            edited.network_first_seen.ignore_system_services,
+        );
+
+        let excluding: BTreeSet<&EventKind> = base
+            .exclusions
+            .keys()
+            .chain(edited.exclusions.keys())
+            .collect();
+        for kind in excluding {
+            rebase_exclusions(out, kind, base, &edited);
+        }
     }
 
     pub fn all_default(&self) -> bool {
@@ -552,6 +623,54 @@ impl Draft {
         self.settings.system_files = stored.system_files.clone();
         copy_system_file_changed(&mut self.settings, stored);
         copy_system_file_exclusions(&mut self.settings, stored);
+    }
+}
+
+fn keep_edit<T: PartialEq>(target: &mut T, before: T, after: T) {
+    if before != after {
+        *target = after;
+    }
+}
+
+/// Applies the additions and removals made between `base` and `edited`.
+fn rebase_paths(target: &mut Vec<String>, base: &[String], edited: &[String]) {
+    target.retain(|path| edited.contains(path) || !base.contains(path));
+    for path in edited {
+        if !base.contains(path) && !target.contains(path) {
+            target.push(path.clone());
+        }
+    }
+}
+
+/// Entry by entry, so only an exclusion the user removed here is ever dropped.
+fn rebase_exclusions(
+    target: &mut EventSettings,
+    kind: &EventKind,
+    base: &EventSettings,
+    edited: &EventSettings,
+) {
+    let before = base.exclusions_for(kind);
+    let after = edited.exclusions_for(kind);
+    if before == after {
+        return;
+    }
+    let mut entries: Vec<EntityExclusion> = target.exclusions_for(kind).iter().cloned().collect();
+    entries.retain(|entry| after.find(&entry.key).is_some() || before.find(&entry.key).is_none());
+    for entry in after.iter() {
+        if before.find(&entry.key) == Some(entry) {
+            continue;
+        }
+        match entries.iter_mut().find(|kept| kept.key == entry.key) {
+            Some(kept) => *kept = entry.clone(),
+            None => entries.push(entry.clone()),
+        }
+    }
+    if entries.is_empty() {
+        target.exclusions.remove(kind);
+    } else {
+        target
+            .exclusions
+            .insert(kind.clone(), entries.into_iter().collect());
     }
 }
 
@@ -1108,9 +1227,6 @@ mod tests {
     fn removing_an_exclusion_by_index_keeps_the_others() {
         let kind = EventKind::NetworkThroughput;
         let mut draft = Draft::new(with_excluded(&["app-1", "app-2", "app-3"]));
-        assert!(!draft.exclusions_are_default(&kind));
-        assert!(!row(&draft, &kind).is_default());
-        assert!(!draft.all_default());
 
         draft.remove_exclusion(&kind, 1);
         assert_eq!(excluded_ids(&draft), ["app-1", "app-3"]);
@@ -1118,25 +1234,44 @@ mod tests {
         assert_eq!(excluded_ids(&draft), ["app-1", "app-3"]);
         draft.remove_exclusion(&kind, 0);
         draft.remove_exclusion(&kind, 0);
-        assert!(draft.exclusions_are_default(&kind));
         assert!(draft.settings().exclusions.is_empty());
         assert!(draft.all_default());
     }
 
     #[test]
-    fn reset_kind_and_reset_all_empty_the_exclusions() {
+    fn reset_kind_and_reset_all_keep_the_exclusions() {
         let kind = EventKind::NetworkThroughput;
-        let mut draft = Draft::new(with_excluded(&["app-1"]));
-        draft.reset_kind(&EventKind::InstallAdded);
-        assert_eq!(excluded_ids(&draft), ["app-1"]);
+        let mut draft = Draft::new(with_excluded(&["app-1", "app-2"]));
+        assert!(draft.all_default(), "nothing to reset");
+        draft.set_enabled(&kind, false);
         draft.reset_kind(&kind);
-        assert!(draft.exclusions_are_default(&kind));
+        assert_eq!(excluded_ids(&draft), ["app-1", "app-2"]);
         assert!(row(&draft, &kind).is_default());
 
-        let mut draft = Draft::new(with_excluded(&["app-1", "app-2"]));
+        draft.set_enabled(&kind, false);
         draft.reset_all();
-        assert!(draft.exclusions_are_default(&kind));
+        assert_eq!(excluded_ids(&draft), ["app-1", "app-2"]);
         assert!(draft.all_default());
+    }
+
+    #[test]
+    fn rebasing_keeps_changes_from_both_sides() {
+        let kind = EventKind::NetworkThroughput;
+        let base = with_excluded(&["app-1", "app-2"]);
+        let mut draft = Draft::new(base.clone());
+        draft.remove_exclusion(&kind, 0);
+        draft.set_enabled(&EventKind::InstallAdded, false);
+        let fresh = base.with_exclusion(&kind, EntityExclusion::new("app-3", "three.exe", None));
+        let mut fresh = fresh;
+        fresh.excluded_mode = uplink_proto::events::ExcludedMode::Ignore;
+        fresh.network_throughput.inbound.threshold_mbps = 42;
+
+        draft.rebase(&base, &fresh);
+        assert_eq!(excluded_ids(&draft), ["app-2", "app-3"]);
+        let merged = draft.settings();
+        assert!(!merged.effective(&EventKind::InstallAdded).enabled);
+        assert_eq!(merged.excluded_mode, fresh.excluded_mode);
+        assert_eq!(merged.network_throughput.inbound.threshold_mbps, 42);
     }
 
     #[test]

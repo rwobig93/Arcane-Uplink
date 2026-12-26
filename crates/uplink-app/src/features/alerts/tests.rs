@@ -128,6 +128,62 @@ fn an_ordinary_failure_after_loading_keeps_the_screen_up() {
 }
 
 #[test]
+fn deleting_a_rule_or_channel_needs_a_confirmation() {
+    use uplink_proto::alerts::{ChannelConfig, ChannelKind, Severity};
+
+    let (_runtime, mut ctx, mut state) = state();
+    let rule = Rule {
+        id: "r".into(),
+        name: "CPU".into(),
+        enabled: true,
+        severity: Severity::Warning,
+        kind: uplink_proto::alerts::RuleKind::Reachability {
+            target_id: None,
+            kinds: vec![],
+        },
+        channels: vec!["c".into()],
+        cooldown_secs: 0,
+    };
+    let channel = ChannelView {
+        config: ChannelConfig {
+            id: "c".into(),
+            name: "Ops".into(),
+            enabled: true,
+            kind: ChannelKind::Discord,
+        },
+        secret_set: true,
+    };
+    let _ = state.update(Message::RulesLoaded(Ok(vec![rule])), &mut ctx);
+    let _ = state.update(Message::ChannelsLoaded(Ok(vec![channel])), &mut ctx);
+    assert_eq!(state.update(Message::ConfirmDelete, &mut ctx).units(), 0);
+
+    for (ask, title) in [
+        (Message::DeleteRule("r".into()), "Delete rule CPU?"),
+        (Message::DeleteChannel("c".into()), "Delete channel Ops?"),
+    ] {
+        // Only the focus of Cancel, no request.
+        assert_eq!(state.update(ask.clone(), &mut ctx).units(), 1);
+        assert_eq!(state.delete_dialog().expect("a dialog").title, title);
+        let _ = state.update(Message::Escape, &mut ctx);
+        assert!(state.delete_dialog().is_none());
+        assert_eq!(state.update(Message::ConfirmDelete, &mut ctx).units(), 0);
+
+        let _ = state.update(ask, &mut ctx);
+        assert_eq!(state.update(Message::ConfirmDelete, &mut ctx).units(), 1);
+        assert!(state.delete_dialog().is_none());
+    }
+
+    let _ = state.update(Message::DeleteChannel("c".into()), &mut ctx);
+    assert_eq!(
+        state.delete_dialog().expect("a dialog").lines,
+        [
+            "Its saved webhook address is deleted too.",
+            "Rules that use this channel: CPU."
+        ]
+    );
+}
+
+#[test]
 fn escape_closes_the_open_editor_unless_it_is_saving() {
     let (_runtime, mut ctx, mut state) = state();
     let _ = state.update(Message::AddChannel, &mut ctx);

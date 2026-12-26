@@ -35,6 +35,7 @@ use self::options::{Lookups, PickOption};
 use self::quiet_hours::{QuietHoursEdit, QuietHoursForm};
 use self::rule_editor::{RuleEdit, RuleEditor};
 use self::selection::{Banner, Selection};
+use crate::kit::action_dialog::ConfirmDialog;
 use crate::kit::modal;
 use crate::kit::pager::PagerState;
 use crate::kit::snooze_dialog::{SnoozeDraft, SnoozeMessage, SnoozeOption};
@@ -68,6 +69,13 @@ pub type LoadedAlerts = Result<AlertsReply, Failure>;
 pub enum AlertList {
     Active,
     History,
+}
+
+/// The rule or channel a delete confirmation is open for, by id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingDelete {
+    Rule(String),
+    Channel(String),
 }
 
 /// The request one list's page was loaded with; a reply for an outdated query is dropped.
@@ -149,6 +157,7 @@ pub struct State {
     snooze_presets: Vec<SnoozeOption>,
     /// One query shared by the Active and History lists.
     filter: String,
+    pending_delete: Option<PendingDelete>,
     rule_editor: Option<RuleEditor>,
     channel_form: Option<ChannelForm>,
     lifecycle_sub: Option<u64>,
@@ -209,7 +218,10 @@ pub enum Message {
 
     AddRule,
     EditRule(String),
+    /// Asks to confirm deleting the rule.
     DeleteRule(String),
+    ConfirmDelete,
+    CancelDelete,
     Rule(RuleEdit),
     SaveRule,
     RuleSaved(Result<(), Failure>),
@@ -263,6 +275,7 @@ impl State {
             keep_selection: false,
             snooze_presets: snooze_options(),
             filter: String::new(),
+            pending_delete: None,
             rule_editor: None,
             channel_form: None,
             lifecycle_sub: None,
@@ -481,8 +494,20 @@ impl State {
                 self.rule_editor = Some(RuleEditor::edit(rule, &self.lookups));
                 Task::batch([self.reload_lookups(), self.reload_rule_activity()])
             }
-            Message::DeleteRule(id) => {
-                Task::perform(self.client.clone().delete_rule(id), Message::RuleDeleted)
+            Message::DeleteRule(id) => self.ask_delete(PendingDelete::Rule(id)),
+            Message::ConfirmDelete => match self.pending_delete.take() {
+                Some(PendingDelete::Rule(id)) => {
+                    Task::perform(self.client.clone().delete_rule(id), Message::RuleDeleted)
+                }
+                Some(PendingDelete::Channel(id)) => Task::perform(
+                    self.client.clone().delete_channel(id),
+                    Message::ChannelDeleted,
+                ),
+                None => Task::none(),
+            },
+            Message::CancelDelete => {
+                self.pending_delete = None;
+                Task::none()
             }
             Message::Rule(edit) => {
                 if let Some(editor) = &mut self.rule_editor {
@@ -534,10 +559,7 @@ impl State {
                 }
                 Task::none()
             }
-            Message::DeleteChannel(id) => Task::perform(
-                self.client.clone().delete_channel(id),
-                Message::ChannelDeleted,
-            ),
+            Message::DeleteChannel(id) => self.ask_delete(PendingDelete::Channel(id)),
             Message::Channel(edit) => {
                 if let Some(form) = &mut self.channel_form {
                     form.apply(edit);
@@ -651,7 +673,8 @@ impl State {
             ctx.connection,
             uplink_proto::client::ConnectionStatus::Connected { .. }
         );
-        let escape = if self.rule_editor.is_some()
+        let escape = if self.pending_delete.is_some()
+            || self.rule_editor.is_some()
             || self.channel_form.is_some()
             || self.snooze_dialog.is_some()
             || self.detail.is_some()
@@ -669,6 +692,57 @@ impl State {
     /// Whether the tab indicator or a busy spinner moves.
     pub fn wants_frames(&self, ctx: &AppCtx) -> bool {
         self.tabs.is_animating(&ctx.clock) || (self.busy() && Spinner::is_animating(&ctx.clock))
+    }
+}
+
+impl State {
+    fn ask_delete(&mut self, target: PendingDelete) -> Task<Message> {
+        self.pending_delete = Some(target);
+        if self.delete_dialog().is_none() {
+            self.pending_delete = None;
+            return Task::none();
+        }
+        ConfirmDialog::focus_cancel()
+    }
+
+    /// The confirmation of the pending delete, naming what goes with it.
+    fn delete_dialog(&self) -> Option<ConfirmDialog> {
+        match self.pending_delete.as_ref()? {
+            PendingDelete::Rule(id) => {
+                let rule = self.rules.iter().find(|rule| &rule.id == id)?;
+                let mut dialog =
+                    ConfirmDialog::new(format!("Delete rule {}?", rule.name), "Delete rule");
+                dialog
+                    .lines
+                    .push("Its active alerts clear without a notification.".to_owned());
+                Some(dialog)
+            }
+            PendingDelete::Channel(id) => {
+                let view = self.channels.iter().find(|view| &view.config.id == id)?;
+                let mut dialog = ConfirmDialog::new(
+                    format!("Delete channel {}?", view.config.name),
+                    "Delete channel",
+                );
+                let tag = channel_kinds::ChannelKindTag::of(&view.config.kind);
+                if tag.has_secret() && view.secret_set {
+                    dialog
+                        .lines
+                        .push(format!("Its saved {} is deleted too.", tag.secret_noun()));
+                }
+                let users: Vec<&str> = self
+                    .rules
+                    .iter()
+                    .filter(|rule| rule.channels.contains(id))
+                    .map(|rule| rule.name.as_str())
+                    .collect();
+                dialog.lines.push(if users.is_empty() {
+                    "No rules use this channel.".to_owned()
+                } else {
+                    format!("Rules that use this channel: {}.", users.join(", "))
+                });
+                Some(dialog)
+            }
+        }
     }
 }
 

@@ -20,6 +20,7 @@ use uplink_host::widgets::{DisplayInfo, WidgetFeed, WidgetMode, WidgetsOverview}
 use self::model::{new_widget, TileEditor};
 use crate::client::Failure;
 use crate::features::Route;
+use crate::kit::action_dialog::ConfirmDialog;
 use crate::kit::collapsible::UiStateToggle;
 use crate::kit::color_picker::{ColorPickerEvent, ColorPickerOutput, ColorPickerState};
 use crate::motion::Animate;
@@ -79,7 +80,10 @@ pub enum Message {
     SaveName(String),
     /// Drops the custom name and the draft.
     ResetName(String),
+    /// Removes a widget, asking first when it has items or changed settings.
     Remove(String),
+    ConfirmRemove,
+    CancelRemove,
     /// Expands or collapses a widget's row.
     Row(UiStateToggle),
     KeepOpen(bool),
@@ -130,6 +134,8 @@ pub struct State {
     expanded: HashSet<String>,
     drag: Option<Drag>,
     color_picker: Option<OpenColorPicker>,
+    /// The widget a removal confirmation is open for.
+    pending_remove: Option<String>,
     /// Unsaved text of each widget's rename field.
     name_drafts: HashMap<String, String>,
     feed: FeedState,
@@ -156,6 +162,7 @@ impl State {
             expanded: HashSet::new(),
             drag: None,
             color_picker: None,
+            pending_remove: None,
             name_drafts: HashMap::new(),
             feed,
             frames,
@@ -257,18 +264,18 @@ impl State {
                 self.finish(result, ctx);
             }
             Message::Remove(id) => {
-                HostLog::record(format_args!("widget: remove of '{id}' requested"));
-                let result = ctx.widgets.manager().remove(&id);
-                if result.is_ok() {
-                    self.expanded.remove(&id);
-                    let closed = UiStateToggle {
-                        key: row_key(&id),
-                        open: ROW_DEFAULT_OPEN,
-                    };
-                    UiStateToggle::apply(ctx, &closed, ROW_DEFAULT_OPEN);
+                if self.needs_confirmation(&id) {
+                    self.pending_remove = Some(id);
+                    return ConfirmDialog::focus_cancel();
                 }
-                self.finish(result, ctx);
+                self.remove(&id, ctx);
             }
+            Message::ConfirmRemove => {
+                if let Some(id) = self.pending_remove.take() {
+                    self.remove(&id, ctx);
+                }
+            }
+            Message::CancelRemove => self.pending_remove = None,
             Message::Row(toggle) => UiStateToggle::apply(ctx, &toggle, ROW_DEFAULT_OPEN),
             Message::KeepOpen(enabled) => {
                 ctx.widgets.manager().set_keep_open(enabled);
@@ -307,6 +314,56 @@ impl State {
             Message::CloseColorPicker => self.color_picker = None,
         }
         Task::none()
+    }
+
+    /// Whether removing the widget would lose something the user can have set up.
+    fn needs_confirmation(&self, id: &str) -> bool {
+        let Some(widget) = self.overview.widgets.iter().find(|w| w.id == id) else {
+            return false;
+        };
+        let Some(kind) = WidgetKind::from_id(&widget.kind) else {
+            return true;
+        };
+        widget.name.is_some()
+            || widget.click_through
+            || !widget.smooth_animations
+            || widget.monitor.is_some()
+            || widget.settings != kind.default_settings()
+            || self
+                .editor_for(id)
+                .is_some_and(|(_, editor)| !editor.selected.is_empty())
+    }
+
+    fn remove_dialog(&self) -> Option<ConfirmDialog> {
+        let id = self.pending_remove.as_ref()?;
+        let (index, widget) = self
+            .overview
+            .widgets
+            .iter()
+            .enumerate()
+            .find(|(_, w)| &w.id == id)?;
+        let mut dialog = ConfirmDialog::new(
+            format!("Remove {}?", model::widget_label(widget, index)),
+            "Remove widget",
+        );
+        dialog
+            .lines
+            .push("Its items and settings are removed with it.".to_owned());
+        Some(dialog)
+    }
+
+    fn remove(&mut self, id: &str, ctx: &mut AppCtx) {
+        HostLog::record(format_args!("widget: remove of '{id}' requested"));
+        let result = ctx.widgets.manager().remove(id);
+        if result.is_ok() {
+            self.expanded.remove(id);
+            let closed = UiStateToggle {
+                key: row_key(id),
+                open: ROW_DEFAULT_OPEN,
+            };
+            UiStateToggle::apply(ctx, &closed, ROW_DEFAULT_OPEN);
+        }
+        self.finish(result, ctx);
     }
 
     fn toggle_color_picker(&mut self, widget: String, tile: String, ctx: &AppCtx) {
@@ -364,7 +421,17 @@ impl State {
     }
 
     pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
-        view::page(self, ctx)
+        let page = view::page(self, ctx);
+        match self.remove_dialog() {
+            Some(dialog) => dialog.over(
+                page,
+                ctx.palette,
+                ctx.window_size,
+                Message::CancelRemove,
+                Message::ConfirmRemove,
+            ),
+            None => page,
+        }
     }
 
     /// Whether a tile preview on the shown page moves.
@@ -393,6 +460,11 @@ impl State {
             },
             if self.color_picker.is_some() && ctx.route == Route::Widgets {
                 event::listen_with(escape_closes_picker)
+            } else {
+                Subscription::none()
+            },
+            if self.pending_remove.is_some() && ctx.route == Route::Widgets {
+                event::listen_with(escape_cancels_remove)
             } else {
                 Subscription::none()
             },
@@ -528,6 +600,14 @@ fn drag_release(
 }
 
 /// Escape closes the picker even while its hex field has focus, which captures the key.
+fn escape_cancels_remove(
+    event: Event,
+    status: event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    crate::kit::modal::escape_pressed(&event, status).then_some(Message::CancelRemove)
+}
+
 fn escape_closes_picker(
     event: Event,
     _status: event::Status,
@@ -650,6 +730,28 @@ mod tests {
             Message::Remove(state.overview.widgets[0].id.clone()),
             &mut ctx,
         );
+        let _ = state.update(Message::ConfirmRemove, &mut ctx);
+        assert!(state.overview.widgets.is_empty());
+    }
+
+    #[test]
+    fn removing_a_widget_with_items_needs_a_confirmation() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut ctx, mut state) = page(&runtime, "remove-confirm");
+        let _ = state.update(Message::PickKind(WidgetKind::Gauges), &mut ctx);
+        let _ = state.update(Message::PickMode(WidgetMode::Window), &mut ctx);
+        let _ = state.update(Message::Add, &mut ctx);
+        let id = state.overview.widgets[0].id.clone();
+
+        let _ = state.update(Message::Remove(id.clone()), &mut ctx);
+        assert_eq!(state.overview.widgets.len(), 1);
+        assert!(state.remove_dialog().is_some());
+        let _ = state.update(Message::CancelRemove, &mut ctx);
+        let _ = state.update(Message::ConfirmRemove, &mut ctx);
+        assert_eq!(state.overview.widgets.len(), 1);
+
+        let _ = state.update(Message::Remove(id), &mut ctx);
+        let _ = state.update(Message::ConfirmRemove, &mut ctx);
         assert!(state.overview.widgets.is_empty());
     }
 
@@ -671,6 +773,7 @@ mod tests {
         assert!(UiStateToggle::is_open(&ctx, &key, ROW_DEFAULT_OPEN));
 
         let _ = state.update(Message::Remove(id), &mut ctx);
+        let _ = state.update(Message::ConfirmRemove, &mut ctx);
         assert!(!ctx.ui.ui_state.contains_key(&key));
     }
 
@@ -743,6 +846,7 @@ mod tests {
         std::fs::create_dir(dir.join("widgets.json.tmp")).unwrap();
 
         let _ = state.update(Message::Remove(id), &mut ctx);
+        let _ = state.update(Message::ConfirmRemove, &mut ctx);
         assert_eq!(state.overview.widgets.len(), 1);
         assert!(state
             .error

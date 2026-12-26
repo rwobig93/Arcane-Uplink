@@ -10,8 +10,8 @@ use std::time::Duration;
 use iced::{Element, Task};
 use uplink_proto::client::ConnectionStatus;
 use uplink_proto::events::{
-    Criticality, EntityExclusion, EventKind, EventSettings, ThroughputDirection, WatchList,
-    MAX_EXCLUSIONS,
+    Criticality, EntityExclusion, EventKind, EventSettings, EventSettingsError,
+    ThroughputDirection, WatchList, MAX_EXCLUSIONS,
 };
 
 pub use self::model::{
@@ -95,6 +95,10 @@ pub enum Message {
     /// Close every group section; the events screen persists the state.
     CollapseAll,
     Flush(u64),
+    /// The settings read just before the save of this revision.
+    Fetched(u64, Result<EventSettings, Failure>),
+    /// The settings read again after the page was shown; the revision is the one it was asked at.
+    Refreshed(u64, Result<EventSettings, Failure>),
     Saved(u64, SaveOutcome),
 }
 
@@ -109,8 +113,10 @@ pub struct TypesState {
     pub(super) load: Load,
     pub(super) save: Save,
     pub(super) draft: Draft,
-    /// The settings as the service last confirmed them.
+    /// The settings as the service last confirmed them; the draft's edits are relative to these.
     stored: EventSettings,
+    /// The draft as it was sent by the save in flight.
+    sent: Option<EventSettings>,
     revision: u64,
     pub(super) inputs: [String; 2],
     pub(super) input_errors: [Option<String>; 2],
@@ -170,6 +176,7 @@ impl TypesState {
             save: Save::Idle,
             draft: Draft::default(),
             stored: EventSettings::default(),
+            sent: None,
             revision: 0,
             inputs: Default::default(),
             input_errors: Default::default(),
@@ -184,17 +191,63 @@ impl TypesState {
         state
     }
 
-    /// Loads the settings when the tab opens and they are not loaded yet.
+    /// Loads the settings when the tab is shown or the service reconnects; a loaded page is read
+    /// again only when it holds no unsaved edit.
     pub fn on_show(&mut self, client: &EventsClient) -> Task<Message> {
-        if matches!(self.load, Load::Ready | Load::Loading) {
-            return Task::none();
+        match self.load {
+            Load::Loading => Task::none(),
+            Load::Ready if self.has_unsaved() => Task::none(),
+            Load::Ready => {
+                let revision = self.revision;
+                Task::perform(client.clone().settings(), move |result| {
+                    Message::Refreshed(revision, result)
+                })
+            }
+            Load::Idle | Load::ReadOnly(_) => {
+                self.load = Load::Loading;
+                Task::perform(client.clone().settings(), Message::Loaded)
+            }
         }
-        self.load = Load::Loading;
-        Task::perform(client.clone().settings(), Message::Loaded)
     }
 
-    /// An exclusion was stored from outside this page. A clean draft is replaced by
-    /// `stored`; a pending edit keeps its changes, gains the exclusion and is saved again.
+    fn has_unsaved(&self) -> bool {
+        matches!(self.save, Save::Pending | Save::Saving)
+            || *self.draft.settings() != self.stored
+            || self.blank_rows.iter().any(|(_, row)| !row.text.is_empty())
+            || self.pattern_inputs.values().any(|row| row.error.is_some())
+            || self.thresholds.iter().any(|input| input.error.is_some())
+    }
+
+    /// Takes `fresh` as the stored settings, keeping the user's edits on top of it.
+    fn rebase(&mut self, fresh: EventSettings) {
+        if !self.has_unsaved() {
+            self.clear_pattern_state();
+        }
+        self.draft.rebase(&self.stored, &fresh);
+        self.stored = fresh;
+        self.sync_valid_thresholds();
+    }
+
+    fn sync_valid_thresholds(&mut self) {
+        for direction in DIRECTIONS {
+            if self.thresholds[direction_slot(direction)].error.is_none() {
+                self.sync_direction_input(direction);
+            }
+        }
+    }
+
+    fn on_refreshed(&mut self, revision: u64, result: Result<EventSettings, Failure>) {
+        // A save started since the read was asked for brings newer settings itself.
+        if self.load != Load::Ready || revision != self.revision || self.save == Save::Saving {
+            return;
+        }
+        if let Ok(fresh) = result {
+            self.rebase(fresh);
+        }
+    }
+
+    /// An exclusion was stored from outside this page. The draft takes `stored` around its
+    /// own edits; a pending edit also gains the exclusion and is saved again.
     pub fn on_external_exclusion(
         &mut self,
         stored: EventSettings,
@@ -209,18 +262,11 @@ impl TypesState {
                 return Task::none();
             }
         }
-        if matches!(self.save, Save::Idle | Save::Saved) {
-            self.clear_pattern_state(None);
-            self.draft = Draft::new(stored.clone());
-            self.stored = stored;
-            for direction in DIRECTIONS {
-                if self.thresholds[direction_slot(direction)].error.is_none() {
-                    self.sync_direction_input(direction);
-                }
-            }
+        let pending = !matches!(self.save, Save::Idle | Save::Saved);
+        self.rebase(stored);
+        if !pending {
             return Task::none();
         }
-        self.stored = stored;
         self.draft.add_exclusion(kind, entry);
         self.changed()
     }
@@ -245,9 +291,19 @@ impl TypesState {
                 for SaveFailure { title, failure } in self.on_saved(revision, outcome) {
                     ctx.toast_failure(title, &failure);
                 }
+                // A flush that came due while this save was in flight was held back.
+                if self.save == Save::Pending {
+                    self.schedule_flush()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::Flush(revision) => self.flush(revision, client),
+            Message::Fetched(revision, result) => self.on_fetched(revision, result, client, ctx),
+            Message::Refreshed(revision, result) => {
+                self.on_refreshed(revision, result);
                 Task::none()
             }
-            Message::Flush(revision) => self.flush(revision, client, ctx),
             Message::Input(list, text) => {
                 self.inputs[slot(list)] = text;
                 self.input_errors[slot(list)] = None;
@@ -324,19 +380,10 @@ impl TypesState {
             .retain(|(kind, _), _| *kind != EventKind::SystemFileChanged);
     }
 
-    fn clear_pattern_state(&mut self, kind: Option<&EventKind>) {
-        match kind {
-            Some(kind) => {
-                self.pattern_inputs.retain(|(k, _), _| k != kind);
-                self.blank_rows.retain(|(k, _)| k != kind);
-                self.refusals.remove(kind);
-            }
-            None => {
-                self.pattern_inputs.clear();
-                self.blank_rows.clear();
-                self.refusals.clear();
-            }
-        }
+    fn clear_pattern_state(&mut self) {
+        self.pattern_inputs.clear();
+        self.blank_rows.clear();
+        self.refusals.clear();
     }
 
     fn edit_pattern(&mut self, kind: EventKind, index: usize, text: String) -> Task<Message> {
@@ -448,7 +495,7 @@ impl TypesState {
         if self.load != Load::Loading {
             return;
         }
-        self.clear_pattern_state(None);
+        self.clear_pattern_state();
         match result {
             Ok(settings) => {
                 self.stored = settings.clone();
@@ -529,17 +576,18 @@ impl TypesState {
                 None => {}
             }
         }
+        let sent = self.sent.take();
         // A newer revision means edits were made while the request was in flight; they stay.
         if revision != self.revision {
+            if let Some(sent) = sent.filter(|_| failures.is_empty()) {
+                self.draft.rebase(&sent, &self.stored);
+                self.sync_valid_thresholds();
+            }
             return failures;
         }
         if failures.is_empty() {
             self.draft = Draft::new(self.stored.clone());
-            for direction in DIRECTIONS {
-                if self.thresholds[direction_slot(direction)].error.is_none() {
-                    self.sync_direction_input(direction);
-                }
-            }
+            self.sync_valid_thresholds();
             self.save = Save::Saved;
             return failures;
         }
@@ -574,16 +622,18 @@ impl TypesState {
         }
         match edit {
             Message::Toggle(kind, enabled) => self.draft.set_enabled(&kind, enabled),
+            // The selected level stays pressable; pressing it again changes nothing.
+            Message::Level(kind, level)
+                if self.draft.settings().effective(&kind).criticality == level =>
+            {
+                return Task::none()
+            }
             Message::Level(kind, level) => self.draft.set_criticality(&kind, level),
             Message::IgnoreSystem(kind, ignore) => self.draft.set_ignore_system(&kind, ignore),
             Message::RemoveExclusion(kind, index) => return self.remove_row(&kind, index),
-            Message::ResetKind(kind) => {
-                self.draft.reset_kind(&kind);
-                self.clear_pattern_state(Some(&kind));
-            }
+            Message::ResetKind(kind) => self.draft.reset_kind(&kind),
             Message::ResetAll => {
                 self.draft.reset_all();
-                self.clear_pattern_state(None);
                 self.sync_threshold_input();
             }
             Message::ResetThreshold(direction) => {
@@ -618,35 +668,66 @@ impl TypesState {
     fn changed(&mut self) -> Task<Message> {
         self.revision += 1;
         self.save = Save::Pending;
+        self.schedule_flush()
+    }
+
+    fn schedule_flush(&self) -> Task<Message> {
         let revision = self.revision;
         Task::perform(tokio::time::sleep(SAVE_DELAY), move |()| {
             Message::Flush(revision)
         })
     }
 
-    fn flush(&mut self, revision: u64, client: &EventsClient, ctx: &mut AppCtx) -> Task<Message> {
-        if revision != self.revision || self.save != Save::Pending {
+    /// Reads the settings again first, so the save cannot undo a change made elsewhere.
+    fn flush(&mut self, revision: u64, client: &EventsClient) -> Task<Message> {
+        if revision != self.revision || self.save != Save::Pending || self.sent.is_some() {
             return Task::none();
         }
-        match self.draft.plan(&self.stored) {
-            Ok(plan) if plan.is_empty() => {
-                self.save = Save::Idle;
-                Task::none()
-            }
-            Ok(plan) => {
-                self.save = Save::Saving;
-                Task::perform(save(client.clone(), plan), move |outcome| {
+        self.save = Save::Saving;
+        Task::perform(client.clone().settings(), move |result| {
+            Message::Fetched(revision, result)
+        })
+    }
+
+    fn on_fetched(
+        &mut self,
+        revision: u64,
+        result: Result<EventSettings, Failure>,
+        client: &EventsClient,
+        ctx: &mut AppCtx,
+    ) -> Task<Message> {
+        if revision != self.revision || self.save != Save::Saving {
+            return Task::none();
+        }
+        match result.map(|fresh| self.plan_save(fresh)) {
+            Ok(Ok(Some(plan))) => {
+                return Task::perform(save(client.clone(), plan), move |outcome| {
                     Message::Saved(revision, outcome)
                 })
             }
-            Err(error) => {
-                self.save = Save::Idle;
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => {
                 ctx.toast(
                     ToastOptions::error(model::error_message(&error)).title(SETTINGS_NOT_SAVED),
                 );
-                Task::none()
+            }
+            Err(failure) => {
+                ctx.toast_failure(SETTINGS_NOT_SAVED, &failure);
             }
         }
+        self.save = Save::Idle;
+        Task::none()
+    }
+
+    /// Merges the edits into `fresh` and returns the calls that would store them.
+    fn plan_save(&mut self, fresh: EventSettings) -> Result<Option<SavePlan>, EventSettingsError> {
+        self.rebase(fresh);
+        let plan = self.draft.plan(&self.stored)?;
+        if plan.is_empty() {
+            return Ok(None);
+        }
+        self.sent = Some(self.draft.settings().clone());
+        Ok(Some(plan))
     }
 }
 
@@ -807,6 +888,68 @@ mod tests {
         let _ = state.apply_edit(Message::RemoveExclusion(EventKind::NetworkThroughput, 0));
         assert_eq!(state.draft.settings(), &stored);
         assert_eq!(state.revision, 0);
+    }
+
+    #[test]
+    fn a_save_keeps_the_excluded_mode_changed_in_settings() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let (mut state, stored) = loaded_with_exclusions();
+        let _ = state.apply_edit(Message::Toggle(EventKind::InstallAdded, false));
+        state.save = Save::Saving;
+        let fresh = EventSettings {
+            excluded_mode: uplink_proto::events::ExcludedMode::Ignore,
+            ..stored
+        };
+        let plan = state.plan_save(fresh.clone()).unwrap().expect("a save");
+        let sent = plan.settings.expect("a SetSettings call");
+        assert_eq!(sent.excluded_mode, fresh.excluded_mode);
+        assert!(!sent.effective(&EventKind::InstallAdded).enabled);
+    }
+
+    #[test]
+    fn a_value_put_back_while_saving_is_saved_again() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let kind = EventKind::InstallAdded;
+        let (mut state, stored) = loaded_with_exclusions();
+        let _ = state.apply_edit(Message::Toggle(kind.clone(), false));
+        let first = state.revision;
+        state.save = Save::Saving;
+        let plan = state.plan_save(stored.clone()).unwrap().expect("a save");
+        let _ = state.apply_edit(Message::Toggle(kind.clone(), true));
+        state.on_saved(first, settings_reply(Ok(plan.settings.unwrap())));
+        assert_eq!(state.save, Save::Pending);
+        assert!(state.draft.settings().effective(&kind).enabled);
+        assert!(!state.stored.effective(&kind).enabled);
+    }
+
+    #[test]
+    fn a_refresh_replaces_a_clean_page_and_keeps_an_unsaved_edit() {
+        let runtime = runtime();
+        let _guard = runtime.enter();
+        let kind = EventKind::NetworkThroughput;
+        let (mut state, stored) = loaded_with_exclusions();
+        let (next, _) = external_stored(&kind, &stored);
+        state.on_refreshed(0, Ok(next.clone()));
+        assert_eq!(state.draft.settings(), &next);
+
+        let _ = state.apply_edit(Message::Toggle(EventKind::InstallAdded, false));
+        let _ = state.apply_edit(Message::Level(EventKind::InstallAdded, Criticality::Alert));
+        state.on_refreshed(state.revision, Ok(stored));
+        let draft = state.draft.settings();
+        assert!(!draft.effective(&EventKind::InstallAdded).enabled);
+        assert!(!draft.is_excluded(&kind, "app-3"));
+    }
+
+    #[test]
+    fn pressing_the_selected_level_saves_nothing() {
+        let mut state = state();
+        let kind = EventKind::InstallAdded;
+        let level = state.draft.settings().effective(&kind).criticality;
+        let _ = state.apply_edit(Message::Level(kind, level));
+        assert_eq!(state.revision, 0);
+        assert!(state.draft.all_default());
     }
 
     fn external_stored(

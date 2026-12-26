@@ -86,6 +86,15 @@ fn modals<'a>(
         Some(model) => detail::view(page, &model, state.busy(), p),
         None => page,
     };
+    if let Some(dialog) = state.delete_dialog() {
+        return dialog.over(
+            page,
+            p,
+            window_size,
+            Message::CancelDelete,
+            Message::ConfirmDelete,
+        );
+    }
     if let Some(draft) = &state.snooze_dialog {
         return SnoozeDialog::new(
             page,

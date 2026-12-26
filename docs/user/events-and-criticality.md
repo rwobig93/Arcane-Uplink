@@ -132,7 +132,7 @@ Open the **Event types** tab to change each type. See [Event types settings](#ev
 
 ### Event types settings
 
-For each type you can switch it on or off and choose Log, Event, Notify or Alert. "Default: ..." shows the shipped value and **Reset to default** restores it. **Reset all to defaults** restores every type.
+For each type you can switch it on or off and choose Log, Event, Notify or Alert. "Default: ..." shows the shipped value and **Reset to default** restores it. **Reset all to defaults** restores every type. Neither one removes your exclusions.
 
 Each group is a section you can collapse or expand with its + or - button, and each setting inside a group expands on its own. **Expand all** and **Collapse all** next to the search do every section at once, including the option panels inside each setting, and the choice is remembered. While you search, the sections with matches stay open.
 
@@ -201,7 +201,7 @@ Open the **Event types** tab. Each type with excludable events has a list titled
 - Edit the pattern in the field on a row to change it. A message under the row says why a pattern is refused
 - **Add pattern** adds a row for a pattern you type, without starting from an event
 - Select the X on a row to remove it
-- **Reset to default** for the type and **Reset all to defaults** remove every exclusion
+- **Reset to default** for the type and **Reset all to defaults** keep your exclusions
 
 ### Changes that need administrator rights
 
