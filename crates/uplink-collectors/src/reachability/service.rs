@@ -28,6 +28,7 @@ use uplink_core::collector::{Collector, CollectorError, CollectorHealth, Privile
 use uplink_core::time::now_unix_ms;
 use uplink_proto::alerts::AlertInput;
 use uplink_proto::error::{ErrorCode, RemoteError};
+use uplink_proto::query::{EventQuery, TimeRange};
 use uplink_proto::reachability::{
     Command, ConfigureCommand, Event, HopEnrichment, HopStat, PingSummary, ProbeRun,
     ReachabilityCapabilities, ReachabilityEvent, ReachabilityEventRecord, ReadCommand, Response,
@@ -35,7 +36,9 @@ use uplink_proto::reachability::{
 };
 
 use super::checks::{CheckPlan, WriteOnlyUrl};
-use super::common::analysis::{destination_reached, incident_summary_named, AnalysedEvent};
+use super::common::analysis::{
+    destination_reached, incident_summary_named, AnalysedEvent, ReportedOutage,
+};
 use super::common::limits::{self, ProbeLimits};
 use super::common::scheduler::{Jitter, ProbeScheduler, SchedulerConfig};
 use super::common::stats::{hop_stat, summarise};
@@ -105,6 +108,9 @@ pub fn platform_prober(mode: PrivilegeMode) -> Result<Arc<dyn Prober>, BuildErro
 
 const COLLECTOR_NAME: &str = "reachability";
 const IDLE_WAKEUP: Duration = Duration::from_secs(3_600);
+
+/// Recorded events read back per target to find an outage still under way.
+const OUTAGE_EVENTS: u32 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EngineConfig {
@@ -258,12 +264,22 @@ impl ReachabilityEngine {
         self.persist_failures.recent(now)
     }
 
-    /// Loads persisted targets into the schedule.
+    /// Loads persisted targets into the schedule, resuming the outages under
+    /// way when the agent stopped so their end is still reported.
     pub async fn load_targets(&self) -> Result<(), RemoteError> {
         let targets: Vec<Target> = self.settings.load_or_default(&Self::targets_key()).await?;
+        let mut outages = Vec::new();
+        for target in &targets {
+            if let Some(outage) = self.reported_outage(target).await {
+                outages.push((target.id.clone(), outage));
+            }
+        }
         {
             let now = Instant::now();
             let mut state = self.lock();
+            for (target_id, outage) in outages {
+                state.analyzer.resume_outage(&target_id, outage);
+            }
             for target in targets {
                 state.scheduler.upsert(&target, now);
                 state.targets.insert(target.id.clone(), target);
@@ -271,6 +287,28 @@ impl ReachabilityEngine {
         }
         self.wake.notify_one();
         Ok(())
+    }
+
+    /// The outage last recorded for `target`, when none of its latest checks
+    /// got an answer; a store that cannot tell counts as no outage.
+    async fn reported_outage(&self, target: &Target) -> Option<ReportedOutage> {
+        let newest = |limit| EventQuery::new(TimeRange::new(0, i64::MAX), limit);
+        let failures = target.thresholds.consecutive_failures.max(1);
+        let runs = self
+            .store
+            .query_runs(&target.id, newest(failures))
+            .await
+            .ok()?;
+        let mut latest = runs.iter().take(failures as usize).peekable();
+        if latest.peek().is_none() || latest.any(|run| run.destination_reached) {
+            return None;
+        }
+        let events = self
+            .store
+            .query_events(Some(&target.id), newest(OUTAGE_EVENTS))
+            .await
+            .ok()?;
+        ReportedOutage::from_events(events.iter().map(|record| &record.event))
     }
 
     async fn save_targets(&self, targets: Vec<Target>) -> Result<(), RemoteError> {

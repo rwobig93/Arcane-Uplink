@@ -10,7 +10,7 @@ An alert is raised when a rule you set up is triggered. A channel is where the a
 
 1. Open **Alerts > Channels** and choose **Add channel**. Pick a type, fill it in and choose **Save channel**. Use **Send test notification** to check it
 2. Open the **Rules** tab and choose **Add rule**. Pick a rule type, set when it should alert and tick the channels to notify, then choose **Save rule**
-3. When the rule triggers, the alert appears under **Active** and is sent to the channels you picked. It is sent again when the alert clears
+3. When the rule triggers, the alert appears under **Active** and is sent to the channels you picked. It is sent again when the problem ends, unless the alert is a [one-off](#active-and-history-tabs)
 
 A rule needs at least one channel, so add a channel first.
 
@@ -20,10 +20,19 @@ The **Active** tab (with the number of active alerts) lists alerts that are firi
 
 Each alert shows its Severity (Info, Warning or Critical), a summary, its Status, when it Started, who acknowledged it and when it is snoozed until. Status is one of:
 
-- **Active**: firing and not yet acknowledged or snoozed
-- **Acknowledged**: firing and someone has acknowledged it, even if it is also snoozed. It moves from Active to History
-- **Snoozed**: firing, not acknowledged and silenced for now
+- **Active**: not yet acknowledged, snoozed or cleared
+- **Acknowledged**: someone has acknowledged it, even if it is also snoozed. It moves from Active to History
+- **Snoozed**: not acknowledged and silenced for now
 - **Cleared**: the alert is over, whatever else was set on it
+
+There are two sorts of alert:
+
+- **Lasting problems** clear by themselves when the problem ends: a resource limit, a bandwidth limit, and a target that stopped responding. While one is active, the same problem does not raise a second alert
+- **One-off alerts** report something that happened: an install change, a first network connection, and every other target problem, such as high latency, packet loss, a changed route or a failing hop. They have nothing to clear, so they stay Active until you acknowledge them
+
+A target that stops responding, high latency, packet loss and each other target problem are separate alerts, even for one target. Each has its own wait between alerts, so a latency alert never holds back an outage alert.
+
+Active alerts continue after the service or the computer restarts. A problem that is still there is not notified again, and one that ended in the meantime clears. If you delete a rule, turn it off or change what it watches, its active alerts clear without a notification.
 
 The Active tab lets you act on alerts that are firing now. The History tab is read-only: you can look at acknowledged and cleared alerts and open their details, but not acknowledge or snooze them.
 
@@ -45,8 +54,8 @@ Active alerts have a checkbox on each row and a select-all checkbox in the heade
 
 Actions apply to the selection:
 
-- **Acknowledge (n)** marks the selected alerts as seen. It records you as the person who looked and moves them to History. If you selected all matching alerts and there are more than 100, it asks "Acknowledge all N matching alerts?" Choose **Confirm** to go ahead or **Cancel** to stop
-- **Snooze (n)** opens a dialog where you pick how long to silence the selected alerts: 15 minutes, 1 hour, 4 hours, 24 hours or **Custom**. Custom takes any whole number of minutes, hours or days, up to 14 days
+- **Acknowledge (n)** marks the selected alerts as seen. It records you as the person who looked and moves them to History. A lasting problem then stays silent until it clears, and its cleared message is not sent either. If the problem comes back later, you are notified again. Acknowledging a one-off alert only marks that one as handled: the next one still notifies you. If you selected all matching alerts and there are more than 100, it asks "Acknowledge all N matching alerts?" Choose **Confirm** to go ahead or **Cancel** to stop
+- **Snooze (n)** opens a dialog where you pick how long to silence the selected alerts: 15 minutes, 1 hour, 4 hours, 24 hours or **Custom**. Custom takes any whole number of minutes, hours or days, up to 14 days. A snooze silences every alert for the same rule, item and problem until the time is up, even if the alert clears and comes back. Those alerts are still recorded. Snoozing high latency on a target does not silence an outage
 - **Cancel snooze (n)** replaces Snooze when every selected alert is snoozed, and ends the snooze early
 
 While a large action runs, a progress line such as "Acknowledging all 2000 matching alerts..." shows next to the buttons. If some alerts fail, you get one toast for the whole action, for example "Acknowledged 3 of 5 alerts, 2 failed".

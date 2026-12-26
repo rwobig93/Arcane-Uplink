@@ -16,7 +16,9 @@
 //!   paired; every other kind (`HighLatency`, `PacketLoss`, `PathChanged`,
 //!   `HopFailure`, `HopsSilentDestinationReachable`) is a discrete,
 //!   fire-only occurrence (there is no natural "resolved" counterpart in the
-//!   raw event stream for e.g. a single hop failure).
+//!   raw event stream for e.g. a single hop failure). A rule that selects
+//!   `EndpointDown` also gets its recovery, selected or not: without it the
+//!   alert could never clear.
 //! - [`RuleKind::NetworkActivity`] - `NewAppConnection` is fire-only (a first
 //!   connection only ever happens once); `BandwidthThresholdCrossed` is
 //!   paired, using the event's own `above` flag as the open/closed state.
@@ -26,6 +28,22 @@
 //! `pairs_with_resolve` matters to
 //! [`crate::alerts::lifecycle::LifecycleManager`]'s dedup logic: only paired
 //! transitions block further fires while "open" (see its module docs).
+//!
+//! ## Dedup keys
+//!
+//! `rule`, then what the rule watches, then the condition, joined by `|`.
+//! Kinds that pair share a key; every other kind has its own, so one never
+//! uses up another's cooldown:
+//!
+//! - metric: `rule`
+//! - reachability: `rule|target|` + `down`, `latency`, `loss`, `path`, `hop`
+//!   or `silent`
+//! - network: `rule|app` for a first connection, `rule|app|Direction` for
+//!   bandwidth
+//! - installs: `rule|package|` + `installed`, `updated`, `uninstalled` or
+//!   `failed`
+//!
+//! Keys are saved with the alerts, so changing one needs a store migration.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -35,15 +53,16 @@ use regex::{Regex, RegexBuilder};
 use tokio::sync::watch;
 use uplink_collectors::reachability::common::incident_summary_named;
 
+use crate::alerts::lifecycle::OpenAlert;
 use crate::alerts::wording::Wording;
 use uplink_proto::alerts::{
     AlertInput, Comparison, ExclusionField, ExclusionPattern, Rule, RuleActivity, RuleKind,
     Severity,
 };
 use uplink_proto::installs::{InstallChangeKind, InstallEvent, PackageSourceKind};
-use uplink_proto::network::ActivityEvent;
+use uplink_proto::network::{ActivityEvent, ActivityKind};
 use uplink_proto::query::UnixMs;
-use uplink_proto::reachability::ReachabilityEvent;
+use uplink_proto::reachability::{ReachabilityEvent, ReachabilityEventKind};
 
 /// One fire/resolve verdict from a single rule for a single dedup context.
 #[derive(Debug, Clone, PartialEq)]
@@ -145,6 +164,10 @@ pub struct AlertEngine {
     /// re-fire (the collector may emit this on every sample, not just on
     /// the edge).
     bandwidth_state: RwLock<HashMap<String, bool>>,
+    /// Bandwidth alerts restored at start, by dedup key, that no crossing has
+    /// mentioned since. The collector reports crossings only and starts from
+    /// "below", so it says nothing about an app that went quiet meanwhile.
+    unconfirmed: RwLock<HashMap<String, OpenAlert>>,
     /// Compiled `NetworkActivity`/`InstallChange` exclusion patterns, keyed
     /// by rule id - rebuilt whenever the rule set changes,
     /// never recompiled while evaluating an event.
@@ -179,6 +202,7 @@ impl AlertEngine {
             rules: RwLock::new(rules.into()),
             threshold_state: RwLock::new(HashMap::new()),
             bandwidth_state: RwLock::new(HashMap::new()),
+            unconfirmed: RwLock::new(HashMap::new()),
             exclusions: RwLock::new(exclusions),
             last_matched: RwLock::new(HashMap::new()),
         }
@@ -228,10 +252,23 @@ impl AlertEngine {
 
     /// Replaces the rule set (e.g. after `ConfigureCommand::UpsertRule` /
     /// `DeleteRule` - IPC wiring is the later integration step's job).
-    /// Per-rule debounce state for rule ids that still exist is left as-is;
-    /// state for removed rule ids is simply never read again.
+    /// Debounce state survives only for enabled rules that still read the
+    /// same condition; [`Self::still_open`] tells which open alerts do.
     pub fn set_rules(&self, rules: Vec<Rule>) {
         let rules: Arc<[Rule]> = rules.into();
+        let previous = Arc::clone(&self.rules.read());
+        self.threshold_state.write().retain(|rule_id, _| {
+            let find = |rules: &[Rule]| rules.iter().find(|r| r.id == *rule_id).cloned();
+            match (find(&previous), find(&rules)) {
+                (Some(old), Some(new)) => new.enabled && Self::reads_the_same(&old, &new),
+                _ => false,
+            }
+        });
+        self.bandwidth_state.write().retain(|key, _| {
+            rules
+                .iter()
+                .any(|rule| rule.enabled && Self::subject(&rule.id, key).is_some())
+        });
         *self.exclusions.write() = compile_exclusions(&rules);
         self.last_matched.write().retain(|rule_id, (series, _)| {
             rules.iter().any(|rule| {
@@ -249,6 +286,146 @@ impl AlertEngine {
 
     pub fn rule(&self, rule_id: &str) -> Option<Rule> {
         self.rules.read().iter().find(|r| r.id == rule_id).cloned()
+    }
+
+    /// Whether two versions of a metric rule compare the same reading in the
+    /// same direction.
+    fn reads_the_same(old: &Rule, new: &Rule) -> bool {
+        match (&old.kind, &new.kind) {
+            (
+                RuleKind::MetricThreshold {
+                    series: old_series,
+                    comparison: old_comparison,
+                    ..
+                },
+                RuleKind::MetricThreshold {
+                    series, comparison, ..
+                },
+            ) => old_series == series && old_comparison == comparison,
+            _ => false,
+        }
+    }
+
+    /// The part of `dedup_key` after `rule_id`; `None` for another rule's key.
+    fn subject<'a>(rule_id: &str, dedup_key: &'a str) -> Option<&'a str> {
+        dedup_key.strip_prefix(rule_id)?.strip_prefix('|')
+    }
+
+    /// Whether an enabled rule still watches what `alert` is about.
+    fn covers(&self, alert: &OpenAlert) -> bool {
+        let Some(rule) = self.rule(&alert.rule_id).filter(|rule| rule.enabled) else {
+            return false;
+        };
+        let subject = Self::subject(&rule.id, &alert.dedup_key);
+        match &rule.kind {
+            RuleKind::MetricThreshold { .. } => alert.dedup_key == rule.id,
+            RuleKind::Reachability { target_id, kinds } => {
+                let target = alert.details.get("target");
+                kinds.contains(&ReachabilityEventKind::EndpointDown)
+                    && target.is_some()
+                    && (target_id.is_none() || target_id.as_ref() == target)
+            }
+            RuleKind::NetworkActivity {
+                app_identity_id,
+                kinds,
+                ..
+            } => {
+                let app = subject.and_then(|subject| subject.rsplit_once('|'));
+                kinds.contains(&ActivityKind::BandwidthThresholdCrossed)
+                    && app.is_some_and(|(app, _direction)| {
+                        app_identity_id
+                            .as_deref()
+                            .is_none_or(|filter| filter == app)
+                    })
+                    && !alert
+                        .details
+                        .get("app")
+                        .is_some_and(|name| self.excluded(&rule.id, name, None))
+            }
+            RuleKind::InstallChange { .. } => false,
+        }
+    }
+
+    /// Whether `alert` can still clear by itself under the current rules.
+    pub fn still_open(&self, alert: &OpenAlert) -> bool {
+        let reading_replaced = || {
+            alert.dedup_key == alert.rule_id
+                && !self
+                    .threshold_state
+                    .read()
+                    .get(&alert.rule_id)
+                    .is_some_and(|state| state.firing)
+        };
+        self.covers(alert) && !reading_replaced()
+    }
+
+    /// Continues the condition of an alert left open by an earlier run:
+    /// it does not fire again, and its end resolves. `false` when no enabled
+    /// rule covers it any more.
+    pub fn restore(&self, alert: &OpenAlert) -> bool {
+        if !self.covers(alert) {
+            return false;
+        }
+        match self.rule(&alert.rule_id).map(|rule| rule.kind) {
+            Some(RuleKind::MetricThreshold { .. }) => {
+                self.threshold_state.write().insert(
+                    alert.rule_id.clone(),
+                    ThresholdState {
+                        breached_since_unix_ms: None,
+                        firing: true,
+                    },
+                );
+            }
+            Some(RuleKind::NetworkActivity { .. }) => {
+                self.bandwidth_state
+                    .write()
+                    .insert(alert.dedup_key.clone(), true);
+                self.unconfirmed
+                    .write()
+                    .insert(alert.dedup_key.clone(), alert.clone());
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Drops the state of an alert closed by something other than its
+    /// condition, so the condition can fire again.
+    pub fn forget(&self, alert: &OpenAlert) {
+        self.threshold_state.write().remove(&alert.dedup_key);
+        self.bandwidth_state.write().remove(&alert.dedup_key);
+        self.unconfirmed.write().remove(&alert.dedup_key);
+    }
+
+    pub fn has_unconfirmed(&self) -> bool {
+        !self.unconfirmed.read().is_empty()
+    }
+
+    /// Resolves the restored bandwidth alerts whose app has not been reported
+    /// above its limit since the start.
+    pub fn resolve_unconfirmed(&self, ts_unix_ms: UnixMs) -> Vec<Transition> {
+        let unconfirmed = std::mem::take(&mut *self.unconfirmed.write());
+        let mut out = Vec::new();
+        for alert in unconfirmed.into_values() {
+            self.bandwidth_state
+                .write()
+                .insert(alert.dedup_key.clone(), false);
+            let Some(rule) = self.rule(&alert.rule_id) else {
+                continue;
+            };
+            let app = alert.details.get("app").cloned().unwrap_or_default();
+            out.push(Transition {
+                summary: Self::bandwidth_cleared_summary(&app),
+                details: BTreeMap::from([("app".to_string(), app)]),
+                rule_id: rule.id,
+                severity: rule.severity,
+                kind: TransitionKind::Resolved,
+                pairs_with_resolve: true,
+                dedup_key: alert.dedup_key,
+                ts_unix_ms,
+            });
+        }
+        out
     }
 
     /// Evaluates every enabled rule against `input`, returning zero or more
@@ -408,8 +585,13 @@ impl AlertEngine {
         event: &ReachabilityEvent,
         target_name: Option<&str>,
     ) -> Option<Transition> {
-        let kind = event.kind();
-        if !kinds.contains(&kind) {
+        let selected = match event {
+            ReachabilityEvent::EndpointRecovered { .. } => {
+                kinds.contains(&ReachabilityEventKind::EndpointDown)
+            }
+            _ => kinds.contains(&event.kind()),
+        };
+        if !selected {
             return None;
         }
         let target_id = event.target_id();
@@ -419,11 +601,10 @@ impl AlertEngine {
             }
         }
         let ts_unix_ms = event.ts_unix_ms();
-        let dedup_key = format!("{}|{target_id}", rule.id);
         let mut details = BTreeMap::new();
         details.insert("target".to_string(), target_id.to_string());
 
-        let (transition_kind, pairs_with_resolve) = match event {
+        let (transition_kind, pairs_with_resolve, condition) = match event {
             ReachabilityEvent::EndpointDown {
                 consecutive_failures,
                 ..
@@ -432,11 +613,11 @@ impl AlertEngine {
                     "consecutive_failures".to_string(),
                     consecutive_failures.to_string(),
                 );
-                (TransitionKind::Fired, true)
+                (TransitionKind::Fired, true, "down")
             }
             ReachabilityEvent::EndpointRecovered { down_for_ms, .. } => {
                 details.insert("down_for_ms".to_string(), down_for_ms.to_string());
-                (TransitionKind::Resolved, true)
+                (TransitionKind::Resolved, true, "down")
             }
             ReachabilityEvent::HighLatency {
                 rtt_ms,
@@ -445,7 +626,7 @@ impl AlertEngine {
             } => {
                 details.insert("rtt_ms".to_string(), rtt_ms.to_string());
                 details.insert("threshold_ms".to_string(), threshold_ms.to_string());
-                (TransitionKind::Fired, false)
+                (TransitionKind::Fired, false, "latency")
             }
             ReachabilityEvent::PacketLoss {
                 loss_pct,
@@ -454,7 +635,7 @@ impl AlertEngine {
             } => {
                 details.insert("loss_pct".to_string(), loss_pct.to_string());
                 details.insert("threshold_pct".to_string(), threshold_pct.to_string());
-                (TransitionKind::Fired, false)
+                (TransitionKind::Fired, false, "loss")
             }
             ReachabilityEvent::HopFailure {
                 hop,
@@ -466,11 +647,11 @@ impl AlertEngine {
                     "consecutive_failures".to_string(),
                     consecutive_failures.to_string(),
                 );
-                (TransitionKind::Fired, false)
+                (TransitionKind::Fired, false, "hop")
             }
-            ReachabilityEvent::PathChanged { .. }
-            | ReachabilityEvent::HopsSilentDestinationReachable { .. } => {
-                (TransitionKind::Fired, false)
+            ReachabilityEvent::PathChanged { .. } => (TransitionKind::Fired, false, "path"),
+            ReachabilityEvent::HopsSilentDestinationReachable { .. } => {
+                (TransitionKind::Fired, false, "silent")
             }
         };
         let summary = incident_summary_named(event, target_name.unwrap_or(target_id));
@@ -480,7 +661,7 @@ impl AlertEngine {
             severity: rule.severity,
             kind: transition_kind,
             pairs_with_resolve,
-            dedup_key,
+            dedup_key: format!("{}|{target_id}|{condition}", rule.id),
             summary,
             details,
             ts_unix_ms,
@@ -563,10 +744,13 @@ impl AlertEngine {
                         return None;
                     }
                 }
-                if self.excluded(&rule.id, &app.display_name, app.exe_path.as_deref()) {
+                // An exclusion added while the app is above its limit must
+                // not keep the open alert from clearing.
+                if *above && self.excluded(&rule.id, &app.display_name, app.exe_path.as_deref()) {
                     return None;
                 }
                 let dedup_key = format!("{}|{}|{direction:?}", rule.id, app.app_identity_id);
+                self.unconfirmed.write().remove(&dedup_key);
                 let mut states = self.bandwidth_state.write();
                 let was_above = states.get(&dedup_key).copied().unwrap_or(false);
                 states.insert(dedup_key.clone(), *above);
@@ -595,13 +779,17 @@ impl AlertEngine {
                             Wording::rate(*threshold_bps as f64)
                         )
                     } else {
-                        format!("{} is back under your bandwidth limit", app.display_name)
+                        Self::bandwidth_cleared_summary(&app.display_name)
                     },
                     details,
                     ts_unix_ms: *ts_unix_ms,
                 })
             }
         }
+    }
+
+    fn bandwidth_cleared_summary(app: &str) -> String {
+        format!("{app} is back under your bandwidth limit")
     }
 
     fn threshold_summary(
@@ -659,7 +847,13 @@ impl AlertEngine {
         ) {
             return None;
         }
-        let dedup_key = format!("{}|{}", rule.id, event.package.key.0);
+        let condition = match change {
+            InstallChangeKind::Installed => "installed",
+            InstallChangeKind::Updated => "updated",
+            InstallChangeKind::Uninstalled => "uninstalled",
+            InstallChangeKind::Failed => "failed",
+        };
+        let dedup_key = format!("{}|{}|{condition}", rule.id, event.package.key.0);
         let mut details = BTreeMap::new();
         details.insert("package".to_string(), event.package.name.clone());
         details.insert(
@@ -873,6 +1067,100 @@ mod tests {
         assert_eq!(up.len(), 1);
         assert_eq!(up[0].kind, TransitionKind::Resolved);
         assert_eq!(up[0].dedup_key, down[0].dedup_key);
+    }
+
+    #[test]
+    fn a_down_only_rule_still_resolves_and_every_condition_has_its_own_key() {
+        use uplink_proto::reachability::HopRef;
+
+        let rule = |kinds: Vec<ReachabilityEventKind>| Rule {
+            id: "r".into(),
+            name: "R".into(),
+            enabled: true,
+            severity: Severity::Critical,
+            kind: RuleKind::Reachability {
+                target_id: None,
+                kinds,
+            },
+            channels: vec![],
+            cooldown_secs: 0,
+        };
+        let target_id = || "t1".to_string();
+        let events = [
+            ReachabilityEvent::EndpointDown {
+                target_id: target_id(),
+                consecutive_failures: 3,
+                blamed_hop: None,
+                ts_unix_ms: 1,
+            },
+            ReachabilityEvent::EndpointRecovered {
+                target_id: target_id(),
+                down_for_ms: 5,
+                ts_unix_ms: 1,
+            },
+            ReachabilityEvent::HighLatency {
+                target_id: target_id(),
+                rtt_ms: 2.0,
+                threshold_ms: 1.0,
+                ts_unix_ms: 1,
+            },
+            ReachabilityEvent::PacketLoss {
+                target_id: target_id(),
+                loss_pct: 50.0,
+                threshold_pct: 10.0,
+                from_hop: None,
+                ts_unix_ms: 1,
+            },
+            ReachabilityEvent::PathChanged {
+                target_id: target_id(),
+                baseline: vec![],
+                observed: vec![],
+                baseline_labels: vec![],
+                observed_labels: vec![],
+                ts_unix_ms: 1,
+            },
+            ReachabilityEvent::HopFailure {
+                target_id: target_id(),
+                hop: HopRef {
+                    ttl: 2,
+                    address: None,
+                    enrichment: None,
+                },
+                consecutive_failures: 3,
+                ts_unix_ms: 1,
+            },
+            ReachabilityEvent::HopsSilentDestinationReachable {
+                target_id: target_id(),
+                ts_unix_ms: 1,
+            },
+        ];
+        let engine = AlertEngine::new(vec![rule(events.iter().map(|e| e.kind()).collect())]);
+        let keys: Vec<String> = events
+            .iter()
+            .map(|event| {
+                engine
+                    .evaluate(&AlertInput::Reachability(event.clone()))
+                    .remove(0)
+                    .dedup_key
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "r|t1|down",
+                "r|t1|down",
+                "r|t1|latency",
+                "r|t1|loss",
+                "r|t1|path",
+                "r|t1|hop",
+                "r|t1|silent",
+            ]
+        );
+
+        let engine = AlertEngine::new(vec![rule(vec![ReachabilityEventKind::EndpointDown])]);
+        let recovered = engine.evaluate(&AlertInput::Reachability(events[1].clone()));
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].kind, TransitionKind::Resolved);
     }
 
     #[test]

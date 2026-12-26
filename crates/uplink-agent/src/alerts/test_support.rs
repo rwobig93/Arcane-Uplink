@@ -1,6 +1,8 @@
 //! Test doubles shared by `crate::alerts`'s submodules. Compiled only for
 //! `cargo test`, so it is not part of the public/production surface.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use uplink_proto::alerts::{AlertContext, Severity};
@@ -18,6 +20,7 @@ pub(crate) struct RecordedAlert {
     pub fired_unix_ms: UnixMs,
     pub resolved_unix_ms: Option<UnixMs>,
     pub notifications_suppressed: bool,
+    pub pairs_with_resolve: bool,
 }
 
 /// In-memory double for [`AlertsPersistence`] + [`ActionsAudit`], so
@@ -29,9 +32,22 @@ pub(crate) struct InMemoryPersistence {
     alerts: Mutex<Vec<RecordedAlert>>,
     audited: Mutex<Vec<AuditedAction>>,
     next_id: Mutex<i64>,
+    failing: AtomicBool,
 }
 
 impl InMemoryPersistence {
+    /// While set, every write of an alert row fails.
+    pub(crate) fn set_failing(&self, failing: bool) {
+        self.failing.store(failing, Ordering::Relaxed);
+    }
+
+    fn check_writable(&self) -> Result<(), PersistenceError> {
+        match self.failing.load(Ordering::Relaxed) {
+            true => Err(uplink_store::StoreError::WriteFailed("disk full".into()).into()),
+            false => Ok(()),
+        }
+    }
+
     pub(crate) fn alerts(&self) -> Vec<RecordedAlert> {
         self.alerts.lock().clone()
     }
@@ -50,7 +66,9 @@ impl AlertsPersistence for InMemoryPersistence {
         context: &AlertContext,
         fired_unix_ms: UnixMs,
         notifications_suppressed: bool,
+        pairs_with_resolve: bool,
     ) -> Result<i64, PersistenceError> {
+        self.check_writable()?;
         let mut next_id = self.next_id.lock();
         *next_id += 1;
         let id = *next_id;
@@ -61,6 +79,7 @@ impl AlertsPersistence for InMemoryPersistence {
             fired_unix_ms,
             resolved_unix_ms: None,
             notifications_suppressed,
+            pairs_with_resolve,
         });
         Ok(id)
     }
@@ -70,9 +89,21 @@ impl AlertsPersistence for InMemoryPersistence {
         alert_id: i64,
         resolved_unix_ms: UnixMs,
     ) -> Result<(), PersistenceError> {
+        self.check_writable()?;
         let mut alerts = self.alerts.lock();
         if let Some(alert) = alerts.get_mut((alert_id - 1) as usize) {
             alert.resolved_unix_ms = Some(resolved_unix_ms);
+        }
+        Ok(())
+    }
+
+    async fn record_many_resolved(
+        &self,
+        alert_ids: &[i64],
+        resolved_unix_ms: UnixMs,
+    ) -> Result<(), PersistenceError> {
+        for alert_id in alert_ids {
+            self.record_resolved(*alert_id, resolved_unix_ms).await?;
         }
         Ok(())
     }

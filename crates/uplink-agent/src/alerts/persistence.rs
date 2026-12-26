@@ -25,6 +25,7 @@ use uplink_store::repos::alerts::{
     ActionLogRecord, ActionLogRow, Alert, AlertSelection, AlertsRepo, NewAlert,
 };
 
+use super::lifecycle::OpenAlert;
 use super::peer_names::PeerNames;
 use crate::runtime::persistence::StoreBridge;
 
@@ -45,6 +46,8 @@ pub enum PersistenceError {
 pub trait AlertsPersistence: Send + Sync {
     /// Records a new fired alert, returning the row id used to later resolve
     /// it and to key `actions_log` entries dispatched for it.
+    /// `pairs_with_resolve` marks an alert whose condition reports its own
+    /// end; only those are open again after a restart.
     async fn record_fired(
         &self,
         rule_id: &str,
@@ -52,11 +55,19 @@ pub trait AlertsPersistence: Send + Sync {
         context: &AlertContext,
         fired_unix_ms: UnixMs,
         notifications_suppressed: bool,
+        pairs_with_resolve: bool,
     ) -> Result<i64, PersistenceError>;
 
     async fn record_resolved(
         &self,
         alert_id: i64,
+        resolved_unix_ms: UnixMs,
+    ) -> Result<(), PersistenceError>;
+
+    /// Resolves every alert of `alert_ids` in one write.
+    async fn record_many_resolved(
+        &self,
+        alert_ids: &[i64],
         resolved_unix_ms: UnixMs,
     ) -> Result<(), PersistenceError>;
 }
@@ -280,14 +291,73 @@ impl StoreAlertsPersistence {
             .await?)
     }
 
-    /// Alerts whose acknowledgement or snooze still applies at
-    /// `now_unix_ms`, oldest first.
-    pub fn suppressions(&self, now_unix_ms: UnixMs) -> Result<Vec<AlertRecord>, PersistenceError> {
-        self.repo
-            .query_suppressions(now_unix_ms)?
+    /// Unresolved alerts whose condition reports its own end, oldest first.
+    /// A row that cannot be decoded is skipped, so it cannot keep the rest
+    /// from loading.
+    pub fn open_alerts(&self) -> Result<Vec<OpenAlert>, PersistenceError> {
+        let rows = self.repo.query_open()?;
+        Ok(rows
             .into_iter()
-            .map(Self::alert_record)
-            .collect()
+            .filter_map(|alert| {
+                let context = Self::readable_context(&alert)?;
+                Some(OpenAlert {
+                    alert_id: alert.id,
+                    rule_id: alert.rule_id,
+                    dedup_key: context.dedup_key,
+                    details: context.details,
+                    acknowledged: alert.acknowledged_at_unix_ms.is_some(),
+                    clear_quietly: alert.clear_quietly,
+                })
+            })
+            .collect())
+    }
+
+    /// Dedup key and deadline of every snooze still running at `now_unix_ms`,
+    /// oldest alert first.
+    pub fn snoozes(&self, now_unix_ms: UnixMs) -> Result<Vec<(String, UnixMs)>, PersistenceError> {
+        let rows = self.repo.query_snoozed(now_unix_ms)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|alert| {
+                let context = Self::readable_context(&alert)?;
+                Some((context.dedup_key, alert.snoozed_until_unix_ms?))
+            })
+            .collect())
+    }
+
+    /// Dedup key and time of every alert fired in `range`.
+    pub fn fired_in(&self, range: TimeRange) -> Result<Vec<(String, UnixMs)>, PersistenceError> {
+        let rows = self
+            .repo
+            .query_alerts(StoreBridge::rows(EventQuery::new(range, u32::MAX)), None)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|alert| {
+                let context = Self::readable_context(&alert)?;
+                Some((context.dedup_key, to_unix_ms(alert.fired_at)))
+            })
+            .collect())
+    }
+
+    /// Whether any of the newest `checks` recorded checks of a reachability
+    /// target got an answer; `None` without any recorded check.
+    pub fn answered_recently(
+        &self,
+        target_id: &str,
+        checks: u32,
+    ) -> Result<Option<bool>, PersistenceError> {
+        Ok(self.repo.answered_recently(target_id, checks)?)
+    }
+
+    fn readable_context(alert: &Alert) -> Option<AlertContext> {
+        let json = alert.context_json.as_deref()?;
+        match serde_json::from_str::<StoredContext>(json) {
+            Ok(stored) => Some(stored.context),
+            Err(err) => {
+                tracing::warn!(alert_id = alert.id, %err, "saved alert not readable");
+                None
+            }
+        }
     }
 
     /// Audits an acknowledge/snooze/unsnooze of `record` in `actions_log`;
@@ -390,6 +460,7 @@ impl AlertsPersistence for StoreAlertsPersistence {
         context: &AlertContext,
         fired_unix_ms: UnixMs,
         notifications_suppressed: bool,
+        pairs_with_resolve: bool,
     ) -> Result<i64, PersistenceError> {
         let context_json = serde_json::to_string(&PersistedContext {
             context,
@@ -402,6 +473,7 @@ impl AlertsPersistence for StoreAlertsPersistence {
                 fired_at: from_unix_ms(fired_unix_ms),
                 severity: severity_label(severity).to_string(),
                 context_json: Some(context_json),
+                pairs_with_resolve,
             })
             .await?;
         Ok(id)
@@ -414,6 +486,17 @@ impl AlertsPersistence for StoreAlertsPersistence {
     ) -> Result<(), PersistenceError> {
         self.repo
             .resolve(alert_id, from_unix_ms(resolved_unix_ms))
+            .await?;
+        Ok(())
+    }
+
+    async fn record_many_resolved(
+        &self,
+        alert_ids: &[i64],
+        resolved_unix_ms: UnixMs,
+    ) -> Result<(), PersistenceError> {
+        self.repo
+            .resolve_many(alert_ids.to_vec(), from_unix_ms(resolved_unix_ms))
             .await?;
         Ok(())
     }
@@ -515,7 +598,7 @@ mod tests {
         let temp = TempStore::open().await;
         let persistence = StoreAlertsPersistence::new(temp.store.alerts());
         let resolved = persistence
-            .record_fired("r1", Severity::Warning, &context(), 1_000, false)
+            .record_fired("r1", Severity::Warning, &context(), 1_000, false, true)
             .await
             .expect("record fired");
         persistence
@@ -523,7 +606,7 @@ mod tests {
             .await
             .expect("record resolved");
         let firing = persistence
-            .record_fired("r2", Severity::Critical, &context(), 3_000, true)
+            .record_fired("r2", Severity::Critical, &context(), 3_000, true, true)
             .await
             .expect("record fired");
 
@@ -561,7 +644,7 @@ mod tests {
         let temp = TempStore::open().await;
         let persistence = StoreAlertsPersistence::new(temp.store.alerts());
         let id = persistence
-            .record_fired("r1", Severity::Warning, &context(), 1_000, false)
+            .record_fired("r1", Severity::Warning, &context(), 1_000, false, true)
             .await
             .unwrap();
         persistence
@@ -580,8 +663,20 @@ mod tests {
             (Some(1_500), Some("S-1-5-21-7"), Some(9_000))
         );
         assert_eq!(
-            persistence.suppressions(10_000).unwrap(),
-            vec![record.clone()]
+            persistence.snoozes(8_999).unwrap(),
+            vec![(context().dedup_key, 9_000)]
+        );
+        assert!(persistence.snoozes(9_000).unwrap().is_empty());
+        assert_eq!(
+            persistence.open_alerts().unwrap(),
+            vec![OpenAlert {
+                alert_id: id,
+                rule_id: "r1".into(),
+                dedup_key: context().dedup_key,
+                details: BTreeMap::new(),
+                acknowledged: true,
+                clear_quietly: false,
+            }]
         );
 
         persistence

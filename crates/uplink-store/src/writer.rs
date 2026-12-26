@@ -38,6 +38,10 @@ use crate::error::StoreError;
 /// memory unboundedly.
 const QUEUE_CAPACITY: usize = 4096;
 
+/// Rows a write declares, well above any batch size, so its batch commits as
+/// soon as it is queued instead of waiting out the flush interval.
+pub(crate) const FLUSH_NOW_ROWS: usize = 1 << 20;
+
 const WRITER_THREAD_NAME: &str = "uplink-store-writer";
 
 const SAVEPOINT_JOB: &str = "SAVEPOINT uplink_write_job";

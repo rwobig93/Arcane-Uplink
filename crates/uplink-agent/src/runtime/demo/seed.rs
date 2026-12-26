@@ -219,7 +219,7 @@ impl DemoSeed {
                 details: BTreeMap::new(),
             };
             let id = alerts
-                .record_fired(rule_id, severity, &context, fired, false)
+                .record_fired(rule_id, severity, &context, fired, false, false)
                 .await
                 .context("recording alert")?;
             if let Some(after) = resolved_after {

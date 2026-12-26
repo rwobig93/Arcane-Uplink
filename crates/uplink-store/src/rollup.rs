@@ -32,14 +32,10 @@ use crate::error::StoreError;
 use crate::repos::process_usage::UsageRollup;
 use crate::repos::settings::SettingsRepo;
 use crate::timeutil::to_unix_ms;
-use crate::writer::StoreWriter;
+use crate::writer::{StoreWriter, FLUSH_NOW_ROWS};
 
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
-
-/// Rows a rollup write declares, well above any batch size, so its batch
-/// commits as soon as it is queued instead of waiting out the flush interval.
-const FLUSH_NOW_ROWS: usize = 1 << 20;
 
 /// How far behind the clock a minute must end before it is rolled up. Raw
 /// samples commit a few seconds after they are taken (writers batch them),

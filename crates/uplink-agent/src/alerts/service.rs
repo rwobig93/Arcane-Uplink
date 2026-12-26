@@ -2,7 +2,7 @@
 //! settings store, lifecycle and toast fan-out) and [`AlertsService`], its IPC
 //! service.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,18 +22,19 @@ use uplink_proto::alerts::{
 };
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::query::{TimeRange, UnixMs};
+use uplink_proto::reachability::Target;
 use uplink_proto::transport::PeerCredentials;
 
 use crate::events::names::EventNames;
 
 use super::channel_cipher::{ChannelFieldCipher, UnreadableChannel};
 use super::channel_contract::WriteOnlyChannelFields;
-use super::lifecycle::AlertEvent;
+use super::lifecycle::{AlertEvent, OpenAlert};
 use super::local_clock::LocalClock;
 use super::notify::desktop::ToastSink;
 use super::notify::sender::HttpSender;
 use super::notify::{build_notifier, ChannelRegistry, Notifier, NotifierError};
-use super::persistence::{PersistenceError, StoreAlertsPersistence};
+use super::persistence::{AlertsPersistence, PersistenceError, StoreAlertsPersistence};
 use super::secrets::SecretStore;
 use super::AlertsPillar;
 use crate::authz::{AuthzDecision, ConsentClass, ConsentClassified, ConsentGate, ConsentPolicy};
@@ -43,6 +44,10 @@ const RULES: &str = "rules";
 const CHANNELS: &str = "channels";
 const QUIET_HOURS: &str = "quiet_hours";
 const EVENT_BUFFER: usize = 64;
+
+/// How long after a start an app still above its bandwidth limit has to be
+/// reported again; live traffic is measured every few seconds.
+const CONFIRM_GRACE: Duration = Duration::from_secs(120);
 
 /// At most one subscriber-lag warning per this interval.
 const LAG_WARN_INTERVAL: Duration = Duration::from_secs(60);
@@ -165,33 +170,146 @@ impl AlertsHub {
             lifecycle: broadcast::channel(EVENT_BUFFER).0,
             config_lock: Mutex::new(()),
         };
-        hub.restore_suppressions();
-        Ok(Arc::new(hub))
+        hub.restore_alerts().await;
+        let hub = Arc::new(hub);
+        if hub.pillar.has_unconfirmed() {
+            let hub = Arc::downgrade(&hub);
+            tokio::spawn(async move {
+                tokio::time::sleep(CONFIRM_GRACE).await;
+                if let Some(hub) = hub.upgrade() {
+                    hub.resolve_unconfirmed().await;
+                }
+            });
+        }
+        Ok(hub)
     }
 
     fn key(name: &str) -> String {
         settings_key(PILLAR, name)
     }
 
-    /// Re-applies acknowledgements and unexpired snoozes persisted before a
-    /// restart.
-    fn restore_suppressions(&self) {
+    /// Continues the alerts, snoozes and cooldowns saved before a restart.
+    /// Alerts that can no longer clear by themselves are closed without a
+    /// notification.
+    async fn restore_alerts(&self) {
         let now = uplink_core::time::now_unix_ms();
-        let records = match self.persistence.suppressions(now) {
-            Ok(records) => records,
+        match self.persistence.open_alerts() {
+            Ok(alerts) => {
+                let targets = self.monitored_targets().await;
+                let closing: Vec<i64> = alerts
+                    .into_iter()
+                    .filter_map(|alert| match self.outage_is_over(&alert, &targets) {
+                        true => Some(alert.alert_id),
+                        false => self.pillar.restore(alert),
+                    })
+                    .collect();
+                if !closing.is_empty() {
+                    if let Err(err) = self.persistence.record_many_resolved(&closing, now).await {
+                        tracing::warn!(%err, "alerts that ended while stopped not closed");
+                    }
+                }
+            }
+            Err(err) => tracing::warn!(%err, "open alerts not restored"),
+        }
+        match self.persistence.snoozes(now) {
+            Ok(snoozes) => {
+                for (key, until) in snoozes {
+                    self.pillar.snooze(&key, Some(until));
+                }
+            }
+            Err(err) => tracing::warn!(%err, "alert snoozes not restored"),
+        }
+        let longest_cooldown_ms = self
+            .pillar
+            .rules()
+            .iter()
+            .map(|rule| rule.cooldown_secs.saturating_mul(1_000))
+            .max()
+            .map_or(0, |ms| i64::try_from(ms).unwrap_or(i64::MAX));
+        if longest_cooldown_ms > 0 {
+            let recent = TimeRange::new(now.saturating_sub(longest_cooldown_ms), now);
+            match self.persistence.fired_in(recent) {
+                Ok(fired) => {
+                    for (key, fired_unix_ms) in fired {
+                        self.pillar.restore_last_fired(&key, fired_unix_ms);
+                    }
+                }
+                Err(err) => tracing::warn!(%err, "alert cooldowns not restored"),
+            }
+        }
+    }
+
+    /// Failed checks in a row that count as down, by id of each reachability
+    /// target being checked; `None` when unknown.
+    async fn monitored_targets(&self) -> Option<HashMap<String, u32>> {
+        let key = settings_key(uplink_proto::reachability::PILLAR, "targets");
+        match self.settings.load_or_default::<Vec<Target>>(&key).await {
+            Ok(targets) => Some(
+                targets
+                    .into_iter()
+                    .filter(|target| target.enabled)
+                    .map(|target| (target.id, target.thresholds.consecutive_failures.max(1)))
+                    .collect(),
+            ),
             Err(err) => {
-                tracing::warn!(%err, "alert acknowledgements and snoozes not restored");
-                return;
+                tracing::warn!(%err, "reachability targets not read");
+                None
             }
+        }
+    }
+
+    /// Whether the outage behind `alert` can no longer report its end: its
+    /// target is not checked any more, or it already answered before the restart.
+    fn outage_is_over(&self, alert: &OpenAlert, targets: &Option<HashMap<String, u32>>) -> bool {
+        let Some(target_id) = alert.details.get("target") else {
+            return false;
         };
-        for record in records {
-            let key = &record.context.dedup_key;
-            if record.acknowledged_at_unix_ms.is_some() && record.state == AlertState::Firing {
-                self.pillar.acknowledge(key);
+        let checks = match targets.as_ref().map(|targets| targets.get(target_id)) {
+            Some(None) => return true,
+            Some(Some(checks)) => *checks,
+            None => 1,
+        };
+        match self.persistence.answered_recently(target_id, checks) {
+            Ok(answered) => answered == Some(true),
+            Err(err) => {
+                tracing::warn!(%err, "latest reachability checks not read");
+                false
             }
-            if let Some(until) = record.snoozed_until_unix_ms.filter(|until| *until > now) {
-                self.pillar.snooze(key, Some(until));
+        }
+    }
+
+    /// Clears restored alerts whose condition was not reported again.
+    async fn resolve_unconfirmed(&self) {
+        let now = uplink_core::time::now_unix_ms();
+        for event in self.pillar.resolve_unconfirmed(now).await {
+            self.publish(event.alert_id, event.resolved);
+        }
+    }
+
+    /// Replaces the rules and publishes the alerts that closes.
+    async fn apply_rules(&self, rules: Vec<Rule>) {
+        let now = uplink_core::time::now_unix_ms();
+        match self.pillar.set_rules(rules, now).await {
+            Ok(closed) => {
+                for alert_id in closed {
+                    self.publish(alert_id, true);
+                }
             }
+            Err(err) => tracing::warn!(%err, "alerts of a changed rule not closed"),
+        }
+    }
+
+    /// Tells lifecycle subscribers that an alert fired or cleared.
+    fn publish(&self, alert_id: i64, resolved: bool) {
+        match self.persistence.record(alert_id) {
+            Ok(Some(record)) => {
+                let _ = self.lifecycle.send(match resolved {
+                    true => Event::Resolved(record),
+                    false => Event::Fired(record),
+                });
+            }
+            Ok(None) => tracing::warn!(alert_id, "alert row missing"),
+            Err(err) => tracing::warn!(alert_id, %err, "failed to read alert row"),
         }
     }
 
@@ -250,19 +368,7 @@ impl AlertsHub {
             .handle_input_named(input, target_name.as_deref())
             .await
         {
-            match self.persistence.record(event.alert_id) {
-                Ok(Some(record)) => {
-                    let _ = self.lifecycle.send(if event.resolved {
-                        Event::Resolved(record)
-                    } else {
-                        Event::Fired(record)
-                    });
-                }
-                Ok(None) => tracing::warn!(alert_id = event.alert_id, "alert row missing"),
-                Err(err) => {
-                    tracing::warn!(alert_id = event.alert_id, %err, "failed to read alert row")
-                }
-            }
+            self.publish(event.alert_id, event.resolved);
         }
     }
 
@@ -541,13 +647,13 @@ impl AlertsHub {
                     None => rules.push(rule),
                 }
                 self.save(RULES, &rules).await?;
-                self.pillar.set_rules(rules);
+                self.apply_rules(rules).await;
             }
             ConfigureCommand::DeleteRule { rule_id } => {
                 let mut rules = self.pillar.rules();
                 rules.retain(|rule| rule.id != rule_id);
                 self.save(RULES, &rules).await?;
-                self.pillar.set_rules(rules);
+                self.apply_rules(rules).await;
             }
             ConfigureCommand::UpsertChannel(mut config) => {
                 let channel_id = config.id.clone();
@@ -612,7 +718,7 @@ impl AlertsHub {
                     .acknowledge(alert_id, now, actor.clone())
                     .await
                     .map_err(AlertsService::read_error)?;
-                self.pillar.acknowledge(&record.context.dedup_key);
+                self.pillar.acknowledge(alert_id, &record.context.dedup_key);
                 let context = json!({ "alert_id": alert_id, "by": actor });
                 self.audit_suppression("acknowledge", &record, now, context)
                     .await?;
@@ -801,7 +907,7 @@ impl AlertsHub {
             for record in &records {
                 let key = &record.context.dedup_key;
                 match action {
-                    BulkAction::Acknowledge => self.pillar.acknowledge(key),
+                    BulkAction::Acknowledge => self.pillar.acknowledge(record.id, key),
                     BulkAction::Snooze(until) => self.pillar.snooze(key, Some(until)),
                     BulkAction::Unsnooze => self.pillar.snooze(key, None),
                 }
@@ -870,13 +976,7 @@ impl AlertsHub {
         else {
             return;
         };
-        match self.persistence.record(event.alert_id) {
-            Ok(Some(record)) => {
-                let _ = self.lifecycle.send(Event::Fired(record));
-            }
-            Ok(None) => tracing::warn!(alert_id = event.alert_id, "alert row missing"),
-            Err(err) => tracing::warn!(alert_id = event.alert_id, %err, "failed to read alert row"),
-        }
+        self.publish(event.alert_id, event.resolved);
     }
 }
 

@@ -81,12 +81,12 @@ use std::sync::Arc;
 use uplink_proto::alerts::{AlertInput, QuietHours, Rule};
 use uplink_proto::query::UnixMs;
 
-use engine::AlertEngine;
-use lifecycle::{AlertEvent, LifecycleManager};
+use engine::{AlertEngine, Transition};
+use lifecycle::{AlertEvent, LifecycleManager, OpenAlert};
 use local_clock::LocalClock;
 use notify::queue::NotificationQueue;
 use notify::{ActionDispatcher, ChannelRegistry};
-use persistence::{ActionsAudit, AlertsPersistence};
+use persistence::{ActionsAudit, AlertsPersistence, PersistenceError};
 
 /// Ties the rule engine, lifecycle manager and action dispatcher together
 /// behind one entry point: [`AlertsPillar::handle_input`].
@@ -99,6 +99,9 @@ pub struct AlertsPillar<P> {
     engine: AlertEngine,
     lifecycle: LifecycleManager<P>,
     notifications: NotificationQueue<P>,
+    /// Held while an input is applied or the rules are replaced, so no alert
+    /// opens for a rule that is being removed.
+    transitions: tokio::sync::Mutex<()>,
 }
 
 impl<P: AlertsPersistence + ActionsAudit + 'static> AlertsPillar<P> {
@@ -114,6 +117,7 @@ impl<P: AlertsPersistence + ActionsAudit + 'static> AlertsPillar<P> {
             engine: AlertEngine::new(rules),
             lifecycle: LifecycleManager::new(persistence.clone(), quiet_hours, clock),
             notifications: NotificationQueue::new(ActionDispatcher::new(channels, persistence)),
+            transitions: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -130,9 +134,63 @@ impl<P: AlertsPersistence + ActionsAudit + 'static> AlertsPillar<P> {
     }
 
     /// Replaces the active rule set (`ConfigureCommand::UpsertRule` /
-    /// `DeleteRule` - IPC wiring is the integration step's job).
-    pub fn set_rules(&self, rules: Vec<Rule>) {
+    /// `DeleteRule`) and closes, without notifying, the open alerts no
+    /// enabled rule covers any more. Returns the ids of the closed alerts.
+    pub async fn set_rules(
+        &self,
+        rules: Vec<Rule>,
+        now_unix_ms: UnixMs,
+    ) -> Result<Vec<i64>, PersistenceError> {
+        let _serial = self.transitions.lock().await;
         self.engine.set_rules(rules);
+        self.lifecycle.retain_unsaved(|transition| {
+            self.engine
+                .rule(&transition.rule_id)
+                .is_some_and(|rule| rule.enabled)
+        });
+        let mut closing = self.lifecycle.open_alerts();
+        closing.retain(|alert| !self.engine.still_open(alert));
+        if closing.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.lifecycle.close(&closing, now_unix_ms).await?;
+        for alert in &closing {
+            self.engine.forget(alert);
+        }
+        Ok(closing.iter().map(|alert| alert.alert_id).collect())
+    }
+
+    /// Continues an alert left open by an earlier run. Returns the id of the
+    /// alert to close instead: `alert` itself when no enabled rule covers it,
+    /// or an older alert it replaces.
+    pub fn restore(&self, alert: OpenAlert) -> Option<i64> {
+        if !self.engine.restore(&alert) {
+            return Some(alert.alert_id);
+        }
+        self.lifecycle
+            .restore_open(alert)
+            .map(|replaced| replaced.alert_id)
+    }
+
+    /// Continues the cooldown of an alert fired by an earlier run.
+    pub fn restore_last_fired(&self, dedup_key: &str, fired_unix_ms: UnixMs) {
+        self.lifecycle.restore_last_fired(dedup_key, fired_unix_ms);
+    }
+
+    /// Whether restored alerts wait for [`Self::resolve_unconfirmed`].
+    pub fn has_unconfirmed(&self) -> bool {
+        self.engine.has_unconfirmed()
+    }
+
+    /// Clears the restored alerts whose condition has not been reported again
+    /// since the start, for conditions that only report changes.
+    pub async fn resolve_unconfirmed(&self, now_unix_ms: UnixMs) -> Vec<AlertEvent> {
+        let _serial = self.transitions.lock().await;
+        let mut events = Vec::new();
+        for transition in self.engine.resolve_unconfirmed(now_unix_ms) {
+            self.record(transition, &mut events).await;
+        }
+        events
     }
 
     pub fn rules(&self) -> Vec<Rule> {
@@ -159,10 +217,10 @@ impl<P: AlertsPersistence + ActionsAudit + 'static> AlertsPillar<P> {
         self.lifecycle.quiet_hours()
     }
 
-    /// Stops notifications for `dedup_key` until it resolves
-    /// (`ConfigureCommand::AcknowledgeAlert`).
-    pub fn acknowledge(&self, dedup_key: &str) {
-        self.lifecycle.acknowledge(dedup_key);
+    /// Stops notifications for `alert_id`, if it is still open, until it
+    /// clears (`ConfigureCommand::AcknowledgeAlert`).
+    pub fn acknowledge(&self, alert_id: i64, dedup_key: &str) {
+        self.lifecycle.acknowledge(alert_id, dedup_key);
     }
 
     /// Stops notifications for `dedup_key` before `until_unix_ms`; `None`
@@ -191,29 +249,59 @@ impl<P: AlertsPersistence + ActionsAudit + 'static> AlertsPillar<P> {
         input: &AlertInput,
         target_name: Option<&str>,
     ) -> Vec<AlertEvent> {
+        let _serial = self.transitions.lock().await;
         let mut events = Vec::new();
+        self.retry_unsaved(&mut events).await;
         for transition in self.engine.evaluate_named(input, target_name) {
-            let Some(rule) = self.engine.rule(&transition.rule_id) else {
-                continue;
-            };
-            match self.lifecycle.apply(&rule, transition).await {
-                Ok(Some(outcome)) => {
-                    self.notifications
-                        .enqueue(Some(&rule.id), None, &outcome.event, &outcome.actions)
-                        .await;
-                    events.push(outcome.event);
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::error!(
-                        error = %err,
-                        rule_id = %rule.id,
-                        "failed to persist an alert lifecycle transition"
-                    );
-                }
+            // The newer verdict on a condition replaces one never saved.
+            if transition.pairs_with_resolve {
+                self.lifecycle
+                    .retain_unsaved(|unsaved| unsaved.dedup_key != transition.dedup_key);
             }
+            self.record(transition, &mut events).await;
         }
         events
+    }
+
+    /// Applies the transitions an earlier input could not save, oldest first,
+    /// stopping at the first that fails again.
+    async fn retry_unsaved(&self, events: &mut Vec<AlertEvent>) {
+        let mut unsaved = self.lifecycle.take_unsaved().into_iter();
+        for transition in unsaved.by_ref() {
+            if !self.record(transition, events).await {
+                break;
+            }
+        }
+        for transition in unsaved {
+            self.lifecycle.keep_unsaved(transition);
+        }
+    }
+
+    /// Applies one transition and queues its notifications. `false` when its
+    /// row could not be saved; the transition is then kept for a retry.
+    async fn record(&self, transition: Transition, events: &mut Vec<AlertEvent>) -> bool {
+        let Some(rule) = self.engine.rule(&transition.rule_id) else {
+            return true;
+        };
+        match self.lifecycle.apply(&rule, transition.clone()).await {
+            Ok(Some(outcome)) => {
+                self.notifications
+                    .enqueue(Some(&rule.id), None, &outcome.event, &outcome.actions)
+                    .await;
+                events.push(outcome.event);
+                true
+            }
+            Ok(None) => true,
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    rule_id = %rule.id,
+                    "failed to persist an alert lifecycle transition"
+                );
+                self.lifecycle.keep_unsaved(transition);
+                false
+            }
+        }
     }
 }
 
@@ -258,7 +346,7 @@ impl<P: AlertsPersistence + ActionsAudit + 'static> AlertsPillar<P> {
     ) -> Option<AlertEvent> {
         use uplink_proto::alerts::RuleKind;
 
-        use engine::{Transition, TransitionKind};
+        use engine::TransitionKind;
 
         // The lifecycle manager needs a `Rule`; this one is never handed to
         // the engine, so its kind is inert.
@@ -364,6 +452,50 @@ mod tests {
         assert!(!events[0].resolved);
         assert_eq!(persistence.alerts().len(), 1);
         assert_eq!(persistence.audited_actions().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_alert_that_could_not_be_saved_is_raised_at_the_next_reading() {
+        let persistence = Arc::new(InMemoryPersistence::default());
+        let pillar = AlertsPillar::build(
+            vec![threshold_rule()],
+            QuietHours::default(),
+            persistence.clone(),
+            Arc::new(ChannelRegistry::new()),
+            Arc::new(LocalClock::utc()),
+        );
+        let cpu = |value: f64, ts_unix_ms: i64| AlertInput::Metric {
+            series: "resources.cpu.total_pct".into(),
+            value,
+            ts_unix_ms,
+        };
+
+        persistence.set_failing(true);
+        assert!(pillar.handle_input(&cpu(95.0, 1_000)).await.is_empty());
+        assert!(pillar.handle_input(&cpu(95.0, 2_000)).await.is_empty());
+        persistence.set_failing(false);
+        let events = pillar.handle_input(&cpu(95.0, 3_000)).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!((events[0].resolved, events[0].ts_unix_ms), (false, 1_000));
+
+        // The end is retried too.
+        persistence.set_failing(true);
+        assert!(pillar.handle_input(&cpu(10.0, 4_000)).await.is_empty());
+        persistence.set_failing(false);
+        let events = pillar.handle_input(&cpu(10.0, 5_000)).await;
+        assert_eq!(events.len(), 1);
+        assert!(events[0].resolved);
+
+        // A problem that ends before it could be saved leaves nothing open.
+        persistence.set_failing(true);
+        assert!(pillar.handle_input(&cpu(95.0, 6_000)).await.is_empty());
+        assert!(pillar.handle_input(&cpu(10.0, 7_000)).await.is_empty());
+        persistence.set_failing(false);
+        assert!(pillar.handle_input(&cpu(10.0, 8_000)).await.is_empty());
+        let alerts = persistence.alerts();
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].pairs_with_resolve);
+        assert_eq!(alerts[0].resolved_unix_ms, Some(4_000));
     }
 
     struct NeverCompletes;

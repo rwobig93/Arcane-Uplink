@@ -479,6 +479,59 @@ async fn engine_localises_an_outage_and_recovers() {
     }
 }
 
+/// After a restart a continuing outage is not reported again, its end is, and
+/// a target that had already recovered starts with a clean slate.
+#[tokio::test]
+async fn an_outage_continues_over_a_restart_and_still_reports_its_end() {
+    let down = Step {
+        ping: vec![None; 3],
+        hops: vec![hop(1, Some(HOP1)), hop(2, None), hop(3, None)],
+    };
+    let script = |failures: usize| {
+        ScriptedProber::new(
+            ProbeModes::ICMP_ONLY,
+            vec![down.clone(); failures],
+            reachable(),
+        )
+    };
+    let before = harness(script(2), AlertSink::disconnected());
+    let mut target = Target::new("t", DEST.to_string());
+    target.thresholds.consecutive_failures = 2;
+    before.engine.upsert_target(target).await.unwrap();
+    for _ in 0..2 {
+        before.engine.run_target("t", false).await.unwrap();
+    }
+    assert_eq!(before.store.events.lock().unwrap().len(), 2);
+
+    let restart = |failures: usize| {
+        ReachabilityEngine::new(
+            EngineDeps {
+                prober: script(failures),
+                store: before.store.clone(),
+                enricher: Arc::new(TransitEnricher),
+                alerts: AlertSink::disconnected(),
+                settings: before.settings.clone(),
+            },
+            EngineConfig::default(),
+        )
+    };
+    let after = restart(3);
+    after.load_targets().await.unwrap();
+    for _ in 0..3 {
+        let (_, events) = after.run_target("t", false).await.unwrap();
+        assert!(events.is_empty(), "already reported: {events:?}");
+    }
+    let (_, events) = after.run_target("t", false).await.unwrap();
+    assert_eq!(kinds(&events), [ReachabilityEventKind::EndpointRecovered]);
+
+    let after = restart(2);
+    after.load_targets().await.unwrap();
+    let (_, events) = after.run_target("t", false).await.unwrap();
+    assert!(events.is_empty());
+    let (_, events) = after.run_target("t", false).await.unwrap();
+    assert_eq!(events[0].kind(), ReachabilityEventKind::EndpointDown);
+}
+
 #[tokio::test]
 async fn an_outage_stores_its_analysis_and_serves_it_with_the_hop_blame_history() {
     let down = Step {

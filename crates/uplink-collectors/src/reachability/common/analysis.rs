@@ -707,7 +707,8 @@ impl TargetAnalysis {
         run: &ProbeRun,
         events: &mut Emitted,
     ) {
-        if self.consecutive_failures == 0 {
+        // An outage resumed from before a restart keeps its start and hop.
+        if self.consecutive_failures == 0 && !self.down_reported {
             self.down_since = Some(run.started_unix_ms);
             self.streak_traces.clear();
             self.reported_hop_failure = None;
@@ -1108,6 +1109,55 @@ impl HopPathAnalyzer {
     }
 }
 
+impl HopPathAnalyzer {
+    /// Takes over an outage reported before a restart: it is not reported
+    /// again, and the first answer reports the recovery. Does nothing once
+    /// the target has been analysed.
+    pub fn resume_outage(&mut self, target_id: &str, outage: ReportedOutage) {
+        self.targets
+            .entry(target_id.to_owned())
+            .or_insert_with(|| TargetAnalysis {
+                down_since: Some(outage.since_unix_ms),
+                down_reported: true,
+                reported_hop_failure: outage.hop_ttl,
+                ..TargetAnalysis::default()
+            });
+    }
+}
+
+/// An outage already reported, as read back from the recorded events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReportedOutage {
+    pub since_unix_ms: UnixMs,
+    /// The failing hop reported last.
+    pub hop_ttl: Option<u8>,
+}
+
+impl ReportedOutage {
+    /// The outage `events` (newest first) end in, if they end in one.
+    pub fn from_events<'a>(
+        events: impl IntoIterator<Item = &'a ReachabilityEvent>,
+    ) -> Option<Self> {
+        let mut hop_ttl = None;
+        for event in events {
+            match event {
+                ReachabilityEvent::HopFailure { hop, .. } => {
+                    hop_ttl = hop_ttl.or(Some(hop.ttl));
+                }
+                ReachabilityEvent::EndpointDown { ts_unix_ms, .. } => {
+                    return Some(Self {
+                        since_unix_ms: *ts_unix_ms,
+                        hop_ttl,
+                    });
+                }
+                // Every other kind needs an answer from the target.
+                _ => return None,
+            }
+        }
+        None
+    }
+}
+
 impl PathAnalyzer for HopPathAnalyzer {
     fn ingest(&mut self, target: &Target, run: &ProbeRun) -> Vec<ReachabilityEvent> {
         self.ingest_analysed(target, run)
@@ -1159,6 +1209,37 @@ mod tests {
             last_rtt_ms: (received > 0).then_some(f64::from(ttl)),
             enrichment: None,
         }
+    }
+
+    #[test]
+    fn a_resumed_outage_is_not_reported_again_and_its_end_is() {
+        let target = Target::new("t", "10.0.9.1");
+        let threshold = target.thresholds.consecutive_failures.max(1);
+        let failing = || run(vec![hop(1, Some(ip(1)), 3), hop(2, None, 0)], 0);
+
+        let mut before = HopPathAnalyzer::new(AnalyzerConfig::default());
+        let mut reported = Vec::new();
+        for _ in 0..threshold {
+            reported.extend(before.ingest(&target, &failing()));
+        }
+        reported.reverse();
+        let outage = ReportedOutage::from_events(&reported).expect("an outage was reported");
+        let hop_reported = reported
+            .iter()
+            .any(|event| event.kind() == ReachabilityEventKind::HopFailure);
+        assert_eq!(outage.hop_ttl.is_some(), hop_reported);
+
+        let mut after = HopPathAnalyzer::new(AnalyzerConfig::default());
+        after.resume_outage("t", outage);
+        for _ in 0..threshold * 2 {
+            assert_eq!(after.ingest(&target, &failing()), Vec::new());
+        }
+        let ended = after.ingest(&target, &run(vec![hop(1, Some(ip(1)), 3)], 10));
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].kind(), ReachabilityEventKind::EndpointRecovered);
+
+        let recovered_last = [&ended[0], &reported[reported.len() - 1]];
+        assert_eq!(ReportedOutage::from_events(recovered_last), None);
     }
 
     /// The rolling window must carry the newest *answered* sample's discrete

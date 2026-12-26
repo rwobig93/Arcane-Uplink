@@ -14,6 +14,8 @@ use uplink_proto::transport::WindowsPeer;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+mod continuity;
+
 /// An interactive Windows caller; `elevated` is the token's elevation.
 /// Any interactive caller may make the agent send.
 fn ctx(elevated: bool) -> RequestContext {
@@ -391,9 +393,12 @@ async fn acknowledgement_is_audited_and_survives_a_reload() {
     let mut lifecycle = reloaded.lifecycle.subscribe();
     reloaded.handle_input(&cpu(95.0, 2_000)).await;
     assert!(
-        fired(lifecycle.try_recv().unwrap()).notifications_suppressed,
-        "the acknowledgement is restored from the store"
+        lifecycle.try_recv().is_err(),
+        "the same problem raises no second alert"
     );
+    let open = reloaded.persistence.open_alerts().unwrap();
+    assert_eq!(open.len(), 1);
+    assert!(open[0].acknowledged);
 }
 
 #[tokio::test]
@@ -415,6 +420,7 @@ async fn an_alerts_page_counts_the_filter_and_the_state_separately() {
                 fired_at: uplink_core::time::Timestamp::from_unix_timestamp(1_000 + n).unwrap(),
                 severity: "warning".into(),
                 context_json: None,
+                pairs_with_resolve: true,
             })
             .await
             .unwrap(),
@@ -609,11 +615,10 @@ fn audits(store: &uplink_store::Store, kind: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// With the production writer batch (1 s flush) a per-alert commit would take minutes; a
-/// many-alert command must wait for one commit.
-#[tokio::test]
-async fn bulk_commands_on_200_alerts_commit_once_with_the_production_flush_interval() {
-    let dir = tempfile::tempdir().unwrap();
+/// A hub over a store with the production writer batch (1 s flush).
+async fn production_batch_hub(
+    dir: &tempfile::TempDir,
+) -> (Arc<uplink_store::Store>, Arc<AlertsHub>) {
     let config = uplink_store::StoreConfig::at_path(dir.path().join("store.db"));
     assert_eq!(config.writer_batch.flush_interval.as_secs(), 1);
     let store = Arc::new(uplink_store::Store::open(config).await.unwrap());
@@ -625,6 +630,28 @@ async fn bulk_commands_on_200_alerts_commit_once_with_the_production_flush_inter
     })
     .await
     .unwrap();
+    (store, hub)
+}
+
+fn installs_rule() -> Rule {
+    Rule {
+        id: "installs".into(),
+        name: "Installs".into(),
+        kind: RuleKind::InstallChange {
+            kinds: vec![InstallChangeKind::Installed],
+            source: None,
+            exclude: vec![],
+        },
+        ..rule()
+    }
+}
+
+/// With the production writer batch (1 s flush) a per-alert commit would take minutes; a
+/// many-alert command must wait for one commit.
+#[tokio::test]
+async fn bulk_commands_on_200_alerts_commit_once_with_the_production_flush_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, hub) = production_batch_hub(&dir).await;
     let rows = (0..200).map(|n| ("cpu", format!("load {n}"))).collect();
     let ids = insert_alerts(&store, rows).await;
     let actor = Some("S-1-5-21-1-2-3-1001".to_string());
@@ -685,20 +712,10 @@ fn install(package: &str, ts_unix_ms: i64) -> AlertInput {
 }
 
 #[tokio::test]
-async fn bulk_acknowledge_reports_missing_and_cleared_alerts_and_suppresses_the_rest() {
+async fn bulk_acknowledge_reports_missing_and_cleared_alerts_and_mutes_no_later_one() {
     let temp = TempStore::open().await;
     let hub = hub(&temp, Arc::new(MemorySettingsStore::default())).await;
-    let installs = Rule {
-        id: "installs".into(),
-        name: "Installs".into(),
-        kind: RuleKind::InstallChange {
-            kinds: vec![InstallChangeKind::Installed],
-            source: None,
-            exclude: vec![],
-        },
-        ..rule()
-    };
-    for rule in [rule(), installs] {
+    for rule in [rule(), installs_rule()] {
         hub.configure(ConfigureCommand::UpsertRule(rule), None)
             .await
             .unwrap();
@@ -772,8 +789,8 @@ async fn bulk_acknowledge_reports_missing_and_cleared_alerts_and_suppresses_the_
         .collect();
     assert_eq!(
         suppressed,
-        vec![true, true, false],
-        "only acknowledged contexts are suppressed"
+        vec![false, false, false],
+        "handling a one-off alert mutes no later one"
     );
 }
 

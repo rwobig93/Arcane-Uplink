@@ -47,6 +47,7 @@ fn migrations() -> &'static Migrations<'static> {
                 "../migrations/0014_reachability_incident_analysis.sql"
             )),
             M::up(include_str!("../migrations/0015_process_usage.sql")),
+            M::up(include_str!("../migrations/0016_alert_conditions.sql")),
         ])
     })
 }
@@ -202,8 +203,8 @@ mod tests {
                     .is_ok_and(|e| e.path().extension().is_some_and(|x| x == "sql"))
             })
             .count();
-        assert_eq!(files, 15);
-        assert_eq!(latest_user_version(), 15);
+        assert_eq!(files, 16);
+        assert_eq!(latest_user_version(), 16);
     }
 
     #[test]
@@ -1246,6 +1247,192 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(reserved, ["__other", "__total"]);
+    }
+
+    /// Alerts saved by 1.4.0 keep their acknowledgements and snoozes, get a
+    /// dedup key per condition, and only the newest alert of each condition
+    /// that can still end stays open. Fails if 0016 is removed from
+    /// [`migrations`].
+    #[test]
+    fn migration_0016_separates_conditions_and_closes_alerts_left_active() {
+        const LATER: i64 = i64::MAX;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut conn = Connection::open(dir.path().join("store.db")).expect("open");
+        apply_common_pragmas(&conn).expect("pragmas");
+        migrations()
+            .to_version(&mut conn, 15)
+            .expect("apply to 0015");
+        let context = |key: &str, summary: &str, details: serde_json::Value| {
+            serde_json::json!({
+                "context": { "summary": summary, "dedup_key": key, "details": details },
+                "notifications_suppressed": true,
+            })
+            .to_string()
+        };
+        let down = || {
+            context(
+                "r|t1",
+                "t1 did not respond for 3 checks in a row; the failing hop is unknown",
+                serde_json::json!({ "target": "t1", "consecutive_failures": "3" }),
+            )
+        };
+        let latency = || {
+            context(
+                "r|t1",
+                "t1 took 90.0 ms to respond, above the limit of 50.0 ms",
+                serde_json::json!({ "target": "t1", "rtt_ms": "90", "threshold_ms": "50" }),
+            )
+        };
+        let hop = context(
+            "r|t1",
+            "t1: the problem starts at hop 4 (3 checks in a row failed)",
+            serde_json::json!({ "target": "t1", "hop_ttl": "4", "consecutive_failures": "3" }),
+        );
+        let path = context(
+            "r|t1",
+            "t1 now takes a different route (4 -> 5 hops, first at hop 2)",
+            serde_json::json!({ "target": "t1" }),
+        );
+        let metric = context(
+            "cpu",
+            "CPU: 95% is above your limit of 90%",
+            serde_json::json!({ "value": "95", "threshold": "90" }),
+        );
+        let bandwidth = context(
+            "net|app-1|Outbound",
+            "Firefox is using more bandwidth than your limit (500 KB/s)",
+            serde_json::json!({ "app": "Firefox", "observed_bps": "9" }),
+        );
+        let package = context(
+            "pkg|winget:git",
+            "Updated package Git",
+            serde_json::json!({ "package": "Git", "source": "winget" }),
+        );
+        let builtin = context(
+            "builtin:events:install_failed:7",
+            "Git failed",
+            serde_json::json!({ "event_id": "7" }),
+        );
+        // rule, fired, resolved, context, acknowledged, snoozed until
+        type Row = (
+            &'static str,
+            i64,
+            Option<i64>,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+        );
+        let rows: [Row; 15] = [
+            ("r", 100, None, Some(down()), None, None),
+            ("r", 200, None, Some(down()), Some(250), None),
+            ("r", 210, None, Some(latency()), None, None),
+            ("r", 220, None, Some(latency()), Some(230), None),
+            ("r", 230, None, Some(latency()), None, Some(LATER)),
+            ("r", 240, None, Some(hop), None, Some(1)),
+            ("r", 250, None, Some(path), None, None),
+            ("r", 50, Some(60), Some(down()), None, None),
+            ("cpu", 300, None, Some(metric), None, None),
+            ("net", 310, None, Some(bandwidth), None, None),
+            ("pkg", 320, None, Some(package), None, None),
+            (
+                "builtin:events:install_failed",
+                330,
+                None,
+                Some(builtin),
+                None,
+                None,
+            ),
+            ("r", 340, None, Some("{broken".into()), None, None),
+            ("r", 350, None, None, None, None),
+            ("r", 360, None, Some("[]".into()), None, None),
+        ];
+        for (rule, fired, resolved, context, acknowledged, snoozed) in &rows {
+            conn.execute(
+                "INSERT INTO alerts (rule_id, fired_at_unix_ms, resolved_at_unix_ms, severity,
+                                     context_json, acknowledged_at_unix_ms, snoozed_until_unix_ms)
+                 VALUES (?1, ?2, ?3, 'warning', ?4, ?5, ?6)",
+                rusqlite::params![rule, fired, resolved, context, acknowledged, snoozed],
+            )
+            .expect("seed");
+        }
+
+        migrations().to_latest(&mut conn).expect("apply 0016");
+
+        type Upgraded = (
+            Option<i64>,
+            bool,
+            bool,
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+        );
+        let upgraded: Vec<Upgraded> = conn
+            .prepare(
+                "SELECT resolved_at_unix_ms, pairs_with_resolve, clear_quietly,
+                        acknowledged_at_unix_ms, snoozed_until_unix_ms, context_json
+                 FROM alerts ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        // resolved, pairs, quiet, dedup key
+        let expected: [(Option<i64>, bool, bool, Option<&str>); 15] = [
+            (Some(200), true, false, Some("r|t1|down")),
+            (None, true, false, Some("r|t1|down")),
+            (Some(210), false, false, Some("r|t1|latency")),
+            (None, false, false, Some("r|t1|latency")),
+            (None, false, false, Some("r|t1|latency")),
+            (Some(240), false, false, Some("r|t1|hop")),
+            (Some(250), false, false, Some("r|t1|path")),
+            (Some(60), true, false, Some("r|t1|down")),
+            (None, true, true, Some("cpu")),
+            (None, true, true, Some("net|app-1|Outbound")),
+            (Some(320), false, false, Some("pkg|winget:git|updated")),
+            (
+                Some(330),
+                false,
+                false,
+                Some("builtin:events:install_failed:7"),
+            ),
+            (Some(340), false, false, None),
+            (Some(350), false, false, None),
+            (Some(360), false, false, None),
+        ];
+        for (n, (row, expected)) in upgraded.iter().zip(&expected).enumerate() {
+            let context: Option<serde_json::Value> = row
+                .5
+                .as_deref()
+                .and_then(|json| serde_json::from_str(json).ok());
+            let key = context
+                .as_ref()
+                .and_then(|json| json["context"]["dedup_key"].as_str());
+            assert_eq!((row.0, row.1, row.2, key), *expected, "alert {}", n + 1);
+            if key.is_some() {
+                assert_eq!(
+                    context.expect("context")["notifications_suppressed"],
+                    serde_json::Value::Bool(true)
+                );
+            }
+            assert_eq!((row.3, row.4), (rows[n].4, rows[n].5), "alert {}", n + 1);
+        }
+        assert_eq!(upgraded[12].5.as_deref(), Some("{broken"));
+        let left_over: i64 = conn
+            .query_row("SELECT COUNT(*) FROM temp.sqlite_master", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(left_over, 0, "the migration drops its working tables");
     }
 
     #[test]

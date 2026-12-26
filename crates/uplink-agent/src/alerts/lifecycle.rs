@@ -2,18 +2,22 @@
 //! persisted `alerts` rows plus `Action`s to dispatch, applying dedup,
 //! cooldown and quiet hours.
 //!
+//! ## State
+//!
+//! Kept per `dedup_key`, which names the rule, the thing it watches and the
+//! condition (see `engine`'s module docs), so conditions of one target never
+//! share a cooldown or an open alert. [`OpenAlert`] ties the state to its
+//! saved row; it exists only for a transition with
+//! `pairs_with_resolve == true`, between its `Fired` and its `Resolved`, and
+//! is rebuilt from the unresolved rows at start.
+//!
 //! ## Dedup
 //!
-//! A `Transition` with `pairs_with_resolve == true` (e.g. `MetricThreshold`,
-//! `EndpointDown`/`EndpointRecovered`) whose context is already "open" (a
-//! prior `Fired` with no intervening `Resolved`) is dropped - the alert
-//! engine itself is what decided not to emit a duplicate `Fired` in the
-//! common case (see `engine`'s state machine), but this is a second,
-//! independent guard against re-firing an already-open alert regardless of
-//! how the transition was produced. Fire-only transitions
-//! (`pairs_with_resolve == false`, e.g. install events) are never "open", so
-//! this guard never applies to them - every occurrence is a genuinely new
-//! event, gated only by cooldown below.
+//! A paired `Fired` whose context is already open is dropped - the engine
+//! normally never emits one (see its state machine), but after a restart a
+//! continuing problem is reported again. Fire-only transitions
+//! (`pairs_with_resolve == false`, e.g. install events) are never open:
+//! every occurrence is a genuinely new event, gated only by cooldown below.
 //!
 //! ## Cooldown
 //!
@@ -35,15 +39,21 @@
 //!
 //! ## Acknowledgement and snooze
 //!
-//! Per `dedup_key`, like quiet hours they suppress dispatch only. An
-//! acknowledgement lasts until the context resolves; a snooze lasts until its
-//! deadline, compared with each transition's timestamp so expiry needs no
-//! timer.
+//! Like quiet hours they suppress dispatch only. An acknowledgement belongs
+//! to one open alert and ends with it; acknowledging a fire-only alert marks
+//! its row and mutes nothing. A snooze belongs to the `dedup_key` and lasts
+//! until its deadline, compared with each transition's timestamp so expiry
+//! needs no timer.
+//!
+//! ## Failed saves
+//!
+//! A transition whose row could not be written is kept and applied again at
+//! the next input, because most conditions are reported only once.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use uplink_core::action::Action;
 use uplink_proto::alerts::{AlertContext, QuietHours, Rule, Severity};
 use uplink_proto::query::UnixMs;
@@ -51,6 +61,9 @@ use uplink_proto::query::UnixMs;
 use crate::alerts::engine::{Transition, TransitionKind};
 use crate::alerts::local_clock::LocalClock;
 use crate::alerts::persistence::{AlertsPersistence, PersistenceError};
+
+/// Transitions kept for another attempt while the store refuses writes.
+const MAX_UNSAVED: usize = 512;
 
 /// What a lifecycle transition means for notifiers/audit, once dedup,
 /// cooldown and quiet hours have already been applied.
@@ -68,21 +81,29 @@ pub struct AlertEvent {
 
 /// Result of running one `Transition` through [`LifecycleManager::apply`].
 /// The alert row named by `event.alert_id` was always written; `actions` is
-/// empty exactly when quiet hours suppressed dispatch.
+/// empty exactly when the notification was suppressed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LifecycleOutcome {
     pub event: AlertEvent,
     pub actions: Vec<Action>,
 }
 
+/// A saved alert whose condition has not reported its end yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenAlert {
+    pub alert_id: i64,
+    pub rule_id: String,
+    pub dedup_key: String,
+    pub details: BTreeMap<String, String>,
+    pub acknowledged: bool,
+    /// Its end is recorded but not notified.
+    pub clear_quietly: bool,
+}
+
 #[derive(Debug, Default, Clone)]
 struct ContextState {
-    /// `true` only for `pairs_with_resolve` transitions between their
-    /// `Fired` and matching `Resolved`.
-    open: bool,
-    alert_id: Option<i64>,
+    open: Option<OpenAlert>,
     last_fired_unix_ms: Option<UnixMs>,
-    acknowledged: bool,
     snoozed_until_unix_ms: Option<UnixMs>,
 }
 
@@ -94,6 +115,8 @@ pub struct LifecycleManager<P> {
     quiet_hours: RwLock<QuietHours>,
     clock: Arc<LocalClock>,
     contexts: RwLock<HashMap<String, ContextState>>,
+    /// Oldest first.
+    unsaved: Mutex<Vec<Transition>>,
 }
 
 impl<P: AlertsPersistence> LifecycleManager<P> {
@@ -103,6 +126,7 @@ impl<P: AlertsPersistence> LifecycleManager<P> {
             quiet_hours: RwLock::new(quiet_hours),
             clock,
             contexts: RwLock::new(HashMap::new()),
+            unsaved: Mutex::new(Vec::new()),
         }
     }
 
@@ -114,13 +138,18 @@ impl<P: AlertsPersistence> LifecycleManager<P> {
         *self.quiet_hours.read()
     }
 
-    /// Stops notifications for `dedup_key` until it resolves.
-    pub fn acknowledge(&self, dedup_key: &str) {
-        self.contexts
+    /// Stops notifications for `alert_id` until it clears. Does nothing
+    /// unless it is the open alert of `dedup_key`.
+    pub fn acknowledge(&self, alert_id: i64, dedup_key: &str) {
+        if let Some(open) = self
+            .contexts
             .write()
-            .entry(dedup_key.to_string())
-            .or_default()
-            .acknowledged = true;
+            .get_mut(dedup_key)
+            .and_then(|state| state.open.as_mut())
+            .filter(|open| open.alert_id == alert_id)
+        {
+            open.acknowledged = true;
+        }
     }
 
     /// Stops notifications for `dedup_key` before `until_unix_ms`; `None`
@@ -133,19 +162,81 @@ impl<P: AlertsPersistence> LifecycleManager<P> {
             .snoozed_until_unix_ms = until_unix_ms;
     }
 
-    /// Quiet hours, an acknowledgement or an unexpired snooze.
-    fn suppressed(&self, dedup_key: &str, ts_unix_ms: UnixMs) -> bool {
-        let muted = self.contexts.read().get(dedup_key).is_some_and(|state| {
-            state.acknowledged
-                || state
-                    .snoozed_until_unix_ms
-                    .is_some_and(|until| ts_unix_ms < until)
-        });
-        muted
-            || self
-                .quiet_hours
-                .read()
-                .contains(self.clock.minute_of_day(ts_unix_ms))
+    /// Takes over an alert left open by an earlier run, returning the one it
+    /// replaces as the open alert of its context.
+    pub fn restore_open(&self, alert: OpenAlert) -> Option<OpenAlert> {
+        self.contexts
+            .write()
+            .entry(alert.dedup_key.clone())
+            .or_default()
+            .open
+            .replace(alert)
+    }
+
+    /// Takes over when `dedup_key` last fired, so a restart does not end its
+    /// cooldown early.
+    pub fn restore_last_fired(&self, dedup_key: &str, fired_unix_ms: UnixMs) {
+        let mut contexts = self.contexts.write();
+        let state = contexts.entry(dedup_key.to_string()).or_default();
+        state.last_fired_unix_ms = state.last_fired_unix_ms.max(Some(fired_unix_ms));
+    }
+
+    pub fn open_alerts(&self) -> Vec<OpenAlert> {
+        self.contexts
+            .read()
+            .values()
+            .filter_map(|state| state.open.clone())
+            .collect()
+    }
+
+    /// Closes `alerts` without notifying anyone.
+    pub async fn close(
+        &self,
+        alerts: &[OpenAlert],
+        ts_unix_ms: UnixMs,
+    ) -> Result<(), PersistenceError> {
+        let ids: Vec<i64> = alerts.iter().map(|alert| alert.alert_id).collect();
+        self.persistence
+            .record_many_resolved(&ids, ts_unix_ms)
+            .await?;
+        let mut contexts = self.contexts.write();
+        for alert in alerts {
+            if let Some(state) = contexts.get_mut(&alert.dedup_key) {
+                state.open = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Keeps a transition whose row could not be saved for another attempt.
+    pub fn keep_unsaved(&self, transition: Transition) {
+        let mut unsaved = self.unsaved.lock();
+        if unsaved.len() < MAX_UNSAVED {
+            unsaved.push(transition);
+        }
+    }
+
+    pub fn take_unsaved(&self) -> Vec<Transition> {
+        std::mem::take(&mut *self.unsaved.lock())
+    }
+
+    /// Drops the unsaved transitions `keep` refuses.
+    pub fn retain_unsaved(&self, keep: impl FnMut(&Transition) -> bool) {
+        self.unsaved.lock().retain(keep);
+    }
+
+    fn snoozed(&self, dedup_key: &str, ts_unix_ms: UnixMs) -> bool {
+        self.contexts
+            .read()
+            .get(dedup_key)
+            .and_then(|state| state.snoozed_until_unix_ms)
+            .is_some_and(|until| ts_unix_ms < until)
+    }
+
+    fn in_quiet_hours(&self, ts_unix_ms: UnixMs) -> bool {
+        self.quiet_hours
+            .read()
+            .contains(self.clock.minute_of_day(ts_unix_ms))
     }
 
     pub async fn apply(
@@ -168,7 +259,7 @@ impl<P: AlertsPersistence> LifecycleManager<P> {
         {
             let contexts = self.contexts.read();
             if let Some(state) = contexts.get(&key) {
-                if transition.pairs_with_resolve && state.open {
+                if transition.pairs_with_resolve && state.open.is_some() {
                     return Ok(None); // dedup: already firing.
                 }
                 if let Some(last) = state.last_fired_unix_ms {
@@ -179,7 +270,8 @@ impl<P: AlertsPersistence> LifecycleManager<P> {
             }
         }
 
-        let suppressed = self.suppressed(&key, transition.ts_unix_ms);
+        let suppressed =
+            self.snoozed(&key, transition.ts_unix_ms) || self.in_quiet_hours(transition.ts_unix_ms);
         let context = AlertContext {
             summary: transition.summary.clone(),
             dedup_key: key.clone(),
@@ -193,15 +285,24 @@ impl<P: AlertsPersistence> LifecycleManager<P> {
                 &context,
                 transition.ts_unix_ms,
                 suppressed,
+                transition.pairs_with_resolve,
             )
             .await?;
 
         {
             let mut contexts = self.contexts.write();
-            let state = contexts.entry(key).or_default();
-            state.open = transition.pairs_with_resolve;
-            state.alert_id = Some(alert_id);
+            let state = contexts.entry(key.clone()).or_default();
             state.last_fired_unix_ms = Some(transition.ts_unix_ms);
+            if transition.pairs_with_resolve {
+                state.open = Some(OpenAlert {
+                    alert_id,
+                    rule_id: rule.id.clone(),
+                    dedup_key: key,
+                    details: transition.details.clone(),
+                    acknowledged: false,
+                    clear_quietly: false,
+                });
+            }
         }
 
         let event = AlertEvent {
@@ -224,29 +325,33 @@ impl<P: AlertsPersistence> LifecycleManager<P> {
         transition: Transition,
     ) -> Result<Option<LifecycleOutcome>, PersistenceError> {
         let key = transition.dedup_key.clone();
-        let alert_id = {
-            let contexts = self.contexts.read();
-            match contexts.get(&key) {
-                Some(state) if state.open => state.alert_id,
-                _ => None,
-            }
-        };
-        let Some(alert_id) = alert_id else {
+        let open = self
+            .contexts
+            .read()
+            .get(&key)
+            .and_then(|state| state.open.clone());
+        let Some(open) = open else {
             return Ok(None); // Nothing open for this context - dedup.
         };
 
-        let suppressed = self.suppressed(&key, transition.ts_unix_ms);
         self.persistence
-            .record_resolved(alert_id, transition.ts_unix_ms)
+            .record_resolved(open.alert_id, transition.ts_unix_ms)
             .await?;
 
-        if let Some(state) = self.contexts.write().get_mut(&key) {
-            state.open = false;
-            state.acknowledged = false;
-        }
+        // Read again: it may have been acknowledged during the write.
+        let open = self
+            .contexts
+            .write()
+            .get_mut(&key)
+            .and_then(|state| state.open.take())
+            .unwrap_or(open);
+        let suppressed = open.acknowledged
+            || open.clear_quietly
+            || self.snoozed(&key, transition.ts_unix_ms)
+            || self.in_quiet_hours(transition.ts_unix_ms);
 
         let event = AlertEvent {
-            alert_id,
+            alert_id: open.alert_id,
             rule_id: rule.id.clone(),
             rule_name: rule.name.clone(),
             severity: rule.severity,
@@ -442,33 +547,106 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn acknowledged_contexts_stop_notifying_until_they_resolve() {
+    async fn an_acknowledged_open_alert_stays_silent_until_it_clears() {
+        let persistence = Arc::new(InMemoryPersistence::default());
+        let manager = manager(persistence.clone());
+        let rule = rule(0);
+
+        let first = manager.apply(&rule, fired(0)).await.unwrap().unwrap();
+        assert!(!first.actions.is_empty());
+        manager.acknowledge(first.event.alert_id, "r1");
+        let cleared = manager
+            .apply(&rule, resolved(1_000))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            cleared.actions.is_empty(),
+            "an acknowledged alert does not notify when it clears"
+        );
+        manager.acknowledge(first.event.alert_id, "r1");
+        let next = manager.apply(&rule, fired(2_000)).await.unwrap().unwrap();
+        assert!(
+            !next.actions.is_empty(),
+            "the acknowledgement ended with its alert"
+        );
+        let cleared = manager
+            .apply(&rule, resolved(3_000))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!cleared.actions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn acknowledging_a_one_off_alert_does_not_mute_the_next() {
         let persistence = Arc::new(InMemoryPersistence::default());
         let manager = manager(persistence.clone());
         let rule = rule(0);
 
         let first = manager.apply(&rule, fire_only(0)).await.unwrap().unwrap();
-        assert!(!first.actions.is_empty());
-        manager.acknowledge("r1");
-        let repeat = manager
+        manager.acknowledge(first.event.alert_id, "r1");
+        let second = manager
             .apply(&rule, fire_only(1_000))
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            repeat.actions.is_empty(),
-            "an acknowledged context must not notify again"
-        );
-        assert!(persistence.alerts()[1].notifications_suppressed);
+        assert!(!second.actions.is_empty());
+        assert!(!persistence.alerts()[1].notifications_suppressed);
+    }
 
-        let paired = manager.apply(&rule, fired(2_000)).await.unwrap().unwrap();
-        assert!(paired.actions.is_empty());
-        manager.apply(&rule, resolved(3_000)).await.unwrap();
-        let after_resolve = manager.apply(&rule, fired(4_000)).await.unwrap().unwrap();
-        assert!(
-            !after_resolve.actions.is_empty(),
-            "resolving clears the acknowledgement"
-        );
+    #[tokio::test]
+    async fn a_one_off_alert_never_touches_the_open_alert_of_its_context() {
+        let persistence = Arc::new(InMemoryPersistence::default());
+        let manager = manager(persistence.clone());
+        let rule = rule(0);
+
+        let open = manager.apply(&rule, fired(0)).await.unwrap().unwrap();
+        manager.apply(&rule, fire_only(1_000)).await.unwrap();
+        let cleared = manager
+            .apply(&rule, resolved(2_000))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared.event.alert_id, open.event.alert_id);
+        assert_eq!(persistence.alerts()[0].resolved_unix_ms, Some(2_000));
+        assert_eq!(persistence.alerts()[1].resolved_unix_ms, None);
+    }
+
+    #[tokio::test]
+    async fn a_restored_alert_blocks_its_repeat_and_clears_quietly_when_told_to() {
+        let restored = |alert_id: i64, clear_quietly: bool| OpenAlert {
+            alert_id,
+            rule_id: "r1".into(),
+            dedup_key: "r1".into(),
+            details: BTreeMap::new(),
+            acknowledged: false,
+            clear_quietly,
+        };
+        for clear_quietly in [false, true] {
+            let manager = manager(Arc::new(InMemoryPersistence::default()));
+            let rule = rule(0);
+            assert_eq!(manager.restore_open(restored(7, false)), None);
+            let replaced = manager.restore_open(restored(8, clear_quietly));
+            assert_eq!(replaced.map(|alert| alert.alert_id), Some(7));
+
+            assert!(manager.apply(&rule, fired(0)).await.unwrap().is_none());
+            let cleared = manager.apply(&rule, resolved(1)).await.unwrap().unwrap();
+            assert_eq!(cleared.event.alert_id, 8);
+            assert_eq!(cleared.actions.is_empty(), clear_quietly);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restored_cooldown_still_holds_back_a_repeat() {
+        let manager = manager(Arc::new(InMemoryPersistence::default()));
+        let rule = rule(300);
+        manager.restore_last_fired("r1", 10_000);
+        manager.restore_last_fired("r1", 5_000);
+        let early = manager.apply(&rule, fire_only(309_999)).await.unwrap();
+        assert!(early.is_none());
+        let late = manager.apply(&rule, fire_only(310_000)).await.unwrap();
+        assert!(late.is_some());
     }
 
     #[tokio::test]
