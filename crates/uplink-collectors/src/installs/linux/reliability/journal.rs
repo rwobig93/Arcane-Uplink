@@ -243,11 +243,41 @@ impl JournalReliability {
     }
 }
 
+/// Whether systemd-coredump wrote the entry. Any process may send its
+/// message id, but only the system manager places a process in this unit.
+/// The user id varies: systemd-coredump drops to the crashed user's.
+fn from_coredump(entry: &JournalEntry) -> bool {
+    entry
+        .field("_SYSTEMD_UNIT")
+        .is_some_and(|unit| unit.starts_with("systemd-coredump@") && unit.ends_with(".service"))
+}
+
+/// Whether the service manager responsible for the named unit wrote the
+/// entry: PID 1 for system units (systemd-oomd's kills are logged by the
+/// manager too), a user's own `systemd --user` for that user's units.
+fn from_manager(entry: &JournalEntry) -> bool {
+    if entry.field("USER_UNIT").is_none() {
+        return entry.field("_PID").as_deref() == Some("1");
+    }
+    entry.field("UNIT").is_none()
+        && entry.field("_SYSTEMD_USER_UNIT").as_deref() == Some("init.scope")
+        && entry
+            .field("_UID")
+            .is_some_and(|uid| entry.field("_SYSTEMD_UNIT") == Some(format!("user@{uid}.service")))
+}
+
 fn classify(entry: &JournalEntry) -> Option<JournalRecord> {
     if entry.is_kernel() {
         return classify_kernel(entry);
     }
     let id = entry.field("MESSAGE_ID")?;
+    let trusted = match id.as_str() {
+        message_id::COREDUMP => from_coredump(entry),
+        _ => from_manager(entry),
+    };
+    if !trusted {
+        return None;
+    }
     match id.as_str() {
         message_id::COREDUMP => coredump(entry).map(JournalRecord::Event),
         message_id::UNIT_FAILURE_RESULT => unit_failure(entry).map(JournalRecord::Event),
@@ -372,6 +402,10 @@ fn mark_user_unit(entry: &JournalEntry, event: &mut ReliabilityEvent) {
 }
 
 fn classify_kernel(entry: &JournalEntry) -> Option<JournalRecord> {
+    // Root can write to the kernel log, but not as the kernel's facility.
+    if entry.field("SYSLOG_FACILITY").is_some_and(|f| f != "0") {
+        return None;
+    }
     let message = entry.field("MESSAGE")?;
     let line = message.lines().next().unwrap_or_default().trim();
     if let Some(kill) = OomKill::parse(line) {
@@ -561,15 +595,17 @@ mod tests {
 
     #[test]
     fn oomd_kills_keep_the_owner_of_user_units_only() {
-        let line = |unit_field: &str| {
+        let line = |sender: &str, unit_field: &str| {
             format!(
-                r#"{{"__CURSOR":"c","__REALTIME_TIMESTAMP":"1765000000000000","_UID":"1000","MESSAGE_ID":"{}","{unit_field}":"app.service"}}"#,
+                r#"{{"__CURSOR":"c","__REALTIME_TIMESTAMP":"1765000000000000",{sender},"MESSAGE_ID":"{}","{unit_field}":"app.service"}}"#,
                 message_id::UNIT_OOMD_KILL
             )
         };
-        let user = JournalReliability::parse_line(&line("USER_UNIT")).unwrap();
+        let user_manager = r#""_PID":"1310","_UID":"1000","_SYSTEMD_UNIT":"user@1000.service","_SYSTEMD_USER_UNIT":"init.scope""#;
+        let user = JournalReliability::parse_line(&line(user_manager, "USER_UNIT")).unwrap();
         assert_eq!(user.details["User id"], "1000");
-        let system = JournalReliability::parse_line(&line("UNIT")).unwrap();
+        let pid1 = r#""_PID":"1","_UID":"0""#;
+        let system = JournalReliability::parse_line(&line(pid1, "UNIT")).unwrap();
         assert!(!system.details.contains_key("User id"));
     }
 
@@ -637,6 +673,37 @@ mod tests {
         let batch = JournalReliability::parse_batch(&fixture("unrelated.jsonl"));
         assert!(batch.events.is_empty());
         assert!(batch.cursor.is_some());
+    }
+
+    #[test]
+    fn records_from_the_wrong_sender_are_ignored() {
+        // A user's own program, and a user service posing as the manager or
+        // as systemd-coredump.
+        let program = r#""_PID":"4000","_UID":"1000","_COMM":"systemd-coredum","_SYSTEMD_UNIT":"user@1000.service","_SYSTEMD_USER_UNIT":"app.service""#;
+        let service = r#""_PID":"900","_UID":"0","_SYSTEMD_UNIT":"evil.service""#;
+        let user_coredump = r#""_PID":"4001","_UID":"1000","_SYSTEMD_UNIT":"user@1000.service","_SYSTEMD_USER_UNIT":"systemd-coredump@1.service""#;
+        let user_manager = r#""_PID":"1310","_UID":"1000","_SYSTEMD_UNIT":"user@1000.service","_SYSTEMD_USER_UNIT":"init.scope""#;
+        let forged = |sender: &str, id: &str, field: &str| {
+            format!(
+                r#"{{"__CURSOR":"c","__REALTIME_TIMESTAMP":"1765000000000000","_TRANSPORT":"journal",{sender},"MESSAGE_ID":"{id}","{field}":"sshd.service"}}"#
+            )
+        };
+        let unit_ids = [message_id::UNIT_FAILURE_RESULT, message_id::UNIT_OOMD_KILL];
+        for sender in [program, service, user_coredump] {
+            for field in ["UNIT", "USER_UNIT"] {
+                for id in unit_ids.into_iter().chain([message_id::COREDUMP]) {
+                    let line = forged(sender, id, field);
+                    assert_eq!(JournalReliability::parse_line(&line), None, "{line}");
+                }
+            }
+        }
+        // A user manager may not speak for system units.
+        for id in unit_ids {
+            let line = forged(user_manager, id, "UNIT");
+            assert_eq!(JournalReliability::parse_line(&line), None, "{line}");
+        }
+        let kmsg = r#"{"__CURSOR":"c","__REALTIME_TIMESTAMP":"1765000000000000","_TRANSPORT":"kernel","SYSLOG_FACILITY":"1","MESSAGE":"Out of memory: Killed process 1 (fake)"}"#;
+        assert_eq!(JournalReliability::parse_line(kmsg), None);
     }
 
     #[test]
