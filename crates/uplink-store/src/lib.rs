@@ -26,6 +26,7 @@ mod store;
 #[cfg(test)]
 mod test_support;
 mod timeutil;
+mod upgrade_copy;
 pub mod writer;
 
 mod pool;

@@ -17,6 +17,7 @@ use crate::repos::probes::ProbesRepo;
 use crate::repos::process_usage::ProcessUsageRepo;
 use crate::repos::settings::SettingsRepo;
 use crate::schema::open_writer_connection;
+use crate::upgrade_copy::UpgradeCopy;
 use crate::writer::StoreWriter;
 
 /// SQLite-backed (WAL mode) storage for every pillar's collector data.
@@ -65,10 +66,11 @@ impl Store {
         Self::start(config, conn)
     }
 
-    /// [`Self::open`], running `compactor` once migrations are applied and
-    /// before any reader or write job touches the database. The compaction's
-    /// own result is handed back separately: a store it skipped or failed to
-    /// compact still opens.
+    /// [`Self::open`], keeping a copy of a database that is about to be
+    /// migrated (see [`UpgradeCopy`]) and running `compactor` once migrations
+    /// are applied and before any reader or write job touches the database.
+    /// The compaction's own result is handed back separately: a store it
+    /// skipped or failed to compact still opens.
     pub async fn open_with_compaction(
         config: StoreConfig,
         compactor: &Compactor,
@@ -76,6 +78,9 @@ impl Store {
         if let Some(parent) = config.db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        UpgradeCopy::new(&config.db_path, compactor.free_space())
+            .keep()
+            .await;
         let conn = open_writer_connection(&config.db_path)?;
         let compactor = compactor.clone();
         let db_path = config.db_path.clone();

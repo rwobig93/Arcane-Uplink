@@ -118,6 +118,10 @@ impl Compactor {
         }
     }
 
+    pub(crate) fn free_space(&self) -> &FreeSpace {
+        &self.free_space
+    }
+
     /// Replaces the file size limit; `None` compacts any size.
     pub fn with_max_file_bytes(mut self, limit: Option<u64>) -> Self {
         self.max_file_bytes = limit;
