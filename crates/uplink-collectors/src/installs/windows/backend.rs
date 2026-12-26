@@ -554,7 +554,11 @@ impl PillarBackend for Inner {
 /// receiver.
 async fn forward_events(mut from: broadcast::Receiver<Event>, to: mpsc::Sender<Event>) {
     loop {
-        match from.recv().await {
+        let received = tokio::select! {
+            received = from.recv() => received,
+            () = to.closed() => break,
+        };
+        match received {
             Ok(event) => {
                 if to.send(event).await.is_err() {
                     break;
@@ -705,6 +709,25 @@ mod tests {
         assert!(to.recv().await.is_some());
         drop(events_tx);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forwarders_of_quiet_channels_end_with_their_subscribers() {
+        let (events_tx, _) = broadcast::channel::<Event>(2);
+        for _ in 0..1000 {
+            let (to_tx, to) = mpsc::channel(1);
+            tokio::spawn(forward_events(events_tx.subscribe(), to_tx));
+            drop(to);
+        }
+
+        let metrics = tokio::runtime::Handle::current().metrics();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while metrics.num_alive_tasks() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("every forwarder ends");
     }
 
     struct FixedSource {

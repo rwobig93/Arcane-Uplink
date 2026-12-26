@@ -7,11 +7,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use uplink_proto::transport::{Endpoint, PlatformTransport, Transport, TransportOptions};
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fatal_bind_error_is_logged_even_when_stderr_is_discarded() {
-    let endpoint = Endpoint::unique("fatal-startup-log-test");
+#[test]
+fn fatal_bind_error_is_logged_even_when_stderr_is_discarded() {
     let log_dir = std::env::temp_dir().join(format!(
         "uplink-agent-fatal-log-test-{}",
         std::process::id()
@@ -24,21 +21,16 @@ async fn fatal_bind_error_is_logged_even_when_stderr_is_discarded() {
     let _ = std::fs::remove_dir_all(&data_dir);
     std::fs::create_dir_all(&log_dir).expect("create log dir");
 
-    // Occupy the endpoint first so the agent's own bind deterministically
-    // fails (Windows named pipes are bound with FILE_FLAG_FIRST_PIPE_INSTANCE
-    // and Unix sockets are exclusive-create), the same failure mode as two
-    // agents racing for one endpoint or a stale listener left behind.
-    let transport = PlatformTransport::new(TransportOptions::default());
-    let _listener = transport
-        .bind(&endpoint)
-        .expect("test harness must win the bind race");
+    // No pipe or socket can be created under this name. A name that is merely
+    // taken is retried, so it would not end the start.
+    let endpoint = data_dir.join("missing").join("agent.sock");
 
     // Started exactly like the perf harness starts it hidden: stdout/stderr
     // both discarded, nothing to see the eprintln! on.
     let status = Command::new(env!("CARGO_BIN_EXE_uplink-agent"))
         .arg("console")
         .arg("--endpoint")
-        .arg(endpoint.as_os_str())
+        .arg(&endpoint)
         .arg("--data-dir")
         .arg(&data_dir)
         .arg("--log-dir")
@@ -50,11 +42,11 @@ async fn fatal_bind_error_is_logged_even_when_stderr_is_discarded() {
         .expect("spawn uplink-agent");
     assert!(
         !status.success(),
-        "agent must fail to start when the endpoint is already bound"
+        "agent must fail to start when the endpoint cannot be created"
     );
 
     // Give the non-blocking file writer a moment to flush before reading.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::thread::sleep(Duration::from_millis(300));
 
     let log_contents = read_all_logs(&log_dir);
     assert!(

@@ -175,13 +175,19 @@ pub trait Listener: Send + 'static {
 
 /// Binds agent endpoints and connects client endpoints for one OS backend.
 #[async_trait]
-pub trait Transport: Send + Sync + 'static {
+pub trait Transport: Clone + Send + Sync + 'static {
     type Listener: Listener;
     type ClientStream: AsyncRead + AsyncWrite + Send + Unpin + 'static;
 
     /// Creates the endpoint with its OS access controls applied. Must be
     /// called inside a tokio runtime.
     fn bind(&self, endpoint: &Endpoint) -> io::Result<Self::Listener>;
+
+    /// Whether [`Self::bind`] failed because another process holds the
+    /// endpoint name, so that a later attempt can succeed.
+    fn name_taken(&self, _error: &io::Error) -> bool {
+        false
+    }
 
     /// Connects to the endpoint and verifies the server's identity against
     /// [`TransportOptions::server_trust`] before returning.

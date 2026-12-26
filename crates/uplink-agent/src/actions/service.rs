@@ -6,7 +6,8 @@
 //! registry must admit the job (`Busy` otherwise). A refusal after a
 //! successful decode is stored as a finished `Failed` job, so the submitter
 //! (or the holder of its watch token) reads the reason the same way it reads
-//! a result. An admitted job is audited at start (`Change` only) and end,
+//! a result. An admitted job is spawned at once, so a caller that disconnects
+//! cannot strand it; it is audited at start (`Change` only) and end,
 //! reported as an event at end, and the reply waits briefly so quick actions
 //! come back finished.
 
@@ -251,22 +252,16 @@ impl ActionsService {
         };
         tracing::info!(peer = %ctx.peer, kind = ?command.kind(), job = %started.id, "entity action started");
         let id = started.id.clone();
-        if class == ActClass::Change {
-            let running = JobView {
-                id: id.clone(),
-                kind: command.kind(),
-                state: JobState::Running,
-                progress: None,
-                started_at_ms: started.started_at_ms,
-                finished_at_ms: None,
-            };
-            self.inner
-                .audit
-                .record(AuditRecord::of(&command, &caller, &running, now))
-                .await;
-        }
         let mut finished = started.finished.clone();
-        tokio::spawn(Arc::clone(&self.inner).run_job(command, caller, started.id, started.cancel));
+        // No await between admission and this spawn: a dropped handler would
+        // otherwise leave the job running forever.
+        tokio::spawn(Arc::clone(&self.inner).run_job(
+            command,
+            caller,
+            started.id,
+            started.started_at_ms,
+            started.cancel,
+        ));
         let _ = tokio::time::timeout(self.inner.first_reply_wait, finished.wait_for(|done| *done))
             .await;
         self.inner
@@ -295,8 +290,22 @@ impl Inner {
         command: ActCommand,
         caller: CallerFacts,
         id: JobId,
+        started_at_ms: i64,
         cancel: CancellationToken,
     ) {
+        if command.class() == ActClass::Change {
+            let running = JobView {
+                id: id.clone(),
+                kind: command.kind(),
+                state: JobState::Running,
+                progress: None,
+                started_at_ms,
+                finished_at_ms: None,
+            };
+            self.audit
+                .record(AuditRecord::of(&command, &caller, &running, started_at_ms))
+                .await;
+        }
         let registry = Arc::clone(&self.registry);
         let progress_id = id.clone();
         let progress = ProgressSink::new(move |progress| registry.progress(&progress_id, progress));

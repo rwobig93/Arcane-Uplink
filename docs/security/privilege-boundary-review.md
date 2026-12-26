@@ -883,7 +883,11 @@ Each item below was reviewed and holds as designed.
   `is_well_formed_sid` (`policy.rs:66`).
 - **Remote clients and squatting.** `reject_remote_clients(true)` and `first_pipe_instance` on bind,
   with a replacement instance created before the current one is released so the name never
-  disappears (`transport/windows.rs:448`, `:488`, `:523`).
+  disappears (`transport/windows.rs:448`, `:488`, `:523`). A user who creates the name before the
+  agent cannot impersonate it (clients check the owner) and cannot stop it: the agent starts its
+  collectors, retries the bind with backoff using the same flags and DACL, and reports the taken name
+  as the health of its `ipc` entry (`crates/uplink-agent/src/host.rs`). Apps cannot connect while the
+  name is held. The pipe name is unprotected by prefix, so the squat itself remains possible.
 - **Windows peer identity.** Impersonation is held only long enough to open the thread token, with
   `OpenAsSelf=true` (anonymous-level clients fail), and a revert guard that aborts the process if
   `RevertToSelf` fails (`transport/windows.rs:78`, `:175`).

@@ -16,11 +16,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
+use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use uplink_core::collector::{Collector, CollectorRegistry, CollectorRestart, PrivilegeMode};
+use uplink_core::collector::{
+    Collector, CollectorError, CollectorHealth, CollectorRegistry, CollectorRestart, PrivilegeMode,
+    RestartBackoff,
+};
 use uplink_proto::transport::{Endpoint, Transport};
 
 use crate::agent_pillar::{
@@ -143,6 +147,7 @@ impl AgentHostBuilder {
         }
         Ok(AgentHost {
             state,
+            privilege_mode: self.privilege_mode,
             server: AgentServer::new(dispatcher, self.session),
         })
     }
@@ -150,6 +155,7 @@ impl AgentHostBuilder {
 
 pub struct AgentHost {
     state: Arc<AgentState>,
+    privilege_mode: PrivilegeMode,
     server: AgentServer,
 }
 
@@ -181,35 +187,140 @@ impl AgentHost {
 
     /// Binds the endpoint, starts all collectors and begins serving. A
     /// collector that fails to start is logged, reported via its health and
-    /// restarted with backoff; it does not stop the agent.
+    /// restarted with backoff; it does not stop the agent. Nor does another
+    /// process holding the endpoint name: the bind is retried with backoff and
+    /// reported as the health of an `ipc` entry until it succeeds. Any other
+    /// bind failure is returned.
     pub async fn start<T: Transport>(
         self,
         transport: &T,
         endpoint: &Endpoint,
     ) -> anyhow::Result<RunningAgent> {
-        let listener = transport
-            .bind(endpoint)
-            .with_context(|| format!("binding ipc endpoint {endpoint}"))?;
+        let (listener, pending) = match transport.bind(endpoint) {
+            Ok(listener) => (Some(listener), None),
+            Err(err) if transport.name_taken(&err) => {
+                tracing::warn!(%endpoint, %err, "ipc endpoint is taken; retrying with backoff");
+                let health = Arc::new(ListenerHealth::taken(self.privilege_mode));
+                self.state.registry().register(health.clone());
+                let pending = PendingBind {
+                    transport: transport.clone(),
+                    endpoint: endpoint.clone(),
+                    health,
+                };
+                (None, Some(pending))
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("binding ipc endpoint {endpoint}"))
+            }
+        };
         for err in self.state.registry().start_all().await {
             tracing::warn!(%err, "collector failed to start; retrying with backoff");
         }
         let watchdog = CollectorWatchdog::spawn(Arc::clone(self.state.registry()));
-        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let server = self.server;
+        let endpoint = endpoint.clone();
         let task = tokio::spawn(async move {
+            let listener = match (listener, pending) {
+                (Some(listener), _) => listener,
+                (None, Some(pending)) => tokio::select! {
+                    _ = &mut shutdown_rx => return,
+                    listener = pending.bound() => listener,
+                },
+                (None, None) => return,
+            };
+            tracing::info!(%endpoint, "agent ipc server listening");
             server
                 .serve(listener, async {
                     let _ = shutdown_rx.await;
                 })
                 .await;
         });
-        tracing::info!(%endpoint, "agent ipc server listening");
         Ok(RunningAgent {
             state: self.state,
             shutdown: shutdown_tx,
             task,
             watchdog,
         })
+    }
+}
+
+/// Reports an endpoint that is not bound yet alongside the collectors.
+struct ListenerHealth {
+    privilege_mode: PrivilegeMode,
+    problem: Mutex<Option<String>>,
+}
+
+impl ListenerHealth {
+    fn taken(privilege_mode: PrivilegeMode) -> Self {
+        Self {
+            privilege_mode,
+            problem: Mutex::new(Some(
+                "Apps cannot connect because another program is using the service's connection name"
+                    .into(),
+            )),
+        }
+    }
+
+    fn bound(&self) {
+        *self.problem.lock() = None;
+    }
+}
+
+#[async_trait::async_trait]
+impl Collector for ListenerHealth {
+    fn name(&self) -> &str {
+        "ipc"
+    }
+
+    fn privilege_mode(&self) -> PrivilegeMode {
+        self.privilege_mode
+    }
+
+    async fn start(&self) -> Result<(), CollectorError> {
+        Ok(())
+    }
+
+    async fn stop(&self) -> Result<(), CollectorError> {
+        Ok(())
+    }
+
+    fn health(&self) -> CollectorHealth {
+        match self.problem.lock().clone() {
+            Some(reason) => CollectorHealth::Unavailable { reason },
+            None => CollectorHealth::Healthy,
+        }
+    }
+}
+
+/// An endpoint whose name another process holds.
+struct PendingBind<T: Transport> {
+    transport: T,
+    endpoint: Endpoint,
+    health: Arc<ListenerHealth>,
+}
+
+impl<T: Transport> PendingBind<T> {
+    const FIRST_RETRY: Duration = Duration::from_secs(1);
+    const LONGEST_RETRY: Duration = Duration::from_secs(30);
+
+    /// Retries until the endpoint binds, with the same access controls as
+    /// the first attempt.
+    async fn bound(self) -> T::Listener {
+        let mut backoff =
+            RestartBackoff::new(Self::FIRST_RETRY, Self::LONGEST_RETRY, Self::LONGEST_RETRY);
+        loop {
+            tokio::time::sleep(backoff.next_delay()).await;
+            match self.transport.bind(&self.endpoint) {
+                Ok(listener) => {
+                    self.health.bound();
+                    return listener;
+                }
+                Err(err) => {
+                    tracing::debug!(endpoint = %self.endpoint, %err, "ipc endpoint still not bound");
+                }
+            }
+        }
     }
 }
 

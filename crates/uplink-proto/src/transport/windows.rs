@@ -16,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, PipeMode, ServerOptions};
 use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, LocalFree, ERROR_PIPE_BUSY, ERROR_SUCCESS, HANDLE, HLOCAL,
+    CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_SUCCESS, HANDLE, HLOCAL,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -484,12 +484,20 @@ pub struct NamedPipeListener {
 
 impl NamedPipeListener {
     /// Creates the first pipe instance with `FILE_FLAG_FIRST_PIPE_INSTANCE`,
-    /// so binding fails if any other process already owns the name.
+    /// so binding fails if any other process already owns the name, with
+    /// [`io::ErrorKind::AddrInUse`].
     pub fn bind(name: &OsStr) -> io::Result<Self> {
         let security = SecurityDescriptor::for_current_process()?;
         let pending = create_pipe_instance(name, &security, true).map_err(|err| {
+            let taken = [ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY]
+                .iter()
+                .any(|code| err.raw_os_error() == Some(code.0 as i32));
             io::Error::new(
-                err.kind(),
+                if taken {
+                    io::ErrorKind::AddrInUse
+                } else {
+                    err.kind()
+                },
                 format!(
                     "failed to create pipe {} (already in use by another process?): {err}",
                     name.to_string_lossy()
@@ -636,6 +644,10 @@ impl Transport for NamedPipeTransport {
         NamedPipeListener::bind(endpoint.as_os_str())
     }
 
+    fn name_taken(&self, error: &io::Error) -> bool {
+        error.kind() == io::ErrorKind::AddrInUse
+    }
+
     async fn connect(&self, endpoint: &Endpoint) -> io::Result<Self::ClientStream> {
         let deadline = Instant::now() + PIPE_BUSY_RETRY_WINDOW;
         let client = loop {
@@ -710,7 +722,8 @@ mod tests {
         assert_agent_dacl(&listener.live_dacl().unwrap(), &sid);
 
         // Squatting guard: a second "first instance" must fail.
-        assert!(NamedPipeListener::bind(endpoint.as_os_str()).is_err());
+        let err = NamedPipeListener::bind(endpoint.as_os_str()).err().unwrap();
+        assert!(NamedPipeTransport::default().name_taken(&err), "{err}");
     }
 
     #[tokio::test]

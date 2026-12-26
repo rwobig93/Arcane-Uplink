@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify, Semaphore};
 use uplink_core::entity_policy::{OsFlavor, PathEnv, ProcessFacts};
 use uplink_proto::actions::{
     ActCommand, ActOrigin, ActRequest, ActionErrorCode, Command, ConfigureCommand, DeletePaths,
@@ -506,4 +506,56 @@ async fn unsupported_actions_fail_before_running() {
     let refused = job(h.send(act(delete(&[r"D:\a"], false)), &admin()).await);
     assert_eq!(failure_code(&refused), ActionErrorCode::Unsupported);
     assert_eq!(h.executor.calls(), 0);
+}
+
+/// Holds the "started" row open until released.
+struct GatedAudit {
+    entered: Notify,
+    release: Semaphore,
+    records: RecordingAudit,
+}
+
+#[async_trait]
+impl ActionAudit for GatedAudit {
+    async fn record(&self, record: AuditRecord) {
+        if record.context["phase"] == "started" {
+            self.entered.notify_one();
+            self.release.acquire().await.unwrap().forget();
+        }
+        self.records.record(record).await;
+    }
+}
+
+#[tokio::test]
+async fn a_caller_that_leaves_during_the_start_audit_does_not_strand_the_job() {
+    let audit = Arc::new(GatedAudit {
+        entered: Notify::new(),
+        release: Semaphore::new(0),
+        records: RecordingAudit::default(),
+    });
+    let executor = Arc::new(FakeExecutor::quick());
+    let service = ActionsService::new(
+        Arc::clone(&executor) as _,
+        ActionPolicy::new(PathEnv::windows(r"C:\Windows"), OsFlavor::Windows),
+        Arc::clone(&audit) as _,
+    )
+    .with_identity(Arc::new(Names), Arc::new(HelperImage));
+    let ctx = admin();
+    let mut handler = Box::pin(service.handle(act(delete(&[r"D:\a"], false)), &ctx));
+    tokio::select! {
+        reply = &mut handler => panic!("replied before the start row: {reply:?}"),
+        () = audit.entered.notified() => {}
+    }
+    drop(handler);
+    audit.release.add_permits(1);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while audit.records.0.lock().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("start and end rows");
+    let phases: Vec<String> = audit.records.outcomes().into_iter().map(|o| o.0).collect();
+    assert_eq!(phases, ["started", "finished"]);
 }

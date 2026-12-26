@@ -107,6 +107,7 @@ impl PillarBackend for GeoIpCapabilityBackend {
         tokio::spawn(async move {
             loop {
                 let event = tokio::select! {
+                    () = tx.closed() => break,
                     event = upstream.recv() => {
                         let Some(mut event) = event else { break };
                         let current = geoip.borrow().clone();
@@ -205,6 +206,25 @@ mod tests {
 
         let mut events = backend.subscribe(Topic::Activity, &ctx).await.unwrap();
         assert_eq!(next_geoip(&mut events).await, GeoIpStatus::Unreadable);
+    }
+
+    #[tokio::test]
+    async fn unsubscribing_from_a_quiet_topic_leaves_no_tasks() {
+        let (_status, geoip) = watch::channel(GeoIpStatus::Missing);
+        let backend = GeoIpCapabilityBackend::wrap(Arc::new(Fixed::default()), geoip);
+        let ctx = BackendContext::in_process();
+        for _ in 0..1000 {
+            drop(backend.subscribe(Topic::Activity, &ctx).await.unwrap());
+        }
+
+        let metrics = tokio::runtime::Handle::current().metrics();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while metrics.num_alive_tasks() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("every forwarder ends");
     }
 
     #[tokio::test]

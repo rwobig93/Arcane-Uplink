@@ -136,7 +136,14 @@ impl<S: PillarService> ErasedPillar for Erased<S> {
         let mut typed = self.0.subscribe(topic, ctx).await?;
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(async move {
-            while let Some(event) = typed.recv().await {
+            loop {
+                // A quiet topic never fails a send, so watch for the
+                // subscriber leaving as well.
+                let event = tokio::select! {
+                    event = typed.recv() => event,
+                    () = tx.closed() => break,
+                };
+                let Some(event) = event else { break };
                 match FrameCodec::encode(&event) {
                     Ok(bytes) => {
                         if tx.send(bytes).await.is_err() {
@@ -689,6 +696,57 @@ mod tests {
                 .code,
             ErrorCode::BadRequest
         );
+    }
+
+    /// A status topic that never publishes.
+    #[derive(Default)]
+    struct QuietAgent(std::sync::Mutex<Vec<mpsc::Sender<agent::Event>>>);
+
+    #[async_trait]
+    impl PillarService for QuietAgent {
+        type Command = agent::Command;
+        type Topic = agent::Topic;
+
+        async fn handle(
+            &self,
+            _command: agent::Command,
+            _ctx: &RequestContext,
+        ) -> Result<agent::Response, RemoteError> {
+            Ok(agent::Response::Ack)
+        }
+
+        async fn subscribe(
+            &self,
+            _topic: agent::Topic,
+            _ctx: &RequestContext,
+        ) -> Result<mpsc::Receiver<agent::Event>, RemoteError> {
+            let (tx, rx) = mpsc::channel(1);
+            self.0.lock().unwrap().push(tx);
+            Ok(rx)
+        }
+    }
+
+    #[tokio::test]
+    async fn unsubscribing_from_a_quiet_topic_leaves_no_tasks() {
+        let mut d = Dispatcher::new(Arc::new(FixedTier(PermissionTier::Read)));
+        d.register(QuietAgent::default()).unwrap();
+        let subscribe = Subscribe {
+            tier: PermissionTier::Read,
+            pillar: "agent".into(),
+            topic: FrameCodec::encode(&agent::Topic::Status { interval_ms: 1000 }).unwrap(),
+        };
+        for _ in 0..1000 {
+            drop(d.open_subscription(&subscribe, &ctx()).await.unwrap());
+        }
+
+        let metrics = tokio::runtime::Handle::current().metrics();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while metrics.num_alive_tasks() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("every forwarder ends");
     }
 
     #[test]

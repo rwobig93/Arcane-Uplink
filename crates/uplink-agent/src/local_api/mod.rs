@@ -28,9 +28,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
+use crate::server::AcceptBackoff;
+
 /// Default port. Registered nowhere - it is loopback-only. Shared with the
 /// wire type so the agent and the UI cannot disagree about the default.
 pub const DEFAULT_PORT: u16 = uplink_proto::agent::DEFAULT_LOCAL_API_PORT;
+/// How long accept must wait without failing before the listener counts as
+/// recovered; a broken one fails at once.
+const ACCEPT_SETTLE: Duration = Duration::from_secs(1);
 /// Request bytes accepted before the connection is dropped.
 const MAX_REQUEST_BYTES: usize = 8 * 1024;
 /// Connections served at once; further peers wait in the accept backlog.
@@ -67,6 +72,19 @@ impl<T: ReadSource + ?Sized> ReadSource for Arc<T> {
 
     fn resources(&self) -> Vec<&'static str> {
         (**self).resources()
+    }
+}
+
+/// Source of incoming connections; [`TcpListener`] outside tests.
+#[async_trait]
+pub trait Acceptor: Send {
+    async fn accept(&mut self) -> std::io::Result<(TcpStream, SocketAddr)>;
+}
+
+#[async_trait]
+impl Acceptor for TcpListener {
+    async fn accept(&mut self) -> std::io::Result<(TcpStream, SocketAddr)> {
+        TcpListener::accept(self).await
     }
 }
 
@@ -199,6 +217,8 @@ pub struct LocalApi<S: ReadSource> {
     token: String,
     source: S,
     limiter: Mutex<Limiter>,
+    /// Why connections are not being accepted right now.
+    accept_fault: Mutex<Option<String>>,
 }
 
 /// Redacted on purpose: the bearer token must never reach a log or a panic
@@ -232,7 +252,22 @@ impl<S: ReadSource> LocalApi<S> {
             token,
             source,
             limiter: Mutex::new(Limiter::new()),
+            accept_fault: Mutex::new(None),
         })
+    }
+
+    /// Set while the listener cannot accept connections.
+    pub fn accept_fault(&self) -> Option<String> {
+        self.accept_fault
+            .lock()
+            .map(|fault| fault.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_accept_fault(&self, fault: Option<String>) {
+        if let Ok(mut current) = self.accept_fault.lock() {
+            *current = fault;
+        }
     }
 
     /// Binds `127.0.0.1` only. The address is hardcoded rather than
@@ -297,14 +332,38 @@ impl<S: ReadSource> LocalApi<S> {
 
     /// Accepts connections until `listener` is dropped. Each connection is served on its
     /// own task so an idle peer cannot block the others; the semaphore bounds the fan-out.
-    pub async fn serve(self: Arc<Self>, listener: TcpListener)
+    pub async fn serve<A: Acceptor>(self: Arc<Self>, mut listener: A)
     where
         S: 'static,
     {
         let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let mut backoff = AcceptBackoff::default();
         loop {
-            let Ok((stream, peer)) = listener.accept().await else {
-                return;
+            let accepted = if backoff.failures() == 0 {
+                listener.accept().await
+            } else {
+                match tokio::time::timeout(ACCEPT_SETTLE, listener.accept()).await {
+                    Ok(accepted) => accepted,
+                    Err(_) => {
+                        backoff.reset();
+                        self.set_accept_fault(None);
+                        continue;
+                    }
+                }
+            };
+            let (stream, peer) = match accepted {
+                Ok(connection) => {
+                    backoff.reset();
+                    self.set_accept_fault(None);
+                    connection
+                }
+                Err(err) => {
+                    let delay = backoff.next_delay();
+                    tracing::warn!(%err, consecutive_errors = backoff.failures(), "local api accept failed");
+                    self.set_accept_fault(Some(format!("accepting connections failed: {err}")));
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
             };
             // Defence in depth: the socket is already loopback-bound.
             if !peer.ip().is_loopback() {
@@ -511,6 +570,51 @@ mod tests {
             assert_eq!(api.route(&request("/v1/health")).await.status, 200);
         }
         assert_eq!(api.route(&request("/v1/health")).await.status, 429);
+    }
+
+    /// Fails the first accept, then reports each later call.
+    struct FailsOnce {
+        listener: TcpListener,
+        calls: u32,
+        retrying: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl Acceptor for FailsOnce {
+        async fn accept(&mut self) -> std::io::Result<(TcpStream, SocketAddr)> {
+            self.calls += 1;
+            if self.calls == 1 {
+                return Err(std::io::Error::other("injected"));
+            }
+            self.retrying.notify_one();
+            TcpListener::accept(&self.listener).await
+        }
+    }
+
+    #[tokio::test]
+    async fn accepting_resumes_after_an_error_and_the_fault_is_reported_until_then() {
+        let api = Arc::new(api());
+        let listener = api.bind().await.expect("binds");
+        let address = listener.local_addr().expect("addr");
+        let retrying = Arc::new(tokio::sync::Notify::new());
+        tokio::spawn(Arc::clone(&api).serve(FailsOnce {
+            listener,
+            calls: 0,
+            retrying: Arc::clone(&retrying),
+        }));
+        retrying.notified().await;
+        assert!(api.accept_fault().is_some_and(|f| f.contains("injected")));
+
+        let mut client = TcpStream::connect(address).await.expect("connect");
+        let request = format!("GET /v1/health HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n");
+        client.write_all(request.as_bytes()).await.expect("write");
+        let mut body = String::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut body))
+            .await
+            .expect("answered")
+            .expect("read");
+        assert!(body.starts_with("HTTP/1.1 200 "), "{body}");
+        assert_eq!(api.accept_fault(), None);
     }
 
     #[tokio::test]

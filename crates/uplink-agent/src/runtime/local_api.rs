@@ -34,9 +34,12 @@ pub const SETTINGS_NAME: &str = "local-api";
 /// Key the bearer token is stored under in the secret store.
 pub const TOKEN_KEY: &str = "local-api.token";
 
+type Api = LocalApi<Arc<dyn ReadSource>>;
+
 /// A running listener and the address it actually bound.
 struct Listener {
     address: SocketAddr,
+    api: Arc<Api>,
     /// `None` only after [`Self::stop`] has taken it.
     task: Option<JoinHandle<()>>,
 }
@@ -49,6 +52,14 @@ impl Listener {
     /// runtime polls it again. Without this await the port stays open for a
     /// moment after the API has already reported itself disabled, which is a
     /// fail-open window on a surface that is meant to be off.
+    /// Why the listener is not serving, if it is not.
+    fn fault(&self) -> Option<String> {
+        if self.task.as_ref().is_some_and(JoinHandle::is_finished) {
+            return Some("the local API listener stopped unexpectedly".into());
+        }
+        self.api.accept_fault()
+    }
+
     async fn stop(mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
@@ -188,10 +199,11 @@ impl LocalApiService {
             .local_addr()
             .map_err(|err| format!("reading the local api address: {err}"))?;
         let api = Arc::new(api);
-        let task = tokio::spawn(async move { api.serve(listener).await });
+        let task = tokio::spawn(Arc::clone(&api).serve(listener));
         tracing::info!(%address, "local api listening");
         self.state.lock().listener = Some(Listener {
             address,
+            api,
             task: Some(task),
         });
         Ok(())
@@ -215,6 +227,7 @@ impl LocalApiService {
 
     fn view_now(&self) -> LocalApiView {
         let state = self.state.lock();
+        let fault = state.listener.as_ref().and_then(Listener::fault);
         LocalApiView {
             config: state.config,
             token_set: self
@@ -223,8 +236,8 @@ impl LocalApiService {
                 .ok()
                 .flatten()
                 .is_some_and(|token| ApiToken::is_strong(&token)),
-            listening: state.listener.is_some(),
-            problem: state.problem.clone(),
+            listening: state.listener.is_some() && fault.is_none(),
+            problem: fault.or_else(|| state.problem.clone()),
         }
     }
 

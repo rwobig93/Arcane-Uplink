@@ -9,6 +9,8 @@ use async_trait::async_trait;
 use tokio::io::AsyncReadExt;
 use uplink_agent::authz::{platform_authorizer, Authorizer, AuthzDecision};
 use uplink_agent::host::{AgentHost, RunningAgent};
+#[cfg(windows)]
+use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
 use uplink_core::tier::PermissionTier;
 use uplink_proto::agent;
 use uplink_proto::client::{ClientError, Connection, ConnectionConfig};
@@ -333,4 +335,105 @@ async fn act_tier_is_rejected_with_the_real_platform_authorizer() {
     assert_act_rejected(&conn, None).await;
     drop(conn);
     running.shutdown().await.unwrap();
+}
+
+/// Counts samples from the moment the agent starts it.
+#[cfg(windows)]
+#[derive(Default)]
+struct Sampler {
+    samples: Arc<std::sync::atomic::AtomicU32>,
+}
+
+#[cfg(windows)]
+#[async_trait]
+impl Collector for Sampler {
+    fn name(&self) -> &str {
+        "test.sampler"
+    }
+
+    fn privilege_mode(&self) -> PrivilegeMode {
+        PrivilegeMode::Degraded
+    }
+
+    async fn start(&self) -> Result<(), CollectorError> {
+        let samples = Arc::clone(&self.samples);
+        tokio::spawn(async move {
+            loop {
+                samples.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        Ok(())
+    }
+
+    async fn stop(&self) -> Result<(), CollectorError> {
+        Ok(())
+    }
+
+    fn health(&self) -> CollectorHealth {
+        CollectorHealth::Healthy
+    }
+}
+
+#[cfg(windows)]
+fn ipc_health(running: &RunningAgent) -> Option<CollectorHealth> {
+    running
+        .state()
+        .status(PROTOCOL_VERSION)
+        .collectors
+        .into_iter()
+        .find(|collector| collector.name == "ipc")
+        .map(|collector| collector.health)
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_taken_pipe_name_does_not_stop_the_agent_and_is_bound_once_free() {
+    let endpoint = Endpoint::unique("taken");
+    let holder = dev_transport().bind(&endpoint).unwrap();
+    let sampler = Sampler::default();
+    let samples = Arc::clone(&sampler.samples);
+    let host = AgentHost::builder()
+        .collector(Arc::new(sampler))
+        .authorizer(Arc::new(FixedTier(PermissionTier::Read)))
+        .build()
+        .unwrap();
+    let running = host.start(&dev_transport(), &endpoint).await.unwrap();
+
+    tokio::time::timeout(TIMEOUT, async {
+        while samples.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("samples while the name is taken");
+    assert!(matches!(
+        ipc_health(&running),
+        Some(CollectorHealth::Unavailable { .. })
+    ));
+
+    drop(holder);
+    tokio::time::timeout(TIMEOUT, async {
+        while ipc_health(&running) != Some(CollectorHealth::Healthy) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("binds once the name is free");
+    assert_status_works(&connect(&endpoint).await).await;
+    running.shutdown().await.unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutting_down_does_not_wait_for_a_taken_pipe_name() {
+    let endpoint = Endpoint::unique("taken-stop");
+    let _holder = dev_transport().bind(&endpoint).unwrap();
+    let host = AgentHost::builder().build().unwrap();
+    let running = host.start(&dev_transport(), &endpoint).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), running.shutdown())
+        .await
+        .expect("stops while retrying")
+        .unwrap();
 }
