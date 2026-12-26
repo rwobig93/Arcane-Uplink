@@ -50,6 +50,7 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use uplink_collectors::reachability::common::incident_summary_named;
 
@@ -65,7 +66,7 @@ use uplink_proto::query::UnixMs;
 use uplink_proto::reachability::{ReachabilityEvent, ReachabilityEventKind};
 
 /// One fire/resolve verdict from a single rule for a single dedup context.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Transition {
     pub rule_id: String,
     pub severity: Severity,
@@ -82,7 +83,7 @@ pub struct Transition {
     pub ts_unix_ms: UnixMs,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransitionKind {
     Fired,
     Resolved,

@@ -58,6 +58,7 @@
 //!   [`service::AlertsService`] serves the `alerts` pillar over IPC.
 //! - [`fan_in`] - [`fan_in::AlertFanIn`] drains every pillar's `AlertSink`
 //!   into the hub.
+//! - `target_watch` - tells the hub when the reachability targets change.
 //! - [`local_clock`] - agent-local time for quiet hours.
 
 pub mod channel_cipher;
@@ -72,6 +73,7 @@ pub mod peer_names;
 pub mod persistence;
 pub mod secrets;
 pub mod service;
+mod target_watch;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod wording;
@@ -82,7 +84,7 @@ use uplink_proto::alerts::{AlertInput, QuietHours, Rule};
 use uplink_proto::query::UnixMs;
 
 use engine::{AlertEngine, Transition};
-use lifecycle::{AlertEvent, LifecycleManager, OpenAlert};
+use lifecycle::{AlertEvent, HeldSchedule, LifecycleManager, OpenAlert};
 use local_clock::LocalClock;
 use notify::queue::NotificationQueue;
 use notify::{ActionDispatcher, ChannelRegistry};
@@ -148,8 +150,41 @@ impl<P: AlertsPersistence + ActionsAudit + 'static> AlertsPillar<P> {
                 .rule(&transition.rule_id)
                 .is_some_and(|rule| rule.enabled)
         });
+        self.close_unless(|alert| self.engine.still_open(alert), now_unix_ms)
+            .await
+    }
+
+    /// Closes, without notifying, the open alerts `over` picks and drops the
+    /// ones waiting to be raised. Returns the ids of the closed alerts.
+    pub async fn close_where(
+        &self,
+        over: impl Fn(&OpenAlert) -> bool,
+        now_unix_ms: UnixMs,
+    ) -> Result<Vec<i64>, PersistenceError> {
+        let _serial = self.transitions.lock().await;
+        self.lifecycle.retain_unsaved(|transition| {
+            !transition.pairs_with_resolve || !over(&OpenAlert::unsaved(transition))
+        });
+        self.close_unless(|alert| !over(alert), now_unix_ms).await
+    }
+
+    /// Call with `transitions` held.
+    async fn close_unless(
+        &self,
+        still_open: impl Fn(&OpenAlert) -> bool,
+        now_unix_ms: UnixMs,
+    ) -> Result<Vec<i64>, PersistenceError> {
+        let dropped = self.lifecycle.review_held(|transition| {
+            still_open(&OpenAlert::unsaved(transition))
+                .then(|| self.engine.rule(&transition.rule_id))
+                .flatten()
+                .map(|rule| rule.cooldown_secs)
+        });
+        for transition in &dropped {
+            self.engine.forget(&OpenAlert::unsaved(transition));
+        }
         let mut closing = self.lifecycle.open_alerts();
-        closing.retain(|alert| !self.engine.still_open(alert));
+        closing.retain(|alert| !still_open(alert));
         if closing.is_empty() {
             return Ok(Vec::new());
         }
@@ -170,6 +205,39 @@ impl<P: AlertsPersistence + ActionsAudit + 'static> AlertsPillar<P> {
         self.lifecycle
             .restore_open(alert)
             .map(|replaced| replaced.alert_id)
+    }
+
+    /// Follows the alerts waiting for their cooldown to end; see
+    /// [`Self::raise_held`].
+    pub fn held_schedule(&self) -> tokio::sync::watch::Receiver<HeldSchedule> {
+        self.lifecycle.held_schedule()
+    }
+
+    /// The alerts waiting for their cooldown to end.
+    pub fn held(&self) -> Vec<Transition> {
+        self.lifecycle.held()
+    }
+
+    /// Holds an alert an earlier run was holding, at least until
+    /// `not_before_unix_ms`, unless no enabled rule covers it any more.
+    pub fn restore_held(&self, transition: Transition, not_before_unix_ms: UnixMs) {
+        if !self.engine.restore(&OpenAlert::unsaved(&transition)) {
+            return;
+        }
+        if let Some(rule) = self.engine.rule(&transition.rule_id) {
+            self.lifecycle
+                .restore_held(transition, rule.cooldown_secs, not_before_unix_ms);
+        }
+    }
+
+    /// Raises the held alerts whose cooldown is over at `now_unix_ms`.
+    pub async fn raise_held(&self, now_unix_ms: UnixMs) -> Vec<AlertEvent> {
+        let _serial = self.transitions.lock().await;
+        let mut events = Vec::new();
+        for transition in self.lifecycle.take_due_held(now_unix_ms) {
+            self.record(transition, &mut events).await;
+        }
+        events
     }
 
     /// Continues the cooldown of an alert fired by an earlier run.

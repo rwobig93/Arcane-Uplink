@@ -2,8 +2,8 @@
 //! settings store, lifecycle and toast fan-out) and [`AlertsService`], its IPC
 //! service.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,7 +11,7 @@ use parking_lot::RwLock;
 use serde::Serialize;
 use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use uplink_collectors::error::PersistError;
 use uplink_collectors::service::{settings_key, LagCounter, SettingsStore};
 use uplink_proto::alerts::{
@@ -22,20 +22,22 @@ use uplink_proto::alerts::{
 };
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::query::{TimeRange, UnixMs};
-use uplink_proto::reachability::Target;
+use uplink_proto::reachability::{ReachabilityEvent, Target};
 use uplink_proto::transport::PeerCredentials;
 
 use crate::events::names::EventNames;
 
 use super::channel_cipher::{ChannelFieldCipher, UnreadableChannel};
 use super::channel_contract::WriteOnlyChannelFields;
-use super::lifecycle::{AlertEvent, OpenAlert};
+use super::engine::Transition;
+use super::lifecycle::{AlertEvent, HeldSchedule, OpenAlert};
 use super::local_clock::LocalClock;
 use super::notify::desktop::ToastSink;
 use super::notify::sender::HttpSender;
 use super::notify::{build_notifier, ChannelRegistry, Notifier, NotifierError};
 use super::persistence::{AlertsPersistence, PersistenceError, StoreAlertsPersistence};
 use super::secrets::SecretStore;
+use super::target_watch::TargetWatch;
 use super::AlertsPillar;
 use crate::authz::{AuthzDecision, ConsentClass, ConsentClassified, ConsentGate, ConsentPolicy};
 use crate::dispatch::{PillarService, RequestContext};
@@ -43,10 +45,14 @@ use crate::dispatch::{PillarService, RequestContext};
 const RULES: &str = "rules";
 const CHANNELS: &str = "channels";
 const QUIET_HOURS: &str = "quiet_hours";
+/// Alerts held back by a cooldown when the agent last ran.
+const HELD: &str = "held";
 const EVENT_BUFFER: usize = 64;
 
 /// How long after a start an app still above its bandwidth limit has to be
-/// reported again; live traffic is measured every few seconds.
+/// reported again; live traffic is measured every few seconds. Also how long
+/// a target that was down gets to answer before an alert held over the
+/// restart is raised.
 const CONFIRM_GRACE: Duration = Duration::from_secs(120);
 
 /// At most one subscriber-lag warning per this interval.
@@ -92,6 +98,24 @@ pub struct AlertsHub {
     toasts: Arc<BroadcastToastSink>,
     lifecycle: broadcast::Sender<Event>,
     config_lock: Mutex<()>,
+    targets: RwLock<TargetSet>,
+}
+
+/// Which reachability targets are being checked, as last saved.
+#[derive(Default)]
+struct TargetSet {
+    checked: HashSet<String>,
+    /// Removed or turned off since the start. A check under way at that
+    /// moment may still report them down.
+    retired: HashSet<String>,
+}
+
+impl TargetSet {
+    fn replace(&mut self, checked: HashSet<String>) {
+        self.retired
+            .extend(std::mem::replace(&mut self.checked, checked));
+        self.retired.retain(|id| !self.checked.contains(id));
+    }
 }
 
 impl AlertsHub {
@@ -169,9 +193,12 @@ impl AlertsHub {
             toasts,
             lifecycle: broadcast::channel(EVENT_BUFFER).0,
             config_lock: Mutex::new(()),
+            targets: RwLock::default(),
         };
+        let schedule = hub.pillar.held_schedule();
         hub.restore_alerts().await;
         let hub = Arc::new(hub);
+        tokio::spawn(Self::raise_held_when_due(Arc::downgrade(&hub), schedule));
         if hub.pillar.has_unconfirmed() {
             let hub = Arc::downgrade(&hub);
             tokio::spawn(async move {
@@ -193,9 +220,14 @@ impl AlertsHub {
     /// notification.
     async fn restore_alerts(&self) {
         let now = uplink_core::time::now_unix_ms();
+        let targets = self.monitored_targets().await;
+        if let Some(targets) = &targets {
+            self.targets
+                .write()
+                .replace(targets.keys().cloned().collect());
+        }
         match self.persistence.open_alerts() {
             Ok(alerts) => {
-                let targets = self.monitored_targets().await;
                 let closing: Vec<i64> = alerts
                     .into_iter()
                     .filter_map(|alert| match self.outage_is_over(&alert, &targets) {
@@ -236,6 +268,121 @@ impl AlertsHub {
                 }
                 Err(err) => tracing::warn!(%err, "alert cooldowns not restored"),
             }
+        }
+        let held: Vec<Transition> = match self.settings.load_or_default(&Self::key(HELD)).await {
+            Ok(held) => held,
+            Err(err) => {
+                tracing::warn!(%err, "held alerts not restored");
+                Vec::new()
+            }
+        };
+        let stale = !held.is_empty();
+        let not_before = now.saturating_add(CONFIRM_GRACE.as_millis() as i64);
+        for transition in held {
+            // Every other condition is measured afresh and reported again. An
+            // outage under way is resumed without a second report.
+            let alert = OpenAlert::unsaved(&transition);
+            if alert.details.contains_key("target") && !self.outage_is_over(&alert, &targets) {
+                self.pillar.restore_held(transition, not_before);
+            }
+        }
+        if stale && self.pillar.held().is_empty() {
+            let none: Vec<Transition> = Vec::new();
+            if let Err(err) = self.settings.save_typed(&Self::key(HELD), &none).await {
+                tracing::warn!(%err, "held alerts not saved");
+            }
+        }
+    }
+
+    /// Raises each held alert when its cooldown ends and keeps the saved list
+    /// of them current. Sleeps until the next one is due, and without a timer
+    /// while none is held. Ends with the hub.
+    async fn raise_held_when_due(hub: Weak<Self>, mut schedule: watch::Receiver<HeldSchedule>) {
+        let mut saved = HeldSchedule::default().revision;
+        loop {
+            let current = *schedule.borrow_and_update();
+            if current.revision != saved {
+                let Some(hub) = hub.upgrade() else { return };
+                if let Err(err) = hub
+                    .settings
+                    .save_typed(&Self::key(HELD), &hub.pillar.held())
+                    .await
+                {
+                    tracing::warn!(%err, "held alerts not saved");
+                }
+                saved = current.revision;
+            }
+            let Some(due) = current.next_due_unix_ms else {
+                if schedule.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            };
+            let wait = due.saturating_sub(uplink_core::time::now_unix_ms());
+            let wait = Duration::from_millis(u64::try_from(wait).unwrap_or(0));
+            tokio::select! {
+                changed = schedule.changed() => match changed {
+                    Ok(()) => continue,
+                    Err(_) => return,
+                },
+                _ = tokio::time::sleep(wait) => {}
+            }
+            let Some(hub) = hub.upgrade() else { return };
+            hub.raise_held(uplink_core::time::now_unix_ms()).await;
+        }
+    }
+
+    async fn raise_held(&self, now: UnixMs) {
+        for event in self.pillar.raise_held(now).await {
+            self.publish(event.alert_id, event.resolved);
+        }
+    }
+
+    /// `settings` for the reachability pillar: saving its targets through the
+    /// result closes the alerts of the ones removed or turned off.
+    pub fn watch_targets(
+        self: &Arc<Self>,
+        settings: Arc<dyn SettingsStore>,
+    ) -> Arc<dyn SettingsStore> {
+        Arc::new(TargetWatch::new(settings, Arc::downgrade(self)))
+    }
+
+    /// Closes the outage alerts of targets no longer checked, without a
+    /// notification: their end would never be reported.
+    pub(super) async fn targets_changed(&self) {
+        let Some(targets) = self.monitored_targets().await else {
+            return;
+        };
+        self.targets.write().replace(targets.into_keys().collect());
+        self.close_retired().await;
+    }
+
+    async fn close_retired(&self) {
+        let retired = self.targets.read().retired.clone();
+        let over = |alert: &OpenAlert| {
+            alert
+                .details
+                .get("target")
+                .is_some_and(|target| retired.contains(target))
+        };
+        let now = uplink_core::time::now_unix_ms();
+        match self.pillar.close_where(over, now).await {
+            Ok(closed) => {
+                for alert_id in closed {
+                    self.publish(alert_id, true);
+                }
+            }
+            Err(err) => tracing::warn!(%err, "alerts of a removed target not closed"),
+        }
+    }
+
+    /// Whether `input` reports a target down that is no longer checked.
+    fn reports_retired_target(&self, input: &AlertInput) -> bool {
+        match input {
+            AlertInput::Reachability(ReachabilityEvent::EndpointDown { target_id, .. }) => {
+                self.targets.read().retired.contains(target_id)
+            }
+            _ => false,
         }
     }
 
@@ -335,9 +482,7 @@ impl AlertsHub {
     }
 
     /// Metric series that an enabled rule uses.
-    pub fn watched_series(
-        &self,
-    ) -> tokio::sync::watch::Receiver<Arc<std::collections::HashSet<String>>> {
+    pub fn watched_series(&self) -> watch::Receiver<Arc<std::collections::HashSet<String>>> {
         self.pillar.watched_series()
     }
 
@@ -355,6 +500,9 @@ impl AlertsHub {
 
     /// Evaluates one pillar input and publishes the resulting lifecycle events.
     pub async fn handle_input(&self, input: &AlertInput) {
+        if self.reports_retired_target(input) {
+            return;
+        }
         let target_name = match input {
             AlertInput::Reachability(event) => {
                 EventNames::new(self.settings.clone())
@@ -369,6 +517,10 @@ impl AlertsHub {
             .await
         {
             self.publish(event.alert_id, event.resolved);
+        }
+        // The target may have been removed while its report was handled.
+        if self.reports_retired_target(input) {
+            self.close_retired().await;
         }
     }
 

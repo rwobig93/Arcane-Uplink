@@ -269,7 +269,7 @@ impl ReachabilityEngine {
     pub async fn load_targets(&self) -> Result<(), RemoteError> {
         let targets: Vec<Target> = self.settings.load_or_default(&Self::targets_key()).await?;
         let mut outages = Vec::new();
-        for target in &targets {
+        for target in targets.iter().filter(|target| target.enabled) {
             if let Some(outage) = self.reported_outage(target).await {
                 outages.push((target.id.clone(), outage));
             }
@@ -354,6 +354,15 @@ impl ReachabilityEngine {
                 .check_capacity(state.targets.len(), is_new)
                 .map_err(limits::refused)?;
             state.scheduler.upsert(&target, Instant::now());
+            let turned_on_or_off = state
+                .targets
+                .get(&target.id)
+                .is_some_and(|stored| stored.enabled != target.enabled);
+            if turned_on_or_off {
+                // An outage under way counts as reported; turned back on, the
+                // target has to report it again.
+                state.analyzer.forget(&target.id);
+            }
             state.targets.insert(target.id.clone(), target);
             state.targets.values().cloned().collect()
         };

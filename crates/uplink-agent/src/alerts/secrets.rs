@@ -35,9 +35,11 @@
 //! `ChannelConfig` fields at rest - see [`super::channel_cipher`].
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -88,8 +90,17 @@ impl SecretStore for KeyringSecretStore {
     }
 }
 
+/// Held over every read and every read-modify-write of a secrets file, by all
+/// stores of this process: two of them may share one file.
+static FILE_LOCK: Mutex<()> = Mutex::new(());
+
 /// Fallback for headless Linux daemons (see module docs): one JSON file,
-/// `channel_id -> secret`, `0600` on Unix.
+/// `channel_id -> secret`, `0600` on Unix. A save replaces the file in one
+/// step, so an interrupted one leaves the previous secrets readable.
+///
+/// Windows: this is not [`default_secret_store`]'s pick there; a caller that
+/// uses it anyway places it in a directory secured by
+/// `crate::secure_dir::ensure_secure_directory`.
 pub struct FileSecretStore {
     path: PathBuf,
 }
@@ -121,47 +132,66 @@ impl FileSecretStore {
             std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_vec_pretty(map)?;
-        std::fs::write(&self.path, json)?;
-        restrict_permissions(&self.path)?;
+        let temp = self.temp_path();
+        let replaced =
+            Self::write_new(&temp, &json).and_then(|()| std::fs::rename(&temp, &self.path));
+        if let Err(err) = replaced {
+            let _ = std::fs::remove_file(&temp);
+            return Err(err.into());
+        }
+        // Makes the rename itself survive a power loss; the file is complete
+        // either way.
+        #[cfg(unix)]
+        if let Some(parent) = self.path.parent() {
+            if let Err(err) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+                tracing::debug!(%err, "secrets folder not synced");
+            }
+        }
         Ok(())
+    }
+
+    fn temp_path(&self) -> PathBuf {
+        let mut name = self.path.as_os_str().to_owned();
+        name.push(".tmp");
+        PathBuf::from(name)
+    }
+
+    /// Writes `bytes` to a file created here, readable only by its owner from
+    /// the start, and syncs it. A leftover of an interrupted save is replaced.
+    fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        match std::fs::remove_file(path) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()
     }
 }
 
 impl SecretStore for FileSecretStore {
     fn set(&self, channel_id: &str, value: &str) -> Result<(), SecretStoreError> {
+        let _guard = FILE_LOCK.lock();
         let mut map = self.load()?;
         map.insert(channel_id.to_string(), value.to_string());
         self.save(&map)
     }
 
     fn get(&self, channel_id: &str) -> Result<Option<String>, SecretStoreError> {
+        let _guard = FILE_LOCK.lock();
         Ok(self.load()?.get(channel_id).cloned())
     }
 
     fn delete(&self, channel_id: &str) -> Result<(), SecretStoreError> {
+        let _guard = FILE_LOCK.lock();
         let mut map = self.load()?;
         map.remove(channel_id);
         self.save(&map)
     }
-}
-
-#[cfg(unix)]
-fn restrict_permissions(path: &std::path::Path) -> Result<(), SecretStoreError> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn restrict_permissions(_path: &std::path::Path) -> Result<(), SecretStoreError> {
-    // Windows: `FileSecretStore` is not `default_secret_store`'s pick on
-    // this platform (Windows uses `KeyringSecretStore`); a caller that
-    // constructs one anyway is expected to have already placed `path`'s
-    // parent under `crate::secure_dir::ensure_secure_directory` (SYSTEM /
-    // Administrators only) - documented here rather than duplicated, since
-    // that helper is `cfg(windows)`-only and lives outside this module's
-    // ownership boundary for this item.
-    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -210,6 +240,45 @@ mod tests {
 
         store.delete("mail").unwrap();
         assert_eq!(store.get("mail").unwrap(), None);
+    }
+
+    #[test]
+    fn an_interrupted_save_keeps_the_previous_secrets_and_the_next_one_succeeds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("secrets.json");
+        let store = FileSecretStore::new(&path);
+        store.set("mail", "hunter2").unwrap();
+
+        // Stopped halfway through writing the replacement.
+        FileSecretStore::write_new(&store.temp_path(), b"{\"mail\": \"hun").unwrap();
+        let restarted = FileSecretStore::new(&path);
+        assert_eq!(restarted.get("mail").unwrap().as_deref(), Some("hunter2"));
+        restarted.set("chat", "token").unwrap();
+        assert_eq!(restarted.get("mail").unwrap().as_deref(), Some("hunter2"));
+        assert_eq!(restarted.get("chat").unwrap().as_deref(), Some("token"));
+        assert!(!store.temp_path().exists());
+
+        // The replacement cannot be written at all.
+        std::fs::create_dir(store.temp_path()).unwrap();
+        store.set("mail", "new").unwrap_err();
+        assert_eq!(store.get("mail").unwrap().as_deref(), Some("hunter2"));
+    }
+
+    #[test]
+    fn stores_sharing_a_file_do_not_lose_each_others_secrets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("secrets.json");
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let store = FileSecretStore::new(&path);
+                scope.spawn(move || {
+                    for n in 0..5 {
+                        store.set(&format!("{thread}-{n}"), "secret").unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(FileSecretStore::new(&path).load().unwrap().len(), 20);
     }
 
     /// Guards the "never written in plaintext to the store or agent config

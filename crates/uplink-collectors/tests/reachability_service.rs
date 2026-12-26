@@ -532,6 +532,30 @@ async fn an_outage_continues_over_a_restart_and_still_reports_its_end() {
     assert_eq!(events[0].kind(), ReachabilityEventKind::EndpointDown);
 }
 
+/// Its alert closed when the target was turned off, so an outage that is
+/// still there afterwards has to be reported again.
+#[tokio::test]
+async fn a_target_turned_off_and_on_again_reports_a_continuing_outage() {
+    let down = Step {
+        ping: vec![None; 3],
+        hops: vec![hop(1, Some(HOP1)), hop(2, None), hop(3, None)],
+    };
+    let prober = ScriptedProber::new(ProbeModes::ICMP_ONLY, vec![down; 4], reachable());
+    let h = harness(prober, AlertSink::disconnected());
+    let mut target = Target::new("t", DEST.to_string());
+    target.thresholds.consecutive_failures = 2;
+    for _ in 0..2 {
+        for enabled in [false, true] {
+            target.enabled = enabled;
+            h.engine.upsert_target(target.clone()).await.unwrap();
+        }
+        let (_, events) = h.engine.run_target("t", false).await.unwrap();
+        assert!(events.is_empty());
+        let (_, events) = h.engine.run_target("t", false).await.unwrap();
+        assert_eq!(events[0].kind(), ReachabilityEventKind::EndpointDown);
+    }
+}
+
 #[tokio::test]
 async fn an_outage_stores_its_analysis_and_serves_it_with_the_hop_blame_history() {
     let down = Step {

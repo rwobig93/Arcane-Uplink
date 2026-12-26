@@ -26,6 +26,12 @@
 //! this directly bounds "resolves and immediately re-fires" churn as well as
 //! repeated fire-only occurrences (e.g. a noisy hop failure).
 //!
+//! A problem that ends and returns inside the cooldown is reported only once,
+//! so its `Fired` is held rather than dropped. Its end drops it; otherwise it
+//! is applied as a new alert once the cooldown is over, at that time, so
+//! quiet hours and snoozes are those of the moment it is raised.
+//! [`LifecycleManager::held_schedule`] tells when that is next due.
+//!
 //! ## Quiet hours
 //!
 //! Suppresses `Action` dispatch only: the alert row is always written
@@ -43,7 +49,7 @@
 //! to one open alert and ends with it; acknowledging a fire-only alert marks
 //! its row and mutes nothing. A snooze belongs to the `dedup_key` and lasts
 //! until its deadline, compared with each transition's timestamp so expiry
-//! needs no timer.
+//! needs no timer of its own.
 //!
 //! ## Failed saves
 //!
@@ -54,6 +60,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
+use tokio::sync::watch;
 use uplink_core::action::Action;
 use uplink_proto::alerts::{AlertContext, QuietHours, Rule, Severity};
 use uplink_proto::query::UnixMs;
@@ -100,9 +107,41 @@ pub struct OpenAlert {
     pub clear_quietly: bool,
 }
 
+impl OpenAlert {
+    /// The alert `transition` would open, before it has a saved row.
+    pub fn unsaved(transition: &Transition) -> Self {
+        Self {
+            alert_id: 0,
+            rule_id: transition.rule_id.clone(),
+            dedup_key: transition.dedup_key.clone(),
+            details: transition.details.clone(),
+            acknowledged: false,
+            clear_quietly: false,
+        }
+    }
+}
+
+/// When the alerts held back by a cooldown need attention next.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeldSchedule {
+    /// Changes whenever an alert is held, raised or dropped.
+    pub revision: u64,
+    pub next_due_unix_ms: Option<UnixMs>,
+}
+
+#[derive(Debug, Clone)]
+struct HeldAlert {
+    transition: Transition,
+    due_unix_ms: UnixMs,
+    /// Earliest time to raise it, whatever its cooldown becomes.
+    not_before_unix_ms: UnixMs,
+}
+
 #[derive(Debug, Default, Clone)]
 struct ContextState {
     open: Option<OpenAlert>,
+    /// Never set together with `open`.
+    held: Option<HeldAlert>,
     last_fired_unix_ms: Option<UnixMs>,
     snoozed_until_unix_ms: Option<UnixMs>,
 }
@@ -117,6 +156,7 @@ pub struct LifecycleManager<P> {
     contexts: RwLock<HashMap<String, ContextState>>,
     /// Oldest first.
     unsaved: Mutex<Vec<Transition>>,
+    held_schedule: watch::Sender<HeldSchedule>,
 }
 
 impl<P: AlertsPersistence> LifecycleManager<P> {
@@ -127,6 +167,7 @@ impl<P: AlertsPersistence> LifecycleManager<P> {
             clock,
             contexts: RwLock::new(HashMap::new()),
             unsaved: Mutex::new(Vec::new()),
+            held_schedule: watch::channel(HeldSchedule::default()).0,
         }
     }
 
@@ -208,6 +249,110 @@ impl<P: AlertsPersistence> LifecycleManager<P> {
         Ok(())
     }
 
+    /// Follows the alerts held back by a cooldown. Closes with this manager.
+    pub fn held_schedule(&self) -> watch::Receiver<HeldSchedule> {
+        self.held_schedule.subscribe()
+    }
+
+    /// The transitions held back by a cooldown, in no particular order.
+    pub fn held(&self) -> Vec<Transition> {
+        self.contexts
+            .read()
+            .values()
+            .filter_map(|state| Some(state.held.as_ref()?.transition.clone()))
+            .collect()
+    }
+
+    /// Holds `transition` again after a restart, until its cooldown is over
+    /// but at least until `not_before_unix_ms`. Does nothing for a context
+    /// whose alert is open.
+    pub fn restore_held(
+        &self,
+        transition: Transition,
+        cooldown_secs: u64,
+        not_before_unix_ms: UnixMs,
+    ) {
+        let mut contexts = self.contexts.write();
+        let state = contexts.entry(transition.dedup_key.clone()).or_default();
+        if state.open.is_some() {
+            return;
+        }
+        let cooldown_over = state
+            .last_fired_unix_ms
+            .map_or(not_before_unix_ms, |last| cooldown_end(last, cooldown_secs));
+        state.held = Some(HeldAlert {
+            transition,
+            due_unix_ms: cooldown_over.max(not_before_unix_ms),
+            not_before_unix_ms,
+        });
+        self.reschedule(&contexts);
+    }
+
+    /// Takes the held transitions whose cooldown is over at `now_unix_ms`,
+    /// the longest overdue first, restamped to that time.
+    pub fn take_due_held(&self, now_unix_ms: UnixMs) -> Vec<Transition> {
+        let mut contexts = self.contexts.write();
+        let mut due: Vec<HeldAlert> = contexts
+            .values_mut()
+            .filter_map(|state| state.held.take_if(|held| held.due_unix_ms <= now_unix_ms))
+            .collect();
+        if due.is_empty() {
+            return Vec::new();
+        }
+        self.reschedule(&contexts);
+        due.sort_by(|a, b| {
+            (a.due_unix_ms, &a.transition.dedup_key).cmp(&(b.due_unix_ms, &b.transition.dedup_key))
+        });
+        due.into_iter()
+            .map(|held| Transition {
+                ts_unix_ms: now_unix_ms,
+                ..held.transition
+            })
+            .collect()
+    }
+
+    /// Applies changed rules to the held transitions: `cooldown_of` returns
+    /// the cooldown of one that is still wanted, in seconds. Returns the ones
+    /// dropped.
+    pub fn review_held(
+        &self,
+        mut cooldown_of: impl FnMut(&Transition) -> Option<u64>,
+    ) -> Vec<Transition> {
+        let mut contexts = self.contexts.write();
+        let mut dropped = Vec::new();
+        let mut reviewed = false;
+        for state in contexts.values_mut() {
+            let Some(held) = state.held.as_mut() else {
+                continue;
+            };
+            reviewed = true;
+            match cooldown_of(&held.transition) {
+                Some(cooldown_secs) => {
+                    if let Some(last) = state.last_fired_unix_ms {
+                        held.due_unix_ms =
+                            cooldown_end(last, cooldown_secs).max(held.not_before_unix_ms);
+                    }
+                }
+                None => dropped.extend(state.held.take().map(|held| held.transition)),
+            }
+        }
+        if reviewed {
+            self.reschedule(&contexts);
+        }
+        dropped
+    }
+
+    fn reschedule(&self, contexts: &HashMap<String, ContextState>) {
+        let next_due_unix_ms = contexts
+            .values()
+            .filter_map(|state| Some(state.held.as_ref()?.due_unix_ms))
+            .min();
+        self.held_schedule.send_modify(|schedule| {
+            schedule.revision = schedule.revision.wrapping_add(1);
+            schedule.next_due_unix_ms = next_due_unix_ms;
+        });
+    }
+
     /// Keeps a transition whose row could not be saved for another attempt.
     pub fn keep_unsaved(&self, transition: Transition) {
         let mut unsaved = self.unsaved.lock();
@@ -257,13 +402,21 @@ impl<P: AlertsPersistence> LifecycleManager<P> {
     ) -> Result<Option<LifecycleOutcome>, PersistenceError> {
         let key = transition.dedup_key.clone();
         {
-            let contexts = self.contexts.read();
-            if let Some(state) = contexts.get(&key) {
+            let mut contexts = self.contexts.write();
+            if let Some(state) = contexts.get_mut(&key) {
                 if transition.pairs_with_resolve && state.open.is_some() {
                     return Ok(None); // dedup: already firing.
                 }
                 if let Some(last) = state.last_fired_unix_ms {
                     if within_cooldown(last, transition.ts_unix_ms, rule.cooldown_secs) {
+                        if transition.pairs_with_resolve {
+                            state.held = Some(HeldAlert {
+                                transition,
+                                due_unix_ms: cooldown_end(last, rule.cooldown_secs),
+                                not_before_unix_ms: UnixMs::MIN,
+                            });
+                            self.reschedule(&contexts);
+                        }
                         return Ok(None); // cooldown.
                     }
                 }
@@ -302,6 +455,9 @@ impl<P: AlertsPersistence> LifecycleManager<P> {
                     acknowledged: false,
                     clear_quietly: false,
                 });
+                if state.held.take().is_some() {
+                    self.reschedule(&contexts);
+                }
             }
         }
 
@@ -325,11 +481,19 @@ impl<P: AlertsPersistence> LifecycleManager<P> {
         transition: Transition,
     ) -> Result<Option<LifecycleOutcome>, PersistenceError> {
         let key = transition.dedup_key.clone();
-        let open = self
-            .contexts
-            .read()
-            .get(&key)
-            .and_then(|state| state.open.clone());
+        let open = {
+            let mut contexts = self.contexts.write();
+            let state = contexts.get_mut(&key);
+            let held = state.as_ref().is_some_and(|state| state.held.is_some());
+            let open = state.and_then(|state| {
+                state.held = None;
+                state.open.clone()
+            });
+            if held {
+                self.reschedule(&contexts);
+            }
+            open
+        };
         let Some(open) = open else {
             return Ok(None); // Nothing open for this context - dedup.
         };
@@ -375,6 +539,11 @@ fn notify_actions(rule: &Rule, suppressed: bool) -> Vec<Action> {
             channel_id: channel_id.clone(),
         })
         .collect()
+}
+
+fn cooldown_end(last_unix_ms: UnixMs, cooldown_secs: u64) -> UnixMs {
+    let cooldown_ms = i64::try_from(cooldown_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+    last_unix_ms.saturating_add(cooldown_ms)
 }
 
 fn within_cooldown(last_unix_ms: UnixMs, now_unix_ms: UnixMs, cooldown_secs: u64) -> bool {
@@ -427,6 +596,29 @@ mod tests {
             ts_unix_ms: ts,
             ..fired(ts)
         }
+    }
+
+    #[tokio::test]
+    async fn the_schedule_changes_only_when_a_held_alert_does() {
+        let manager = manager(Arc::new(InMemoryPersistence::default()));
+        let rule = rule(300);
+        let schedule = manager.held_schedule();
+        manager.apply(&rule, fired(0)).await.unwrap();
+        manager.apply(&rule, fired(1_000)).await.unwrap();
+        manager.apply(&rule, resolved(2_000)).await.unwrap();
+        manager.apply(&rule, fire_only(3_000)).await.unwrap();
+        assert_eq!(*schedule.borrow(), HeldSchedule::default(), "no wake-up");
+
+        manager.apply(&rule, fired(4_000)).await.unwrap();
+        assert_eq!(schedule.borrow().next_due_unix_ms, Some(300_000));
+        assert!(manager.take_due_held(299_999).is_empty());
+        assert_eq!(schedule.borrow().revision, 1);
+
+        let due = manager.take_due_held(300_000);
+        assert_eq!(due, [fired(300_000)]);
+        assert_eq!(schedule.borrow().next_due_unix_ms, None);
+        let raised = manager.apply(&rule, due[0].clone()).await.unwrap();
+        assert!(!raised.unwrap().actions.is_empty());
     }
 
     #[tokio::test]

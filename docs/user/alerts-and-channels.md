@@ -28,9 +28,11 @@ Each alert shows its Severity (Info, Warning or Critical), a summary, its Status
 There are two sorts of alert:
 
 - **Lasting problems** clear by themselves when the problem ends: a resource limit, a bandwidth limit, and a target that stopped responding. While one is active, the same problem does not raise a second alert
-- **One-off alerts** report something that happened: an install change, a first network connection, and every other target problem, such as high latency, packet loss, a changed route or a failing hop. They have nothing to clear, so they stay Active until you acknowledge them
+- **One-off alerts** report something that happened: an install change, a first network connection, and every other target problem, such as high latency, packet loss, a changed route or a failing hop. They have nothing to clear, so they stay Active until you acknowledge them. Acknowledged or not, they are deleted once they are older than **Event log kept for** in [Settings](settings.md)
 
 A target that stops responding, high latency, packet loss and each other target problem are separate alerts, even for one target. Each has its own wait between alerts, so a latency alert never holds back an outage alert.
+
+Removing a target or turning it off clears its outage alert without sending a cleared message.
 
 Active alerts continue after the service or the computer restarts. A problem that is still there is not notified again, and one that ended in the meantime clears. If you delete a rule, turn it off or change what it watches, its active alerts clear without a notification.
 
@@ -90,7 +92,7 @@ Settings every rule has:
 - **Name**: shown in the rules list, the alert history and notifications
 - **Rule is on**: a rule that is off is kept but never checked
 - **Severity**: Info, Warning or Critical. It labels the alert and its notifications. It does not change when the rule alerts
-- **Wait between alerts (seconds)**: after the rule alerts it waits at least this long before alerting again. 0 means no wait
+- **Wait between alerts (seconds)**: after the rule alerts it waits at least this long before alerting again. 0 means no wait. If a lasting problem ends and comes back during the wait, you are alerted when the wait is over, but only if the problem is still there
 - **Notify these channels**
 
 Resource limit rules also have a recovery margin: the value must move this far back inside the limit before the alert clears, which stops rapid on and off alerts. "Must last for (seconds)" is how long the value must stay past the limit before the rule alerts. The editor shows a Preview that describes in plain words when the rule alerts.

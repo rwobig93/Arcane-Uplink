@@ -86,6 +86,15 @@ impl Run {
         self.hub.configure(command, None).await.unwrap();
     }
 
+    /// Saves the targets the way the reachability pillar does.
+    async fn save_targets(&self, agent: &Agent, targets: Vec<Target>) {
+        self.hub
+            .watch_targets(agent.settings.clone())
+            .save_typed(&settings_key("reachability", "targets"), &targets)
+            .await
+            .unwrap();
+    }
+
     async fn input(&self, input: AlertInput) {
         self.hub.handle_input(&input).await;
     }
@@ -455,4 +464,177 @@ async fn a_burst_of_300_alerts_does_not_wait_for_the_flush_interval() {
     println!("{saved} alerts saved in {took:?}");
     assert!(finished.is_ok(), "only {saved} of 300 alerts in {took:?}");
     assert_eq!(saved, 300);
+}
+
+/// Fires, clears and fires again for `t1` at `at`, inside a cooldown of the
+/// target rule.
+async fn relapse(run: &mut Run, at: i64) {
+    run.input(down(at)).await;
+    run.input(recovered(at + 1)).await;
+    assert_eq!(run.notified().await, 2);
+    run.input(down(at + 2)).await;
+    assert_eq!(run.notified().await, 0, "still in the cooldown");
+}
+
+#[tokio::test]
+async fn a_problem_that_returns_in_its_cooldown_alerts_once_when_the_cooldown_ends() {
+    let agent = Agent::new().await;
+    let mut run = agent.start_with(target_rule(3)).await;
+    let at = uplink_core::time::now_unix_ms();
+    relapse(&mut run, at).await;
+    run.input(recovered(at + 3)).await;
+    run.input(down(at + 4)).await;
+
+    // Nothing else arrives; the hub has to raise it by itself.
+    let toast = tokio::time::timeout(Duration::from_secs(30), run.toasts.recv()).await;
+    toast.expect("raised without further input").unwrap();
+    assert!(uplink_core::time::now_unix_ms() >= at + 3_000);
+    assert_eq!(agent.states(), [AlertState::Resolved, AlertState::Firing]);
+    run.hub.raise_held(at + 60_000).await;
+    assert_eq!(run.notified().await, 0, "it is raised once");
+
+    run.input(recovered(at + 60_001)).await;
+    assert_eq!(run.notified().await, 1, "its end is notified");
+    assert_eq!(agent.states(), [AlertState::Resolved; 2]);
+}
+
+#[tokio::test]
+async fn a_problem_that_ends_before_the_cooldown_does_raises_nothing() {
+    let agent = Agent::new().await;
+    let mut run = agent.start_with(target_rule(300)).await;
+    let at = uplink_core::time::now_unix_ms();
+    relapse(&mut run, at).await;
+    run.input(recovered(at + 3)).await;
+    run.hub.raise_held(at + 300_000).await;
+    assert_eq!(run.notified().await, 0);
+    assert_eq!(agent.states(), [AlertState::Resolved]);
+}
+
+#[tokio::test]
+async fn quiet_hours_and_snoozes_silence_a_held_alert_but_still_record_it() {
+    for snoozed in [true, false] {
+        let agent = Agent::new().await;
+        let mut run = agent.start_with(target_rule(300)).await;
+        let at = uplink_core::time::now_unix_ms();
+        relapse(&mut run, at).await;
+        let due = at + 300_000;
+        let command = if snoozed {
+            ConfigureCommand::SnoozeAlert {
+                alert_id: fired(run.events().remove(0)).id,
+                until_unix_ms: due + 60_000,
+            }
+        } else {
+            let minute = |ms: i64| (ms / 60_000).rem_euclid(1_440) as u16;
+            ConfigureCommand::SetQuietHours(QuietHours {
+                enabled: true,
+                start_minute_of_day: minute(due),
+                end_minute_of_day: minute(due + 120_000),
+            })
+        };
+        run.configure(command).await;
+        run.hub.raise_held(due).await;
+        assert_eq!(run.notified().await, 0);
+        assert_eq!(agent.states(), [AlertState::Resolved, AlertState::Firing]);
+    }
+}
+
+#[tokio::test]
+async fn a_held_alert_goes_with_its_rule_or_target() {
+    let delete = ConfigureCommand::DeleteRule {
+        rule_id: "target".into(),
+    };
+    let disable = ConfigureCommand::UpsertRule(Rule {
+        enabled: false,
+        ..target_rule(300)
+    });
+    for command in [Some(delete), Some(disable), None] {
+        let agent = Agent::new().await;
+        let mut run = agent.start_with(target_rule(300)).await;
+        let at = uplink_core::time::now_unix_ms();
+        relapse(&mut run, at).await;
+        match command {
+            Some(command) => run.configure(command).await,
+            None => run.save_targets(&agent, Vec::new()).await,
+        }
+        run.hub.raise_held(at + 300_000).await;
+        assert_eq!(run.notified().await, 0);
+        assert_eq!(agent.states(), [AlertState::Resolved]);
+    }
+}
+
+#[tokio::test]
+async fn shortening_the_cooldown_raises_a_held_alert_sooner() {
+    let agent = Agent::new().await;
+    let mut run = agent.start_with(target_rule(300)).await;
+    relapse(&mut run, uplink_core::time::now_unix_ms()).await;
+    run.configure(ConfigureCommand::UpsertRule(target_rule(0)))
+        .await;
+    let toast = tokio::time::timeout(Duration::from_secs(30), run.toasts.recv()).await;
+    toast.expect("raised at once").unwrap();
+}
+
+/// The reachability pillar resumes the outage without a second report.
+#[tokio::test]
+async fn a_held_alert_survives_a_restart_unless_its_target_answered() {
+    for answered in [false, true] {
+        let agent = Agent::new().await;
+        let mut run = agent.start_with(target_rule(300)).await;
+        let at = uplink_core::time::now_unix_ms();
+        relapse(&mut run, at).await;
+        let saved = async {
+            loop {
+                let held: Vec<Transition> = agent
+                    .settings
+                    .load_or_default(&AlertsHub::key(HELD))
+                    .await
+                    .unwrap();
+                if !held.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), saved)
+            .await
+            .expect("the held alert is saved");
+        agent.record_check("t1", at + 2, answered).await;
+
+        let mut run = agent.start().await;
+        run.hub.raise_held(at + 299_999).await;
+        assert_eq!(run.notified().await, 0);
+        run.hub.raise_held(at + 300_000).await;
+        assert_eq!(run.notified().await, usize::from(!answered));
+    }
+}
+
+#[tokio::test]
+async fn removing_or_disabling_a_target_closes_its_outage_alert_at_once() {
+    let mut disabled = Target::new("t1", "10.0.0.1");
+    disabled.enabled = false;
+    for targets in [Vec::new(), vec![disabled]] {
+        let agent = Agent::new().await;
+        let mut run = agent.start_with(target_rule(0)).await;
+        run.input(down(1_000)).await;
+        run.input(slow(1_000)).await;
+        assert_eq!(run.notified().await, 2);
+        run.events();
+
+        run.save_targets(&agent, vec![Target::new("t1", "10.0.0.2")])
+            .await;
+        assert_eq!(agent.states(), [AlertState::Firing; 2], "still checked");
+        run.save_targets(&agent, targets).await;
+        assert_eq!(
+            agent.states(),
+            [AlertState::Resolved, AlertState::Firing],
+            "a one-off alert is left alone"
+        );
+        assert!(matches!(run.events()[..], [Event::Resolved(_)]));
+
+        run.input(down(2_000)).await;
+        assert_eq!(run.notified().await, 0, "a check that was under way");
+        run.save_targets(&agent, vec![Target::new("t1", "10.0.0.1")])
+            .await;
+        run.input(down(3_000)).await;
+        assert_eq!(run.notified().await, 1, "it is watched again");
+    }
 }
