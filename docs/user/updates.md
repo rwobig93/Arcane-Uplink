@@ -25,6 +25,8 @@ If a check fails, the tab shows "The last update check failed." with the reason.
 
 Choose **Save** next to the setting you changed. Installing may restart Arcane Uplink.
 
+If an automatic install fails before the installer starts, for example because the download was cut off, the service tries again inside the time window: after 10 minutes, 30 minutes, 2 hours and 12 hours, five attempts per version in total. Once the installer has started, the service does not start it again for that version by itself. You can still choose **Retry install**.
+
 Turning on "Install updates automatically" does not need administrator rights. What gets installed does not change: only a newer release with a valid signature is installed.
 
 ## What happens when you install an update
@@ -38,9 +40,29 @@ Every download is checked before anything runs: its SHA-256 hash must match the 
 | Linux rpm | The same, using `dnf` (or `rpm -U` without dnf) |
 | AppImage and agent tarball | Notify only: the app shows that a new version exists and links to the release page. Download the new file yourself |
 
-On Linux the helper is started through polkit, which grants the `arcane-uplink` service account the right to start only that one update unit. On Ubuntu 22.04 (polkit 0.105) that rule is ignored, so in-app installs are refused and the app shows the reason. Install the new package manually there.
+On Linux the helper is started through polkit, which grants the `arcane-uplink` service account the right to start only that one update unit. On Ubuntu 22.04 (polkit 0.105) that rule is ignored, so in-app installs are refused and the app tells you to install the new package yourself.
 
-If an install fails, the tab shows "Failed" with the reason and offers **Retry install**.
+When the service starts again after an update, it compares its version with the one it tried to install. **Settings > Updates** then shows "Last update" with the result, and an update that did not install is also recorded in Events. This works for updates started by a version newer than 1.4.0.
+
+### If an install fails
+
+The tab shows "Failed" with the reason and offers **Retry install**.
+
+| The app says | What to do |
+|---|---|
+| "The download did not finish" | Check the internet connection and try again |
+| "The system certificate store is missing" | Install the `ca-certificates` package, restart the service and try again |
+| "The download did not pass verification, so it was not installed" | Try again later |
+| "The update could not be saved to disk" | Free up disk space and try again |
+| "The installer could not be started" | Restart the computer and try again |
+| "This system does not let the service install updates" | Download the new version from the release page and install it yourself |
+| "The installer stopped with an error" or "The installer ran, but the version did not change" | Try again, or install the new version from the release page yourself |
+
+### The copy of your database
+
+Some versions change the format of the database, which cannot be undone. Before that happens the service keeps a copy named `store.db.pre-upgrade` in its [data folder](troubleshooting.md#where-files-are), next to `store.db`. The next such update replaces it. The copy holds your settings and history as they were before the update, and you can delete it when you no longer need it.
+
+No copy is made when the database is larger than 256 MB, or when the disk has less free space than three times the database plus 64 MB. The update continues without it.
 
 ## Updating from 0.x to 1.0
 

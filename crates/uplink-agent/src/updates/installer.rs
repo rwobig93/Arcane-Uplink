@@ -7,15 +7,32 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use uplink_proto::updates::InstallFailure;
+
 use super::download::VerifiedPackage;
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum InstallError {
     /// This build cannot install on this platform (notify-only).
     #[error("installing updates is not supported by this build on this platform; download the release manually")]
     Unsupported,
+    /// The system refused to let the service start the installer; trying
+    /// again gives the same answer.
+    #[error("the system does not let the service install updates: {0}")]
+    NotAllowed(String),
     #[error("update install failed: {0}")]
     Failed(String),
+}
+
+impl InstallError {
+    /// The kind reported for this error; `stage` is the one for a plain
+    /// failure at the point it happened.
+    pub fn failure(&self, stage: InstallFailure) -> InstallFailure {
+        match self {
+            Self::NotAllowed(_) => InstallFailure::NotAllowed,
+            Self::Unsupported | Self::Failed(_) => stage,
+        }
+    }
 }
 
 #[async_trait]

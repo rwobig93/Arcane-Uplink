@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 
+use uplink_proto::updates::InstallFailure;
+
 use super::checker::PackageSource;
 use super::verify::{UpdateVerifier, VerifyError};
 use crate::http_clients::{HttpClients, LazyClient, TLS_FIX};
@@ -43,6 +45,18 @@ impl DownloadError {
     /// HTTP error), as opposed to arriving and failing verification.
     pub fn is_fetch_failure(&self) -> bool {
         matches!(self, Self::Transport(_) | Self::HttpStatus(_))
+    }
+
+    /// The kind reported for this error.
+    pub fn failure(&self) -> InstallFailure {
+        match self {
+            Self::Transport(_) | Self::HttpStatus(_) => InstallFailure::Download,
+            Self::TlsUnavailable => InstallFailure::Certificates,
+            Self::Io(_) => InstallFailure::Storage,
+            Self::UnsafeFileName(_) | Self::TooLarge(_) | Self::Verify(_) => {
+                InstallFailure::Verification
+            }
+        }
     }
 }
 

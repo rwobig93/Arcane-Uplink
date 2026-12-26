@@ -112,6 +112,12 @@ pub struct UpdateStatus {
     /// Why the last check attempt failed; `None` when it succeeded.
     pub error: Option<String>,
     pub install: InstallState,
+    /// Why `install` is [`InstallState::Failed`]; [`InstallFailure::Unknown`]
+    /// in every other state and from an agent that does not report it.
+    pub install_failure: InstallFailure,
+    /// How the last install whose installer was started ended; `None` when
+    /// there was none or its end is not known yet.
+    pub last_install: Option<InstallOutcome>,
     /// Whether this build can install updates on this platform. `false` =
     /// notify-only (use [`ReleaseInfo::release_page_url`]).
     pub install_supported: bool,
@@ -151,8 +157,47 @@ pub enum InstallState {
     Downloading { version: String },
     /// Handed to the platform installer; the agent restarts when it succeeds.
     Installing { version: String },
-    /// Not retried automatically until a newer version or a manual retry.
+    /// `reason` is raw error text for the log; [`UpdateStatus::install_failure`]
+    /// says what a person can do about it.
     Failed { version: String, reason: String },
+}
+
+/// Why an install failed. Only add unit variants, before
+/// [`InstallFailure::Unknown`]: a build that does not know a kind reads it
+/// as `Unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum InstallFailure {
+    /// The package could not be fetched (network or server error).
+    Download,
+    /// The system has no usable certificate store.
+    Certificates,
+    /// The package did not pass the checksum or signature check.
+    Verification,
+    /// The package or the install record could not be saved.
+    Storage,
+    /// The system could not be prepared for the installer, which did not run.
+    NotReady,
+    /// The system does not let the service start the installer.
+    NotAllowed,
+    /// The installer stopped with an error.
+    Installer,
+    /// The installer ran, but the service started again with the old version.
+    NotInstalled,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// The end of an install whose installer was started.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InstallOutcome {
+    pub version: String,
+    /// The version that started the installer.
+    pub from_version: String,
+    pub succeeded: bool,
+    pub started_at_unix_ms: UnixMs,
+    pub finished_at_unix_ms: UnixMs,
 }
 
 impl InstallState {
@@ -294,6 +339,14 @@ mod tests {
                 version: "0.2.0".into(),
                 reason: "r".into(),
             },
+            install_failure: InstallFailure::NotAllowed,
+            last_install: Some(InstallOutcome {
+                version: "0.2.0".into(),
+                from_version: "0.1.0".into(),
+                succeeded: false,
+                started_at_unix_ms: 3,
+                finished_at_unix_ms: 4,
+            }),
             install_supported: true,
         };
         let encoded = FrameCodec::encode(&Response::Status(Box::new(full.clone()))).unwrap();
@@ -301,6 +354,66 @@ mod tests {
             FrameCodec::decode::<Response>(&encoded).unwrap(),
             Response::Status(Box::new(full))
         );
+    }
+
+    /// The status as agents and apps up to 1.4.0 know it.
+    #[derive(Debug, PartialEq, Default, Serialize, Deserialize)]
+    #[serde(default)]
+    struct StatusV140 {
+        current: String,
+        latest: Option<ReleaseInfo>,
+        checked_at_unix_ms: Option<UnixMs>,
+        error: Option<String>,
+        install: InstallState,
+        install_supported: bool,
+    }
+
+    #[test]
+    fn a_status_is_readable_across_versions_in_both_directions() {
+        let install = InstallState::Failed {
+            version: "0.2.0".into(),
+            reason: "r".into(),
+        };
+        let old = StatusV140 {
+            current: "0.1.0".into(),
+            install: install.clone(),
+            ..StatusV140::default()
+        };
+        let read: UpdateStatus = FrameCodec::decode(&FrameCodec::encode(&old).unwrap()).unwrap();
+        assert_eq!(read.install, install);
+        assert_eq!(read.install_failure, InstallFailure::Unknown);
+        assert_eq!(read.last_install, None);
+
+        let new = UpdateStatus {
+            current: "0.1.0".into(),
+            install,
+            install_failure: InstallFailure::NotAllowed,
+            last_install: Some(InstallOutcome::default()),
+            ..UpdateStatus::default()
+        };
+        let read: StatusV140 = FrameCodec::decode(&FrameCodec::encode(&new).unwrap()).unwrap();
+        assert_eq!(read, old);
+        let read: StatusV140 = serde_json::from_value(serde_json::to_value(&new).unwrap()).unwrap();
+        assert_eq!(read, old);
+    }
+
+    #[test]
+    fn a_failure_kind_from_a_newer_agent_reads_as_unknown() {
+        #[derive(Serialize)]
+        struct Newer {
+            current: &'static str,
+            install_failure: &'static str,
+        }
+        let newer = Newer {
+            current: "9.0.0",
+            install_failure: "NotInventedYet",
+        };
+        let read: UpdateStatus = FrameCodec::decode(&FrameCodec::encode(&newer).unwrap()).unwrap();
+        assert_eq!(read.current, "9.0.0");
+        assert_eq!(read.install_failure, InstallFailure::Unknown);
+        let read: UpdateStatus =
+            serde_json::from_value(serde_json::to_value(&newer).unwrap()).unwrap();
+        assert_eq!(read.install_failure, InstallFailure::Unknown);
     }
 
     #[test]

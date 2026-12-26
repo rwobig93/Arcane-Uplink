@@ -6,7 +6,8 @@
 //! - [`download`] - capped streaming download into a staging dir; yields a [`download::VerifiedPackage`] only after verification.
 //! - [`settings`] - `updates.settings` (`check_enabled`, `auto_update`, "Auto Update Allowed Hours").
 //! - [`hub`] - [`UpdatesHub`]: status watch, check schedule, install state machine; [`service`] serves it as the `updates` pillar.
-//! - [`scheduler::AutoUpdateScheduler`] - [`UpdateTick`], registered in [`tick_hooks`]; runs every [`hub::TICK_INTERVAL`] with [`WallClock`] time, reading [`UpdatesHub::settings`], [`UpdatesHub::latest_release`], [`UpdatesHub::local_clock`] and calling [`UpdatesHub::install`] at most once per newer version.
+//! - [`scheduler::AutoUpdateScheduler`] - [`UpdateTick`], registered in [`tick_hooks`]; runs every [`hub::TICK_INTERVAL`] with [`WallClock`] time, reading [`UpdatesHub::settings`], [`UpdatesHub::latest_release`], [`UpdatesHub::local_clock`] and calling [`UpdatesHub::install`]; retries only what failed before the installer started.
+//! - [`launch::LaunchLog`] - the installer launch saved across the restart it causes, so the next start reports whether it worked.
 //!
 //! Seams:
 //! - [`installer::PlatformInstaller`] - platform modules implement it and return it from [`installer::platform_installer`]; the default [`installer::NotifyOnlyInstaller`] makes `Install` fail with `Unimplemented`.
@@ -20,6 +21,7 @@ pub mod install_linux;
 #[cfg(windows)]
 pub mod install_windows;
 pub mod installer;
+pub mod launch;
 #[cfg(windows)]
 pub mod relaunch_windows;
 pub mod scheduler;

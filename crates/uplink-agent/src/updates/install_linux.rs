@@ -337,14 +337,38 @@ impl InstallRequest {
 /// Starts a unit and waits for its start job to finish.
 #[async_trait]
 pub trait UnitStarter: Send + Sync + 'static {
-    /// `Ok` when the (oneshot) unit ran successfully.
-    async fn run_unit(&self, unit: &str) -> Result<(), String>;
+    /// `Ok` when the (oneshot) unit ran successfully;
+    /// [`InstallError::NotAllowed`] when the system refused to start it.
+    async fn run_unit(&self, unit: &str) -> Result<(), InstallError>;
 }
 
 const SYSTEMD_BUS_NAME: &str = "org.freedesktop.systemd1";
 const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
 const SYSTEMD_MANAGER: &str = "org.freedesktop.systemd1.Manager";
 const UNKNOWN_OBJECT: &str = "org.freedesktop.DBus.Error.UnknownObject";
+/// What systemd answers when polkit does not allow a call. The second one
+/// means an administrator could allow it interactively, which a service
+/// cannot do.
+const AUTHORIZATION_ERRORS: [&str; 2] = [
+    "org.freedesktop.DBus.Error.AccessDenied",
+    "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired",
+];
+
+/// The error for a `StartUnit` call that failed with the D-Bus error `name`
+/// (`None` = no answer from systemd).
+fn start_error(unit: &str, name: Option<&str>, detail: &str) -> InstallError {
+    if name.is_some_and(|name| AUTHORIZATION_ERRORS.contains(&name)) {
+        InstallError::NotAllowed(format!(
+            "starting {unit} was refused: {detail} (needs the polkit rule in \
+             /usr/share/polkit-1/rules.d/50-arcane-uplink.rules; polkit 0.105, \
+             e.g. on Ubuntu 22.04, ignores .rules files and refuses this - \
+             install the package in {STAGING_DIR} manually \
+             with `sudo apt install` or `sudo dnf install` instead)"
+        ))
+    } else {
+        failed(format!("starting {unit} failed: {detail}"))
+    }
+}
 
 /// systemd over the system bus (`zbus`, as `polkit.rs`): `StartUnit`, then
 /// polls the job object until it is gone and reads the unit's `Result`.
@@ -383,10 +407,10 @@ async fn get_property(
 
 #[async_trait]
 impl UnitStarter for SystemdUnitStarter {
-    async fn run_unit(&self, unit: &str) -> Result<(), String> {
+    async fn run_unit(&self, unit: &str) -> Result<(), InstallError> {
         let connection = zbus::Connection::system()
             .await
-            .map_err(|err| format!("system bus unavailable: {err}"))?;
+            .map_err(|err| failed(format!("system bus unavailable: {err}")))?;
         let job: OwnedObjectPath = connection
             .call_method(
                 Some(SYSTEMD_BUS_NAME),
@@ -397,17 +421,15 @@ impl UnitStarter for SystemdUnitStarter {
             )
             .await
             .map_err(|err| {
-                format!(
-                    "starting {unit} was refused: {err} (needs the polkit rule in \
-                     /usr/share/polkit-1/rules.d/50-arcane-uplink.rules; polkit 0.105, \
-                     e.g. on Ubuntu 22.04, ignores .rules files and refuses this - \
-                     install the already-downloaded package in {STAGING_DIR} manually \
-                     with `sudo apt install` or `sudo dnf install` instead)"
-                )
+                let name = match &err {
+                    zbus::Error::MethodError(name, _, _) => Some(name.as_str()),
+                    _ => None,
+                };
+                start_error(unit, name, &err.to_string())
             })?
             .body()
             .deserialize()
-            .map_err(|err| format!("unexpected StartUnit reply: {err}"))?;
+            .map_err(|err| failed(format!("unexpected StartUnit reply: {err}")))?;
 
         // A oneshot's start job lasts until ExecStart exits.
         let deadline = Instant::now() + self.timeout;
@@ -422,11 +444,16 @@ impl UnitStarter for SystemdUnitStarter {
             .await
             {
                 Ok(_) if Instant::now() < deadline => {}
-                Ok(_) => return Err(format!("{unit} did not finish within {:?}", self.timeout)),
+                Ok(_) => {
+                    return Err(failed(format!(
+                        "{unit} did not finish within {:?}",
+                        self.timeout
+                    )))
+                }
                 Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == UNKNOWN_OBJECT => {
                     break
                 }
-                Err(err) => return Err(format!("watching {unit} failed: {err}")),
+                Err(err) => return Err(failed(format!("watching {unit} failed: {err}"))),
             }
         }
         // LoadUnit, not GetUnit: an inactive, successful oneshot may already
@@ -442,7 +469,7 @@ impl UnitStarter for SystemdUnitStarter {
             )
             .await
             .and_then(|reply| reply.body().deserialize())
-            .map_err(|err| format!("reading {unit} failed: {err}"))?;
+            .map_err(|err| failed(format!("reading {unit} failed: {err}")))?;
         let result = get_property(
             &connection,
             unit_path.as_str(),
@@ -456,9 +483,9 @@ impl UnitStarter for SystemdUnitStarter {
         if result == "success" {
             Ok(())
         } else {
-            Err(format!(
+            Err(failed(format!(
                 "the update helper failed ({result}); see `journalctl -u {unit}`"
-            ))
+            )))
         }
     }
 }
@@ -586,9 +613,9 @@ impl PlatformInstaller for LinuxPackageInstaller {
         // this returns; the helper starts the new version.
         match self.starter.run_unit(UPDATE_UNIT).await {
             Ok(()) => Ok(()),
-            Err(reason) => {
+            Err(err) => {
                 let _ = std::fs::remove_file(self.staging.join(REQUEST_FILE));
-                Err(InstallError::Failed(reason))
+                Err(err)
             }
         }
     }
@@ -1885,14 +1912,14 @@ mod tests {
     // --- agent side --------------------------------------------------------
 
     struct FakeStarter {
-        result: Result<(), String>,
+        result: Result<(), InstallError>,
         started: Mutex<Vec<(String, Option<InstallRequest>)>>,
         staging: PathBuf,
     }
 
     #[async_trait]
     impl UnitStarter for FakeStarter {
-        async fn run_unit(&self, unit: &str) -> Result<(), String> {
+        async fn run_unit(&self, unit: &str) -> Result<(), InstallError> {
             let request = std::fs::read(self.staging.join(REQUEST_FILE))
                 .ok()
                 .map(|bytes| InstallRequest::parse(&bytes).unwrap());
@@ -1929,7 +1956,7 @@ mod tests {
 
     fn installer(
         staging: &Path,
-        result: Result<(), String>,
+        result: Result<(), InstallError>,
     ) -> (LinuxPackageInstaller, Arc<FakeStarter>) {
         let starter = Arc::new(FakeStarter {
             result,
@@ -1971,14 +1998,28 @@ mod tests {
     async fn a_failed_helper_run_is_reported_and_the_request_removed() {
         let tmp = tempfile::tempdir().unwrap();
         let staging = tmp.path().join("updates");
-        let (installer, _starter) = installer(&staging, Err("helper failed (exit-code)".into()));
-        installer.staging_dir().unwrap();
-        let (_server, package) = downloaded(&staging).await;
-        assert_eq!(
-            installer.install(package).await,
-            Err(InstallError::Failed("helper failed (exit-code)".into()))
-        );
-        assert!(!staging.join(REQUEST_FILE).exists());
+        for error in [
+            InstallError::Failed("helper failed (exit-code)".into()),
+            InstallError::NotAllowed("starting the helper was refused".into()),
+        ] {
+            let (installer, _starter) = installer(&staging, Err(error.clone()));
+            installer.staging_dir().unwrap();
+            let (_server, package) = downloaded(&staging).await;
+            assert_eq!(installer.install(package).await, Err(error));
+            assert!(!staging.join(REQUEST_FILE).exists());
+        }
+    }
+
+    #[test]
+    fn only_an_authorization_error_counts_as_refused_by_the_system() {
+        for name in AUTHORIZATION_ERRORS {
+            let error = start_error(UPDATE_UNIT, Some(name), "denied");
+            assert!(matches!(error, InstallError::NotAllowed(_)), "{name}");
+        }
+        for name in [Some("org.freedesktop.systemd1.NoSuchUnit"), None] {
+            let error = start_error(UPDATE_UNIT, name, "gone");
+            assert!(matches!(error, InstallError::Failed(_)), "{name:?}");
+        }
     }
 
     #[tokio::test]

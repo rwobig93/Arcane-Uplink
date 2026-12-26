@@ -2,6 +2,7 @@
 
 use iced::widget::{column, row, space, text, text_input};
 use iced::{Alignment, Element, Length};
+use uplink_proto::updates::InstallOutcome;
 
 use super::validation::{validate_interval_input, validate_time_input};
 use super::{FooterState, Message, State};
@@ -61,6 +62,10 @@ pub fn section<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     ]
     .spacing(8);
 
+    if let Some(last) = state.status.as_ref().and_then(|s| s.last_install.as_ref()) {
+        body = body.push(text(last_install_text(last)).size(13));
+    }
+
     if let Some(error) = state.status.as_ref().and_then(|s| s.error.as_ref()) {
         body = body.push(
             text(format!(
@@ -77,6 +82,20 @@ pub fn section<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     body = body.push(release_block(state, ctx));
     body = body.push(form(state, ctx));
     Panel::new(body).title("Updates").view(p)
+}
+
+/// How the last update made by the service ended.
+fn last_install_text(last: &InstallOutcome) -> String {
+    let when =
+        u64::try_from(last.finished_at_unix_ms).map_or_else(|_| "-".to_owned(), format_absolute);
+    if last.succeeded {
+        format!(
+            "Last update: {} to {}, {when}",
+            last.from_version, last.version
+        )
+    } else {
+        format!("Last update: {} was not installed, {when}", last.version)
+    }
 }
 
 fn unavailable_text(reason: &str) -> String {
@@ -148,11 +167,8 @@ fn release_block<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         ));
     }
     block = block.push(actions);
-    if let FooterState::Failed { reason, .. } = &footer {
-        block = block.push(failure_line(
-            &format!("{} Try again.", super::footer::plain_failure(reason)),
-            p,
-        ));
+    if let FooterState::Failed { advice, .. } = &footer {
+        block = block.push(failure_line(advice, p));
     }
     if let Some(error) = &state.install_error {
         block = block.push(failure_line(error, p));
@@ -288,6 +304,20 @@ fn failure_line<'a>(message: &str, p: crate::theme::Palette) -> Element<'a, Mess
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_update_says_whether_it_was_installed() {
+        let mut last = InstallOutcome {
+            version: "1.1.0".into(),
+            from_version: "1.0.0".into(),
+            succeeded: true,
+            started_at_unix_ms: 1,
+            finished_at_unix_ms: 1_700_000_000_000,
+        };
+        assert!(last_install_text(&last).starts_with("Last update: 1.0.0 to 1.1.0, "));
+        last.succeeded = false;
+        assert!(last_install_text(&last).starts_with("Last update: 1.1.0 was not installed, "));
+    }
 
     #[test]
     fn unavailable_text_has_no_brackets() {

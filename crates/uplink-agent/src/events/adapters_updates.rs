@@ -1,6 +1,7 @@
-//! Agent version events: a changed running version at startup, and a newer
-//! release becoming available. Both remember what they already reported in
-//! the settings store, so a restart does not repeat them.
+//! Agent version events: a changed running version at startup, a newer
+//! release becoming available, and an update that did not install. All
+//! remember what they already reported in the settings store, so a restart
+//! does not repeat them.
 
 use std::sync::Arc;
 
@@ -16,6 +17,7 @@ use crate::updates::UpdatesHub;
 
 const LAST_AGENT_VERSION: &str = "last_agent_version";
 const LAST_ANNOUNCED_UPDATE: &str = "last_announced_update";
+const LAST_REPORTED_FAILURE: &str = "last_reported_update_failure";
 
 pub struct AgentVersionEvents {
     settings: Arc<dyn SettingsStore>,
@@ -27,8 +29,8 @@ impl AgentVersionEvents {
         Self { settings, sink }
     }
 
-    /// Reports the startup version change, then every newly available
-    /// release until `shutdown`.
+    /// Reports the startup version change, then every newly available release
+    /// and failed install until `shutdown`.
     pub async fn run(self, updates: Arc<UpdatesHub>, shutdown: CancellationToken) {
         self.record_version(env!("CARGO_PKG_VERSION"), uplink_core::time::now_unix_ms())
             .await;
@@ -36,6 +38,8 @@ impl AgentVersionEvents {
         loop {
             let current = status.borrow_and_update().clone();
             self.announce_update(&current, uplink_core::time::now_unix_ms())
+                .await;
+            self.report_failed_install(&current, uplink_core::time::now_unix_ms())
                 .await;
             tokio::select! {
                 _ = shutdown.cancelled() => break,
@@ -126,6 +130,48 @@ impl AgentVersionEvents {
         }
         self.sink.emit(draft);
     }
+
+    /// Emits one event per install whose installer was started but did not
+    /// install the version. A successful one shows as `AgentVersionChanged`.
+    /// Uses `AgentUpdateAvailable` because the update still is, and its event
+    /// leads to the update settings.
+    pub async fn report_failed_install(&self, status: &UpdateStatus, now: i64) {
+        let Some(install) = status
+            .last_install
+            .as_ref()
+            .filter(|install| !install.succeeded)
+        else {
+            return;
+        };
+        let id = format!("{}:{}", install.version, install.started_at_unix_ms);
+        let key = settings_key(PILLAR, LAST_REPORTED_FAILURE);
+        let reported: String = self
+            .settings
+            .load_or_default(&key)
+            .await
+            .unwrap_or_default();
+        if reported == id {
+            return;
+        }
+        if let Err(err) = self.settings.save_typed(&key, &id).await {
+            tracing::warn!(%err, "failed update not stored; not reporting it");
+            return;
+        }
+        self.sink.emit(
+            EventDraft::new(
+                EventKind::AgentUpdateAvailable,
+                now,
+                "Arcane Uplink update did not install",
+                format!(
+                    "Version {} was not installed. You are still running {}.",
+                    install.version, status.current
+                ),
+            )
+            .with_dedup_key(format!("agent-update-failed:{id}"))
+            .with_field(field::VERSION, install.version.clone())
+            .with_field(field::CURRENT_VERSION, status.current.clone()),
+        );
+    }
 }
 
 fn format_pub_date(unix_ms: i64) -> Option<String> {
@@ -211,6 +257,38 @@ mod tests {
         assert_eq!(value(&draft, field::FROM_VERSION), Some("1.0.0"));
         events.record_version("1.1.0", 4).await;
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_install_is_reported_once_and_a_successful_one_is_not() {
+        let (events, mut rx) = watcher();
+        let mut status = status("1.1.0", true);
+        status.last_install = Some(uplink_proto::updates::InstallOutcome {
+            version: "1.1.0".into(),
+            from_version: "1.0.0".into(),
+            succeeded: true,
+            started_at_unix_ms: 5,
+            finished_at_unix_ms: 6,
+        });
+        events.report_failed_install(&status, 1).await;
+        assert!(rx.try_recv().is_err());
+
+        let install = status.last_install.as_mut().unwrap();
+        install.succeeded = false;
+        events.report_failed_install(&status, 2).await;
+        events.report_failed_install(&status, 3).await;
+        let draft = rx.try_recv().expect("reported");
+        assert_eq!(draft.title, "Arcane Uplink update did not install");
+        assert_eq!(
+            draft.summary,
+            "Version 1.1.0 was not installed. You are still running 1.0.0."
+        );
+        assert_eq!(value(&draft, field::VERSION), Some("1.1.0"));
+        assert!(rx.try_recv().is_err(), "reported once");
+
+        status.last_install.as_mut().unwrap().started_at_unix_ms = 9;
+        events.report_failed_install(&status, 4).await;
+        assert!(rx.try_recv().is_ok(), "a later retry is reported again");
     }
 
     #[tokio::test]

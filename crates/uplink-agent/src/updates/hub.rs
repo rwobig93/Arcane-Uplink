@@ -11,14 +11,15 @@ use tokio_util::sync::CancellationToken;
 use uplink_collectors::service::SettingsStore;
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::query::UnixMs;
-use uplink_proto::updates::{InstallState, UpdateSettings, UpdateStatus};
+use uplink_proto::updates::{InstallFailure, InstallState, UpdateSettings, UpdateStatus};
 
 use super::checker::{
     CheckSchedule, CheckedRelease, HttpManifestFetcher, ManifestSource, PackageSource,
     ReleaseChecker, UpdateSource,
 };
-use super::download::PackageDownloader;
+use super::download::{DownloadError, PackageDownloader, VerifiedPackage};
 use super::installer::{InstallError, PlatformInstaller};
+use super::launch::LaunchLog;
 use super::settings::UpdateSettingsRepo;
 use super::verify::UpdateVerifier;
 use super::{SystemWallClock, WallClock};
@@ -93,6 +94,33 @@ pub struct UpdatesHub {
     release: RwLock<Option<CheckedRelease>>,
     last_attempt: Mutex<Option<UnixMs>>,
     check_lock: tokio::sync::Mutex<()>,
+    launches: LaunchLog,
+}
+
+/// A failed install as the status reports it.
+struct FailedInstall {
+    failure: InstallFailure,
+    reason: String,
+}
+
+impl FailedInstall {
+    fn new(failure: InstallFailure, reason: impl std::fmt::Display) -> Self {
+        Self {
+            failure,
+            reason: reason.to_string(),
+        }
+    }
+
+    /// `stage` is the kind of a plain failure at this point.
+    fn at(stage: InstallFailure) -> impl Fn(InstallError) -> Self {
+        move |err| Self::new(err.failure(stage), err)
+    }
+}
+
+impl From<DownloadError> for FailedInstall {
+    fn from(err: DownloadError) -> Self {
+        Self::new(err.failure(), err)
+    }
 }
 
 fn bad_request(message: impl Into<String>) -> RemoteError {
@@ -105,8 +133,14 @@ impl UpdatesHub {
         let settings_repo = UpdateSettingsRepo::new(deps.settings);
         let settings = settings_repo.load().await;
         let platform_key = deps.installer.manifest_key();
+        let now = deps.clock.now_unix_ms();
+        let launches = LaunchLog::load(settings_store.clone(), &deps.current, now).await;
+        let (install, install_failure) = launches.initial_state();
         let initial = UpdateStatus {
             current: deps.current.to_string(),
+            install,
+            install_failure,
+            last_install: launches.outcome(),
             install_supported: platform_key.is_some(),
             ..UpdateStatus::default()
         };
@@ -123,6 +157,7 @@ impl UpdatesHub {
             release: RwLock::new(None),
             last_attempt: Mutex::new(None),
             check_lock: tokio::sync::Mutex::new(()),
+            launches,
         })
     }
 
@@ -155,6 +190,12 @@ impl UpdatesHub {
         self.settings_store.clone()
     }
 
+    /// Whether the installer for `version` may be started without a person
+    /// asking for it; see [`LaunchLog::blocks_unattended`].
+    pub fn allows_unattended(&self, version: &str) -> bool {
+        !self.launches.blocks_unattended(version)
+    }
+
     pub fn now_unix_ms(&self) -> UnixMs {
         self.clock.now_unix_ms()
     }
@@ -183,6 +224,11 @@ impl UpdatesHub {
                 let info = release.info.clone();
                 *self.release.write() = Some(release);
                 self.status.send_modify(|status| {
+                    if matches!(&status.install, InstallState::Failed { version, .. } if *version != info.version)
+                    {
+                        status.install = InstallState::Idle;
+                        status.install_failure = InstallFailure::Unknown;
+                    }
                     status.latest = Some(info);
                     status.error = None;
                     status.checked_at_unix_ms = Some(now);
@@ -284,6 +330,7 @@ impl UpdatesHub {
                 status.install = InstallState::Downloading {
                     version: requested.to_string(),
                 };
+                status.install_failure = InstallFailure::Unknown;
                 true
             }
         });
@@ -303,7 +350,7 @@ impl UpdatesHub {
         version: &semver::Version,
         served_by: &str,
         dir: &std::path::Path,
-    ) -> Result<super::download::VerifiedPackage, super::download::DownloadError> {
+    ) -> Result<VerifiedPackage, DownloadError> {
         let err = match self.downloader.download(package, version, dir).await {
             Ok(verified) => return Ok(verified),
             Err(err) if err.is_fetch_failure() => err,
@@ -326,37 +373,76 @@ impl UpdatesHub {
         package: PackageSource,
         served_by: &'static str,
     ) {
-        let result = async {
-            let dir = self.installer.staging_dir().map_err(|e| e.to_string())?;
-            let verified = self
-                .download_package(&package, &version, served_by, &dir)
-                .await
-                .map_err(|e| e.to_string())?;
-            // Before `Installing`: UIs exit on it (relaunch marker).
-            self.installer
-                .prepare(&verified)
-                .await
-                .map_err(|e| e.to_string())?;
-            self.set_install(InstallState::Installing {
+        let failed = match self.stage(&version, &package, served_by).await {
+            Ok(staged) => match self.launch(&version, staged).await {
+                Ok(()) => return,
+                Err(failed) => failed,
+            },
+            Err(failed) => failed,
+        };
+        tracing::warn!(%version, reason = %failed.reason, "update install failed");
+        self.status.send_modify(|status| {
+            status.install = InstallState::Failed {
                 version: version.to_string(),
-            });
-            self.installer
-                .install(verified)
-                .await
-                .map_err(|e| e.to_string())
-        }
-        .await;
-        if let Err(reason) = result {
-            tracing::warn!(%version, %reason, "update install failed");
-            self.set_install(InstallState::Failed {
-                version: version.to_string(),
-                reason,
-            });
-        }
+                reason: failed.reason,
+            };
+            status.install_failure = failed.failure;
+            status.last_install = self.launches.outcome();
+        });
     }
 
-    fn set_install(&self, state: InstallState) {
-        self.status.send_modify(|status| status.install = state);
+    /// Everything before the installer runs; ends with the launch recorded.
+    async fn stage(
+        &self,
+        version: &semver::Version,
+        package: &PackageSource,
+        served_by: &str,
+    ) -> Result<VerifiedPackage, FailedInstall> {
+        let not_ready = FailedInstall::at(InstallFailure::NotReady);
+        let dir = self.installer.staging_dir().map_err(&not_ready)?;
+        let verified = self
+            .download_package(package, version, served_by, &dir)
+            .await?;
+        // Before `Installing`: UIs exit on it (relaunch marker).
+        self.installer
+            .prepare(&verified)
+            .await
+            .map_err(&not_ready)?;
+        let now = self.clock.now_unix_ms();
+        if let Err(err) = self
+            .launches
+            .start(version, self.checker.current(), now)
+            .await
+        {
+            let _ = std::fs::remove_file(verified.path());
+            return Err(FailedInstall::new(
+                InstallFailure::Storage,
+                format!("saving the update install failed: {err}"),
+            ));
+        }
+        Ok(verified)
+    }
+
+    /// Runs the installer. May not return on success (the agent restarts).
+    async fn launch(
+        &self,
+        version: &semver::Version,
+        package: VerifiedPackage,
+    ) -> Result<(), FailedInstall> {
+        self.status.send_modify(|status| {
+            status.install = InstallState::Installing {
+                version: version.to_string(),
+            }
+        });
+        let result = self.installer.install(package).await;
+        let failed = match result.map_err(FailedInstall::at(InstallFailure::Installer)) {
+            Ok(()) => return Ok(()),
+            Err(failed) => failed,
+        };
+        self.launches
+            .fail(failed.failure, &failed.reason, self.clock.now_unix_ms())
+            .await;
+        Err(failed)
     }
 }
 
@@ -429,11 +515,11 @@ mod tests {
     use super::*;
     use crate::updates::checker::test_support::{manifest, StaticFetcher};
     use crate::updates::checker::{CheckError, ReleaseEndpoints};
-    use crate::updates::download::VerifiedPackage;
     use crate::updates::verify::fixtures;
     use serde_json::json;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicI64;
+    use uplink_collectors::service::MemorySettingsStore;
     use uplink_core::collector::{CollectorHealth, PrivilegeMode};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -915,6 +1001,179 @@ mod tests {
         };
         assert_eq!(version, "9.9.9");
         assert!(reason.contains("sha256"), "{reason}");
+        assert!(installer.installed.lock().is_empty());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// Ends every install with `result`; `prepare` fails first when told to.
+    struct FailingInstaller {
+        dir: tempfile::TempDir,
+        prepare: Result<(), InstallError>,
+        install: InstallError,
+    }
+
+    #[async_trait]
+    impl PlatformInstaller for FailingInstaller {
+        fn manifest_key(&self) -> Option<&'static str> {
+            Some(KEY)
+        }
+
+        fn staging_dir(&self) -> Result<PathBuf, InstallError> {
+            Ok(self.dir.path().to_path_buf())
+        }
+
+        async fn prepare(&self, _package: &VerifiedPackage) -> Result<(), InstallError> {
+            self.prepare.clone()
+        }
+
+        async fn install(&self, _package: VerifiedPackage) -> Result<(), InstallError> {
+            Err(self.install.clone())
+        }
+    }
+
+    /// `installing_hub` with another installer and store.
+    async fn hub_running(
+        server: &MockServer,
+        installer: Arc<dyn PlatformInstaller>,
+        store: Arc<dyn SettingsStore>,
+        current: &str,
+    ) -> Arc<UpdatesHub> {
+        let source = UpdateSource {
+            name: "test",
+            endpoints: ReleaseEndpoints::custom(&server.uri()),
+        };
+        let version = semver::Version::new(9, 9, 9);
+        let bytes = manifest(
+            "9.9.9",
+            json!({ KEY: {
+                "url": source.endpoints.asset_url(&version, fixtures::NAME),
+                "signature": fixtures::SIGNATURE,
+                "sha256": crate::updates::verify::sha256_hex(fixtures::PACKAGE),
+            }}),
+        );
+        let mut deps = deps(Ok(bytes), installer, source, clock());
+        deps.settings = store;
+        deps.current = semver::Version::parse(current).unwrap();
+        let hub = UpdatesHub::load(deps).await;
+        hub.check_now().await;
+        hub
+    }
+
+    async fn failed(hub: &UpdatesHub) -> UpdateStatus {
+        let mut rx = hub.subscribe();
+        let failed = rx.wait_for(|s| matches!(s.install, InstallState::Failed { .. }));
+        let status = tokio::time::timeout(Duration::from_secs(10), failed)
+            .await
+            .unwrap()
+            .unwrap()
+            .clone();
+        status
+    }
+
+    #[tokio::test]
+    async fn each_failure_reports_its_kind_and_only_a_launch_leaves_an_outcome() {
+        let (server, ..) = installing_hub(fixtures::PACKAGE.to_vec()).await;
+        let error = || InstallError::Failed("x".into());
+        for (prepare, install, kind, launched) in [
+            (Err(error()), error(), InstallFailure::NotReady, false),
+            (Ok(()), error(), InstallFailure::Installer, true),
+            (
+                Ok(()),
+                InstallError::NotAllowed("polkit".into()),
+                InstallFailure::NotAllowed,
+                true,
+            ),
+        ] {
+            let store: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::default());
+            let installer = Arc::new(FailingInstaller {
+                dir: tempfile::tempdir().unwrap(),
+                prepare,
+                install,
+            });
+            let hub = hub_running(&server, installer, store, "9.9.8").await;
+            hub.install("9.9.9").await.unwrap();
+            let status = failed(&hub).await;
+            assert_eq!(status.install_failure, kind);
+            assert_eq!(status.last_install.is_some(), launched, "{kind:?}");
+            assert_eq!(hub.allows_unattended("9.9.9"), !launched, "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_next_start_reports_whether_the_version_changed() {
+        let (server, dir, installer, _) = installing_hub(fixtures::PACKAGE.to_vec()).await;
+        let store: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::default());
+        let hub = hub_running(&server, installer.clone(), store.clone(), "9.9.8").await;
+        hub.install("9.9.9").await.unwrap();
+        assert!(matches!(
+            settled(&hub).await,
+            InstallState::Installing { .. }
+        ));
+        assert_eq!(hub.status().last_install, None, "not known yet");
+
+        let same = hub_running(&server, installer.clone(), store.clone(), "9.9.8").await;
+        let status = same.status();
+        assert!(!status.last_install.unwrap().succeeded);
+        assert_eq!(status.install_failure, InstallFailure::NotInstalled);
+        assert!(matches!(status.install, InstallState::Failed { .. }));
+
+        let updated = hub_running(&server, installer, store, "9.9.9").await;
+        let outcome = updated.status().last_install.unwrap();
+        assert!(outcome.succeeded);
+        assert_eq!(outcome.from_version, "9.9.8");
+        assert_eq!(updated.status().install, InstallState::Idle);
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn a_newer_release_clears_the_failure_of_the_one_before() {
+        let store: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::default());
+        let old = semver::Version::new(9, 9, 8);
+        let log = LaunchLog::load(store.clone(), &old, 1).await;
+        let target = semver::Version::new(9, 9, 9);
+        log.start(&target, &old, 2).await.unwrap();
+        for (latest, cleared) in [("9.9.9", false), ("9.9.10", true)] {
+            let mut deps = deps(
+                Ok(manifest(latest, json!({}))),
+                notify_only(),
+                UpdateSource::github(),
+                clock(),
+            );
+            deps.settings = store.clone();
+            let status = UpdatesHub::load(deps).await.check_now().await;
+            assert_eq!(status.install == InstallState::Idle, cleared, "{latest}");
+        }
+    }
+
+    /// Never saves anything.
+    struct ReadOnlyStore;
+
+    #[async_trait]
+    impl SettingsStore for ReadOnlyStore {
+        async fn load(
+            &self,
+            _key: &str,
+        ) -> Result<Option<Vec<u8>>, uplink_collectors::error::PersistError> {
+            Ok(None)
+        }
+
+        async fn save(
+            &self,
+            _key: &str,
+            _value: Vec<u8>,
+        ) -> Result<(), uplink_collectors::error::PersistError> {
+            Err(uplink_collectors::error::PersistError("disk full".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_installer_never_starts_when_the_launch_cannot_be_saved() {
+        let (server, dir, installer, _) = installing_hub(fixtures::PACKAGE.to_vec()).await;
+        let store: Arc<dyn SettingsStore> = Arc::new(ReadOnlyStore);
+        let hub = hub_running(&server, installer.clone(), store, "9.9.8").await;
+        hub.install("9.9.9").await.unwrap();
+        let status = failed(&hub).await;
+        assert_eq!(status.install_failure, InstallFailure::Storage);
         assert!(installer.installed.lock().is_empty());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
