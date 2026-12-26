@@ -54,7 +54,7 @@ if ci_release_skipped; then
 fi
 
 ci_require_env RELEASE_VERSION "from the release:version dotenv"
-ci_require_env WT_GITHUB_MIRROR_TOKEN "a GitHub token with contents:write on $GITHUB_REPO (masked, protected)"
+ci_require_env WT_GITHUB_MIRROR_TOKEN "a GitHub token with contents:write on $GITHUB_REPO (masked, protected, environment scope release-github)"
 ci_require_env CI_COMMIT_SHA
 version="$RELEASE_VERSION"
 ci_is_semver "$version" || ci_die "RELEASE_VERSION '$version' is not X.Y.Z"

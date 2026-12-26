@@ -37,26 +37,43 @@ case "$1 $2" in
 esac
 EOF
 
-# git: only `ls-remote` is used; exit $FAKE_GIT_LSREMOTE.
+# git: only `ls-remote` is used; prints $FAKE_TAG_COMMIT as the tag's commit
+# when set and exits $FAKE_GIT_LSREMOTE.
 cat >"$bin/git" <<'EOF'
 #!/bin/sh
-exit "${FAKE_GIT_LSREMOTE:-2}"
+[ -z "${FAKE_TAG_COMMIT:-}" ] || printf '%s\trefs/tags/v1.2.3\n' "$FAKE_TAG_COMMIT"
+exit "${FAKE_GIT_LSREMOTE:-0}"
 EOF
 
-# curl: uploads are recorded in $FAKE_CURL_LOG; downloads cat $FAKE_REMOTE/<name>.
+# curl: uploads are recorded in $FAKE_CURL_LOG and refused like a registry
+# without duplicates when $FAKE_REMOTE holds the name; $FAKE_UPLOAD_LIMIT makes
+# later uploads fail. Downloads copy $FAKE_REMOTE/<name> to --output and print
+# the HTTP status, or $FAKE_CURL_STATUS when set.
 cat >"$bin/curl" <<'EOF'
 #!/bin/sh
-upload=0
-for arg in "$@"; do
-	[ "$arg" = "--upload-file" ] && upload=1
-	url="$arg"
+upload=""
+output=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--upload-file) upload="$2"; shift ;;
+		--output) output="$2"; shift ;;
+	esac
+	url="$1"
+	shift
 done
 name="${url##*/}"
-if [ "$upload" = 1 ]; then
+if [ -n "$upload" ]; then
+	[ ! -e "$FAKE_REMOTE/$name" ] || exit 22
+	[ "$(wc -l <"$FAKE_CURL_LOG")" -lt "${FAKE_UPLOAD_LIMIT:-1000}" ] || exit 22
+	cp "$upload" "$FAKE_REMOTE/$name"
 	echo "$name" >>"$FAKE_CURL_LOG"
+elif [ -n "${FAKE_CURL_STATUS:-}" ]; then
+	printf '%s' "$FAKE_CURL_STATUS"
+elif [ -f "$FAKE_REMOTE/$name" ]; then
+	cp "$FAKE_REMOTE/$name" "$output"
+	printf 200
 else
-	[ -f "$FAKE_REMOTE/$name" ] || exit 22
-	cat "$FAKE_REMOTE/$name"
+	printf 404
 fi
 EOF
 chmod +x "$bin/glab" "$bin/git" "$bin/curl"
@@ -120,15 +137,22 @@ run_publish() {
 	: >"$FAKE_CURL_LOG"
 	set +e
 	env RELEASE_VERSION="$version" RELEASE_PACKAGE_NAME=pkg RELEASE_PROJECT_URL=https://example/p \
-		CI_JOB_TOKEN=t CI_API_V4_URL=https://example/api CI_PROJECT_ID=1 "$@" \
+		CI_JOB_TOKEN=t CI_API_V4_URL=https://example/api CI_PROJECT_ID=1 CI_COMMIT_SHA=abc "$@" \
 		bash "$repo/scripts/ci/release-publish.sh" "$work/dist" "$work/out" >/dev/null 2>&1
 	rc=$?
 	set -e
 }
 
-run_publish FAKE_GIT_LSREMOTE=2
-check "publish: new tag uploads" 0 "$rc"
-[[ -s "$FAKE_CURL_LOG" ]] || { echo "FAIL publish: nothing uploaded"; failures=$((failures + 1)); }
+uploads() { # expected number of uploads in the last run_publish
+	local count
+	count="$(wc -l <"$FAKE_CURL_LOG")"
+	[[ "$count" -eq "$1" ]] || { echo "FAIL publish: expected $1 upload(s), got $count"; failures=$((failures + 1)); }
+}
+total="$( (ci_release_files "$version"; ci_release_sources) | wc -l)"
+
+run_publish
+check "publish: no tag, empty registry uploads" 0 "$rc"
+uploads "$total"
 
 for archive in $(ci_release_sources); do
 	grep -qx "$archive" "$FAKE_CURL_LOG" || { echo "FAIL publish: $archive not uploaded"; failures=$((failures + 1)); }
@@ -142,25 +166,54 @@ for sbom in $(ci_release_sboms "$version"); do
 	grep -qx "$sbom.sig" "$FAKE_CURL_LOG" || { echo "FAIL publish: $sbom.sig not uploaded"; failures=$((failures + 1)); }
 done
 
-cp "$work/dist/"* "$work/remote/"
-run_publish FAKE_GIT_LSREMOTE=0
-check "publish: existing tag with matching checksums skips" 0 "$rc"
-[[ ! -s "$FAKE_CURL_LOG" ]] || { echo "FAIL publish: must not upload on retry"; failures=$((failures + 1)); }
+run_publish
+check "publish: no tag, every file uploaded skips" 0 "$rc"
+uploads 0
 
-printf 'different\n' >"$work/remote/latest.json"
-run_publish FAKE_GIT_LSREMOTE=0
-check "publish: existing tag with checksum mismatch fails" 1 "$rc"
+run_publish FAKE_TAG_COMMIT=abc
+check "publish: tag at this commit, every file uploaded skips" 0 "$rc"
+uploads 0
+
+rm "$work/remote/"*
+run_publish FAKE_UPLOAD_LIMIT=4
+check "publish: interrupted upload fails" 1 "$rc"
+uploads 4
+links_before="$(wc -c <"$work/out/assets-links.json")"
+run_publish
+check "publish: no tag, some files uploaded continues" 0 "$rc"
+uploads "$((total - 4))"
+[[ "$(wc -c <"$work/out/assets-links.json")" -eq "$links_before" ]] ||
+	{ echo "FAIL publish: a continued run must link every file"; failures=$((failures + 1)); }
 
 rm "$work/remote/latest.json"
-run_publish FAKE_GIT_LSREMOTE=0
-check "publish: existing tag with missing package fails" 1 "$rc"
+run_publish FAKE_TAG_COMMIT=abc
+check "publish: tag at this commit, one file missing uploads it" 0 "$rc"
+uploads 1
+
+rm "$work/remote/latest.json"
+run_publish FAKE_TAG_COMMIT=def
+check "publish: tag at another commit fails" 1 "$rc"
+uploads 0
+
+# The file that differs sorts last, so nothing may be uploaded before it is seen.
+rm "$work/remote/"*
+printf 'different\n' >"$work/remote/$(ci_release_sources | tail -n 1)"
+run_publish
+check "publish: no tag, different bytes in the registry fails" 1 "$rc"
+uploads 0
+rm "$work/remote/"*
+
+run_publish FAKE_CURL_STATUS=503
+check "publish: registry error fails" 1 "$rc"
+uploads 0
 
 run_publish FAKE_GIT_LSREMOTE=128
 check "publish: ls-remote failure fails" 1 "$rc"
+uploads 0
 
 sbom_first="$(ci_release_sboms "$version" | head -n 1)"
 printf 'tampered\n' >"$work/dist/$sbom_first"
-run_publish FAKE_GIT_LSREMOTE=2
+run_publish
 check "publish: SBOM not matching its checksum fails" 1 "$rc"
 
 # release-github.sh: fresh run, interrupted draft retry, tag at another commit,

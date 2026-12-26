@@ -108,8 +108,23 @@ dedicated job, so the key never reaches a job that builds or runs repo code:
    `environment: { name: release-signing, action: prepare }`, so it is the
    only job GitLab hands the two variables to (`prepare` records no
    deployment). It runs on the `general` runner in a fresh container from a
-   digest-pinned `debian:trixie-slim` image, with a fresh clone and no cache,
-   and never compiles repo code. It runs `scripts/ci/release-sign.sh`, which:
+   digest-pinned `debian:trixie-slim` image without a cache and never compiles
+   repo code. GitLab unpacks the build artifacts over the job's checkout and
+   they can replace any file in it, so nothing in that directory is run. The
+   job's script is written out in the pipeline file and:
+   - keeps the keys out of the environment of every command before signing
+   - installs `git` and `ca-certificates` from the signed Debian archive and
+     fetches a second checkout of `$CI_COMMIT_SHA` from GitLab with the job
+     token, outside the artifact directory
+   - copies only the expected files (`ci_release_signed`, each with its
+     `.sha256`) and the `xtask` binary into it, and refuses links, missing
+     files and a `.sig` from a build job
+   - compares the copied `xtask` with `XTASK_SHA256`
+   - signs in the second checkout, the rpm GPG signature first
+   - replaces `dist/` with the files it signed, so nothing else the build
+     jobs left there is passed on
+
+   `scripts/ci/release-sign.sh`, run from the second checkout:
    - refuses to run `XTASK_BIN` unless its sha256 equals `XTASK_SHA256`, and
      in CI refuses to fall back to `cargo xtask`
    - fails if either variable is missing, if a `.sha256` does not match, or
@@ -137,7 +152,9 @@ dedicated job, so the key never reaches a job that builds or runs repo code:
 
 `python scripts/ci/check-gitlab-ci.py` fails if any other job references
 `UPDATER_SIGNING_KEY` (or the legacy `TAURI_SIGNING_PRIVATE_KEY`) or declares the `release-signing` environment, if
-`release:sign` stops depending on `build:xtask`'s verified binary, if
+`release:sign` stops depending on `build:xtask`'s verified binary, skips one
+of the inline steps above or names a script outside the second checkout, if
+`release:github` loses its `release-github` environment, if
 `build:xtask` gains a cache, a non-upstream or unpinned image or drops
 `--locked`, if any release job uses a cache, or if an image or service other
 than the registry-built CI image is not pinned by digest.
@@ -185,6 +202,13 @@ it, so the isolation is only as strong as the inputs of that job:
   (`scripts/ci/nsis-3.13.sha256`) before and after packaging, which closes
   the cheapest persistent vector, but only a release-only runner closes the
   rest
+- **Job variables** can come from the build jobs too. GitLab accepts a dotenv
+  report from a runner even when the job does not declare one, and passes its
+  variables to every job that takes that job's artifacts. A build host under an
+  attacker's control could use this to set variables such as `BASH_ENV` or
+  `XTASK_SHA256` in `release:sign` and run code next to the keys. No check
+  inside the job can rule that out. Release-only runners remove the MR jobs'
+  path to it
 
 ## Verifying a download by hand
 
@@ -249,17 +273,24 @@ The trusted comment printed on success names the file it was made for
 5. **Generic package duplicates (audit)** - Settings -> Packages and
    registries -> Package registry -> Duplicate packages -> Generic: "Allow
    duplicates" must be **off** ("do not allow duplicates"). `release:publish`
-   uploads with PUT and, on a retry with the tag already present, compares
-   the uploaded files with `dist` by sha256 and skips the uploads when they
-   match, so a rejected duplicate can never mask a different build.
+   compares every file with the registry before its first upload, whether or
+   not the tag exists: identical files are skipped, a different one stops the
+   job and only missing ones are uploaded. A half-finished upload can
+   therefore be retried, and a rejected duplicate can never mask a different
+   build. It also stops when tag `v<V>` exists at another commit.
    `release:create` exits 0 on a retry when the release exists with the same
    asset links and fails when they differ
 6. **GitHub release token** - CI/CD variable `WT_GITHUB_MIRROR_TOKEN`:
-   Masked, Protected, all environments, holding a GitHub token with
-   Contents read and write on `rwobig93/Arcane-Uplink`. Only `release:github`
-   uses it (checker-enforced): it pushes tag `v<V>` and publishes the GitHub
+   Masked, Protected, **Environment scope** `release-github`, holding a GitHub
+   token with Contents read and write on `rwobig93/Arcane-Uplink`. Only
+   `release:github` declares that environment and uses the token
+   (checker-enforced): it pushes tag `v<V>` and publishes the GitHub
    release (`scripts/ci/release-github.sh`). Protected means only
-   default-branch pipelines receive it. After rotating the token, update the
+   default-branch pipelines receive it. With the scope `*` the release still
+   works, but every `main` job receives the token and `release:sign` prints a
+   warning. Narrow it only once the `release-github` environment is in the
+   pipeline on `main`, otherwise `release:github` loses the token. The scope can
+   be typed in before the environment exists. After rotating the token, update the
    variable before the next release; an expired token fails `release:github`
    and with it the release pipeline. Releases published before this job
    existed have no GitHub release
@@ -312,6 +343,7 @@ GitLab project id. Status is what was last confirmed by a human.
 | `v*` tags protected | `glab api projects/<id>/protected_tags` | pattern `v*`, create Maintainers | confirm |
 | Merge method fast-forward | `glab api projects/<id>` (`merge_method`) | `ff` | confirm |
 | `UPDATER_SIGNING_KEY`, `_PASSWORD`, `RPM_GPG_*` flags | `glab api projects/<id>/variables` | `protected: true`, `masked`/`hidden: true`, `environment_scope: release-signing` | confirm |
+| `WT_GITHUB_MIRROR_TOKEN` scope | same | `protected: true`, `masked: true`, `environment_scope: release-github` | pending |
 | Legacy `TAURI_SIGNING_PRIVATE_KEY*` removed after one green release | same | absent | pending |
 | Nightly advisory schedule (`advisories:schedule`) | `glab api projects/<id>/pipeline_schedules` | active cron on `main`, owner a Maintainer | confirm |
 | Runner tags | `glab api projects/<id>/runners` | `general` (Docker, not privileged), `windows` | confirm |
@@ -319,4 +351,4 @@ GitLab project id. Status is what was last confirmed by a human.
 | Job token allowlist | `glab api projects/<id>/job_token_scope` | only needed projects | confirm |
 
 Protected environments are Premium-only on this instance; the signing variables
-rely on Protected + the `release-signing` scope instead.
+and the GitHub token rely on Protected + their environment scope instead.

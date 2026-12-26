@@ -33,7 +33,10 @@
 # never compiles repo code: it runs the xtask binary build:xtask compiled
 # from a fresh clone in a digest-pinned upstream rust image (no CI image, no
 # cache, fresh CARGO_HOME, --locked), after checking its sha256 against
-# build:xtask's dotenv. Nothing an MR pipeline writes (CI image, caches, build
+# build:xtask's dotenv. Artifacts are unpacked over a job's checkout and can
+# replace any file in it, so release:sign runs nothing from that directory:
+# it signs in a second checkout of $CI_COMMIT_SHA that receives only the
+# expected files. Nothing an MR pipeline writes (CI image, caches, build
 # directories) reaches either job. The rpm carries two signatures: an rpm
 # GPG signature from the release key (release-sign-rpm.sh, so dnf verifies it
 # after `rpm --import RPM-GPG-KEY-arcane-uplink.asc`), then, like every
@@ -116,17 +119,23 @@ build:xtask:
     expire_in: 7 days
 
 # The only job that receives the signing keys. Not `.linux`: no ui-build image,
-# no cargo caches, no before_script. Fresh clone on the ephemeral
-# `general` container (never the persistent Windows shell host). The job
-# needs the build jobs directly, so dist/ arrives merged and unsigned;
-# release-sign.sh refuses to run XTASK_BIN unless it matches XTASK_SHA256.
-# rpm GPG signing runs first: rpmsign rewrites the rpm (and its .sha256), so
-# the minisign .sig must be made over the signed file.
+# no cargo caches, no before_script. Runs on the ephemeral `general` container
+# (never the persistent Windows shell host) and needs the build jobs directly,
+# so dist/ arrives merged and unsigned.
+#
+# $CI_PROJECT_DIR is untrusted once the artifacts are unpacked: a tampered
+# archive can replace scripts, updater.pub and .git. The script is therefore
+# inline and only copies named regular files out of that directory. It does not
+# run git there or fetch from its .git, whose config, hooks and objects may be
+# replaced too: the second checkout comes from GitLab with the job token, below
+# /tmp of this container, which the artifact extraction (another container)
+# cannot reach. scripts/ci/tests/release-signing.sh runs this script.
 release:sign:
   extends: .release:job
   stage: sign
   # Signing is not yet safe to repeat.
   retry: 0
+  timeout: 20m
   tags:
     - general
   # debian trixie-slim (index digest, resolved 2026-12-01); same glibc as the
@@ -144,15 +153,82 @@ release:sign:
   variables:
     GIT_STRATEGY: clone
     GIT_DEPTH: "1"
+    # Relative to $CI_PROJECT_DIR and, once copied, to the second checkout.
     XTASK_BIN: target/release/xtask
     # rpmsign and gpg from the signed Debian archive at exact versions
     # (resolved 2026-12-01 for the image above; re-pin steps in
     # scripts/ci/release-sign-rpm-tools.sh).
     RPM_SIGN_TOOL_PACKAGES: "rpm=4.20.1+dfsg-3 gpg=2.4.7-21+deb13u1+b5 gpg-agent=2.4.7-21+deb13u1+b5"
   script:
-    - bash scripts/ci/release-sign-rpm-tools.sh
-    - bash scripts/ci/release-sign-rpm.sh dist
-    - bash scripts/ci/release-sign.sh dist
+    # Keys stay shell variables until the signing step exports them, so no
+    # earlier command inherits them.
+    - |
+      set +x
+      set -euo pipefail
+      umask 022
+      cd /
+      export -n UPDATER_SIGNING_KEY UPDATER_SIGNING_KEY_PASSWORD TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD RPM_GPG_PRIVATE_KEY RPM_GPG_PASSPHRASE
+      if [[ -n "${WT_GITHUB_MIRROR_TOKEN:-}" ]]; then
+        echo "WARNING: WT_GITHUB_MIRROR_TOKEN is visible to release:sign - set its GitLab environment scope to release-github (packaging/updater/README.md)" >&2
+      fi
+      unset WT_GITHUB_MIRROR_TOKEN
+      die() { echo "ERROR: $*" >&2; exit 1; }
+      if [[ "${RELEASE_SKIP:-}" == "1" ]]; then
+        echo "== RELEASE_SKIP=1 - no release-worthy commits since the latest v* tag; nothing to do" >&2
+        exit 0
+      fi
+      [[ "${RELEASE_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "RELEASE_VERSION is missing or not X.Y.Z - release:version dotenv not received"
+      [[ "${XTASK_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || die "XTASK_SHA256 is missing or not a lowercase SHA-256 - build:xtask dotenv not received"
+    # git and ca-certificates come from the signed Debian archive without a
+    # version pin: they only fetch the checkout, whose commit id is checked, and
+    # a pin would stop every release after a Debian git security update.
+    - |
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get -o Acquire::Retries=3 update -qq --error-on=any
+      apt-get -o Acquire::Retries=3 install -y -qq --no-install-recommends git ca-certificates >/dev/null
+      signing_root="$(mktemp -d /tmp/release-sign.XXXXXXXXXX)"
+      checkout="$signing_root/checkout"
+      git init --quiet "$checkout"
+      git -C "$checkout" fetch --quiet --depth 1 --no-tags "$CI_REPOSITORY_URL" "$CI_COMMIT_SHA"
+      git -C "$checkout" -c advice.detachedHead=false checkout --quiet --detach FETCH_HEAD
+      [[ "$(git -C "$checkout" rev-parse HEAD)" == "$CI_COMMIT_SHA" ]] || die "the second checkout is not at $CI_COMMIT_SHA"
+    # Links are refused in every path component: a link could make this job
+    # publish one of its own files, such as the rpm key file.
+    - |
+      take() {
+        local relative="$1" path="$CI_PROJECT_DIR" part
+        local -a parts
+        IFS=/ read -r -a parts <<<"$relative"
+        for part in "${parts[@]}"; do
+          path+="/$part"
+          [[ ! -L "$path" ]] || die "$relative: $part is a symbolic link - refusing the artifact"
+        done
+        [[ -f "$path" && -s "$path" ]] || die "$relative is missing, empty or not a regular file"
+        [[ "$(stat -c %h -- "$path")" == "1" ]] || die "$relative has more than one hard link - refusing the artifact"
+        mkdir -p -- "$(dirname -- "$checkout/$relative")"
+        cp --no-dereference -- "$path" "$checkout/$relative"
+      }
+      release_files="$(. "$checkout/scripts/ci/lib.sh"; ci_release_signed "$RELEASE_VERSION")"
+      [[ -n "$release_files" ]] || die "no release files listed for $RELEASE_VERSION"
+      while IFS= read -r file; do
+        [[ ! -e "$CI_PROJECT_DIR/dist/$file.sig" && ! -L "$CI_PROJECT_DIR/dist/$file.sig" ]] || die "dist/$file.sig came from a build job - only release:sign signs"
+        take "dist/$file"
+        take "dist/$file.sha256"
+      done <<<"$release_files"
+      take "$XTASK_BIN"
+      printf '%s  %s\n' "$XTASK_SHA256" "$checkout/$XTASK_BIN" | sha256sum --check --strict --quiet || die "$XTASK_BIN does not match XTASK_SHA256 from build:xtask"
+    # rpm first: rpmsign rewrites the rpm and its .sha256, so the minisign .sig
+    # must be made over the signed file.
+    - |
+      cd "$checkout"
+      bash scripts/ci/release-sign-rpm-tools.sh
+      (export RPM_GPG_PRIVATE_KEY RPM_GPG_PASSPHRASE; bash scripts/ci/release-sign-rpm.sh dist)
+      (export UPDATER_SIGNING_KEY UPDATER_SIGNING_KEY_PASSWORD TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD; bash scripts/ci/release-sign.sh dist)
+    # GitLab uploads artifacts only from $CI_PROJECT_DIR; drop everything the
+    # build jobs left in dist/ and hand on just what was signed here.
+    - |
+      rm -rf -- "$CI_PROJECT_DIR/dist"
+      cp -R -- "$checkout/dist" "$CI_PROJECT_DIR/dist"
   artifacts:
     paths:
       - dist/
@@ -234,13 +310,18 @@ release:create:
 # package registry) plus dist/github/latest.json, published once complete.
 # Required (no allow_failure): GitHub serves the updater's primary latest.json,
 # so a failed publish must fail the pipeline. Retry-safe at every step. The
-# only job that references WT_GITHUB_MIRROR_TOKEN (masked, protected, so only
-# default-branch pipelines receive it). For a dry run against another
+# only job that uses WT_GITHUB_MIRROR_TOKEN (masked, protected, so only
+# default-branch pipelines receive it). The `release-github` environment (action:
+# prepare - no deployment is recorded) exists so the variable can be scoped to
+# this job. For a dry run against another
 # repository set GITHUB_REPO here and GITHUB_RELEASE_URL on release:manifest.
 release:github:
   extends: [.linux, .release:job]
   stage: release
   timeout: 30m
+  environment:
+    name: release-github
+    action: prepare
   needs:
     - job: release:version
     - job: release:manifest

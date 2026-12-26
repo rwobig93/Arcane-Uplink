@@ -11,7 +11,7 @@ All of these must hold before the cutting merge:
 - All release work is merged and the final verification is green
 - User docs are final ([user docs](../user/README.md)) and the `main` pipeline passes
 - The signing variables exist (see [Signing variables](#signing-variables))
-- `WT_GITHUB_MIRROR_TOKEN` exists (masked, protected) and can write to `rwobig93/Arcane-Uplink` (see [updater and signing](../../packaging/updater/README.md#one-time-gitlab-setup))
+- `WT_GITHUB_MIRROR_TOKEN` exists (masked, protected, environment scope `release-github`) and can write to `rwobig93/Arcane-Uplink` (see [updater and signing](../../packaging/updater/README.md#one-time-gitlab-setup))
 - The live checks are done or consciously accepted (see [Live checks](#live-checks-before-the-cut))
 - You have a go decision from the release owner
 
@@ -81,7 +81,7 @@ The child pipeline in [`release-pipeline.yml`](../../.gitlab/ci/release-pipeline
 
 Roll forward. Never republish different bytes under `1.0.0`.
 
-- A failure before `release:create`: retry the failed job. `release:publish` skips uploads when the registry already holds identical bytes and fails otherwise.
+- A failure before `release:create`: retry the failed job. `release:publish` skips files the registry already holds with identical bytes, uploads the missing ones and fails when a file differs
 - `release:sign` does not retry automatically; check the log before retrying it.
 - `release:github`: retry it. It reuses the tag, the draft and every intact asset, and replaces only missing or partial ones. It fails without changes if the GitHub tag points at another commit or a published GitHub release differs
 - A bad release: fix with a `fix:` commit on `main`, which releases `1.0.1`. Do not delete or move the tag.

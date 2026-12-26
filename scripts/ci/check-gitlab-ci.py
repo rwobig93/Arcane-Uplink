@@ -20,8 +20,11 @@ job.
 
 Signing key isolation: `release:sign` must be the only job that references `UPDATER_SIGNING_KEY*` (or the legacy `TAURI_SIGNING_PRIVATE_KEY*`) or
 declares the `release-signing` environment; it must use `environment: {name: release-signing, action: prepare}`,
-the `general` runner, a digest-pinned image and no cache/before_script/services, live in a child pipeline, and
-run only the `build:xtask` binary (`XTASK_BIN`, sha256-checked by release-sign.sh). The same holds for the rpm GPG
+the `general` runner, a digest-pinned image and no cache/before_script/after_script/services/hooks, live in a child
+pipeline, and run only the `build:xtask` binary (`XTASK_BIN`, sha256-checked inline and by release-sign.sh). Artifacts
+can replace any file of the job's checkout, so its script must follow `SIGNING_STEPS` in order (keys unexported, a
+second checkout of $CI_COMMIT_SHA from GitLab, links refused, hash checked) and may name a `scripts/` file only in
+that second checkout. The same holds for the rpm GPG
 key: only `release:sign` references `RPM_GPG_*` variables or runs release-sign-rpm.sh, and it GPG-signs the rpm
 before release-sign.sh makes the minisign signatures (rpmsign rewrites the rpm). `build:xtask` must build
 `--locked` in a digest-pinned upstream `rust:<channel>` image with a fresh clone, a CARGO_HOME inside it, no
@@ -30,8 +33,10 @@ may name the keys.
 
 GitHub release: `release:github` exists once, in `.gitlab/ci/release-pipeline.yml`, is automatic and required (no
 `when: manual`, no `allow_failure`), needs `release:create` and `release:manifest` (whose artifacts keep
-`dist/github/latest.json`) and runs `scripts/ci/release-github.sh`. It is the only job, and that script the only
-`scripts/ci` file, that references `WT_GITHUB_MIRROR_TOKEN`.
+`dist/github/latest.json`) and runs `scripts/ci/release-github.sh`. It is the only job with the environment
+`{name: release-github, action: prepare}` (the token's scope). It is the only job, and that script the only
+`scripts/ci` file, that references `WT_GITHUB_MIRROR_TOKEN`, except that release:sign must unset it and may test
+whether it is visible.
 
 Supply chain: no pipeline builds or pushes an image. The CI image is pushed by hand
 (`scripts/publish-ui-build-image`), `UI_BUILD_IMAGE` is `$CI_REGISTRY_IMAGE/ui-build:$UI_BUILD_TAG@$UI_BUILD_DIGEST`
@@ -142,11 +147,35 @@ SIGNING_JOB = "release:sign"
 SIGNER_BUILD_JOB = "build:xtask"
 SIGNER_BUILD_COMMAND = "cargo build --release --locked -p xtask"
 SIGNING_ENVIRONMENT = "release-signing"
+# What release:sign's script must do itself, in this order: nothing it could call instead is trustworthy before the
+# second checkout exists.
+SIGNING_ENTER_CHECKOUT = 'cd "$checkout"'
+SIGNING_CHECKOUT_READY = '[[ "$(git -C "$checkout" rev-parse HEAD)" == "$CI_COMMIT_SHA" ]] || die'
+SIGNING_STEPS: tuple[tuple[str, str], ...] = (
+	(
+		"export -n UPDATER_SIGNING_KEY UPDATER_SIGNING_KEY_PASSWORD TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD RPM_GPG_PRIVATE_KEY RPM_GPG_PASSPHRASE",
+		"keep the keys out of the environment of every command before signing",
+	),
+	('git -C "$checkout" fetch --quiet --depth 1 --no-tags "$CI_REPOSITORY_URL" "$CI_COMMIT_SHA"', "fetch the second checkout from GitLab, not from the artifact tree"),
+	(SIGNING_CHECKOUT_READY, "stop unless the second checkout is at $CI_COMMIT_SHA"),
+	('[[ ! -L "$path" ]] || die', "refuse artifacts reached through a symbolic link"),
+	('[[ "$(stat -c %h -- "$path")" == "1" ]] || die', "refuse hard-linked artifacts"),
+	('"$XTASK_SHA256" "$checkout/$XTASK_BIN" | sha256sum --check --strict --quiet || die', "check the copied xtask binary against XTASK_SHA256"),
+	(SIGNING_ENTER_CHECKOUT, "sign inside the second checkout"),
+)
+# A scripts/ file named in a job script, with whatever path precedes it.
+SCRIPT_REFERENCE = re.compile(r"(?P<prefix>[^\s\"';|&()]*)\bscripts/[\w./-]+\.(?:sh|ps1|py)")
+CHANGE_DIRECTORY = re.compile(r"\b(?:cd|pushd|popd)\b")
 # The job that mirrors each release to GitHub: required, in the release child, after the GitLab release and the GitHub
 # manifest, and the only job (and script) that references the GitHub token.
 GITHUB_JOB = "release:github"
 GITHUB_SCRIPT = "scripts/ci/release-github.sh"
+GITHUB_ENVIRONMENT = "release-github"
 GITHUB_TOKEN_PATTERN = re.compile(r"\bWT_GITHUB_MIRROR_TOKEN\b")
+# release:sign must drop the token and may only test whether it is visible.
+GITHUB_TOKEN_VISIBLE_TEST = '[[ -n "${WT_GITHUB_MIRROR_TOKEN:-}" ]]'
+GITHUB_TOKEN_VALUE = re.compile(r"\$\{?WT_GITHUB_MIRROR_TOKEN\b")
+GITHUB_TOKEN_UNSET = re.compile(r"^\s*unset WT_GITHUB_MIRROR_TOKEN\s*$", re.MULTILINE)
 GITHUB_NEEDS: tuple[str, ...] = ("release:create", "release:manifest")
 GITHUB_MANIFEST_JOB = "release:manifest"
 GITHUB_MANIFEST_ARTIFACT = "dist/github/latest.json"
@@ -748,15 +777,18 @@ class CiConfigChecker:
 			image = self.image_name(job) or ""
 			if "$" in image or not IMAGE_DIGEST.search(image):
 				self.error(f"{where}: image '{image}' must be a literal image pinned by digest")
-			for key in ("cache", "before_script", "services"):
-				if job.get(key):
+			defaults = {**pipeline.config, **(pipeline.config.get("default") or {})}
+			for key in ("cache", "before_script", "after_script", "services", "hooks"):
+				if job.get(key, defaults.get(key)):
 					self.error(f"{where}: must not use '{key}' (no shared state or extra code next to the key)")
 			needs = [need.get("job") if isinstance(need, dict) else need for need in job.get("needs", []) or []]
 			if SIGNER_BUILD_JOB not in needs:
 				self.error(f"{where}: must need '{SIGNER_BUILD_JOB}' (its xtask binary and XTASK_SHA256 dotenv)")
 			if not (job.get("variables") or {}).get("XTASK_BIN"):
 				self.error(f"{where}: must set XTASK_BIN to the {SIGNER_BUILD_JOB} binary (never compile repo code next to the key)")
-			self.check_rpm_sign_order(where, self.script_lines(job))
+			script = "\n".join(self.script_lines(job))
+			self.check_signing_script(where, script)
+			self.check_rpm_sign_order(where, script)
 		sign_script = self.repo / "scripts" / "ci" / "release-sign.sh"
 		if sign_script.is_file():
 			text = sign_script.read_text(encoding="utf-8")
@@ -772,16 +804,52 @@ class CiConfigChecker:
 			if relative not in RPM_KEY_SCRIPTS and RPM_KEY_PATTERN.search(text):
 				self.error(f"{relative}: names RPM_GPG_* variables - only {sorted(RPM_KEY_SCRIPTS)} may")
 
-	def check_rpm_sign_order(self, where: str, lines: list[str]) -> None:
+	def check_signing_script(self, where: str, script: str) -> None:
+		"""The artifacts can replace every file of the job's checkout: nothing may run from it, only from the second checkout."""
+		position = 0
+		for step, reason in SIGNING_STEPS:
+			found = script.find(step, position)
+			if found < 0:
+				self.error(f"{where}: the job must do this inline, in the order of SIGNING_STEPS: {reason} (`{step}`)")
+			else:
+				position = found + len(step)
+		ready = script.find(SIGNING_CHECKOUT_READY)
+		entered = script.find(SIGNING_ENTER_CHECKOUT)
+		last_reference = 0
+		for match in SCRIPT_REFERENCE.finditer(script):
+			reference = match.group(0)
+			if match.group("prefix") == "$checkout/":
+				if ready < 0 or match.start() < ready:
+					self.error(f"{where}: runs '{reference}' before the second checkout is verified")
+			elif match.group("prefix"):
+				self.error(f"{where}: runs '{reference}' from outside the second checkout - artifacts can replace that file")
+			elif entered < 0 or match.start() < entered:
+				self.error(f"{where}: runs '{reference}' before it enters the second checkout - artifacts can replace that file")
+			else:
+				last_reference = match.start()
+		if entered >= 0 and CHANGE_DIRECTORY.search(script, entered + len(SIGNING_ENTER_CHECKOUT), max(last_reference, entered)):
+			self.error(f"{where}: leaves the second checkout before the last signing script ran")
+
+	def check_rpm_sign_order(self, where: str, script: str) -> None:
 		"""rpm GPG signing must run, and run before minisign signing: rpmsign rewrites the rpm the .sig covers."""
-		rpm_index = next((index for index, line in enumerate(lines) if RPM_SIGN_SCRIPT.search(line)), None)
-		minisign_index = next((index for index, line in enumerate(lines) if MINISIGN_SCRIPT.search(line)), None)
-		if rpm_index is None:
+		rpm = RPM_SIGN_SCRIPT.search(script)
+		minisign = MINISIGN_SCRIPT.search(script)
+		if rpm is None:
 			self.error(f"{where}: must run scripts/ci/release-sign-rpm.sh (rpm GPG signature)")
-		if minisign_index is None:
+		if minisign is None:
 			self.error(f"{where}: must run scripts/ci/release-sign.sh (minisign signatures)")
-		if rpm_index is not None and minisign_index is not None and rpm_index > minisign_index:
+		if rpm is not None and minisign is not None and rpm.start() > minisign.start():
 			self.error(f"{where}: release-sign-rpm.sh must run before release-sign.sh (rpmsign rewrites the rpm the minisign .sig covers)")
+
+	def check_signing_job_token(self, where: str, job: dict[str, Any]) -> None:
+		"""release:sign drops the GitHub token, which reaches it only while the variable's scope is too wide."""
+		script = "\n".join(self.script_lines(job))
+		settings = {key: value for key, value in job.items() if key != "script"}
+		if GITHUB_TOKEN_VALUE.search(script.replace(GITHUB_TOKEN_VISIBLE_TEST, "")) or GITHUB_TOKEN_PATTERN.search(yaml.safe_dump(settings, default_flow_style=False)):
+			self.error(f"{where}: may only test whether WT_GITHUB_MIRROR_TOKEN is visible ({GITHUB_TOKEN_VISIBLE_TEST}) - {GITHUB_JOB} alone uses it")
+		dropped = GITHUB_TOKEN_UNSET.search(script)
+		if dropped is None or dropped.start() > script.find(SIGNING_STEPS[1][0]):
+			self.error(f"{where}: must unset WT_GITHUB_MIRROR_TOKEN before it runs other commands")
 
 	def check_github_release(self) -> None:
 		"""`release:github` mirrors every release to GitHub: required, after the GitLab release, sole user of the GitHub token."""
@@ -792,7 +860,11 @@ class CiConfigChecker:
 				if name == GITHUB_JOB:
 					found.append((pipeline, job))
 					continue
-				if GITHUB_TOKEN_PATTERN.search(yaml.safe_dump(job, default_flow_style=False)):
+				if self.environment_name(job) == GITHUB_ENVIRONMENT:
+					self.error(f"{where}: declares environment '{GITHUB_ENVIRONMENT}' - only {GITHUB_JOB} may (it exposes the GitHub token)")
+				if name == SIGNING_JOB:
+					self.check_signing_job_token(where, job)
+				elif GITHUB_TOKEN_PATTERN.search(yaml.safe_dump(job, default_flow_style=False)):
 					self.error(f"{where}: references WT_GITHUB_MIRROR_TOKEN - only {GITHUB_JOB} may")
 				if any(GITHUB_SCRIPT in line for line in self.script_lines(job)):
 					self.error(f"{where}: runs {GITHUB_SCRIPT} - only {GITHUB_JOB} may")
@@ -806,6 +878,9 @@ class CiConfigChecker:
 			rules = [rule for rule in job.get("rules", []) or [] if isinstance(rule, dict)]
 			if job.get("when") == "manual" or job.get("allow_failure") or any(rule.get("when") == "manual" or rule.get("allow_failure") for rule in rules):
 				self.error(f"{where}: manual or allow_failure - a failed GitHub publish must fail the release pipeline")
+			environment = job.get("environment")
+			if not (isinstance(environment, dict) and environment.get("name") == GITHUB_ENVIRONMENT and environment.get("action") == "prepare"):
+				self.error(f"{where}: needs environment {{name: {GITHUB_ENVIRONMENT}, action: prepare}} (the scope of WT_GITHUB_MIRROR_TOKEN), found {environment!r}")
 			needs = [need.get("job") if isinstance(need, dict) else need for need in job.get("needs", []) or []]
 			for need in GITHUB_NEEDS:
 				if need not in needs:
