@@ -176,7 +176,7 @@ This changed the frozen `uplink_proto::events::Criticality` contract, so `PROTOC
 - `agent` pillar: `ReadCommand::Storage`, `ConfigureCommand::SetStorage(StorageSettings)` and `Response::Storage(StorageSettings)`, appended after the existing variants. Persisted under `settings_key("agent", "storage")`.
 - Units and bounds (`validate()` returns `BadRequest`, values are never clamped): `detailed_history_hours` 1-168 (default 24), `minute_history_days` 1-365 (14), `hourly_history_days` 30-1825 (365), `event_log_days` 7-365 (90), `max_database_gb` 1-64 (4, GiB). Ordering invariant: detailed <= minute <= hourly. Older payloads decode with defaults for missing fields.
 - `SetStorage` is `ConsentClass::Privileged` (elevated or SYSTEM on Windows): a shorter window or smaller cap deletes every user's history. `Storage` is a plain `Read`.
-- Applied by `StoreMaintenance`, which reads the settings on every retention pass and also runs one pass as soon as `SetStorage` succeeds. Stored values that fail validation load as the defaults. Sampling frequency is separate (`resources` `SetSettings`, `sample_interval_ms`).
+- Applied by `StoreMaintenance`, which reads the settings on every retention pass and also runs one pass as soon as `SetStorage` succeeds. Stored values that fail validation load as the defaults. Sampling frequency is separate (`resources` `SetSettings`, `sample_interval_ms`, at most `MAX_SAMPLE_INTERVAL_MS`). `resources`, `network` and `installs` settings refuse values over their bounds with `BadRequest` and clamp stored ones on load.
 
 ## Throughput watch
 

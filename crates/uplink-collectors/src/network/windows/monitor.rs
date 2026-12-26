@@ -17,7 +17,7 @@ use tokio::time::{Interval, MissedTickBehavior};
 use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
 use uplink_core::identity::{AppIdentity, ProcessKey};
 use uplink_proto::alerts::AlertInput;
-use uplink_proto::error::RemoteError;
+use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::network::{
     Command, ConfigureCommand, Event, FlowRollup, LiveView, NetworkCapabilities, NetworkSettings,
     ReadCommand, Response, Topic, Transport, MIN_LIVE_INTERVAL_MS, PILLAR,
@@ -86,13 +86,6 @@ fn empty_live(capabilities: &NetworkCapabilities) -> LiveView {
         flows: Vec::new(),
         capabilities: capabilities.clone(),
     }
-}
-
-fn normalize_settings(mut settings: NetworkSettings) -> NetworkSettings {
-    settings.live_interval_ms = settings.live_interval_ms.max(MIN_LIVE_INTERVAL_MS);
-    settings.rollup_interval_secs = settings.rollup_interval_secs.max(1);
-    settings.live_idle_prune_secs = settings.clamped_live_idle_prune_secs();
-    settings
 }
 
 /// Interval whose first tick is one period from now.
@@ -369,7 +362,7 @@ impl Collector for WindowsNetworkMonitor {
             .load_or_default::<NetworkSettings>(&settings_key(PILLAR, "settings"))
             .await
         {
-            Ok(settings) => normalize_settings(settings),
+            Ok(settings) => settings.clamped(),
             Err(err) => {
                 notes.push(format!("settings unavailable, using defaults ({err})"));
                 NetworkSettings::default()
@@ -521,7 +514,10 @@ impl PillarBackend for WindowsNetworkMonitor {
                 Ok(Response::Settings(read(&inner.settings).clone()))
             }
             Command::Configure(ConfigureCommand::SetSettings(settings)) => {
-                let settings = normalize_settings(settings);
+                settings
+                    .validate()
+                    .map_err(|reason| RemoteError::new(ErrorCode::BadRequest, reason))?;
+                let settings = settings.clamped();
                 inner
                     .settings_store
                     .save_typed(&settings_key(PILLAR, "settings"), &settings)

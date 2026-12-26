@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use parking_lot::{Mutex, RwLock};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
 use uplink_core::time::now_unix_ms;
@@ -63,6 +63,8 @@ struct ResourceRuntime {
     metrics: Arc<dyn MetricSink>,
     alerts: AlertSink,
     settings: Arc<dyn SettingsStore>,
+    /// Wakes the sampling loop from its wait when the settings are saved.
+    settings_changed: Notify,
     latest: watch::Sender<Option<Arc<ResourceSnapshot>>>,
     /// When `latest` was sampled and whether it carries `top_processes`.
     latest_meta: Mutex<Option<LatestMeta>>,
@@ -181,6 +183,7 @@ impl ResourceRuntime {
             metrics,
             alerts: ctx.alerts.for_source(),
             settings: ctx.settings.clone(),
+            settings_changed: Notify::new(),
             latest: watch::channel(None).0,
             latest_meta: Mutex::new(None),
             health: RwLock::new(CollectorHealth::Unavailable {
@@ -205,13 +208,27 @@ impl ResourceRuntime {
     }
 
     async fn load_settings(&self) -> ResourceSettings {
-        let mut settings: ResourceSettings = self
-            .settings
-            .load_or_default(&self.settings_key())
+        self.settings
+            .load_or_default::<ResourceSettings>(&self.settings_key())
             .await
-            .unwrap_or_default();
-        settings.sample_interval_ms = settings.sample_interval_ms.max(MIN_SAMPLE_INTERVAL_MS);
-        settings
+            .unwrap_or_default()
+            .clamped()
+    }
+
+    /// Waits one sampling interval after the last sample. A settings change
+    /// moves that deadline, so a shorter interval applies at once while
+    /// repeated saves never sample more often than the interval.
+    async fn wait_for_next_sample(&self, mut interval_ms: u32) {
+        let sampled = tokio::time::Instant::now();
+        loop {
+            let due = sampled + Duration::from_millis(u64::from(interval_ms));
+            tokio::select! {
+                () = tokio::time::sleep_until(due) => return,
+                () = self.settings_changed.notified() => {
+                    interval_ms = self.load_settings().await.sample_interval_ms;
+                }
+            }
+        }
     }
 
     /// Whether the background sampling loop should gather `top_processes` on
@@ -478,9 +495,9 @@ impl ResourceRuntime {
             loop {
                 let settings = runtime.load_settings().await;
                 let gather_processes = runtime.wants_processes();
-                let interval_ms = settings.sample_interval_ms as u64;
+                let interval_ms = settings.sample_interval_ms;
                 runtime.sample_once(settings, gather_processes).await;
-                tokio::time::sleep(std::time::Duration::from_millis(interval_ms)).await;
+                runtime.wait_for_next_sample(interval_ms).await;
             }
         }));
         *self.usage_task.lock() = Some(tokio::spawn(usage_runtime.run_usage_loop()));
@@ -619,18 +636,17 @@ impl PillarBackend for RuntimeBackend {
             Command::Read(ReadCommand::MemoryBreakdown) => {
                 Ok(Response::MemoryBreakdown(runtime.memory_breakdown().await?))
             }
-            Command::Configure(ConfigureCommand::SetSettings(mut settings)) => {
-                settings.sample_interval_ms =
-                    settings.sample_interval_ms.max(MIN_SAMPLE_INTERVAL_MS);
-                // Link speed overrides are refused, never clamped: a silently
-                // altered speed would mislabel the utilisation it feeds.
+            Command::Configure(ConfigureCommand::SetSettings(settings)) => {
+                // Values over a bound are refused rather than altered; an
+                // interval under the minimum is raised to it.
                 settings
                     .validate()
                     .map_err(|reason| RemoteError::new(ErrorCode::BadRequest, reason))?;
                 runtime
                     .settings
-                    .save_typed(&runtime.settings_key(), &settings)
+                    .save_typed(&runtime.settings_key(), &settings.clamped())
                     .await?;
+                runtime.settings_changed.notify_one();
                 Ok(Response::Ack)
             }
         }
@@ -759,6 +775,7 @@ mod tests {
     use uplink_proto::resources::{
         CpuStats, MemoryStats, ProcessHistory, ProcessHistoryQuery, ProcessSort, ProcessStats,
         ResourceCapabilities, SeriesDescriptor, SeriesKey, SystemStats, UsageMetric,
+        MAX_SAMPLE_INTERVAL_MS,
     };
 
     use crate::error::{PersistError, SourceError};
@@ -949,6 +966,87 @@ mod tests {
                 ..MemoryBreakdown::default()
             }
         }
+    }
+
+    async fn save(
+        runtime: &Arc<ResourceRuntime>,
+        sample_interval_ms: u32,
+    ) -> Result<Response, RemoteError> {
+        let settings = ResourceSettings {
+            sample_interval_ms,
+            ..ResourceSettings::default()
+        };
+        RuntimeBackend(runtime.clone())
+            .handle(
+                Command::Configure(ConfigureCommand::SetSettings(settings)),
+                &BackendContext::in_process(),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn an_interval_over_the_maximum_is_refused_and_a_stored_one_is_clamped() {
+        let ctx = PillarBuildContext::in_memory(PrivilegeMode::Degraded);
+        let sampler = Box::new(CountingSampler(Arc::default()));
+        let runtime = ResourceRuntime::new(&ctx, Arc::new(NullSink), sampler, "test");
+
+        let err = save(&runtime, u32::MAX).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+
+        let stored = ResourceSettings {
+            sample_interval_ms: u32::MAX,
+            process_interval_ms: u32::MAX,
+            top_n_processes: u32::MAX,
+            process_history_enabled: false,
+            ..ResourceSettings::default()
+        };
+        ctx.settings
+            .save_typed(&runtime.settings_key(), &stored)
+            .await
+            .unwrap();
+        let loaded = runtime.load_settings().await;
+        assert_eq!(loaded.sample_interval_ms, MAX_SAMPLE_INTERVAL_MS);
+        assert_eq!(loaded.process_interval_ms, MAX_SAMPLE_INTERVAL_MS);
+        assert_eq!(loaded.top_n_processes, MAX_PROCESS_LIMIT);
+        assert!(!loaded.process_history_enabled, "other settings survive");
+        runtime.stop().await.unwrap();
+    }
+
+    async fn settle(samples: &AtomicU32, expected: u32) {
+        for _ in 0..200 {
+            if samples.load(Ordering::SeqCst) >= expected {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(samples.load(Ordering::SeqCst), expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shorter_interval_applies_at_once_without_extra_samples() {
+        let ctx = PillarBuildContext::in_memory(PrivilegeMode::Degraded);
+        let samples = Arc::new(AtomicU32::new(0));
+        let sampler = Box::new(CountingSampler(samples.clone()));
+        let runtime = ResourceRuntime::new(&ctx, Arc::new(NullSink), sampler, "test");
+
+        save(&runtime, MAX_SAMPLE_INTERVAL_MS).await.unwrap();
+        runtime.start().await.unwrap();
+        settle(&samples, 1).await;
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        save(&runtime, 1_000).await.unwrap();
+        settle(&samples, 2).await;
+
+        // Saving again inside the interval does not sample early.
+        for _ in 0..5 {
+            save(&runtime, 1_000).await.unwrap();
+        }
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(samples.load(Ordering::SeqCst), 2);
+        runtime.stop().await.unwrap();
     }
 
     #[tokio::test]

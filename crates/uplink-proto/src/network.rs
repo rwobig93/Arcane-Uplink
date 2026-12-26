@@ -21,6 +21,14 @@ pub const PILLAR: &str = "network";
 /// Smallest accepted live push interval; lower values are clamped.
 pub const MIN_LIVE_INTERVAL_MS: u32 = 500;
 
+/// Largest accepted [`NetworkSettings::live_interval_ms`].
+pub const MAX_LIVE_INTERVAL_MS: u32 = 60_000;
+/// Largest accepted [`NetworkSettings::rollup_interval_secs`].
+pub const MAX_ROLLUP_INTERVAL_SECS: u32 = 3_600;
+/// Most [`NetworkSettings::bandwidth_thresholds`]; each is checked on every
+/// live flush.
+pub const MAX_BANDWIDTH_THRESHOLDS: usize = 256;
+
 /// Default for [`NetworkSettings::live_idle_prune_secs`].
 pub const DEFAULT_LIVE_IDLE_PRUNE_SECS: u32 = 15;
 /// Smallest accepted idle prune threshold; lower values are clamped.
@@ -640,6 +648,39 @@ impl Default for NetworkSettings {
 }
 
 impl NetworkSettings {
+    /// These settings brought within the accepted bounds; thresholds past
+    /// [`MAX_BANDWIDTH_THRESHOLDS`] are dropped.
+    pub fn clamped(mut self) -> Self {
+        self.live_interval_ms = self
+            .live_interval_ms
+            .clamp(MIN_LIVE_INTERVAL_MS, MAX_LIVE_INTERVAL_MS);
+        self.rollup_interval_secs = self.rollup_interval_secs.clamp(1, MAX_ROLLUP_INTERVAL_SECS);
+        self.live_idle_prune_secs = self.clamped_live_idle_prune_secs();
+        self.bandwidth_thresholds.truncate(MAX_BANDWIDTH_THRESHOLDS);
+        self
+    }
+
+    /// Rejects values above the upper bounds. Low values and
+    /// `live_idle_prune_secs` are clamped by [`Self::clamped`] instead.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.live_interval_ms > MAX_LIVE_INTERVAL_MS {
+            return Err(format!(
+                "live_interval_ms must be at most {MAX_LIVE_INTERVAL_MS}"
+            ));
+        }
+        if self.rollup_interval_secs > MAX_ROLLUP_INTERVAL_SECS {
+            return Err(format!(
+                "rollup_interval_secs must be at most {MAX_ROLLUP_INTERVAL_SECS}"
+            ));
+        }
+        if self.bandwidth_thresholds.len() > MAX_BANDWIDTH_THRESHOLDS {
+            return Err(format!(
+                "at most {MAX_BANDWIDTH_THRESHOLDS} bandwidth thresholds are allowed"
+            ));
+        }
+        Ok(())
+    }
+
     /// [`Self::live_idle_prune_secs`] clamped to its accepted bounds.
     pub fn clamped_live_idle_prune_secs(&self) -> u32 {
         self.live_idle_prune_secs
@@ -1183,5 +1224,34 @@ mod tests {
             crate::codec::FrameCodec::decode(&encoded).expect("legacy flow decodes");
         assert_eq!(flow.idle_secs, None);
         assert_eq!(flow.last_seen_unix_ms, 4);
+    }
+
+    #[test]
+    fn settings_over_the_bounds_are_refused_and_clamped_when_stored() {
+        let threshold = BandwidthThreshold {
+            app_identity_id: None,
+            direction: Direction::Outbound,
+            bps: 1,
+            source: ThresholdSource::Rule,
+        };
+        let cases = [
+            NetworkSettings {
+                live_interval_ms: u32::MAX,
+                ..NetworkSettings::default()
+            },
+            NetworkSettings {
+                rollup_interval_secs: u32::MAX,
+                ..NetworkSettings::default()
+            },
+            NetworkSettings {
+                bandwidth_thresholds: vec![threshold; MAX_BANDWIDTH_THRESHOLDS + 1],
+                ..NetworkSettings::default()
+            },
+        ];
+        for settings in cases {
+            assert!(settings.validate().is_err());
+            assert!(settings.clamped().validate().is_ok());
+        }
+        assert!(NetworkSettings::default().validate().is_ok());
     }
 }

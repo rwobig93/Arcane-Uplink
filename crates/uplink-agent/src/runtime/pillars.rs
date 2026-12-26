@@ -19,6 +19,7 @@ use uplink_proto::pillar::{PillarCommand, PillarTopic};
 use super::backend_service::{BackendService, UnavailableBackend};
 use super::network_caps::GeoIpCapabilityBackend;
 use super::reports::IncidentReportBackend;
+use crate::authz::CommandConsent;
 use crate::host::AgentHostBuilder;
 use uplink_proto::network::GeoIpStatus;
 
@@ -168,7 +169,7 @@ impl PillarRegistrar {
     }
 
     /// A failed build keeps the pillar registered, answering with the error.
-    fn add<P: ?Sized, C: PillarCommand, T: PillarTopic>(
+    fn add<P: ?Sized, C: PillarCommand + CommandConsent, T: PillarTopic>(
         self,
         factory: PillarFactory<P, C, T>,
         store: Arc<P>,
@@ -181,7 +182,7 @@ impl PillarRegistrar {
     /// The wrapped backend is both what the dispatcher registers and what is
     /// handed back, so neither consumer can end up holding the undecorated
     /// one and bypassing the decorator.
-    fn add_wrapped<P: ?Sized, C: PillarCommand, T: PillarTopic>(
+    fn add_wrapped<P: ?Sized, C: PillarCommand + CommandConsent, T: PillarTopic>(
         mut self,
         factory: PillarFactory<P, C, T>,
         store: Arc<P>,

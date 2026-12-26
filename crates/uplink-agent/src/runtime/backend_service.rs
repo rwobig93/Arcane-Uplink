@@ -1,5 +1,6 @@
 //! [`BackendService`]: the `PillarBackend -> PillarService` adapter, plus
-//! [`UnavailableBackend`] for pillars whose `build` failed.
+//! [`UnavailableBackend`] for pillars whose `build` failed. The adapter puts
+//! every `Configure` command through [`ConsentGate`] before the backend.
 
 use std::marker::PhantomData;
 
@@ -9,6 +10,7 @@ use uplink_collectors::service::{BackendContext, BuildError, PillarBackend, Shar
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::pillar::{PillarCommand, PillarTopic};
 
+use crate::authz::{AuthzDecision, CommandConsent, ConsentGate};
 use crate::dispatch::{PillarService, RequestContext};
 
 pub struct BackendService<C: PillarCommand, T: PillarTopic> {
@@ -29,11 +31,16 @@ impl<C: PillarCommand, T: PillarTopic> BackendService<C, T> {
 }
 
 #[async_trait]
-impl<C: PillarCommand, T: PillarTopic> PillarService for BackendService<C, T> {
+impl<C: PillarCommand + CommandConsent, T: PillarTopic> PillarService for BackendService<C, T> {
     type Command = C;
     type Topic = T;
 
     async fn handle(&self, command: C, ctx: &RequestContext) -> Result<C::Response, RemoteError> {
+        if let Some(class) = command.configure_class() {
+            if let AuthzDecision::Deny { reason } = ConsentGate::check(&ctx.peer, class) {
+                return Err(RemoteError::new(ErrorCode::PermissionDenied, reason));
+            }
+        }
         self.backend.handle(command, &Self::context(ctx)).await
     }
 
@@ -151,6 +158,34 @@ mod tests {
         let seen = backend.seen.lock().clone().expect("backend was called");
         assert_eq!(seen.protocol_version, 3);
         assert!(matches!(seen.peer, Some(PeerCredentials::Windows(peer)) if peer.pid == 7));
+    }
+
+    #[tokio::test]
+    async fn configure_commands_pass_the_consent_gate_before_the_backend() {
+        let backend = Arc::new(RecordingBackend::default());
+        let service = BackendService::new(backend.clone());
+        let err = service
+            .handle(
+                agent::Command::Configure(agent::ConfigureCommand::RotateLocalApiToken),
+                &request_context(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        assert!(
+            backend.seen.lock().is_none(),
+            "the backend must not be called"
+        );
+
+        // `LocalSetting` admits whoever the tier check did.
+        let mut ctx = request_context();
+        for interactive in [true, false] {
+            if let PeerCredentials::Windows(peer) = &mut ctx.peer {
+                peer.is_interactive = interactive;
+            }
+            let restart = agent::Command::Configure(agent::ConfigureCommand::Restart);
+            assert!(service.handle(restart, &ctx).await.is_ok());
+        }
     }
 
     #[tokio::test]

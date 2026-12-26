@@ -2,10 +2,9 @@
 //! field. The agent refuses invalid values with `BadRequest` and never clamps, so these checks
 //! only spare a round trip.
 
-use uplink_proto::resources::{MAX_LINK_SPEED_OVERRIDE_BPS, MIN_SAMPLE_INTERVAL_MS};
-
-/// The agent has no upper bound on the sampling interval; a minute keeps the history useful.
-pub const MAX_SAMPLE_INTERVAL_MS: u32 = 60_000;
+use uplink_proto::resources::{
+    MAX_LINK_SPEED_OVERRIDE_BPS, MAX_SAMPLE_INTERVAL_MS, MIN_SAMPLE_INTERVAL_MS,
+};
 
 /// Privileged ports are refused because the agent runs privileged and could bind one. Port 0
 /// would let the OS choose, leaving no stable port to point a client at.

@@ -257,9 +257,9 @@ which reads the command's `ConsentClass`:
 
 | Class | Windows callers admitted | Commands |
 |---|---|---|
-| `LocalSetting` | any caller the tier check admitted | rules, quiet hours, acknowledge/snooze, delete channel/target, toast `UpsertChannel`/`TestChannel`, log level, updates `CheckNow`/`Install`/`SetSettings` (enabling auto-update included since 2026-12-03), agent `SetGeoipDownload`/`RefreshGeoip` (since 2026-12-03), agent `ReportConnectionLoss` (clamped, rate limited and deduplicated in `crates/uplink-agent/src/connection_loss.rs`) |
+| `LocalSetting` | any caller the tier check admitted | rules, quiet hours, acknowledge/snooze, delete channel/target, toast `UpsertChannel`/`TestChannel`, log level, updates `CheckNow`/`Install`/`SetSettings` (enabling auto-update included since 2026-12-03), agent `SetGeoipDownload`/`RefreshGeoip` (since 2026-12-03), agent `ReportConnectionLoss` (clamped, rate limited and deduplicated in `crates/uplink-agent/src/connection_loss.rs`), agent `Restart` (changes no setting, and updates `Install` already restarts the agent), resources, network and installs `SetSettings`, installs `Rescan` (they choose what the agent reads and how often, within upper bounds, and `Rescan` takes no input; decided 2026-12-25; Linux differs, see below) |
 | `Egress` | an interactive token, an elevated administrator or SYSTEM; refused for a non-interactive token (service, network or batch logon) and for an unidentified caller | reachability `UpsertTarget`, `RunNow`; alerts `UpsertChannel` (remote kinds), `SetChannelSecret`, `TestChannel` (remote kinds, and an id with no stored channel) |
-| `Privileged` | an elevated administrator or SYSTEM only | `SetLocalApi`, `RotateLocalApiToken`, `SetStorage`, events `SetWatchPaths`; **the default for any unclassified command** |
+| `Privileged` | an elevated administrator or SYSTEM only | `SetLocalApi`, `RotateLocalApiToken`, `SetStorage`, `CompactStore` (rewrites the machine-wide database and holds history writes), events `SetWatchPaths`; **the default for any unclassified command** |
 
 The class and the platform rule are defined once, in
 `crates/uplink-collectors/src/reachability/consent.rs` (`ConsentClass::windows_decision`), with
@@ -272,7 +272,11 @@ strictest class. `UpsertChannel` and `TestChannel` are refined by channel kind
 (`ConsentPolicy::channel_class`). The `Privileged` rows are pinned by
 `authz::tests::privileged_rows_are_exactly_the_standing_machine_wide_changes`.
 Enforced at every `Configure` boundary: `AlertsService::handle`, `AgentPillarService::handle`,
-`UpdatesService::handle` and `ReachabilityBackend::handle`. A caller with no peer credentials
+`UpdatesService::handle`, `ReachabilityBackend::handle` and, for every pillar registered through it
+(resources, installs, network, reachability), `BackendService::handle`
+(`crates/uplink-agent/src/runtime/backend_service.rs`). Values above a bound are refused with `BadRequest`, and
+stored ones are clamped on load: sampling and live intervals at most 60 s, network rollup 1 h,
+1,000 top processes, 256 bandwidth thresholds, 64 disabled sources and 64 AppImage folders. A caller with no peer credentials
 (`peer: None`, an in-process backend) is refused for everything but `LocalSetting`.
 
 **Linux (2026-12-02).** The same classes pick the polkit action, per request, in the dispatcher
@@ -286,8 +290,9 @@ Enforced at every `Configure` boundary: `AlertsService::handle`, `AgentPillarSer
 | `Privileged`, and any command the dispatcher cannot classify | `dev.arcaneuplink.configure` | `allow_active=auth_admin` (unchanged) |
 
 The class is the same `ConsentClassified::consent_class` the pillars enforce, so it is never weaker
-than their own gate. It fails closed to `Privileged` for a `Configure` command of a pillar with no
-`ConsentPolicy::TABLE` rows (installs, network and resources settings, installs `Rescan`). Events
+than their own gate. It is deliberately stricter for installs, network and resources settings and
+installs `Rescan`: `ConsentPolicy::request_class` leaves them `Privileged`, so Linux still asks an
+administrator although their Windows class is `LocalSetting`. Events
 `SetSettings` is `LocalSetting` here because the events pillar refuses one that changes what only
 the `Privileged` `SetWatchPaths` may change (see Events settings), so on Linux only the system-file
 watch and silencing System file changed need `auth_admin`.

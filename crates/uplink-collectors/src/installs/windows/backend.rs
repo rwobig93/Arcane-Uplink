@@ -22,7 +22,7 @@ use tokio::sync::{broadcast, mpsc, watch, Notify};
 use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
 use uplink_core::time::now_unix_ms;
 use uplink_proto::alerts::AlertInput;
-use uplink_proto::error::RemoteError;
+use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::installs::{
     Command, ConfigureCommand, Event, InstallEvent, InstallsCapabilities, InstallsSettings,
     PackageRecord, PackageSourceKind, ReadCommand, Response, SourceAvailability, SourceStatus,
@@ -379,9 +379,10 @@ impl Inner {
     async fn settings_snapshot(&self) -> InstallsSettings {
         self.ctx
             .settings
-            .load_or_default(&settings_key(PILLAR, "settings"))
+            .load_or_default::<InstallsSettings>(&settings_key(PILLAR, "settings"))
             .await
             .unwrap_or_default()
+            .clamped()
     }
 }
 
@@ -519,6 +520,9 @@ impl PillarBackend for Inner {
                 self.store.query_reliability(query).await?,
             )),
             Command::Configure(ConfigureCommand::SetSettings(settings)) => {
+                settings
+                    .validate()
+                    .map_err(|reason| RemoteError::new(ErrorCode::BadRequest, reason))?;
                 self.ctx
                     .settings
                     .save_typed(&settings_key(PILLAR, "settings"), &settings)

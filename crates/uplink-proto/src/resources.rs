@@ -19,6 +19,12 @@ pub const PILLAR: &str = "resources";
 /// clamped.
 pub const MIN_SAMPLE_INTERVAL_MS: u32 = 250;
 
+/// Largest accepted sampling interval, for
+/// [`ResourceSettings::sample_interval_ms`] and
+/// [`ResourceSettings::process_interval_ms`]. A longer one would leave alerts
+/// and history without readings.
+pub const MAX_SAMPLE_INTERVAL_MS: u32 = 60_000;
+
 /// Upper bound on processes returned by [`ReadCommand::Processes`].
 pub const MAX_PROCESS_LIMIT: u32 = 1_000;
 
@@ -1044,12 +1050,42 @@ impl ResourceSettings {
         self.link_speed_overrides.get(id).copied()
     }
 
-    /// Rejects settings a Configure caller must not be able to store: more
-    /// than [`MAX_LINK_SPEED_OVERRIDES`] overrides, an empty or over-long
-    /// interface id, or a speed of `0` or above
-    /// [`MAX_LINK_SPEED_OVERRIDE_BPS`]. Refused, never clamped - a silently
-    /// altered speed would mislabel the utilisation it feeds.
+    /// These settings brought within the accepted bounds, for values stored
+    /// before the bounds existed.
+    pub fn clamped(mut self) -> Self {
+        self.sample_interval_ms = self
+            .sample_interval_ms
+            .clamp(MIN_SAMPLE_INTERVAL_MS, MAX_SAMPLE_INTERVAL_MS);
+        self.process_interval_ms = self.process_interval_ms.min(MAX_SAMPLE_INTERVAL_MS);
+        self.top_n_processes = self.top_n_processes.min(MAX_PROCESS_LIMIT);
+        self
+    }
+
+    /// Rejects settings a Configure caller must not be able to store: an
+    /// interval above [`MAX_SAMPLE_INTERVAL_MS`], more than
+    /// [`MAX_PROCESS_LIMIT`] top processes, more than
+    /// [`MAX_LINK_SPEED_OVERRIDES`] overrides, an empty or over-long interface
+    /// id, or a speed of `0` or above [`MAX_LINK_SPEED_OVERRIDE_BPS`]. Refused,
+    /// never clamped - a silently altered speed would mislabel the utilisation
+    /// it feeds.
     pub fn validate(&self) -> Result<(), String> {
+        for (name, value, max) in [
+            (
+                "sample_interval_ms",
+                self.sample_interval_ms,
+                MAX_SAMPLE_INTERVAL_MS,
+            ),
+            (
+                "process_interval_ms",
+                self.process_interval_ms,
+                MAX_SAMPLE_INTERVAL_MS,
+            ),
+            ("top_n_processes", self.top_n_processes, MAX_PROCESS_LIMIT),
+        ] {
+            if value > max {
+                return Err(format!("{name} must be at most {max}"));
+            }
+        }
         if self.link_speed_overrides.len() > MAX_LINK_SPEED_OVERRIDES {
             return Err(format!(
                 "at most {MAX_LINK_SPEED_OVERRIDES} link speed overrides are allowed"

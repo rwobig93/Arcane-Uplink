@@ -278,6 +278,14 @@ impl ConsentPolicy {
         // job bound to a token the caller holds.
         ("actions", "CancelJob", ConsentClass::LocalSetting),
         ("actions", "CancelWatchedJob", ConsentClass::LocalSetting),
+        // resources, network, installs: what the agent reads and how often,
+        // within the bounds each pillar enforces. Any interactive Windows
+        // user; Linux still asks an administrator (see `request_class`).
+        ("resources", "SetSettings", ConsentClass::LocalSetting),
+        ("network", "SetSettings", ConsentClass::LocalSetting),
+        ("installs", "SetSettings", ConsentClass::LocalSetting),
+        // Re-reads the package sources now; it takes no caller input.
+        ("installs", "Rescan", ConsentClass::LocalSetting),
     ];
 
     /// Fails closed: an unlisted command gets the strictest class.
@@ -303,11 +311,12 @@ impl ConsentPolicy {
     ///
     /// It is the same [`ConsentClassified::consent_class`] the pillars enforce,
     /// so it can never be weaker than their own gate. Fails closed to
-    /// [`ConsentClass::Privileged`] for a pillar with no classified commands
-    /// (installs, network, resources), a `Read` command and a body that does
-    /// not decode as `pillar`'s command. Events `SetSettings` is
-    /// `LocalSetting` here: the pillar refuses one that changes what only
-    /// the `Privileged` `SetWatchPaths` may change.
+    /// [`ConsentClass::Privileged`] for a `Read` command and a body that does
+    /// not decode as `pillar`'s command. Installs, network and resources are
+    /// deliberately left to that fallback although [`Self::TABLE`] has them as
+    /// `LocalSetting`: on Linux they keep needing an administrator. Events
+    /// `SetSettings` is `LocalSetting` here: the pillar refuses one that
+    /// changes what only the `Privileged` `SetWatchPaths` may change.
     pub fn request_class(pillar: &str, body: &[u8]) -> ConsentClass {
         use uplink_proto::{actions, agent, alerts, events, reachability, updates};
 
@@ -575,6 +584,68 @@ impl ConsentClassified for uplink_proto::actions::ConfigureCommand {
         match self {
             C::CancelJob { .. } => "CancelJob",
             C::CancelWatchedJob { .. } => "CancelWatchedJob",
+        }
+    }
+}
+
+impl ConsentClassified for uplink_proto::resources::ConfigureCommand {
+    const PILLAR: &'static str = uplink_proto::resources::PILLAR;
+
+    fn command_name(&self) -> &'static str {
+        match self {
+            Self::SetSettings(_) => "SetSettings",
+        }
+    }
+}
+
+impl ConsentClassified for uplink_proto::network::ConfigureCommand {
+    const PILLAR: &'static str = uplink_proto::network::PILLAR;
+
+    fn command_name(&self) -> &'static str {
+        match self {
+            Self::SetSettings(_) => "SetSettings",
+        }
+    }
+}
+
+impl ConsentClassified for uplink_proto::installs::ConfigureCommand {
+    const PILLAR: &'static str = uplink_proto::installs::PILLAR;
+
+    fn command_name(&self) -> &'static str {
+        match self {
+            Self::SetSettings(_) => "SetSettings",
+            Self::Rescan => "Rescan",
+        }
+    }
+}
+
+/// A pillar command the generic `BackendService` adapter can put through
+/// [`ConsentGate`]. A pillar registered through the adapter does not compile
+/// without it.
+pub trait CommandConsent {
+    /// The class of a `Configure` command; `None` for any other.
+    fn configure_class(&self) -> Option<ConsentClass>;
+}
+
+macro_rules! command_consent {
+    ($($command:ident),+) => {$(
+        impl CommandConsent for uplink_proto::$command::Command {
+            fn configure_class(&self) -> Option<ConsentClass> {
+                match self {
+                    Self::Configure(command) => Some(command.consent_class()),
+                    Self::Read(_) => None,
+                }
+            }
+        }
+    )+};
+}
+
+command_consent!(agent, resources, network, installs, reachability);
+
+impl CommandConsent for uplink_proto::host_changes::Command {
+    fn configure_class(&self) -> Option<ConsentClass> {
+        match self {
+            Self::Read(_) => None,
         }
     }
 }
@@ -1249,6 +1320,35 @@ mod tests {
             assert_eq!(command.consent_class(), *expected, "actions '{name}'");
             classified += 1;
         }
+        use uplink_proto::{installs as ins, network as net, resources as res};
+        let resources = res::ConfigureCommand::SetSettings(res::ResourceSettings::default());
+        let network = net::ConfigureCommand::SetSettings(net::NetworkSettings::default());
+        let installs = [
+            ins::ConfigureCommand::SetSettings(ins::InstallsSettings::default()),
+            ins::ConfigureCommand::Rescan,
+        ];
+        let backend_pillars = [
+            (
+                res::PILLAR,
+                resources.command_name(),
+                resources.consent_class(),
+            ),
+            (net::PILLAR, network.command_name(), network.consent_class()),
+        ]
+        .into_iter()
+        .chain(
+            installs
+                .iter()
+                .map(|c| (ins::PILLAR, c.command_name(), c.consent_class())),
+        );
+        for (pillar, name, class) in backend_pillars {
+            assert!(
+                ConsentPolicy::is_classified(pillar, name),
+                "{pillar} command '{name}' has no ConsentPolicy::TABLE row"
+            );
+            assert_eq!(class, ConsentClass::LocalSetting, "{pillar} '{name}'");
+            classified += 1;
+        }
         assert_eq!(
             classified,
             ConsentPolicy::TABLE.len(),
@@ -1259,6 +1359,38 @@ mod tests {
             ConsentClass::Privileged,
             "an unclassified command must fail closed"
         );
+    }
+
+    /// Linux picks the polkit action from the request body: these settings
+    /// keep the administrator prompt, whatever the Windows class is.
+    #[test]
+    fn linux_still_asks_an_administrator_for_backend_pillar_settings() {
+        use uplink_proto::{installs as ins, network as net, resources as res};
+        let requests = [
+            (
+                res::PILLAR,
+                FrameCodec::encode(&res::Command::Configure(
+                    res::ConfigureCommand::SetSettings(Default::default()),
+                )),
+            ),
+            (
+                net::PILLAR,
+                FrameCodec::encode(&net::Command::Configure(
+                    net::ConfigureCommand::SetSettings(Default::default()),
+                )),
+            ),
+            (
+                ins::PILLAR,
+                FrameCodec::encode(&ins::Command::Configure(ins::ConfigureCommand::Rescan)),
+            ),
+        ];
+        for (pillar, body) in requests {
+            assert_eq!(
+                ConsentPolicy::request_class(pillar, &body.unwrap()),
+                ConsentClass::Privileged,
+                "{pillar}"
+            );
+        }
     }
 
     /// The reachability pillar enforces consent in its own backend, so the

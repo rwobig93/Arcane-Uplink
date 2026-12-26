@@ -41,7 +41,7 @@ use tokio::sync::{broadcast, mpsc, watch as watch_channel, Notify};
 use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
 use uplink_core::time::now_unix_ms;
 use uplink_proto::alerts::AlertInput;
-use uplink_proto::error::RemoteError;
+use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::installs::{
     Command, ConfigureCommand, Event, InstallEvent, InstallsCapabilities, InstallsSettings,
     PackageKey, PackageRecord, PackageSourceKind, ReadCommand, Response, SourceAvailability,
@@ -681,9 +681,12 @@ impl PillarBackend for LinuxInstallsBackend {
                     .settings
                     .load_or_default(&settings_key(PILLAR, "settings"))
                     .await?;
-                Ok(Response::Settings(settings))
+                Ok(Response::Settings(settings.clamped()))
             }
             Command::Configure(ConfigureCommand::SetSettings(settings)) => {
+                settings
+                    .validate()
+                    .map_err(|reason| RemoteError::new(ErrorCode::BadRequest, reason))?;
                 self.settings
                     .save_typed(&settings_key(PILLAR, "settings"), &settings)
                     .await?;

@@ -12,15 +12,12 @@ use uplink_proto::agent::{
     StorageSettings, DETAILED_HISTORY_HOURS, EVENT_LOG_DAYS, HOURLY_HISTORY_DAYS, MAX_DATABASE_GB,
     MINUTE_HISTORY_DAYS, NETWORK_HISTORY_DAYS, PATH_HISTORY_DAYS, PROBE_DETAIL_DAYS,
 };
-use uplink_proto::resources::{ResourceSettings, MIN_SAMPLE_INTERVAL_MS};
+use uplink_proto::resources::{ResourceSettings, MAX_SAMPLE_INTERVAL_MS, MIN_SAMPLE_INTERVAL_MS};
 
 use super::client::{Failure, SettingsClient};
 use super::compact;
 use super::form::{action, error_line, field, hint, panel, scroll_page, text_field, Save};
-use super::validation::{
-    parse_number, seconds_text, validate_sampling_seconds, validate_whole_in,
-    MAX_SAMPLE_INTERVAL_MS,
-};
+use super::validation::{parse_number, seconds_text, validate_sampling_seconds, validate_whole_in};
 use crate::kit::checkbox;
 use crate::kit::modal::Modal;
 use crate::shell::ctx::{AppCtx, ViewCtx};

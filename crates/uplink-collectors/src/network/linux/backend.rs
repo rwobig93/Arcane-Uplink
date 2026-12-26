@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
 use uplink_core::identity::AppIdentity;
 use uplink_proto::alerts::AlertInput;
-use uplink_proto::error::RemoteError;
+use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::network::{
     ActivityEvent, CollectionMode, Command, ConfigureCommand, Event, FlowRollup, LiveView,
     NetworkCapabilities, NetworkSettings, ReadCommand, Response, Topic, MIN_LIVE_INTERVAL_MS,
@@ -65,13 +65,6 @@ pub fn health_from(capabilities: &NetworkCapabilities, faulted: bool) -> Collect
 fn join_reasons(parts: impl IntoIterator<Item = String>) -> Option<String> {
     let parts: Vec<String> = parts.into_iter().filter(|p| !p.is_empty()).collect();
     (!parts.is_empty()).then(|| parts.join("; "))
-}
-
-fn normalize(mut settings: NetworkSettings) -> NetworkSettings {
-    settings.live_interval_ms = settings.live_interval_ms.max(MIN_LIVE_INTERVAL_MS);
-    settings.rollup_interval_secs = settings.rollup_interval_secs.max(1);
-    settings.live_idle_prune_secs = settings.clamped_live_idle_prune_secs();
-    settings
 }
 
 struct Running {
@@ -315,7 +308,10 @@ impl PillarBackend for LinuxNetworkBackend {
                 Response::Settings(shared.settings.borrow().clone())
             }
             Command::Configure(ConfigureCommand::SetSettings(settings)) => {
-                let settings = normalize(settings);
+                settings
+                    .validate()
+                    .map_err(|reason| RemoteError::new(ErrorCode::BadRequest, reason))?;
+                let settings = settings.clamped();
                 shared
                     .ctx
                     .settings
@@ -401,14 +397,13 @@ impl Collector for LinuxNetworkCollector {
                 reason: "already running".into(),
             });
         }
-        let settings = normalize(
-            shared
-                .ctx
-                .settings
-                .load_or_default::<NetworkSettings>(&settings_key(PILLAR, "settings"))
-                .await
-                .unwrap_or_default(),
-        );
+        let settings = shared
+            .ctx
+            .settings
+            .load_or_default::<NetworkSettings>(&settings_key(PILLAR, "settings"))
+            .await
+            .unwrap_or_default()
+            .clamped();
         shared.settings.send_replace(settings.clone());
         let known = shared.store.known_app_ids().await.unwrap_or_default();
 

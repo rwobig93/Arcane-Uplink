@@ -18,6 +18,11 @@ use crate::query::{EventQuery, UnixMs};
 
 pub const PILLAR: &str = "installs";
 
+/// Most [`InstallsSettings::disabled_sources`].
+pub const MAX_DISABLED_SOURCES: usize = 64;
+/// Most [`InstallsSettings::appimage_watch_dirs`].
+pub const MAX_APPIMAGE_WATCH_DIRS: usize = 64;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     Read(ReadCommand),
@@ -380,6 +385,30 @@ impl Default for InstallsSettings {
     }
 }
 
+impl InstallsSettings {
+    /// These settings with list entries past the bounds dropped.
+    pub fn clamped(mut self) -> Self {
+        self.disabled_sources.truncate(MAX_DISABLED_SOURCES);
+        self.appimage_watch_dirs.truncate(MAX_APPIMAGE_WATCH_DIRS);
+        self
+    }
+
+    /// Rejects lists longer than the bounds.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.disabled_sources.len() > MAX_DISABLED_SOURCES {
+            return Err(format!(
+                "at most {MAX_DISABLED_SOURCES} disabled sources are allowed"
+            ));
+        }
+        if self.appimage_watch_dirs.len() > MAX_APPIMAGE_WATCH_DIRS {
+            return Err(format!(
+                "at most {MAX_APPIMAGE_WATCH_DIRS} AppImage folders are allowed"
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl PillarCommand for Command {
     const PILLAR: &'static str = PILLAR;
     type Response = Response;
@@ -610,5 +639,19 @@ mod tests {
             PackageKey::source_name(&PackageSourceKind::Dpkg, "openssl").0,
             "dpkg:openssl"
         );
+    }
+
+    #[test]
+    fn settings_over_the_bounds_are_refused_and_clamped_when_stored() {
+        let settings = InstallsSettings {
+            disabled_sources: vec![PackageSourceKind::Msi; MAX_DISABLED_SOURCES + 1],
+            appimage_watch_dirs: vec!["~/a".into(); MAX_APPIMAGE_WATCH_DIRS + 1],
+            ..InstallsSettings::default()
+        };
+        assert!(settings.validate().is_err());
+        let clamped = settings.clamped();
+        assert!(clamped.validate().is_ok());
+        assert_eq!(clamped.disabled_sources.len(), MAX_DISABLED_SOURCES);
+        assert_eq!(clamped.appimage_watch_dirs.len(), MAX_APPIMAGE_WATCH_DIRS);
     }
 }

@@ -52,11 +52,12 @@ impl Harness {
             },
         );
         let inner = Arc::clone(&monitor.inner);
-        *write(&inner.settings) = normalize_settings(NetworkSettings {
+        *write(&inner.settings) = NetworkSettings {
             live_interval_ms: MIN_LIVE_INTERVAL_MS,
             rollup_interval_secs: 1,
             ..NetworkSettings::default()
-        });
+        }
+        .clamped();
         let capabilities =
             TableFlowSource::new("test source", Duration::from_secs(1)).capabilities();
         inner.set_capabilities(capabilities, None);
