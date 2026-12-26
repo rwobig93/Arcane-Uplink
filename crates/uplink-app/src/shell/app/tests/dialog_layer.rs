@@ -144,7 +144,9 @@ impl Operation for ScrollAll {
 
 #[test]
 fn focus_cycles_inside_the_shell_dialog_in_both_directions() {
-    let mut window = Window::open(Route::Settings);
+    // Not Settings: tests running at the same time change the process-wide window state that
+    // enables its rounded corners switch, and with it the number of stops.
+    let mut window = Window::open(Route::Events);
     let page = window.survey().stops.len();
     window.open_shell_dialog();
     window.assert_focus_cycles_in_the_dialog();
