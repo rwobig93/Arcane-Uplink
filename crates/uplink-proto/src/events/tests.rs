@@ -1416,6 +1416,91 @@ fn settings_with(kind: &EventKind, entries: Vec<EntityExclusion>) -> EventSettin
     settings
 }
 
+fn one_per_unknown_kind(count: usize, pattern: impl Fn(usize) -> String) -> EventSettings {
+    let mut settings = EventSettings::default();
+    for index in 0..count {
+        let entry = EntityExclusion::new("entry", "Entry", None).with_pattern(pattern(index));
+        settings = settings.with_exclusion(&EventKind::Other(format!("kind-{index:05}")), entry);
+    }
+    settings
+}
+
+#[test]
+fn many_unknown_kinds_are_refused_by_the_total_count() {
+    // Exact keys only, so the compiled budget plays no part.
+    let mut settings = EventSettings::default();
+    for index in 0..=MAX_TOTAL_EXCLUSIONS {
+        let entry = EntityExclusion::new("entry", "Entry", None);
+        settings = settings.with_exclusion(&EventKind::Other(format!("kind-{index:05}")), entry);
+    }
+    let refused = settings.validate().expect_err("too many in total");
+    assert_eq!(
+        refused,
+        EventSettingsError::TooManyTotalExclusions {
+            count: MAX_TOTAL_EXCLUSIONS + 1
+        }
+    );
+    assert!(refused.to_string().contains("1024"), "{refused}");
+
+    let (_, skipped) = ExclusionMatcher::compile(&settings);
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].problem, ExclusionProblem::OverBudget);
+}
+
+#[test]
+fn patterns_past_the_compiled_budget_are_refused_and_skipped() {
+    let settings = one_per_unknown_kind(600, |index| format!("^{index}a{{3000}}$"));
+    let refused = settings.validate().expect_err("too large");
+    assert_eq!(refused, EventSettingsError::ExclusionsTooLarge);
+    assert!(refused.to_string().contains("64 MiB"), "{refused}");
+
+    let (matcher, skipped) = ExclusionMatcher::compile(&settings);
+    assert!(!matcher.is_empty());
+    assert!(skipped
+        .iter()
+        .all(|skip| skip.problem == ExclusionProblem::OverBudget));
+    let kept = 600 - skipped.len();
+    assert_eq!(
+        skipped[0].kind,
+        EventKind::Other(format!("kind-{kept:05}")),
+        "everything from the first pattern over the budget on"
+    );
+}
+
+#[test]
+fn a_full_set_of_generated_path_patterns_is_within_the_limits() {
+    let mut settings = EventSettings::default();
+    for index in 0..512 {
+        let path = format!(r"C:\Program Files\Vendor\App{index}\1.2.3\app.exe");
+        let entry = EntityExclusion::new(format!("app-{index}"), "App", None)
+            .with_pattern(ExclusionPattern::for_path(&path));
+        let kind = if index < 256 {
+            EventKind::NetworkFirstSeen
+        } else {
+            EventKind::NetworkThroughput
+        };
+        settings = settings.with_exclusion(&kind, entry);
+    }
+    assert_eq!(settings.validate(), Ok(()));
+    assert!(ExclusionMatcher::compile(&settings).1.is_empty());
+}
+
+#[test]
+fn stored_unknown_kind_exclusions_round_trip_and_only_new_ones_are_refused() {
+    let stored = one_per_unknown_kind(2, |_| "x".into());
+    let json = serde_json::to_string(&stored).expect("encode");
+    let decoded: EventSettings = serde_json::from_str(&json).expect("decode");
+    assert_eq!(decoded, stored);
+    assert_eq!(decoded.validate(), Ok(()));
+    assert_eq!(decoded.check_added_exclusions(&stored), Ok(()));
+    assert_eq!(
+        stored.check_added_exclusions(&EventSettings::default()),
+        Err(EventSettingsError::UnknownKindExclusion)
+    );
+    let removed = stored.without_exclusion(&EventKind::Other("kind-00000".into()), "entry");
+    assert_eq!(removed.check_added_exclusions(&stored), Ok(()));
+}
+
 #[test]
 fn app_subjects_are_the_program_path_and_the_service_it_runs() {
     let app = || {

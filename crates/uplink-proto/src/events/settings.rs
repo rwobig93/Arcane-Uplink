@@ -1,6 +1,7 @@
 //! Event settings: per-kind enablement, exclusions, throughput and watch-path
 //! configuration, and their validation errors.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -217,7 +218,32 @@ impl EventSettings {
         Ok(())
     }
 
+    /// Refuses entries of [`EventKind::Other`] kinds that `stored` does not
+    /// already hold. Stored ones (from a newer agent) are kept and may be
+    /// edited, so this is apart from [`Self::validate`].
+    pub fn check_added_exclusions(&self, stored: &EventSettings) -> Result<(), EventSettingsError> {
+        for (kind, list) in &self.exclusions {
+            if !matches!(kind, EventKind::Other(_)) {
+                continue;
+            }
+            let held: HashSet<&str> = stored
+                .exclusions_for(kind)
+                .iter()
+                .map(|entry| entry.key.as_str())
+                .collect();
+            if list.iter().any(|entry| !held.contains(entry.key.as_str())) {
+                return Err(EventSettingsError::UnknownKindExclusion);
+            }
+        }
+        Ok(())
+    }
+
     fn validate_exclusions(&self) -> Result<(), EventSettingsError> {
+        let total: usize = self.exclusions.values().map(ExclusionList::len).sum();
+        if total > MAX_TOTAL_EXCLUSIONS {
+            return Err(EventSettingsError::TooManyTotalExclusions { count: total });
+        }
+        let mut compiled_bytes = 0;
         for (kind, list) in &self.exclusions {
             if list.is_empty() {
                 continue;
@@ -239,8 +265,21 @@ impl EventSettings {
                     && earlier.iter().any(|other| other.pattern == entry.pattern)
                 {
                     Some(ExclusionProblem::DuplicatePattern)
+                } else if let Some(problem) = entry.field_problem() {
+                    Some(problem)
+                } else if let Some(pattern) = &entry.pattern {
+                    match ExclusionMatcher::compile_pattern(pattern) {
+                        Ok(compiled) => {
+                            compiled_bytes += compiled.cost();
+                            if compiled_bytes > MAX_EXCLUSION_COMPILED_BYTES {
+                                return Err(EventSettingsError::ExclusionsTooLarge);
+                            }
+                            None
+                        }
+                        Err(problem) => Some(problem),
+                    }
                 } else {
-                    entry.problem()
+                    None
                 };
                 if let Some(problem) = problem {
                     return Err(EventSettingsError::InvalidExclusion {
@@ -309,6 +348,14 @@ impl EntityExclusion {
     /// Why this entry may not be stored, if it may not. Duplicates are
     /// checked by the list. A pattern is compiled to be checked.
     pub fn problem(&self) -> Option<ExclusionProblem> {
+        self.field_problem().or_else(|| {
+            let pattern = self.pattern.as_ref()?;
+            ExclusionMatcher::compile_pattern(pattern).err()
+        })
+    }
+
+    /// [`Self::problem`] without the pattern.
+    fn field_problem(&self) -> Option<ExclusionProblem> {
         let id = self.key.as_str();
         if id.is_empty() {
             Some(ExclusionProblem::EmptyId)
@@ -326,8 +373,6 @@ impl EntityExclusion {
             .is_some_and(|path| path.len() > limits::MAX_PATH_BYTES)
         {
             Some(ExclusionProblem::PathTooLong)
-        } else if let Some(pattern) = &self.pattern {
-            ExclusionMatcher::compile_pattern(pattern).err()
         } else {
             None
         }
@@ -470,6 +515,8 @@ pub enum ExclusionProblem {
     PatternTooComplex,
     /// Repeats the pattern of an earlier entry of the same kind.
     DuplicatePattern,
+    /// Past [`MAX_TOTAL_EXCLUSIONS`] or [`MAX_EXCLUSION_COMPILED_BYTES`].
+    OverBudget,
 }
 
 impl fmt::Display for ExclusionProblem {
@@ -507,6 +554,7 @@ impl fmt::Display for ExclusionProblem {
             ExclusionProblem::DuplicatePattern => {
                 f.write_str("repeats the pattern of an earlier exclusion")
             }
+            ExclusionProblem::OverBudget => f.write_str("is past the total exclusion limits"),
         }
     }
 }
@@ -919,6 +967,16 @@ pub enum EventSettingsError {
     ExclusionsNotSupported { kind: EventKind },
     #[error("{kind} has {count} exclusions; at most {MAX_EXCLUSIONS} are allowed")]
     TooManyExclusions { kind: EventKind, count: usize },
+    #[error("{count} exclusions in total; at most {MAX_TOTAL_EXCLUSIONS} are allowed")]
+    TooManyTotalExclusions { count: usize },
+    #[error(
+        "the exclusion patterns need more than {} MiB of memory together; \
+         remove or simplify some",
+        MAX_EXCLUSION_COMPILED_BYTES / (1024 * 1024)
+    )]
+    ExclusionsTooLarge,
+    #[error("exclusions cannot be added to an event type this service does not know")]
+    UnknownKindExclusion,
     #[error("{kind} exclusion {index} {problem}")]
     InvalidExclusion {
         kind: EventKind,

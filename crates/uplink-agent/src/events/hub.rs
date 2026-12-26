@@ -78,6 +78,8 @@ pub const DEFAULT_DEDUP_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 const STREAM_BUFFER: usize = 64;
 const DRAIN_BATCH: usize = 64;
+/// Skipped exclusions logged one by one for a settings value.
+const SKIPPED_EXCLUSIONS_LOGGED: usize = 10;
 /// Wait before the first retry of a failed write; doubles up to
 /// [`RETRY_MAX_DELAY`] while the store keeps failing.
 const RETRY_INITIAL_DELAY: Duration = Duration::from_millis(500);
@@ -563,10 +565,15 @@ impl EventsHub {
             .validate()
             .map_err(|err| RemoteError::new(ErrorCode::BadRequest, err.to_string()))?;
         let _guard = self.config_lock.lock().await;
+        settings
+            .check_added_exclusions(&self.settings.read().settings)
+            .map_err(|err| RemoteError::new(ErrorCode::BadRequest, err.to_string()))?;
+        // Compiled before the save, so settings that cannot be compiled are
+        // never what the next start loads.
+        let active = ActiveSettings::new(settings.clone());
         self.settings_store
             .save_typed(&settings_key(PILLAR, SETTINGS_NAME), &settings)
             .await?;
-        let active = ActiveSettings::new(settings.clone());
         *self.settings.write() = active;
         self.system_files.send_if_modified(|current| {
             let changed = *current != settings.system_files;
@@ -726,16 +733,23 @@ impl EventsHub {
     }
 
     /// The exclusions of `settings`, compiled. An entry whose pattern cannot
-    /// be used is left out and logged by kind and position; the pattern text
-    /// stays out of the log.
+    /// be used, or one past the total limits, is left out; the first
+    /// [`SKIPPED_EXCLUSIONS_LOGGED`] are logged by kind and position, and the
+    /// pattern text stays out of the log.
     pub(crate) fn compile_exclusions(settings: &EventSettings) -> ExclusionMatcher {
         let (matcher, skipped) = ExclusionMatcher::compile(settings);
-        for entry in skipped {
+        for entry in skipped.iter().take(SKIPPED_EXCLUSIONS_LOGGED) {
             tracing::warn!(
                 kind = %entry.kind,
                 index = entry.index,
                 problem = %entry.problem,
-                "event exclusion skipped: its pattern cannot be used"
+                "event exclusion skipped"
+            );
+        }
+        if skipped.len() > SKIPPED_EXCLUSIONS_LOGGED {
+            tracing::warn!(
+                skipped = skipped.len(),
+                "more event exclusions were skipped than are listed"
             );
         }
         matcher
@@ -926,6 +940,15 @@ pub(crate) mod test_support {
             }
         }
 
+        /// Stores `settings` as they are and loads a new hub from them.
+        pub async fn store_and_reload(&mut self, settings: &EventSettings) {
+            self.settings
+                .save_typed(&settings_key(PILLAR, SETTINGS_NAME), settings)
+                .await
+                .expect("store settings");
+            self.hub = Self::hub(&self.temp, &self.settings, &self.alerts).await;
+        }
+
         pub async fn hub(
             temp: &TempStore,
             settings: &Arc<dyn SettingsStore>,
@@ -948,7 +971,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use uplink_proto::events::{HardwareClass, KindSetting};
+    use uplink_proto::events::{HardwareClass, KindSetting, MAX_TOTAL_EXCLUSIONS};
     use uplink_proto::query::TimeRange as WireRange;
 
     use super::super::sink::EventSink;
@@ -1239,6 +1262,11 @@ mod tests {
                     excluded_mode: mode,
                     ..alerting.with_exclusion(&kind, entity.into_exclusion())
                 };
+                let mut fixture = fixture;
+                if matches!(kind, EventKind::Other(_)) {
+                    // Only a stored value can bring one in.
+                    fixture.store_and_reload(&settings).await;
+                }
                 fixture.hub.set_settings(settings).await.expect("settings");
                 let generation = fixture.hub.subscribe_generation();
 
@@ -1674,6 +1702,59 @@ mod tests {
             !Arc::ptr_eq(&compiled, &fixture.hub.exclusion_matcher()),
             "a settings change compiles anew"
         );
+    }
+
+    #[tokio::test]
+    async fn exclusions_of_unknown_kinds_are_kept_but_not_added() {
+        let mut fixture = Fixture::open().await;
+        let kind = EventKind::Other("usb_mounted".into());
+        let stored =
+            EventSettings::default().with_exclusion(&kind, pattern_entry("one", "^/a$".into()));
+
+        let refused = fixture
+            .hub
+            .set_settings(stored.clone())
+            .await
+            .expect_err("a new entry");
+        assert_eq!(refused.code, ErrorCode::BadRequest);
+        assert_eq!(fixture.hub.settings(), EventSettings::default());
+
+        fixture.store_and_reload(&stored).await;
+        let saved = fixture
+            .hub
+            .set_settings(fixture.hub.settings())
+            .await
+            .expect("stored entries survive a save");
+        assert_eq!(saved, stored);
+        fixture
+            .hub
+            .set_settings(stored.with_exclusion(&kind, pattern_entry("two", "^/b$".into())))
+            .await
+            .expect_err("a second entry");
+        assert_eq!(fixture.hub.settings(), stored);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_stored_value_loads_with_the_excess_skipped() {
+        let mut fixture = Fixture::open().await;
+        let mut stored = ignoring(EventSettings::default());
+        for index in 0..MAX_TOTAL_EXCLUSIONS + 8 {
+            stored = stored.with_exclusion(
+                &EventKind::Other(format!("kind-{index:05}")),
+                pattern_entry("entry", format!("^/{index}/a{{3000}}$")),
+            );
+        }
+        fixture.store_and_reload(&stored).await;
+
+        assert_eq!(fixture.hub.settings(), stored);
+        assert!(!fixture.hub.exclusion_matcher().is_empty());
+        let (_, skipped) = ExclusionMatcher::compile(&stored);
+        assert!(skipped.len() > 8, "{}", skipped.len());
+        fixture
+            .hub
+            .set_settings(stored)
+            .await
+            .expect_err("over the limits");
     }
 
     #[tokio::test]

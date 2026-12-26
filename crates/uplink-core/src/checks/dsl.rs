@@ -18,7 +18,8 @@
 //!
 //! There is no `eval` and no regex engine: `pat(...)` is a `*` glob matched by
 //! a linear two-pointer walk. Every [`ParseError`] names the offending token
-//! and its offset, so the UI can point at it.
+//! and its offset, so the UI can point at it. Conditions are limited to
+//! [`MAX_CONDITION_BYTES`] and [`MAX_CONDITION_DEPTH`].
 
 use std::fmt;
 use std::time::Duration;
@@ -26,6 +27,13 @@ use std::time::Duration;
 use thiserror::Error;
 
 use super::context::{CheckContext, Value};
+
+/// Longest condition source in bytes.
+pub const MAX_CONDITION_BYTES: usize = 1024;
+
+/// Most function calls nested in one operand. The parser and the evaluator
+/// recurse once per level, so this bounds their stack use.
+pub const MAX_CONDITION_DEPTH: usize = 8;
 
 /// A condition that failed to parse, naming the token responsible.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -300,6 +308,13 @@ impl fmt::Display for Condition {
 impl Condition {
     /// Parses `source`, or reports the offending token.
     pub fn parse(source: &str) -> Result<Self, ParseError> {
+        if source.len() > MAX_CONDITION_BYTES {
+            return Err(ParseError {
+                message: format!("condition is longer than {MAX_CONDITION_BYTES} bytes"),
+                token: String::new(),
+                offset: 0,
+            });
+        }
         let tokens = lex(source)?;
         Parser::new(&tokens, source).parse_condition()
     }
@@ -654,6 +669,8 @@ struct Parser<'a> {
     tokens: &'a [Token],
     position: usize,
     source_len: usize,
+    /// Function calls currently open.
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -662,6 +679,7 @@ impl<'a> Parser<'a> {
             tokens,
             position: 0,
             source_len: source.chars().count(),
+            depth: 0,
         }
     }
 
@@ -819,6 +837,13 @@ impl<'a> Parser<'a> {
             return Err(self.error(None, "expected a function name"));
         };
         self.expect(&TokenKind::LParen, "expected '('")?;
+        if self.depth == MAX_CONDITION_DEPTH {
+            return Err(self.error(
+                Some(name),
+                format!("functions are nested more than {MAX_CONDITION_DEPTH} deep"),
+            ));
+        }
+        self.depth += 1;
         let operand = match name.text.as_str() {
             "len" => Operand::Len(Box::new(self.parse_operand()?)),
             "has" => Operand::Has(Box::new(self.parse_operand()?)),
@@ -837,6 +862,7 @@ impl<'a> Parser<'a> {
             _ => return Err(self.error(Some(name), "unknown function")),
         };
         self.expect(&TokenKind::RParen, "expected ')'")?;
+        self.depth -= 1;
         Ok(operand)
     }
 
@@ -889,6 +915,27 @@ mod tests {
     }
 
     /// The plan's four named conditions plus the DNS and JSON-path cases.
+    #[test]
+    fn nesting_and_length_are_limited() {
+        let nested =
+            |depth: usize| format!("{}[BODY]{} > 0", "len(".repeat(depth), ")".repeat(depth));
+        assert!(Condition::parse(&nested(MAX_CONDITION_DEPTH)).is_ok());
+        let err = Condition::parse(&nested(MAX_CONDITION_DEPTH + 1)).expect_err("too deep");
+        assert!(err.message.contains("nested"), "{err}");
+
+        for open in ["len(", "has("] {
+            let err = Condition::parse(&open.repeat(5_000)).expect_err("too long");
+            assert!(err.message.contains("longer"), "{err}");
+            let within = open.repeat(MAX_CONDITION_BYTES / open.len());
+            let err = Condition::parse(&within).expect_err("too deep");
+            assert!(err.message.contains("nested"), "{err}");
+        }
+
+        let body = |length: usize| format!("[BODY] == {}", "a".repeat(length - 10));
+        assert!(Condition::parse(&body(MAX_CONDITION_BYTES)).is_ok());
+        assert!(Condition::parse(&body(MAX_CONDITION_BYTES + 1)).is_err());
+    }
+
     #[test]
     fn accepts_the_documented_condition_table() {
         let context = http_context();

@@ -982,7 +982,8 @@ mod matcher;
 mod settings;
 pub use exclusion_pattern::ExclusionPattern;
 pub use matcher::{
-    ExclusionMatcher, SkippedExclusion, EXCLUSION_PATTERN_SIZE_LIMIT, MAX_EXCLUSION_PATTERN_BYTES,
+    CompiledPattern, ExclusionMatcher, SkippedExclusion, EXCLUSION_PATTERN_SIZE_LIMIT,
+    MAX_EXCLUSION_COMPILED_BYTES, MAX_EXCLUSION_PATTERN_BYTES, MAX_TOTAL_EXCLUSIONS,
 };
 pub use settings::*;
 

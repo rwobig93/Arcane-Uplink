@@ -173,7 +173,7 @@ The comparison finds the pattern anywhere in the text unless the pattern starts 
 | Either of two names | `acme\|widget` |
 | Ignoring upper and lower case | `(?i)acme` |
 
-Write `\.` for a literal dot and `\\` for a literal backslash. A pattern can be up to 512 bytes, a type holds up to 256 of them, and a pattern that is empty, not valid regex or too complex is refused with a message under the field. The preview in the exclude dialog tells you whether the pattern matches the event you started from.
+Write `\.` for a literal dot and `\\` for a literal backslash. A pattern can be up to 512 bytes, and a pattern that is empty, not valid regex or too complex is refused with a message under the field. A type holds up to 256 exclusions, all types together hold up to 1024, and all patterns together may use up to 64 MiB of memory in the service, which is room for several hundred patterns made from program paths. A change past one of these limits is refused. Event types that the service does not know, which only a newer version reports, take no new exclusions. The preview in the exclude dialog tells you whether the pattern matches the event you started from.
 
 What to expect:
 

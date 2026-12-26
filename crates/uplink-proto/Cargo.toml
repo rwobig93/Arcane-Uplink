@@ -19,7 +19,7 @@ async-trait = "0.1"
 rmp-serde = "1.3"
 serde_bytes = "0.11"
 uuid = { workspace = true }
-regex = { workspace = true }
+regex-automata = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -38,6 +38,7 @@ nix = { version = "0.31", features = ["socket", "user", "fs"] }
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
 serde_json = { workspace = true }
+regex = { workspace = true }
 
 [package.metadata.cargo-machete]
 ignored = ["serde_bytes"] # referenced only through #[serde(with = "serde_bytes")]
