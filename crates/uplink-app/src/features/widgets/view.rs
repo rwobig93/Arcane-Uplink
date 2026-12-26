@@ -636,11 +636,14 @@ fn network_options<'a>(widget: &str, editor: &TileEditor, p: Palette) -> Element
         for name in &editor.interfaces {
             let on = editor.interface_on(name);
             let locked = on && !editor.can_turn_off_interface(name);
+            // The locked pill stays pressable so it is not drawn as disabled; the editor
+            // ignores turning off the last one.
             let pill = small_button(
                 name,
-                (!locked).then(|| {
-                    Message::Tiles(widget.to_owned(), TileEdit::NetworkInterface(name.clone()))
-                }),
+                Some(Message::Tiles(
+                    widget.to_owned(),
+                    TileEdit::NetworkInterface(name.clone()),
+                )),
                 if on {
                     ButtonKind::Primary
                 } else {

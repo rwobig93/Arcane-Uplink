@@ -1,11 +1,13 @@
 use iced::alignment::Vertical;
-use iced::widget::{column, container, mouse_area, row, space, text};
+use iced::widget::scrollable::{Direction, Scrollbar};
+use iced::widget::{column, container, mouse_area, responsive, row, scrollable, space, text};
 use iced::{mouse, Element, Length, Padding};
 
 use super::super::context_row::ContextRow;
+use super::super::ellipsis::Ellipsis;
 use super::super::focus_button::focus_button;
-use super::super::scroll::{gutter_padding, ScrollPage};
-use super::column::{Column, ColumnWidth, SortDirection};
+use super::super::scroll::{gutter_padding, ScrollPage, GUTTER};
+use super::column::{Column, ColumnWidth, SortDirection, MIN_FILL_WIDTH};
 use super::state::{is_striped, TableMessage, TableState};
 use super::tree::TreeInfo;
 use crate::theme::style::ButtonKind;
@@ -20,10 +22,48 @@ fn inset() -> Padding {
     gutter_padding()
 }
 
-fn length(width: ColumnWidth) -> Length {
-    match width {
-        ColumnWidth::Fixed(w) => Length::Fixed(w),
-        ColumnWidth::Fill(p) => Length::FillPortion(p),
+/// Pixel width of each column in `available` space: fixed columns keep theirs, the others
+/// share the rest by portion but never get narrower than [`MIN_FILL_WIDTH`].
+fn column_widths(widths: &[ColumnWidth], available: f32) -> Vec<f32> {
+    let mut out = vec![None; widths.len()];
+    let mut remaining = available;
+    for (slot, width) in out.iter_mut().zip(widths) {
+        if let ColumnWidth::Fixed(w) = *width {
+            *slot = Some(w);
+            remaining -= w;
+        }
+    }
+    loop {
+        let portions: f32 = out
+            .iter()
+            .zip(widths)
+            .filter_map(|(slot, width)| match (slot, width) {
+                (None, ColumnWidth::Fill(p)) => Some(f32::from(*p)),
+                _ => None,
+            })
+            .sum();
+        let per_portion = remaining.max(0.0) / portions.max(1.0);
+        let mut pinned = false;
+        for (slot, width) in out.iter_mut().zip(widths) {
+            if let (None, ColumnWidth::Fill(p)) = (&slot, width) {
+                if per_portion * f32::from(*p) < MIN_FILL_WIDTH {
+                    *slot = Some(MIN_FILL_WIDTH);
+                    remaining -= MIN_FILL_WIDTH;
+                    pinned = true;
+                    break;
+                }
+            }
+        }
+        if !pinned {
+            return out
+                .iter()
+                .zip(widths)
+                .map(|(slot, width)| match (slot, width) {
+                    (Some(w), _) | (None, ColumnWidth::Fixed(w)) => *w,
+                    (None, ColumnWidth::Fill(p)) => per_portion * f32::from(*p),
+                })
+                .collect();
+        }
     }
 }
 
@@ -43,23 +83,39 @@ pub fn table<'a, R, M>(
 where
     M: Clone + 'a,
 {
-    container(column![
-        header(state, columns, palette, wrap),
-        container(space().height(1))
-            .width(Length::Fill)
-            .style(palette.fill(palette.border, 0.0)),
-        body(state, rows, columns, palette, tree, wrap),
-    ])
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .clip(true)
-    .style(palette.table_frame())
-    .into()
+    let content = responsive(move |size| {
+        let requested: Vec<_> = columns.iter().map(|col| state.width_of(col)).collect();
+        let widths = column_widths(&requested, size.width - GUTTER);
+        let total = widths.iter().sum::<f32>() + GUTTER;
+        let grid = column![
+            header(state, columns, &widths, palette, wrap),
+            container(space().height(1))
+                .width(Length::Fill)
+                .style(palette.fill(palette.border, 0.0)),
+            body(state, rows, columns, &widths, palette, tree, wrap),
+        ]
+        .width(total.max(size.width))
+        .height(Length::Fill);
+        // Always present, so resizing the window never rebuilds the body's scroll state.
+        scrollable(grid)
+            .direction(Direction::Horizontal(
+                Scrollbar::new().width(8).scroller_width(6),
+            ))
+            .style(palette.scrollable())
+            .into()
+    });
+    container(content)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true)
+        .style(palette.table_frame())
+        .into()
 }
 
 fn header<'a, R, M>(
     state: &'a TableState,
     columns: &'a [Column<R, M>],
+    widths: &[f32],
     palette: Palette,
     wrap: fn(TableMessage) -> M,
 ) -> Element<'a, M>
@@ -68,14 +124,19 @@ where
 {
     let metrics = state.metrics();
     let sort = state.sort();
-    let cells = columns.iter().map(|col| {
-        let width = state.width_of(col);
-        let mut label = row![text(col.title)
-            .size(metrics.text_size)
-            .color(palette.text_secondary)]
-        .spacing(4)
-        .align_y(Vertical::Center);
-        if let Some((_, dir)) = sort.filter(|(id, _)| *id == col.id) {
+    let cells = columns.iter().zip(widths).map(|(col, &width)| {
+        let sorted = sort.filter(|(id, _)| *id == col.id);
+        let arrow_room = if sorted.is_some() {
+            metrics.text_size + 4.0
+        } else {
+            0.0
+        };
+        let title_text = Ellipsis::new(col.title, metrics.text_size)
+            .color(palette.text_secondary)
+            .reserve(arrow_room)
+            .view_with(palette);
+        let mut label = row![title_text].spacing(4).align_y(Vertical::Center);
+        if let Some((_, dir)) = sorted {
             let arrow = match dir {
                 SortDirection::Ascending => "\u{25B2}",
                 SortDirection::Descending => "\u{25BC}",
@@ -101,7 +162,7 @@ where
             .width(Length::Fill)
             .padding([0.0, CELL_PADDING])]
         .align_y(Vertical::Center);
-        if col.resizable && matches!(width, ColumnWidth::Fixed(_)) {
+        if col.resizable && matches!(state.width_of(col), ColumnWidth::Fixed(_)) {
             let handle = container(space().width(1).height(Length::Fill))
                 .width(RESIZE_HANDLE)
                 .height(Length::Fill)
@@ -114,8 +175,9 @@ where
             );
         }
         container(content)
-            .width(length(width))
+            .width(width)
             .height(Length::Fill)
+            .clip(true)
             .into()
     });
 
@@ -138,6 +200,7 @@ fn body<'a, R, M>(
     state: &'a TableState,
     rows: &'a [R],
     columns: &'a [Column<R, M>],
+    widths: &[f32],
     palette: Palette,
     tree: Option<fn(&R) -> TreeInfo>,
     wrap: fn(TableMessage) -> M,
@@ -158,7 +221,7 @@ where
             &rows[source],
             source,
             is_striped(position),
-            columns,
+            (columns, widths),
             palette,
             tree,
             wrap,
@@ -177,7 +240,7 @@ fn data_row<'a, R, M>(
     item: &'a R,
     source: usize,
     striped: bool,
-    columns: &'a [Column<R, M>],
+    (columns, widths): (&'a [Column<R, M>], &[f32]),
     palette: Palette,
     tree: Option<fn(&R) -> TreeInfo>,
     wrap: fn(TableMessage) -> M,
@@ -186,36 +249,40 @@ where
     M: Clone + 'a,
 {
     let metrics = state.metrics();
-    let cells = columns.iter().enumerate().map(|(index, col)| {
-        let mut content = row![].align_y(Vertical::Center);
-        if let (0, Some(info)) = (index, tree.map(|f| f(item))) {
-            content = content.push(space().width(INDENT * f32::from(info.depth)));
-            content = content.push(if info.has_children {
-                let glyph = if info.expanded {
-                    "\u{25BE}"
+    let cells = columns
+        .iter()
+        .zip(widths)
+        .enumerate()
+        .map(|(index, (col, &width))| {
+            let mut content = row![].align_y(Vertical::Center);
+            if let (0, Some(info)) = (index, tree.map(|f| f(item))) {
+                content = content.push(space().width(INDENT * f32::from(info.depth)));
+                content = content.push(if info.has_children {
+                    let glyph = if info.expanded {
+                        "\u{25BE}"
+                    } else {
+                        "\u{25B8}"
+                    };
+                    Element::from(
+                        focus_button(palette, text(glyph).size(metrics.text_size).center())
+                            .padding(0)
+                            .width(INDENT)
+                            .style(palette.button(ButtonKind::Text))
+                            .on_press(wrap(TableMessage::Toggle(source))),
+                    )
                 } else {
-                    "\u{25B8}"
-                };
-                Element::from(
-                    focus_button(palette, text(glyph).size(metrics.text_size).center())
-                        .padding(0)
-                        .width(INDENT)
-                        .style(palette.button(ButtonKind::Text))
-                        .on_press(wrap(TableMessage::Toggle(source))),
-                )
-            } else {
-                space().width(INDENT).into()
-            });
-        }
-        content = content.push(col.cell.render(item, palette));
-        container(content)
-            .width(length(state.width_of(col)))
-            .height(Length::Fill)
-            .padding([0.0, CELL_PADDING])
-            .align_y(Vertical::Center)
-            .clip(true)
-            .into()
-    });
+                    space().width(INDENT).into()
+                });
+            }
+            content = content.push(col.cell.render(item, palette));
+            container(content)
+                .width(width)
+                .height(Length::Fill)
+                .padding([0.0, CELL_PADDING])
+                .align_y(Vertical::Center)
+                .clip(true)
+                .into()
+        });
 
     let selected = state.selected() == Some(source);
     let line = container(row(cells))
@@ -245,10 +312,65 @@ where
     })
 }
 
+/// Lays out the header of `columns` in a table `width` wide and checks that every header stays
+/// inside its own column.
+#[cfg(test)]
+pub(crate) fn assert_headers_do_not_overlap<R, M: Clone + 'static>(
+    columns: &[Column<R, M>],
+    width: f32,
+    wrap: fn(TableMessage) -> M,
+) {
+    use iced::advanced::layout::Node;
+
+    fn right_edge(node: &Node) -> f32 {
+        if node.children().is_empty() {
+            return node.bounds().width;
+        }
+        node.children()
+            .iter()
+            .map(|child| child.bounds().x + right_edge(child))
+            .fold(0.0, f32::max)
+    }
+
+    let state = TableState::default();
+    let requested: Vec<_> = columns.iter().map(|col| state.width_of(col)).collect();
+    let widths = column_widths(&requested, width - GUTTER);
+    let total = widths.iter().sum::<f32>() + GUTTER;
+    let element = header(&state, columns, &widths, Palette::default(), wrap);
+    let root = crate::kit::modal::test_layout::lay_out(element, total.max(width), 200.0);
+    let cells = root.children()[0].children();
+    assert_eq!(cells.len(), columns.len());
+    let mut end = 0.0;
+    for (cell, column) in cells.iter().zip(columns) {
+        assert!(cell.bounds().x >= end - 0.5, "{}", column.title);
+        end = cell.bounds().x + cell.bounds().width;
+        let used = right_edge(cell);
+        assert!(
+            used <= cell.bounds().width + 0.5,
+            "{} needs {used} of {}",
+            column.title,
+            cell.bounds().width
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::column::MIN_FILL_WIDTH;
     use super::*;
-    use crate::kit::scroll::GUTTER;
+
+    #[test]
+    fn fill_columns_share_by_portion_but_keep_a_minimum() {
+        use ColumnWidth::{Fill, Fixed};
+        assert_eq!(
+            column_widths(&[Fixed(100.0), Fill(1), Fill(3)], 500.0),
+            [100.0, 100.0, 300.0]
+        );
+        let squeezed = column_widths(&[Fill(1), Fill(9)], 500.0);
+        assert_eq!(squeezed, [MIN_FILL_WIDTH, 500.0 - MIN_FILL_WIDTH]);
+        let overflowing = column_widths(&[Fill(1), Fill(2), Fill(1)], 100.0);
+        assert_eq!(overflowing, [MIN_FILL_WIDTH; 3]);
+    }
 
     #[test]
     fn header_and_body_share_the_gutter() {

@@ -6,6 +6,8 @@
 //! redraws; the bubble is laid out inside the overlay pass, so the rest of the window stays untouched.
 //! It is the engine behind `kit::tooltip::Tooltip`.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use iced::advanced::layout::{self, Layout};
@@ -103,6 +105,8 @@ pub struct HoverLabel<'a, Message> {
     bubble: Element<'a, Message>,
     delay: Duration,
     position: Position,
+    /// When present, the bubble opens only while it holds `true`.
+    gate: Option<Rc<Cell<bool>>>,
 }
 
 impl<'a, Message: 'a> HoverLabel<'a, Message> {
@@ -142,7 +146,14 @@ impl<'a, Message: 'a> HoverLabel<'a, Message> {
             bubble,
             delay: DEFAULT_DELAY,
             position: Position::default(),
+            gate: None,
         }
+    }
+
+    /// Opens the bubble only while `gate` holds `true`, e.g. for a text that was cut short.
+    pub fn only_when(mut self, gate: Rc<Cell<bool>>) -> Self {
+        self.gate = Some(gate);
+        self
     }
 
     pub fn position(mut self, position: Position) -> Self {
@@ -218,7 +229,8 @@ impl<Message> Widget<Message, Theme, Renderer> for HoverLabel<'_, Message> {
         let redraw_event = matches!(event, Event::Window(window::Event::RedrawRequested(_)));
         if redraw_event || matches!(event, Event::Mouse(_)) {
             let phase = tree.state.downcast_mut::<Phase>();
-            let over = cursor.position_over(layout.bounds()).is_some();
+            let over = cursor.position_over(layout.bounds()).is_some()
+                && self.gate.as_ref().is_none_or(|gate| gate.get());
             let (next, wake) = step(*phase, over, Instant::now(), self.delay, redraw_event);
             *phase = next;
             match wake {

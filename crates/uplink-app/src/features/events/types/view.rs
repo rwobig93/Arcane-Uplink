@@ -315,7 +315,7 @@ fn kind_row(row_data: &Row, editable: bool, p: Palette) -> Element<'static, Mess
             } else {
                 ButtonKind::Ghost
             },
-            (editable && !selected).then(|| Message::Level(kind.clone(), level)),
+            editable.then(|| Message::Level(kind.clone(), level)),
         );
         levels = levels.push(Tooltip::new(chip, CriticalityLabels::help(level)).view(p));
     }
@@ -684,6 +684,16 @@ mod tests {
         let sections = group_sections(&state, &UiConfig::default(), Palette::default());
         assert!(sections.is_empty());
         let _ = tab(&state, Palette::default(), &UiConfig::default());
+    }
+
+    #[test]
+    fn every_level_of_an_editable_row_takes_focus_including_the_selected_one() {
+        let state = ready();
+        let row = &state.draft.rows()[0];
+        let mut screen = crate::kit::test_screen::Screen::new(1200.0, 200.0);
+        let survey = screen.survey(kind_row(row, true, Palette::default()));
+        // The switch and the four levels; Reset to default is off for a default row.
+        assert_eq!(survey.stops.len(), 1 + CriticalityLabels::ALL.len());
     }
 
     #[test]

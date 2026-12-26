@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use iced::widget::text::Wrapping;
 use iced::widget::{container, text};
 use iced::Element;
 use uplink_core::net_guard::classify;
@@ -22,13 +23,14 @@ use super::lib::targets::{AppTarget, HostTarget};
 use super::Message;
 use crate::config::NetworkRateUnit;
 use crate::format::{format_size, UNKNOWN};
+use crate::kit::ellipsis::Ellipsis;
 use crate::kit::hover_label::{HoverLabel, Position};
 use crate::kit::table::Column;
 
 const CELL_TEXT: f32 = 13.0;
 
 pub(super) fn cell<'a, M: 'a>(value: &'a str) -> Element<'a, M> {
-    text(value).size(CELL_TEXT).into()
+    Ellipsis::new(value, CELL_TEXT).view()
 }
 
 /// Declares a cell function showing a string field.
@@ -44,7 +46,7 @@ macro_rules! str_cell {
 macro_rules! num_cell {
     ($name:ident, $row:ty, $field:ident) => {
         fn $name(row: &$row) -> Element<'_, Message> {
-            text(row.$field.to_string()).size(CELL_TEXT).into()
+            Ellipsis::new(row.$field.to_string(), CELL_TEXT).view()
         }
     };
 }
@@ -90,7 +92,9 @@ pub(super) fn enrichment_cell<'a, M: 'a>(value: &'a str, no_database: bool) -> E
     if !no_database {
         return cell(value);
     }
-    HoverLabel::styled(cell(value), NO_DATABASE_TOOLTIP, container::rounded_box)
+    // Its own tooltip explains the marker, so the text carries no second one.
+    let marker = text(value).size(CELL_TEXT).wrapping(Wrapping::None);
+    HoverLabel::styled(marker, NO_DATABASE_TOOLTIP, container::rounded_box)
         .position(Position::Bottom)
         .into()
 }
@@ -309,14 +313,14 @@ pub(super) fn host_cell<'a, M: 'a>(
     source: Option<&'a str>,
 ) -> Element<'a, M> {
     if encrypted {
-        return container(text(label).size(CELL_TEXT - 1.0))
+        return container(Ellipsis::new(label, CELL_TEXT - 1.0).view())
             .padding([1, 8])
             .style(container::rounded_box)
             .into();
     }
     match source {
-        Some(source) => text(format!("{label} ({source})")).size(CELL_TEXT).into(),
-        None => text(label).size(CELL_TEXT).into(),
+        Some(source) => Ellipsis::new(format!("{label} ({source})"), CELL_TEXT).view(),
+        None => cell(label),
     }
 }
 
@@ -418,6 +422,22 @@ impl EndpointRow {
 
 #[cfg(test)]
 mod tests {
+    /// Width of a page's content in a 1280 px window with the sidebar open.
+    const CONTENT_AT_1280: f32 = 1280.0 - 220.0 - 32.0;
+
+    #[test]
+    fn history_and_remote_server_headers_do_not_overlap_at_1280() {
+        use crate::features::network::map::entry_columns;
+        use crate::kit::table::assert_headers_do_not_overlap;
+
+        for width in [CONTENT_AT_1280, 640.0] {
+            assert_headers_do_not_overlap(&super::HostRow::columns(), width, |_| {
+                super::Message::Tab(0)
+            });
+            assert_headers_do_not_overlap(&entry_columns::<()>(true), width, |_| ());
+        }
+    }
+
     use uplink_proto::network::{CollectionMode, HostSource, NetworkCapabilities, RemoteEndpoint};
 
     use super::super::lib::aggregate_by_host::{aggregate_flows_by_host, tests::flow};

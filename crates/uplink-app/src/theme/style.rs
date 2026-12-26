@@ -25,6 +25,9 @@ pub enum ButtonKind {
 pub mod alpha {
     /// Inset blocks: the base colour laid over a card.
     pub const INSET_FILL: f32 = 0.55;
+    /// Accent edge of a button, text field or dropdown at rest; keeps 3:1 against every
+    /// built-in theme's surfaces.
+    pub const CONTROL_EDGE: f32 = 0.75;
     /// Inset border strength relative to the palette border.
     pub const INSET_BORDER: f32 = 0.5;
     /// Tinted block fill.
@@ -399,9 +402,11 @@ impl Palette {
             }
             let (base, fg, edge) = match kind {
                 ButtonKind::Primary => (self.accent, self.text_inverse, self.accent),
-                ButtonKind::Ghost | ButtonKind::Text => {
-                    (self.control(), self.text, with_alpha(self.accent, 0.5))
-                }
+                ButtonKind::Ghost | ButtonKind::Text => (
+                    self.control(),
+                    self.text,
+                    with_alpha(self.accent, alpha::CONTROL_EDGE),
+                ),
                 ButtonKind::Danger => (with_alpha(self.danger, 0.12), self.danger, self.danger),
             };
             let (bg, edge, shadow) = match status {
@@ -423,7 +428,10 @@ impl Palette {
             };
             button::Style {
                 background: Some(Background::Color(bg)),
-                text_color: if status == button::Status::Disabled {
+                text_color: if status == button::Status::Disabled && kind == ButtonKind::Primary {
+                    // A selected choice that cannot be changed right now still has to be read.
+                    self.text
+                } else if status == button::Status::Disabled {
                     with_alpha(fg, 0.4)
                 } else if kind == ButtonKind::Primary && status == button::Status::Hovered {
                     self.text_inverse
@@ -521,14 +529,20 @@ impl Palette {
     pub fn text_input(self) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
         move |_, status| {
             let edge = match status {
-                text_input::Status::Active => with_alpha(self.accent, 0.4),
-                text_input::Status::Hovered => with_alpha(self.accent, 0.75),
+                text_input::Status::Active => with_alpha(self.accent, alpha::CONTROL_EDGE),
+                text_input::Status::Hovered => self.accent,
                 text_input::Status::Focused { .. } => self.focus_ring,
                 text_input::Status::Disabled => with_alpha(self.text_secondary, 0.3),
             };
+            // The wider edge keeps focus apart from a resting edge of a similar strength.
+            let width = if matches!(status, text_input::Status::Focused { .. }) {
+                2.0
+            } else {
+                1.0
+            };
             text_input::Style {
                 background: Background::Color(self.control()),
-                border: border(edge, 1.0, 6.0),
+                border: border(edge, width, 6.0),
                 icon: self.text_secondary,
                 placeholder: with_alpha(self.text_secondary, 0.7),
                 value: self.text,
@@ -646,7 +660,7 @@ impl Palette {
     pub fn pick_list(self) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style {
         move |_, status| {
             let edge = match status {
-                pick_list::Status::Active => with_alpha(self.accent, 0.4),
+                pick_list::Status::Active => with_alpha(self.accent, alpha::CONTROL_EDGE),
                 _ => self.accent,
             };
             pick_list::Style {
@@ -714,6 +728,92 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::glass::{composite, contrast_ratio};
+    use crate::theme::registry::ThemeRegistry;
+
+    const TEXT_MIN: f32 = 4.5;
+    const EDGE_MIN: f32 = 3.0;
+
+    fn builtin() -> Vec<(String, Palette)> {
+        ThemeRegistry::builtin()
+            .all()
+            .map(|spec| (spec.id.clone(), spec.palette))
+            .collect()
+    }
+
+    fn surfaces(p: Palette) -> [Color; 3] {
+        [p.base, p.raised, p.panel]
+    }
+
+    fn fill_of(background: Option<Background>) -> Color {
+        match background {
+            Some(Background::Color(color)) => color,
+            other => panic!("flat fill expected, not {other:?}"),
+        }
+    }
+
+    #[test]
+    fn text_reads_on_every_surface_of_every_theme() {
+        for (id, p) in builtin() {
+            for surface in surfaces(p) {
+                for color in [p.text, p.text_secondary, p.text_muted] {
+                    let ratio = contrast_ratio(color, surface);
+                    assert!(ratio >= TEXT_MIN, "{id}: {ratio}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn control_edges_stand_out_in_every_theme() {
+        let theme = Theme::Dark;
+        for (id, p) in builtin() {
+            let ghost = p.button(ButtonKind::Ghost)(&theme, button::Status::Active);
+            let field = p.text_input()(&theme, text_input::Status::Active);
+            let list = p.pick_list()(&theme, pick_list::Status::Active);
+            let edges = [
+                ("button", ghost.border.color),
+                ("text field", field.border.color),
+                ("dropdown", list.border.color),
+            ];
+            for surface in surfaces(p) {
+                let fill = composite(p.control(), surface);
+                for (name, edge) in edges {
+                    let drawn = composite(edge, fill);
+                    for beside in [surface, fill] {
+                        let ratio = contrast_ratio(drawn, beside);
+                        assert!(ratio >= EDGE_MIN, "{id} {name}: {ratio}");
+                    }
+                }
+            }
+            let focused = p.text_input()(&theme, text_input::Status::Focused { is_hovered: false });
+            assert!(focused.border.width > field.border.width, "{id}");
+            assert_ne!(focused.border.color, field.border.color, "{id}");
+        }
+    }
+
+    #[test]
+    fn the_selected_choice_reads_and_stands_out_in_every_theme() {
+        let theme = Theme::Dark;
+        for (id, p) in builtin() {
+            let style = |status| p.button(ButtonKind::Primary)(&theme, status);
+            for surface in surfaces(p) {
+                for status in [
+                    button::Status::Active,
+                    button::Status::Hovered,
+                    button::Status::Disabled,
+                ] {
+                    let drawn = style(status);
+                    let fill = composite(fill_of(drawn.background), surface);
+                    let ratio = contrast_ratio(composite(drawn.text_color, fill), fill);
+                    assert!(ratio >= TEXT_MIN, "{id} {status:?} text: {ratio}");
+                }
+                let edge = composite(style(button::Status::Active).border.color, surface);
+                let ratio = contrast_ratio(edge, surface);
+                assert!(ratio >= EDGE_MIN, "{id} edge: {ratio}");
+            }
+        }
+    }
 
     #[test]
     fn glow_is_dropped_on_software_renderer_only() {

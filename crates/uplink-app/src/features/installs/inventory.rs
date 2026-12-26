@@ -17,6 +17,7 @@ use super::lib::size::size_cell;
 use super::lib::source_labels::{source_key, source_label};
 use super::Message;
 use crate::format::{ExportTable, UNKNOWN};
+use crate::kit::ellipsis::Ellipsis;
 use crate::kit::table::{Column, Outcome, SortDirection, TableKey, TableMessage, TableState};
 use crate::shell::selection::position_of_name;
 use crate::theme::color::with_alpha;
@@ -64,9 +65,11 @@ impl InventoryRow {
 
 /// Strength of the secondary note beside a cell value; cells have no palette to take a muted text colour from.
 const NOTE_TEXT_ALPHA: f32 = 0.55;
+/// Width kept for the "first noticed" note and its gap.
+const FIRST_NOTICED_ROOM: f32 = 76.0;
 
 fn cell<'a>(content: &'a str) -> Element<'a, Message> {
-    text(content).size(13).wrapping(Wrapping::None).into()
+    Ellipsis::new(content, 13.0).view()
 }
 
 fn source_cell(row: &InventoryRow) -> Element<'_, Message> {
@@ -115,7 +118,9 @@ fn installed_cell(row: &InventoryRow) -> Element<'_, Message> {
         return cell(&row.installed_text);
     }
     row![
-        cell(&row.installed_text),
+        Ellipsis::new(row.installed_text.as_str(), 13.0)
+            .reserve(FIRST_NOTICED_ROOM)
+            .view(),
         text("first noticed")
             .size(10)
             .wrapping(Wrapping::None)

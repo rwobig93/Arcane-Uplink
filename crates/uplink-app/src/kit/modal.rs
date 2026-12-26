@@ -262,7 +262,7 @@ impl<M> Widget<M, Theme, iced::Renderer> for Title {
 }
 
 /// Adds line breaks inside long runs without spaces so the tooltip bubble does not overflow.
-fn breakable(label: &str) -> String {
+pub(crate) fn breakable(label: &str) -> String {
     let mut out = String::with_capacity(label.len());
     let mut run = 0;
     for c in label.chars() {

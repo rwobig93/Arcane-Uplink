@@ -20,6 +20,7 @@ use crate::features::network::rows::{
     cell, compare_opt, compare_text, enrichment_cell, host_cell, total_bytes, EndpointRow,
 };
 use crate::format::{format_size, UNKNOWN};
+use crate::kit::ellipsis::Ellipsis;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::panel::Panel;
 use crate::kit::search_field::{matches, SearchField};
@@ -261,7 +262,7 @@ fn port_cell<M: 'static>(row: &MapEntryRow) -> Element<'_, M> {
     if row.clustered {
         return cell("");
     }
-    text(row.endpoint.port.to_string()).size(CELL_TEXT).into()
+    Ellipsis::new(row.endpoint.port.to_string(), CELL_TEXT).view()
 }
 
 fn protocol_cell<M: 'static>(row: &MapEntryRow) -> Element<'_, M> {

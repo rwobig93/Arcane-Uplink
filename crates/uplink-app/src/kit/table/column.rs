@@ -36,6 +36,9 @@ pub enum ColumnWidth {
     Fill(u16),
 }
 
+/// Narrowest a filling column gets before the table scrolls sideways instead.
+pub const MIN_FILL_WIDTH: f32 = 80.0;
+
 pub struct Column<R, M> {
     pub id: &'static str,
     pub title: &'static str,

@@ -2,8 +2,6 @@
 
 use std::cmp::Ordering;
 
-use iced::widget::text;
-use iced::widget::text::Wrapping;
 use iced::{Element, Task};
 use uplink_proto::installs::{
     InstallsCapabilities, PackageSourceKind, ReliabilityEvent, ReliabilityKind, SourceAvailability,
@@ -14,6 +12,7 @@ use super::lib::reliability_export::reliability_export_table;
 use super::lib::reliability_labels::{reliability_kind_label, RELIABILITY_KINDS};
 use super::Message;
 use crate::format::ExportTable;
+use crate::kit::ellipsis::Ellipsis;
 use crate::kit::range_picker::TimeRangePreset;
 use crate::kit::search_field;
 use crate::kit::table::{Column, Outcome, SortDirection, TableKey, TableMessage, TableState};
@@ -62,7 +61,7 @@ fn summary(event: &ReliabilityEvent) -> String {
 }
 
 fn cell<'a>(content: &'a str) -> Element<'a, Message> {
-    text(content).size(13).wrapping(Wrapping::None).into()
+    Ellipsis::new(content, 13.0).view()
 }
 
 fn by_text(a: &str, b: &str) -> Ordering {

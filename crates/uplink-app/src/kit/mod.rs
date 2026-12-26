@@ -15,6 +15,7 @@ pub mod context_row;
 pub mod coordinate_field;
 pub mod disclosure;
 pub mod dropdown;
+pub mod ellipsis;
 pub mod empty_state;
 pub mod exclusion_list;
 pub mod export;
