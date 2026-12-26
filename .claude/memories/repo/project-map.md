@@ -47,6 +47,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-collectors/` - per-pillar collectors in `<pillar>/{common,windows,linux}`; `src/service.rs` is the pillar service seam (PillarBackend, PillarParts, PillarBuildContext).
 - `crates/uplink-collectors/src/<pillar>/common/` - OS-agnostic contracts and logic per pillar shared by both OSes.
 - `crates/uplink-collectors/src/health_window.rs` - `WindowedCounter` / `WindowedTally`: non-consuming 10-minute windowed health counters shared by collectors and agent.
+- `crates/uplink-collectors/src/network/linux/` - Linux flow sources (eBPF, sock_diag, proc_net) and the run loop (`backend.rs`, restarts in `recovery.rs`); `dns/matcher.rs` decides which captured DNS replies are believed.
 - `crates/uplink-collectors/src/network/common/coalesce.rs` - `FlowCoalescer`: per-key Sent/Received folding into `FlowActivity::Burst` before the pump (used by `windows/etw.rs`).
 - `crates/uplink-collectors/src/network/windows/events.rs` - ETW property decode; `EventProperties` typed accessors (u16/u32/u64/ip_addr) with raw defaults, `ParserProps` adapter in `etw.rs`.
 - `crates/uplink-collectors/src/network/windows/{monitor,live}.rs` - Windows live-view gating (`wants_full_live`, `LiveSubscription` in `monitor.rs`) and `build_totals` in `live.rs`.
@@ -86,6 +87,10 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-proto/src/client.rs` - reconnecting IPC client, `ConnectionStatus` (incl. `access_denied`), `ClientError::is_access_denied`
 - `crates/uplink-store/` - SQLite store: migrations, batched single writer, rollup/retention jobs, LTTB queries, per-pillar repos in `src/repos/` (settings, metrics, installs, network, probes, alerts); `src/repos/network.rs` also `top_apps_history` (top-N apps per bucket, bytes/s) for Network by app.
 - `crates/uplink-store/src/compact.rs` - `Compactor` (full VACUUM to incremental auto-vacuum: at open via `Store::open_with_compaction`, on request via the writer's exclusive job); agent side `crates/uplink-agent/src/runtime/compaction.rs`, UI `crates/uplink-app/src/features/settings/compact.rs` (Data storage > Database), timing bench `crates/uplink-store/tests/bench_compact.rs`.
+- `crates/uplink-store/src/retention/history.rs` - pruning of alerts, installs, reliability records and the action log; `recovery.rs` - setting a damaged database aside (`crates/uplink-agent/src/runtime/store_recovery.rs` reports it).
+- `crates/uplink-agent/src/alerts/target_watch.rs` - closes alerts of removed targets; alerts held back by a cooldown live in `alerts/lifecycle.rs`.
+- `crates/uplink-store/src/upgrade_copy.rs` - `store.db.pre-upgrade`, the copy made before migrations.
+- `crates/uplink-agent/src/updates/launch.rs` - installer launch saved across the restart: outcome and unattended block; retries are in `updates/scheduler.rs`.
 - `crates/uplink-store/migrations/` - SQL migrations (0001 init .. 0016 alert conditions; 0014 reachability incident analysis, 0015 process_usage); never edit applied migrations. `tests/fixtures/released/` + `tests/upgrade_from_released.rs` upgrade a store captured from a released build (generator `scripts/fixtures/released_store_fixture.py`).
 - `crates/uplink-store/tests/` - `bench_writer.rs` (writer CPU/bytes), `bench_maintenance.rs` (rollup/retention/size-cap durations, ingest probe, query plans; env-scaled seed), `common/` (process CPU and I/O helpers), `upgrade_from_released.rs`
 - `docker/ebpf-build/` - eBPF build and Linux network test harness.
@@ -128,11 +133,14 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-app/src/shell/rounded_surface.rs` - Linux rounded main window state and live compositor transitions.
 - `crates/uplink-app/src/features/<route>/` - one directory per screen (overview, resources, installs, network, reachability, alerts, events, widgets, settings incl. `appearance/`, about, updates); `features/mod.rs` holds `Route` and `FeatureMessage`. `src/entity/` entity refs and action requests shared by screens.
 - `crates/uplink-app/src/kit/` - shared components: table (`table/`), charts (`chart/`), gauge, bar, sparkline, heatgrid, range picker, modal, tabs, toast, combobox, title bar, `form.rs`, `icon.rs`, `export.rs`; examples `kit_gallery`, `chart_gallery`, `table_bench` in `crates/uplink-app/examples/`. Entity action kit: `context_row.rs`, `action_dialog.rs`, `uninstall_dialog.rs`.
+- `crates/uplink-app/src/kit/key_stop.rs` - focus, keys and ring shared by `toggle.rs`, `dropdown.rs`, `slider.rs`; use these, never iced's stock controls (a source test enforces it). `focus_button.rs` also has `inert_when`, `share_escape`, `move_focus`; `test_screen.rs` drives keys, Tab, clicks and overlays in tests.
+- `crates/uplink-app/src/shell/features.rs` `dialog()` - page action dialogs drawn by the shell, above an inert page.
 - `crates/uplink-app/src/kit/{oklab,reserved_width}.rs` - OKLab distance and conversion (role colour separation in `chart/style.rs` `RoleColors`); `ReservedWidth` widget that keeps changing text from moving its neighbours.
 - `crates/uplink-app/src/kit/modal.rs` - `ModalSize` presets, `body()` scroll helper with gutter, `anchored`/`top_bar`/`footer`, `window_size` body height cap.
 - `crates/uplink-app/src/kit/collapsible.rs` - `Collapsible::new(key, open, header, body)` with header slot, chevron, persisted open state via `UiStateToggle`.
 - `crates/uplink-app/src/kit/coordinate_field.rs` - single paste-friendly lat/lon input with help dialog; parses via `features/network/lib/geolocation.rs` `parse_pair`.
 - `crates/uplink-app/src/kit/hover_label.rs` - `HoverLabel`: overlay-only hover bubble (no `invalidate_layout`, early wake so a running effects scene keeps its frame time) with `Position`; engine behind `kit/tooltip.rs` `Tooltip`, which every tooltip user goes through.
+- `crates/uplink-app/src/kit/ellipsis.rs` - `Ellipsis`, one-line text that shortens to fit and shows a tooltip only then; table headers and cells use it.
 - `crates/uplink-app/src/kit/timeline.rs` - generic time bucketing and day grouping.
 - `crates/uplink-app/src/kit/panel.rs` - `Panel` (card chrome) and `Section` (title bar + body + header slot).
 - `crates/uplink-app/src/kit/checkbox.rs` - themed focusable checkbox.
