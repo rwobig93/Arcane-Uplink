@@ -400,11 +400,12 @@ struct Roots {
     system_root: Option<NormalPath>,
     program_dirs: Vec<NormalPath>,
     program_data: Option<NormalPath>,
-    users_root: Option<NormalPath>,
+    users_roots: Vec<NormalPath>,
     profiles: Vec<NormalPath>,
     current_profile: Option<NormalPath>,
     agent_dirs: Vec<NormalPath>,
     swap_files: Vec<NormalPath>,
+    var_lib_denied: Vec<NormalPath>,
 }
 
 impl Roots {
@@ -417,16 +418,40 @@ impl Roots {
                 .filter_map(|v| NormalPath::parse(v, os).ok())
                 .collect::<Vec<_>>()
         };
+        let mut users_roots: Vec<NormalPath> = one(&env.users_root).into_iter().collect();
+        let mut var_lib_denied = Vec::new();
+        if os == OsFlavor::Linux {
+            users_roots.extend(NormalPath::parse(tables::LINUX_VAR_HOME, os).ok());
+            var_lib_denied.extend(tables::LINUX_VAR_LIB_DENIED.iter().filter_map(|rule| {
+                NormalPath::parse(&format!("/var/lib/{}", rule.pattern), os).ok()
+            }));
+        }
         Self {
             system_root: one(&env.system_root),
             program_dirs: many(&env.program_dirs),
             program_data: one(&env.program_data),
-            users_root: one(&env.users_root),
+            users_roots,
             profiles: many(&env.profiles),
             current_profile: one(&env.current_profile),
             agent_dirs: many(&env.agent_dirs),
             swap_files: many(&env.swap_files),
+            var_lib_denied,
         }
+    }
+
+    /// Whether deleting `path` would take a protected root with it.
+    fn holds_protected(&self, path: &NormalPath) -> bool {
+        self.system_root
+            .iter()
+            .chain(&self.program_dirs)
+            .chain(&self.program_data)
+            .chain(&self.users_roots)
+            .chain(&self.profiles)
+            .chain(&self.current_profile)
+            .chain(&self.agent_dirs)
+            .chain(&self.swap_files)
+            .chain(&self.var_lib_denied)
+            .any(|root| root.starts_with(path) && !root.same_as(path))
     }
 
     fn is_current_profile(&self, profile: &NormalPath) -> bool {
@@ -449,10 +474,15 @@ impl PathPolicy {
 
     pub fn check_normal(path: &NormalPath, env: &PathEnv) -> Verdict {
         let roots = Roots::resolve(env, path.os());
-        match path.os() {
+        let verdict = match path.os() {
             OsFlavor::Windows => Self::check_windows(path, &roots),
             OsFlavor::Linux => Self::check_linux(path, &roots),
+        };
+        // Applied last so that a more specific refusal keeps its wording.
+        if !verdict.is_denied() && roots.holds_protected(path) {
+            return Verdict::denied(tables::HOLDS_PROTECTED);
         }
+        verdict
     }
 
     fn check_windows(path: &NormalPath, roots: &Roots) -> Verdict {
@@ -513,7 +543,7 @@ impl PathPolicy {
                 _ => Verdict::Allowed,
             };
         }
-        Self::check_profiles(path, roots, tables::WIN_USERS_ROOT)
+        Self::check_profiles(path, roots, tables::USERS_ROOT)
     }
 
     fn check_linux(path: &NormalPath, roots: &Roots) -> Verdict {
@@ -532,6 +562,11 @@ impl PathPolicy {
         }
         if roots.swap_files.iter().any(|swap| path.same_as(swap)) {
             return Verdict::denied(tables::LINUX_SWAP);
+        }
+        if let Some((_, reason)) = tables::LINUX_DENIED_FOLDERS.iter().find(|(folder, _)| {
+            segments.len() == folder.len() && path.segments_match(segments, folder)
+        }) {
+            return Verdict::denied(reason);
         }
         if top == "var" && segments[1] == "lib" && segments.len() >= 3 {
             let rest = &segments[2..];
@@ -564,12 +599,13 @@ impl PathPolicy {
     /// user's needs acknowledgement.
     fn check_profiles(path: &NormalPath, roots: &Roots, users_root_reason: &str) -> Verdict {
         let mut profile = None;
-        if let Some(users_root) = &roots.users_root {
+        for users_root in &roots.users_roots {
             if let Some(rest) = path.strip_prefix(users_root) {
                 if rest.is_empty() {
                     return Verdict::denied(users_root_reason);
                 }
                 profile = Some(users_root.join(&rest[0]));
+                break;
             }
         }
         if profile.is_none() {
@@ -778,6 +814,120 @@ mod tests {
         assert_eq!(linux("/var/lib/mysql/old.log"), Verdict::Allowed);
         assert_eq!(linux("/data/scratch"), Verdict::Allowed);
         assert!(linux("/var/log/arcane-uplink/agent.log").is_denied());
+    }
+
+    #[test]
+    fn linux_folders_that_hold_protected_data_are_denied() {
+        for path in [
+            "/var",
+            "/var/lib",
+            "/var/log",
+            "/var/home",
+            "/var/home/alice",
+            "/var/roothome",
+            "/var/swap",
+            "/nix",
+            "/nix/store",
+            "/nix/store/abc-pkg",
+            "/ostree",
+            "/ostree/repo",
+            "/sysroot/ostree/repo",
+        ] {
+            assert!(linux(path).is_denied(), "{path}");
+        }
+        assert!(linux("/var/lib/mysql").needs_acknowledgement());
+        assert_eq!(linux("/var/log/nginx"), Verdict::Allowed);
+        assert_eq!(
+            linux("/var/home/alice/x"),
+            Verdict::warn(tables::OTHER_USER_WARNING)
+        );
+        assert_eq!(linux("/var/library"), Verdict::Allowed);
+        assert_eq!(linux("/var/Log"), Verdict::Allowed);
+        assert_eq!(linux("/var/swa"), Verdict::Allowed);
+    }
+
+    /// Every root moved below ordinary folders, so only the ancestor rule can
+    /// refuse them.
+    fn moved_windows_env() -> PathEnv {
+        PathEnv {
+            system_root: Some(r"D:\os\a\Windows".into()),
+            program_dirs: vec![r"D:\apps\a\Program Files".into()],
+            program_data: Some(r"D:\shared\a\ProgramData".into()),
+            users_root: Some(r"D:\people\a\Users".into()),
+            profiles: vec![r"D:\services\a\profile".into()],
+            current_profile: Some(r"E:\me\a\alice".into()),
+            agent_dirs: vec![r"D:\agent\a\ArcaneUplink".into()],
+            swap_files: vec![r"D:\memory\a\swap.bin".into()],
+        }
+    }
+
+    #[test]
+    fn windows_folders_that_hold_protected_roots_are_denied() {
+        let env = moved_windows_env();
+        let check = |path: &str| PathPolicy::check(path, &env, OsFlavor::Windows);
+        for path in [
+            r"D:\os",
+            r"d:\OS\A",
+            r"D:\apps\a",
+            r"D:\shared",
+            r"D:\people\a",
+            r"D:\services\a",
+            r"E:\me",
+            r"D:\agent",
+            r"D:\memory\a",
+        ] {
+            assert!(check(path).is_denied(), "{path}");
+        }
+        assert_eq!(check(r"D:\os\b"), Verdict::Allowed);
+        assert_eq!(check(r"D:\peop"), Verdict::Allowed);
+        assert_eq!(check(r"F:\people"), Verdict::Allowed);
+        for path in [r"C:\", r"C:\Program Files", r"C:\ProgramData", r"C:\Users"] {
+            assert!(win(path).is_denied(), "{path}");
+        }
+    }
+
+    #[test]
+    fn every_ancestor_of_every_protected_root_is_denied() {
+        let linux_env = PathEnv::linux()
+            .with_current_profile(Some("/data/people/alice".into()))
+            .with_profiles(vec!["/srv/accounts/build".into()])
+            .with_agent_dirs(vec!["/opt/vendor/uplink/data".into()])
+            .with_swap_files(vec!["/var/cache/swap/file".into()]);
+        let windows_env =
+            PathEnv::windows(r"C:\Windows").with_current_profile(Some(r"C:\Users\alice".into()));
+        for (env, os) in [
+            (linux_env, OsFlavor::Linux),
+            (windows_env, OsFlavor::Windows),
+            (moved_windows_env(), OsFlavor::Windows),
+        ] {
+            let roots = Roots::resolve(&env, os);
+            let all: Vec<&NormalPath> = roots
+                .system_root
+                .iter()
+                .chain(&roots.program_dirs)
+                .chain(&roots.program_data)
+                .chain(&roots.users_roots)
+                .chain(&roots.profiles)
+                .chain(&roots.current_profile)
+                .chain(&roots.agent_dirs)
+                .chain(&roots.swap_files)
+                .chain(&roots.var_lib_denied)
+                .collect();
+            assert!(!all.is_empty());
+            for root in all {
+                let mut ancestor = root.parent();
+                while let Some(path) = ancestor {
+                    let verdict = PathPolicy::check_normal(&path, &env);
+                    assert!(
+                        verdict.is_denied(),
+                        "{} above {}",
+                        path.display(),
+                        root.display()
+                    );
+                    ancestor = path.parent();
+                }
+            }
+        }
     }
 
     #[test]

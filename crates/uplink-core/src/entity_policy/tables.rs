@@ -50,8 +50,7 @@ pub(crate) const WIN_SYSTEM_FOLDER: &str =
 pub(crate) const WIN_PROGRAM_ROOT: &str = "This folder holds installed apps and cannot be deleted.";
 pub(crate) const WIN_PROGRAM_DATA_ROOT: &str =
     "This folder holds shared app data and cannot be deleted.";
-pub(crate) const WIN_USERS_ROOT: &str =
-    "This folder holds every user's files and cannot be deleted.";
+pub(crate) const USERS_ROOT: &str = "This folder holds every user's files and cannot be deleted.";
 pub(crate) const PROFILE_ROOT: &str =
     "This is a user's profile folder and cannot be deleted. Delete the files inside it instead.";
 pub(crate) const WIN_STORE_APPS: &str =
@@ -115,6 +114,8 @@ pub(crate) const LINUX_SRV_WARNING: &str =
     "Services on this PC serve data from this folder. Deleting it can break them.";
 pub(crate) const LINUX_VAR_LIB_WARNING: &str =
     "Services keep their state here. Deleting it can break the service that owns it.";
+pub(crate) const HOLDS_PROTECTED: &str =
+    "This folder contains a protected folder or file and cannot be deleted. Delete the other items inside it instead.";
 
 const PACKAGE_MANAGED: &str =
     "The package manager owns this folder. Remove the package that installed it instead.";
@@ -122,6 +123,8 @@ const VIRTUAL_FOLDER: &str = "This is a virtual system folder and cannot be dele
 const BOOT_FOLDER: &str = "The PC needs this folder to start.";
 const PACKAGE_STATE: &str =
     "Package manager state cannot be deleted. Use the package manager to clean it up.";
+const OSTREE_FOLDER: &str =
+    "The system is installed from this folder and it cannot be deleted. Use the system's update tool to free space instead.";
 
 /// Top-level folders whose whole subtree is protected.
 pub(crate) const LINUX_DENIED_SUBTREES: &[Rule] = &[
@@ -143,7 +146,35 @@ pub(crate) const LINUX_DENIED_SUBTREES: &[Rule] = &[
     rule("lib32", PACKAGE_MANAGED),
     rule("lib64", PACKAGE_MANAGED),
     rule("libx32", PACKAGE_MANAGED),
+    rule(
+        "nix",
+        "Nix manages this folder. Run nix-collect-garbage to free space instead.",
+    ),
+    rule("ostree", OSTREE_FOLDER),
+    // Where `/ostree` really lives on image-based systems.
+    rule("sysroot", OSTREE_FOLDER),
 ];
+
+/// Folders that are protected themselves; what is inside them follows the
+/// other rules.
+pub(crate) const LINUX_DENIED_FOLDERS: &[(&[&str], &str)] = &[
+    (
+        &["var", "lib"],
+        "This folder holds the state of every service and cannot be deleted.",
+    ),
+    (
+        &["var", "log"],
+        "This folder holds the system logs and cannot be deleted. Delete the logs inside it instead.",
+    ),
+    (&["var", "home"], USERS_ROOT),
+    (
+        &["var", "roothome"],
+        "This folder holds the administrator's files and cannot be deleted.",
+    ),
+];
+
+/// A second folder of user homes, used by image-based systems.
+pub(crate) const LINUX_VAR_HOME: &str = "/var/home";
 
 /// Children of `/var/lib` whose subtree is protected.
 pub(crate) const LINUX_VAR_LIB_DENIED: &[Rule] = &[
@@ -335,7 +366,7 @@ pub(crate) fn all_reasons() -> Vec<&'static str> {
         WIN_SYSTEM_FOLDER,
         WIN_PROGRAM_ROOT,
         WIN_PROGRAM_DATA_ROOT,
-        WIN_USERS_ROOT,
+        USERS_ROOT,
         PROFILE_ROOT,
         WIN_STORE_APPS,
         AGENT_FOLDER,
@@ -347,6 +378,7 @@ pub(crate) fn all_reasons() -> Vec<&'static str> {
         LINUX_OPT_WARNING,
         LINUX_SRV_WARNING,
         LINUX_VAR_LIB_WARNING,
+        HOLDS_PROTECTED,
         WIN_KERNEL_PROCESS,
         WIN_CRITICAL_PROCESS,
         AGENT_PROCESS,
@@ -370,5 +402,6 @@ pub(crate) fn all_reasons() -> Vec<&'static str> {
     ] {
         reasons.extend(rules.iter().map(|rule| rule.reason));
     }
+    reasons.extend(LINUX_DENIED_FOLDERS.iter().map(|(_, reason)| *reason));
     reasons
 }

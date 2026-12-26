@@ -15,6 +15,10 @@ pub const MAX_RESTART_ENTRIES: usize = 10_000;
 /// Paths longer than this need the `\\?\` form.
 const MAX_SHORT_PATH: usize = 259;
 
+/// Why an item was not registered.
+#[cfg(windows)]
+const UNSAFE_AT_RESTART: &str = "This item is in a folder that standard users can change, so it cannot be removed safely at restart. Close the program that uses it and delete it again.";
+
 /// Limits of removal at restart, shown to the user before they choose it.
 pub const RESTART_NOTES: &[&str] = &[
     "The items stay, and keep using space, until the PC restarts.",
@@ -110,7 +114,8 @@ pub fn schedule_at_restart(
 }
 
 /// Registers the target and everything inside it for removal at the next
-/// restart. Needs administrator rights. Blocking.
+/// restart. Needs administrator rights. Items below a folder that
+/// non-administrators can change are reported as failures instead. Blocking.
 #[cfg(windows)]
 pub fn schedule_at_restart(
     root: &SafeRoot,
@@ -123,6 +128,7 @@ pub fn schedule_at_restart(
         MoveFileExW, FILE_READ_ATTRIBUTES, MOVEFILE_DELAY_UNTIL_REBOOT,
     };
 
+    use super::restart_guard::RestartGuard;
     use super::windows::{dispose, open_entry};
     use super::Opened;
     use crate::error::PathFailure;
@@ -182,6 +188,17 @@ pub fn schedule_at_restart(
             code: i64::from(code),
         },
     };
+    let refusal = |path: &str| PathFailure {
+        path: path.to_string(),
+        code: ErrorCode::Unsupported,
+        message: UNSAFE_AT_RESTART.to_string(),
+    };
+    let mut guard = RestartGuard::default();
+    // Refused before the walk, so that no link inside is removed for nothing.
+    if root.kind() != crate::path::EntryKind::Link && !guard.allows(&root_path) {
+        report.failures.push(refusal(&root_path));
+        return Ok(report);
+    }
     match root.kind() {
         crate::path::EntryKind::Link => {
             remove_link(&root.parent, &root.name, &root_path, &mut report);
@@ -250,6 +267,10 @@ pub fn schedule_at_restart(
     }
 
     for path in plan.entries() {
+        if !guard.allows(path) {
+            report.failures.push(refusal(path));
+            continue;
+        }
         let argument = RestartPlan::argument(path);
         // SAFETY: a NUL-terminated path; a null target means delete.
         let result = unsafe {

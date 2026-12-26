@@ -178,21 +178,15 @@ fn removal_at_restart_is_unsupported_on_linux() {
 
 #[cfg(windows)]
 #[test]
-fn removal_at_restart_needs_an_elevated_caller() {
-    // Scheduling writes PendingFileRenameOperations, which needs administrator
-    // rights; unelevated it must fail per item without touching the files.
+fn removal_at_restart_is_refused_below_folders_users_can_change() {
+    // The scratch folder belongs to the signed-in user, so nothing may be
+    // registered, elevated or not.
     let dir = scratch("restart");
     write(&dir.join("tree/x.txt"), 1);
     let root = SafeRoot::open(&local(&dir.join("tree"))).unwrap();
     let report = schedule_at_restart(&root, &AtomicBool::new(false)).expect("walk succeeds");
-    if report.failures.total == 0 {
-        eprintln!(
-            "running elevated: scheduled {} entries; they are removed at the next restart",
-            report.scheduled
-        );
-        return;
-    }
     assert_eq!(report.scheduled, 0);
-    assert_eq!(report.failures.items[0].code, ErrorCode::AccessDenied);
+    assert_eq!(report.failures.total, 1);
+    assert_eq!(report.failures.items[0].code, ErrorCode::Unsupported);
     assert!(dir.join("tree/x.txt").exists());
 }

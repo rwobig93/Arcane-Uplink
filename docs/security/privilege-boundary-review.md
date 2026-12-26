@@ -786,17 +786,31 @@ to equal the expected asset name. `VerifiedPackage` can only be built after veri
 the key needs a release signed with the old key that embeds the new one; a leaked private key is
 game over for this boundary until such a release ships (release signing is covered in packaging/updater/README.md).
 
-CI key custody: `TAURI_SIGNING_PRIVATE_KEY`/`_PASSWORD` are Protected and scoped to the
+CI key custody: `UPDATER_SIGNING_KEY`/`_PASSWORD` (legacy names `TAURI_SIGNING_PRIVATE_KEY`/`_PASSWORD`)
+and the rpm key `RPM_GPG_PRIVATE_KEY`/`RPM_GPG_PASSPHRASE` are Protected and scoped to the
 `release-signing` environment, which only the release child pipeline's `release:sign` job declares
-(`action: prepare`). Build and check jobs, which run repo code (`build.rs`, npm lifecycle scripts)
-on runners MR jobs share, produce unsigned installers and never receive the key; `release:sign`
-runs in a digest-pinned image on a fresh `general` container, signs with the prebuilt `xtask` binary
-without installing repo dependencies, and verifies every `.sig` against `updater.pub`
-(`scripts/ci/release-sign.sh`). `scripts/ci/check-gitlab-ci.py` fails if any other job references
-the key or the environment, and `release:version` fails while the key is still visible to it.
+(`action: prepare`). Build and check jobs, which run repo code (`build.rs`) on runners MR jobs share,
+produce unsigned installers and never receive the keys.
+
+GitLab unpacks build artifacts over the signing job's checkout, where they can replace any file, so
+`release:sign` runs nothing from that directory. Its inline script, in a digest-pinned image on a fresh
+`general` container, keeps the keys out of the environment of every command before signing, fetches a
+second checkout of `$CI_COMMIT_SHA` from GitLab outside the artifact directory, copies in only the
+expected regular files (links are refused) and checks the prebuilt `xtask` binary against `XTASK_SHA256`.
+It signs there, verifies every `.sig` against `updater.pub` (`scripts/ci/release-sign.sh`) and passes on
+only the files it signed. `scripts/ci/check-gitlab-ci.py` fails if a step is missing, a script runs from
+outside the second checkout, or another job references the keys or the environment.
+`release:version` fails while the keys are visible to it.
+
+The GitHub release token `WT_GITHUB_MIRROR_TOKEN` belongs in the `release-github` environment, which only
+`release:github` declares. While its scope is wider, `release:sign` drops it and prints a warning.
+
 Residual: the signer signs whatever the build jobs produced, so a compromised build host can get a
-tampered installer signed, though it can no longer take the key. User actions (variable scope,
-optional runner separation): `packaging/updater/README.md` "One-time GitLab setup".
+tampered installer signed. It may also reach the keys: GitLab's source shows no check that a job declared
+the dotenv report its runner uploads, and those variables (`BASH_ENV`, `XTASK_SHA256`) reach
+`release:sign`. No check inside the job can rule that out; release-only runners remove the MR jobs' path
+to it. User actions (variable scopes, runner separation): `packaging/updater/README.md` "One-time GitLab
+setup".
 
 ### B11: Windows SYSTEM-launched NSIS installer and session relaunch
 
@@ -1130,6 +1144,8 @@ The `actions` pillar (`crates/uplink-proto/src/actions.rs`) is the first `Act`-t
 
 **Watch tokens.** A token lets a process other than the submitter follow and cancel the one job submitted with it; it never starts anything, because it is accepted only inside an `Act` request, which already needs `Act`. The agent keeps only `sha256(token)`, looks jobs up by that hash, binds a token to at most one job (a second `Act` with it is `BadRequest` and runs nothing - the single-use guarantee for an approved UAC request) and forgets the binding 10 minutes after the job ends. An unknown token reads as "not submitted yet". Refusals after a successful decode are stored as `Failed` jobs so the token holder can read the reason.
 
+**Folders that hold protected paths.** Deleting a folder deletes what is inside it, so on both systems a path that is an ancestor of any protected root is `Denied`, compared by whole path components with each system's case rules (`PathPolicy::check_normal`). The roots are the agent folders, the users roots, every known profile and the current one, active swap files, the denied `/var/lib` folders and the Windows system, program and `ProgramData` folders. On Linux `/var/lib`, `/var/log` and `/var/home` are also denied themselves (`/var/home` counts as a users root), while `/var/lib/<app>` still warns and `/var/log/<app>` stays allowed; `/nix`, `/ostree` and `/sysroot` are denied with everything inside them.
+
 **Audit.** Every executed job writes `actions_log` rows (`rule_id` NULL, `action_kind` `entity.*`): a `started` row before a `Change` job runs, so a crash mid-delete leaves a trace, and a `finished` row with the outcome. The context records the caller's SID or uid, pid, resolved account name and elevation, on Windows the peer image resolved by the agent (`QueryFullProcessImageNameW`) and whether it is the agent's own executable, the declared origin and `requested_by` (recorded, never trusted), up to 50 targets of at most 4 KiB each, the acknowledgement and counts. The alerts `ActionsLog` read returns `notify` rows only, so these rows are not exposed through it; the local REST API has no route to the pillar. Each finished job also raises an `entity_action` event naming the target by process, service or leaf file name only.
 
 **Limits.** 256 paths per request, 64 processes and 64 services per force delete, 4096-byte paths and 512-byte names, measure depth 1-3 and at most 200 top files.
@@ -1146,6 +1162,7 @@ The `actions` pillar (`crates/uplink-proto/src/actions.rs`) is the first `Act`-t
 - SYSTEM deletes whatever an elevated administrator asks for within the policy, including other users' files; the policy protects the system, not user data
 - Restart Manager does not see every holder (folders only browsed, some kernel and antivirus handles, processes it cannot query), so a force delete can still leave items in use; the lookup's limits reach the user verbatim in `LockHolderReport.limits` and no undocumented handle scan is used
 - Removal at restart writes `PendingFileRenameOperations` under `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager`, processed by the Session Manager early in the next start-up. The items keep using space until then and a program that recreates them first keeps them. `ScheduledAtRestart` counts what will be removed then and is never reported as deleted
+- The Session Manager resolves each stored path as SYSTEM at the next boot, so an item is registered only when no folder above it can be changed by anyone but SYSTEM, Administrators or a service account (owner and permission list, `delete/restart_guard.rs`); the volume root may let users create new folders. Everything else, including files in user profiles, is reported as a failure and stays. Permissions that an administrator loosens after scheduling are not covered
 
 Tests: `actions::windows::tests` (dependents ordering, restart, timeout, disabled, policy before control, process identity and policy, hosted services, holder re-verification, services not run by a holder, what is scheduled at restart; live: ending the test's own child process, the system folder refusal, delete, measure and lock holders in a scratch folder), `actions::windows::errors::tests`, `actions::windows::scm::tests`. Not verified live: no service was stopped or started and no removal at restart was registered while writing this section.
 

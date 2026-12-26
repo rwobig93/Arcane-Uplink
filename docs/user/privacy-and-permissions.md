@@ -131,7 +131,7 @@ Your own files and processes need no administrator rights. Actions on items you 
 What the actions never do:
 
 - Every delete is permanent and needs the "I understand this can't be undone" tick. Nothing goes to the Recycle Bin or Trash
-- Force delete on Windows finds the programs holding an item open with Restart Manager and lets you end them first. When something stays in use, you can choose "Remove what stays in use at the next restart", and Windows removes it the next time it starts
+- Force delete on Windows finds the programs holding an item open with Restart Manager and lets you end them first. When something stays in use, you can choose "Remove what stays in use at the next restart", and Windows removes it the next time it starts. This works only in folders that standard users cannot change, such as Program Files. Anywhere else, close the program and delete the item again
 - System-critical locations and processes are protected and cannot be deleted or ended from Arcane Uplink
 - The fast scan reads file names from the drive's file table. Its results include other users' file names, so they are shown once and never saved. Scans run as an administrator are not saved either
 

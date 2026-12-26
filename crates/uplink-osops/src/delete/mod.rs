@@ -17,6 +17,8 @@ use crate::path::SafeRoot;
 mod linux;
 mod restart;
 #[cfg(windows)]
+mod restart_guard;
+#[cfg(windows)]
 mod windows;
 
 pub use restart::{
