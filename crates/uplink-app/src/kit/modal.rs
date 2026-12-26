@@ -1,9 +1,9 @@
 //! Dialog over a dimming scrim, layered on top of the page it blocks.
 //!
 //! The scrim swallows pointer input meant for the page, and the page is inert while the dialog is
-//! open: it gets no key presses and Tab / Shift+Tab only cycle through the dialog. Escape is
-//! delivered by the owner (see [`escape_pressed`]) because iced widgets receive keys only through
-//! subscriptions or focus.
+//! open: it gets no key presses. Tab / Shift+Tab only cycle through the dialog, including past
+//! controls outside the page that hosts it. Escape is delivered by the owner (see
+//! [`escape_pressed`]) because iced widgets receive keys only through subscriptions or focus.
 
 use iced::advanced::text::{Paragraph as _, Renderer as TextRenderer, Text};
 use iced::advanced::widget::{tree, Tree, Widget};
@@ -20,7 +20,7 @@ use iced::{
 };
 
 use crate::format::text::truncate_chars;
-use crate::kit::focus_button::{focus_button, inert, share_escape};
+use crate::kit::focus_button::{focus_button, inert, modal_panel};
 use crate::kit::focus_reveal::MODAL_BODY;
 use crate::kit::scroll::GUTTER;
 use crate::kit::tooltip::{Position, Tooltip};
@@ -456,7 +456,7 @@ impl<'a, M: Clone + 'a> Modal<'a, M> {
             });
 
         let mut scrim = mouse_area(
-            container(opaque(share_escape(panel)))
+            container(opaque(modal_panel(panel)))
                 .center(Length::Fill)
                 .padding(margin)
                 .style(p.scrim()),
@@ -538,6 +538,8 @@ pub(crate) mod test_layout {
 mod tests {
     use super::test_layout::{lay_out, unbroken};
     use super::*;
+    use crate::kit::test_screen::Screen;
+    use iced::widget::column;
 
     /// Sizes of the title and close button, and the bottom of the footer, in a 1000 x 700 window.
     fn header_layout(title: &str) -> (Size, Size, f32) {
@@ -712,6 +714,117 @@ mod tests {
     fn body_keeps_the_modal_body_id() {
         let _: Element<'_, Close> = body(Palette::default(), space());
         assert_eq!(MODAL_BODY, iced::widget::Id::new("modal-body"));
+    }
+
+    /// Two sidebar buttons beside a page that hosts `page`, which may itself be a dialog.
+    fn window<'a>(page: Element<'a, Close>) -> Element<'a, Close> {
+        row![column![stop(), stop()], page].into()
+    }
+
+    fn stop<'a>() -> Element<'a, Close> {
+        focus_button(Palette::default(), text("go"))
+            .on_press(Close)
+            .into()
+    }
+
+    fn dialog<'a>(base: Element<'a, Close>, body: Element<'a, Close>) -> Element<'a, Close> {
+        Modal::new(base, body, Close)
+            .dismissible(false)
+            .view(Palette::default())
+    }
+
+    /// Positions of the focused stops after each Tab (`false`) or Shift+Tab (`true`).
+    fn walk(
+        screen: &mut Screen,
+        view: impl Fn() -> Element<'static, Close>,
+        presses: &[bool],
+    ) -> Vec<Vec<usize>> {
+        presses
+            .iter()
+            .map(|&backwards| {
+                screen.tab(view(), backwards);
+                screen.survey(view()).focused
+            })
+            .collect()
+    }
+
+    const FORWARD: bool = false;
+    const BACK: bool = true;
+
+    fn hosted() -> Element<'static, Close> {
+        window(dialog(stop(), column![stop(), stop()].into()))
+    }
+
+    #[test]
+    fn tab_stays_inside_a_dialog_hosted_by_a_page() {
+        // Stops: two in the sidebar, then the two of the dialog; the page under it takes none.
+        let mut screen = Screen::new(800.0, 600.0);
+        assert_eq!(
+            walk(
+                &mut screen,
+                hosted,
+                &[FORWARD, FORWARD, FORWARD, BACK, BACK]
+            ),
+            [[2], [3], [2], [3], [2]]
+        );
+        let mut screen = Screen::new(800.0, 600.0);
+        assert_eq!(walk(&mut screen, hosted, &[BACK]), [[3]]);
+    }
+
+    #[test]
+    fn tab_moves_focus_from_the_sidebar_into_a_dialog_that_opened() {
+        let closed = || window(column![stop()].into());
+        for (backwards, expected) in [(FORWARD, 2), (BACK, 3)] {
+            let mut screen = Screen::new(800.0, 600.0);
+            assert_eq!(walk(&mut screen, closed, &[FORWARD]), [[0]]);
+            assert_eq!(walk(&mut screen, hosted, &[backwards]), [[expected]]);
+        }
+    }
+
+    #[test]
+    fn tab_covers_the_window_without_a_dialog() {
+        let page = || window(column![stop()].into());
+        let mut screen = Screen::new(800.0, 600.0);
+        assert_eq!(
+            walk(
+                &mut screen,
+                page,
+                &[FORWARD, FORWARD, FORWARD, FORWARD, BACK]
+            ),
+            [[0], [1], [2], [0], [2]]
+        );
+    }
+
+    #[test]
+    fn the_innermost_or_topmost_dialog_keeps_tab() {
+        // A dialog in the body of another, with a control of the outer one on either side.
+        let nested = || {
+            let inner = dialog(space().into(), stop());
+            window(dialog(
+                stop(),
+                column![stop(), container(inner).height(200), stop()].into(),
+            ))
+        };
+        let mut screen = Screen::new(800.0, 600.0);
+        assert_eq!(
+            walk(&mut screen, nested, &[FORWARD, FORWARD, BACK]),
+            [[3], [3], [3]]
+        );
+        // A dialog over a page that shows one already.
+        let stacked = || window(dialog(dialog(stop(), stop()), stop()));
+        let mut screen = Screen::new(800.0, 600.0);
+        assert_eq!(walk(&mut screen, stacked, &[FORWARD, FORWARD]), [[2], [2]]);
+    }
+
+    #[test]
+    fn a_dialog_without_controls_leaves_nothing_focused() {
+        let empty = || window(dialog(stop(), space().into()));
+        let closed = || window(column![stop()].into());
+        let mut screen = Screen::new(800.0, 600.0);
+        assert_eq!(walk(&mut screen, closed, &[FORWARD]), [[0]]);
+        for focused in walk(&mut screen, empty, &[FORWARD, BACK]) {
+            assert!(focused.is_empty());
+        }
     }
 
     #[test]

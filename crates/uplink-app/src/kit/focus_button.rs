@@ -8,12 +8,14 @@
 //! ring; any pointer press clears it, the same way a text input loses focus.
 //!
 //! [`inert`] wraps content that must not take keyboard input or focus, such as the page under a
-//! modal dialog. [`share_escape`] lets the owner of a dialog see an Escape press that a text field
-//! inside it used to lose focus.
+//! modal dialog. [`modal_panel`] wraps the dialog itself: it keeps [`move_focus`] inside it and lets
+//! its owner see an Escape press that a text field in it used to lose focus.
+
+use std::any::Any;
+use std::ops::Range;
 
 use iced::advanced::layout::{self, Layout};
-use iced::advanced::widget::operation::focusable::Count;
-use iced::advanced::widget::operation::{self, Focusable, Outcome, Scrollable, TextInput};
+use iced::advanced::widget::operation::{Focusable, Outcome, Scrollable, TextInput};
 use iced::advanced::widget::{tree, Id, Operation, Tree};
 use iced::advanced::{mouse, overlay, renderer, Clipboard, Shell, Widget};
 use iced::keyboard::{self, key::Named, Key, Modifiers};
@@ -534,11 +536,12 @@ where
     })
 }
 
-/// Reports an Escape press that a widget in `content` captured as not captured, so the dialog
-/// around it can still close: an iced text field captures Escape only to lose focus. Open menus
-/// receive keys as overlays, which this does not touch, so an Escape that closes a menu stays
-/// captured.
-pub fn share_escape<'a, M, Th, Renderer>(
+/// Wraps the panel of a modal dialog. [`move_focus`] cycles only through the controls inside it,
+/// wherever in the window the dialog is hosted. An Escape press that a widget in `content`
+/// captured is reported as not captured, so the dialog can still close: an iced text field
+/// captures Escape only to lose focus. Open menus receive keys as overlays, which this does not
+/// touch, so an Escape that closes a menu stays captured.
+pub fn modal_panel<'a, M, Th, Renderer>(
     content: impl Into<Element<'a, M, Th, Renderer>>,
 ) -> Element<'a, M, Th, Renderer>
 where
@@ -548,7 +551,7 @@ where
 {
     Element::new(KeyFilter {
         content: content.into(),
-        keys: Keys::EscapeShared,
+        keys: Keys::ModalPanel,
     })
 }
 
@@ -556,7 +559,7 @@ where
 enum Keys {
     Delivered,
     Blocked,
-    EscapeShared,
+    ModalPanel,
 }
 
 struct KeyFilter<'a, M, Th, Renderer> {
@@ -623,9 +626,16 @@ where
         } else {
             operation
         };
+        let panel = self.keys == Keys::ModalPanel;
+        if panel {
+            operation.custom(None, layout.bounds(), &mut ModalEdge::Enter);
+        }
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
+        if panel {
+            operation.custom(None, layout.bounds(), &mut ModalEdge::Exit);
+        }
     }
 
     fn update(
@@ -645,7 +655,7 @@ where
         }
         let tree = &mut tree.children[0];
         let content = self.content.as_widget_mut();
-        if self.keys != Keys::EscapeShared || !is_escape_press(event) {
+        if self.keys != Keys::ModalPanel || !is_escape_press(event) {
             content.update(
                 tree, event, layout, cursor, renderer, clipboard, shell, viewport,
             );
@@ -726,33 +736,93 @@ where
 
 /// Moves keyboard focus one control on, or back when `backwards`, going round at the ends.
 /// iced's own `focus_next` and `focus_previous` leave nothing focused for one press there.
+/// While a [`modal_panel`] is shown, only its controls take part.
 pub fn move_focus<T: Send + 'static>(backwards: bool) -> Box<dyn Operation<T>> {
-    let step: fn(Count) -> FocusAt = if backwards {
-        |count| {
-            FocusAt::new(
-                count.focused.unwrap_or(0) + count.total.saturating_sub(1),
-                count,
-            )
+    Box::new(FocusScan {
+        backwards,
+        ..FocusScan::default()
+    })
+}
+
+/// What [`modal_panel`] tells focus operations before and after its content.
+#[derive(Debug, Clone, Copy)]
+enum ModalEdge {
+    Enter,
+    Exit,
+}
+
+/// Counts the focusable controls, then chains to [`FocusAt`].
+#[derive(Default)]
+struct FocusScan {
+    backwards: bool,
+    total: usize,
+    focused: Vec<usize>,
+    /// Panels not yet left: their number and the position of their first control.
+    open: Vec<(usize, usize)>,
+    entered: usize,
+    /// Controls of the panel entered last, which is the innermost and topmost one.
+    modal: Option<Range<usize>>,
+}
+
+impl FocusScan {
+    fn target(&self) -> Option<usize> {
+        let scope = self.modal.clone().unwrap_or(0..self.total);
+        let len = scope.len();
+        if len == 0 {
+            return None;
         }
-    } else {
-        |count| FocusAt::new(count.focused.map_or(0, |focused| focused + 1), count)
-    };
-    Box::new(operation::then(operation::focusable::count(), step))
+        let focused = self.focused.iter().rfind(|at| scope.contains(at));
+        let position = focused.map(|at| at - scope.start);
+        let next = if self.backwards {
+            position.unwrap_or(0) + len - 1
+        } else {
+            position.map_or(0, |at| at + 1)
+        };
+        Some(scope.start + next % len)
+    }
+}
+
+impl<T> Operation<T> for FocusScan {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
+        operate(self);
+    }
+
+    fn focusable(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn Focusable) {
+        if state.is_focused() {
+            self.focused.push(self.total);
+        }
+        self.total += 1;
+    }
+
+    fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn Any) {
+        match state.downcast_ref::<ModalEdge>() {
+            Some(ModalEdge::Enter) => {
+                self.entered += 1;
+                self.open.push((self.entered, self.total));
+            }
+            Some(ModalEdge::Exit) => {
+                if let Some((panel, first)) = self.open.pop() {
+                    if panel == self.entered {
+                        self.modal = Some(first..self.total);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn finish(&self) -> Outcome<T> {
+        Outcome::Chain(Box::new(FocusAt {
+            target: self.target(),
+            current: 0,
+        }))
+    }
 }
 
 /// Focuses the control at one position in traversal order and unfocuses the others.
 struct FocusAt {
-    target: usize,
+    target: Option<usize>,
     current: usize,
-}
-
-impl FocusAt {
-    fn new(target: usize, count: Count) -> Self {
-        Self {
-            target: target % count.total.max(1),
-            current: 0,
-        }
-    }
 }
 
 impl<T> Operation<T> for FocusAt {
@@ -761,7 +831,7 @@ impl<T> Operation<T> for FocusAt {
     }
 
     fn focusable(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn Focusable) {
-        if self.current == self.target {
+        if self.target == Some(self.current) {
             state.focus();
         } else {
             state.unfocus();
@@ -770,7 +840,8 @@ impl<T> Operation<T> for FocusAt {
     }
 }
 
-/// Forwards an operation, except that focusable widgets are unfocused rather than offered to it.
+/// Forwards an operation, except that focusable widgets are unfocused rather than offered to it
+/// and a dialog inside does not limit [`move_focus`].
 struct WithoutFocus<'o>(&'o mut dyn Operation);
 
 impl Operation for WithoutFocus<'_> {
@@ -807,8 +878,10 @@ impl Operation for WithoutFocus<'_> {
         self.0.text(id, bounds, text);
     }
 
-    fn custom(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
-        self.0.custom(id, bounds, state);
+    fn custom(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn Any) {
+        if !state.is::<ModalEdge>() {
+            self.0.custom(id, bounds, state);
+        }
     }
 
     fn finish(&self) -> Outcome<()> {
