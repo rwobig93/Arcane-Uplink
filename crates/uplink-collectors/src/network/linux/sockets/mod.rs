@@ -22,6 +22,7 @@ use uplink_proto::network::{CollectionMode, Direction, NetworkCapabilities, Tran
 use uplink_proto::query::UnixMs;
 
 use super::procfs::ProcFs;
+use super::{FailureStreak, SOURCE_POLL};
 use crate::error::SourceError;
 use crate::network::common::{FlowActivity, FlowEvent, FlowKey, FlowSource};
 
@@ -293,7 +294,7 @@ impl SocketTableSource {
             mode,
             byte_counts,
             uid_filter,
-            interval: Duration::from_secs(1),
+            interval: SOURCE_POLL,
             proc,
             table: Mutex::new(Some(table)),
             stop: Mutex::new(None),
@@ -339,16 +340,28 @@ impl FlowSource for SocketTableSource {
             .name(self.name.to_string())
             .spawn(move || {
                 let mut tracker = SocketTracker::default();
+                let mut failures = FailureStreak::default();
                 loop {
-                    if let Ok(records) = table.dump() {
-                        let records: Vec<SocketRecord> = records
-                            .into_iter()
-                            .filter(|r| uid_filter.is_none_or(|uid| r.uid == uid))
-                            .collect();
-                        owners.ensure(records.iter().filter(|r| r.is_flow()).map(|r| r.inode));
-                        let now = super::now_unix_ms();
-                        for event in tracker.update(&records, |inode| owners.get(inode), now) {
-                            if events.blocking_send(event).is_err() {
+                    match table.dump() {
+                        Ok(records) => {
+                            failures.clear();
+                            let records: Vec<SocketRecord> = records
+                                .into_iter()
+                                .filter(|r| uid_filter.is_none_or(|uid| r.uid == uid))
+                                .collect();
+                            owners.ensure(records.iter().filter(|r| r.is_flow()).map(|r| r.inode));
+                            let now = super::now_unix_ms();
+                            for event in tracker.update(&records, |inode| owners.get(inode), now) {
+                                if events.blocking_send(event).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        // Returning drops `events`, which tells the collector
+                        // that this source stopped.
+                        Err(error) => {
+                            if failures.fail() {
+                                tracing::warn!(%error, "socket table source stopped");
                                 return;
                             }
                         }
@@ -368,5 +381,35 @@ impl FlowSource for SocketTableSource {
             stop.take();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BrokenTable;
+
+    impl SocketTable for BrokenTable {
+        fn dump(&mut self) -> Result<Vec<SocketRecord>, SourceError> {
+            Err(SourceError::Io("netlink refused".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_dump_errors_close_the_event_channel() {
+        let mut source = SocketTableSource::new(
+            SocketTableSource::SOCK_DIAG_NAME,
+            CollectionMode::OwnUserSockets,
+            true,
+            ProcFs::default(),
+            None,
+            Box::new(BrokenTable),
+        );
+        source.interval = Duration::from_millis(1);
+        let (tx, mut rx) = mpsc::channel(1);
+        source.start(tx).await.unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        assert_eq!(closed, Ok(None));
     }
 }

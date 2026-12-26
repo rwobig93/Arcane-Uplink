@@ -8,6 +8,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
 use uplink_core::identity::{AppIdentity, ProcessKey};
 use uplink_core::time::Timestamp;
@@ -20,6 +21,7 @@ use uplink_proto::query::UnixMs;
 use uplink_proto::reachability::HopEnrichment;
 
 use super::identity::ResolvedApp;
+use super::SOURCE_POLL;
 use crate::network::common::{
     DnsCache, DnsObservation, FirstSeenTracker, FlowAggregator, FlowCounters, FlowEvent,
 };
@@ -35,6 +37,32 @@ pub struct LiveTick {
     pub activities: Vec<ActivityEvent>,
     /// Remote IPs not yet sent to enrichment.
     pub enrich: Vec<IpAddr>,
+}
+
+/// Times live windows on the monotonic clock, which also stands still while
+/// the machine is suspended, so rates divide by the time traffic could flow.
+#[derive(Debug)]
+pub struct LiveClock {
+    closed: Instant,
+}
+
+impl LiveClock {
+    pub fn new(now: Instant) -> Self {
+        Self { closed: now }
+    }
+
+    /// How often to close a window for the configured live interval.
+    pub fn period(configured_ms: u32) -> Duration {
+        Duration::from_millis(u64::from(configured_ms)).max(SOURCE_POLL)
+    }
+
+    /// Ends the current window and returns its length, never below the
+    /// source poll.
+    pub fn close(&mut self, now: Instant) -> u32 {
+        let elapsed = now.saturating_duration_since(self.closed).max(SOURCE_POLL);
+        self.closed = now;
+        u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX)
+    }
 }
 
 type RollupKey = (UnixMs, String, Transport, IpAddr, u16);

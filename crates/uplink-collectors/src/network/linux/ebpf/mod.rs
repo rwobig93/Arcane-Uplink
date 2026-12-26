@@ -9,7 +9,6 @@ pub mod object;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use aya::maps::{HashMap as BpfHashMap, MapData, PerCpuArray};
@@ -23,11 +22,11 @@ use self::maps::{FlowTable, Offsets, PidNs, RawFlowKey, RawFlowValue};
 use self::object::AlignedObject;
 use super::identity::SharedResolver;
 use super::procfs::ProcFs;
+use super::{FailureStreak, SOURCE_POLL};
 use crate::error::SourceError;
 use crate::network::common::{FlowEvent, FlowSource};
 
 pub const SOURCE_NAME: &str = "network.ebpf";
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Unchanged keys are deleted after this many polls (LRU still bounds the
 /// map if the loader falls behind).
 const IDLE_POLLS: u32 = 30;
@@ -305,17 +304,34 @@ fn poll_loop(
     // to the same (pid, starttime).
     let mut processes: HashMap<u32, (ProcessKey, u64)> = HashMap::new();
     let mut poll_no = 0u64;
+    let mut failures = FailureStreak::default();
     loop {
         poll_no += 1;
         if poll_no.is_multiple_of(60) {
             processes.retain(|_, (_, seen)| poll_no - *seen < 60);
         }
-        match stop.recv_timeout(POLL_INTERVAL) {
+        match stop.recv_timeout(SOURCE_POLL) {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             _ => return,
         }
-        let current: Vec<(RawFlowKey, RawFlowValue)> =
-            loaded.flows.iter().filter_map(Result::ok).collect();
+        let mut current: Vec<(RawFlowKey, RawFlowValue)> = Vec::new();
+        let mut read_error = None;
+        for entry in loaded.flows.iter() {
+            match entry {
+                Ok(entry) => current.push(entry),
+                Err(error) => read_error = Some(error),
+            }
+        }
+        // A read that yields nothing but errors must not be diffed: every
+        // flow would look gone.
+        if let Some(error) = read_error.filter(|_| current.is_empty()) {
+            if failures.fail() {
+                tracing::warn!(%error, "eBPF flow map source stopped");
+                return;
+            }
+            continue;
+        }
+        failures.clear();
         let poll = table.diff(current, IDLE_POLLS);
         for key in &poll.remove {
             let _ = loaded.flows.remove(key);

@@ -20,7 +20,7 @@ use uplink_collectors::network::linux::cgroup::{
 };
 use uplink_collectors::network::linux::dns::resolved::{parse_monitor_message, MonitorMessage};
 use uplink_collectors::network::linux::dns::wire::{
-    base64_decode, parse_dns_response, read_name, run_cbpf, udp_dns_payload, DNS_RESPONSE_FILTER,
+    base64_decode, parse_dns_response, read_name, run_cbpf, udp_dns_packet, DNS_FILTER,
 };
 use uplink_collectors::network::linux::ebpf::btf::{resolve_offsets, Btf};
 use uplink_collectors::network::linux::ebpf::maps::{
@@ -28,7 +28,7 @@ use uplink_collectors::network::linux::ebpf::maps::{
     DIR_INBOUND, DIR_UNKNOWN, IPPROTO_TCP, IPPROTO_UDP,
 };
 use uplink_collectors::network::linux::ebpf::{attach_summary, AttachMode, HookReport};
-use uplink_collectors::network::linux::engine::NetworkEngine;
+use uplink_collectors::network::linux::engine::{LiveClock, NetworkEngine};
 use uplink_collectors::network::linux::identity::{build_app, ResolvedApp};
 use uplink_collectors::network::linux::probe::{
     detect_container, DnsBackend, EnvProbe, FlowBackend, KernelVersion, Lockdown, SourcePlan,
@@ -632,25 +632,31 @@ fn ipv6_udp(src_port: u16, payload: &[u8]) -> Vec<u8> {
 fn raw_capture_filter_and_payload_extraction() {
     let dns = hex_fixture("dns/www_example_com_cname_a.hex");
     let v4 = ipv4_udp(53, 40000, &dns, 0x4000, 17); // DF set, not a fragment
-    assert_eq!(run_cbpf(&DNS_RESPONSE_FILTER, &v4), 0xFFFF);
-    assert_eq!(udp_dns_payload(&v4), Some(dns.as_slice()));
+    assert_eq!(run_cbpf(&DNS_FILTER, &v4), 0xFFFF);
+    assert_eq!(udp_dns_packet(&v4).unwrap().payload, dns.as_slice());
     let v6 = ipv6_udp(53, &dns);
-    assert_eq!(run_cbpf(&DNS_RESPONSE_FILTER, &v6), 0xFFFF);
+    assert_eq!(run_cbpf(&DNS_FILTER, &v6), 0xFFFF);
     assert_eq!(
-        parse_dns_response(udp_dns_payload(&v6).unwrap())
+        parse_dns_response(udp_dns_packet(&v6).unwrap().payload)
             .unwrap()
             .query,
         "www.example.com"
     );
 
     let outgoing_query = ipv4_udp(40000, 53, &dns, 0, 17);
-    assert_eq!(run_cbpf(&DNS_RESPONSE_FILTER, &outgoing_query), 0);
-    assert_eq!(udp_dns_payload(&outgoing_query), None);
+    assert_eq!(run_cbpf(&DNS_FILTER, &outgoing_query), 0xFFFF);
+    assert_eq!(
+        udp_dns_packet(&outgoing_query).unwrap().destination.port(),
+        53
+    );
+    let other_port = ipv4_udp(40000, 5353, &dns, 0, 17);
+    assert_eq!(run_cbpf(&DNS_FILTER, &other_port), 0);
+    assert_eq!(udp_dns_packet(&other_port), None);
     let tcp = ipv4_udp(53, 40000, &dns, 0, 6);
-    assert_eq!(run_cbpf(&DNS_RESPONSE_FILTER, &tcp), 0);
+    assert_eq!(run_cbpf(&DNS_FILTER, &tcp), 0);
     let fragment = ipv4_udp(53, 40000, &dns, 0x0010, 17);
-    assert_eq!(run_cbpf(&DNS_RESPONSE_FILTER, &fragment), 0);
-    assert_eq!(run_cbpf(&DNS_RESPONSE_FILTER, &[0x45]), 0);
+    assert_eq!(run_cbpf(&DNS_FILTER, &fragment), 0);
+    assert_eq!(run_cbpf(&DNS_FILTER, &[0x45]), 0);
 }
 
 #[test]
@@ -707,6 +713,95 @@ fn resolved_monitor_stream_decodes() {
     ));
     assert_eq!(base64_decode("aGVsbG8="), Some(b"hello".to_vec()));
     assert_eq!(base64_decode("a$"), None);
+}
+
+/// An IPv4 DNS datagram between `client` (port 40000) and `resolver`.
+fn dns_datagram(client: [u8; 4], resolver: [u8; 4], msg: &[u8], reply: bool) -> Vec<u8> {
+    let (src_port, dst_port, src, dst) = if reply {
+        (53, 40000, resolver, client)
+    } else {
+        (40000, 53, client, resolver)
+    };
+    let mut packet = ipv4_udp(src_port, dst_port, msg, 0, 17);
+    packet[12..16].copy_from_slice(&src);
+    packet[16..20].copy_from_slice(&dst);
+    packet
+}
+
+#[test]
+fn unsolicited_dns_replies_are_ignored() {
+    use std::time::{Duration, Instant};
+    use uplink_collectors::network::linux::dns::matcher::{parse_resolv_conf, ReplyMatcher};
+
+    let resolvers = parse_resolv_conf(
+        "# comment\nsearch lan\nnameserver 192.0.2.53\nnameserver ::ffff:192.0.2.54\nnameserver fe80::1%eth0\n",
+    )
+    .collect::<std::collections::HashSet<_>>();
+    assert!(resolvers.contains(&IpAddr::from([192, 0, 2, 54])));
+    assert!(resolvers.contains(&"fe80::1".parse().unwrap()));
+
+    let answer = hex_fixture("dns/www_example_com_cname_a.hex");
+    let mut question = answer.clone();
+    question[2] &= 0x7F;
+    // Randomised case in the query still matches.
+    question[13] = question[13].to_ascii_uppercase();
+    let (host, resolver) = ([192, 0, 2, 10], [192, 0, 2, 53]);
+    let stranger = [203, 0, 113, 9];
+    let reply = dns_datagram(host, resolver, &answer, true);
+    let reply = udp_dns_packet(&reply).unwrap();
+    let query = dns_datagram(host, resolver, &question, false);
+    let query = udp_dns_packet(&query).unwrap();
+
+    let started = Instant::now();
+    let later = started + ReplyMatcher::STARTUP_GRACE;
+    let mut matcher = ReplyMatcher::new(resolvers, started);
+    assert!(!matcher.accepts(&reply, later), "nothing was asked");
+
+    matcher.query(&query, later);
+    let mut other_id = answer.clone();
+    other_id[1] ^= 1;
+    let other_id = dns_datagram(host, resolver, &other_id, true);
+    assert!(!matcher.accepts(&udp_dns_packet(&other_id).unwrap(), later));
+    assert!(matcher.accepts(&reply, later));
+    assert!(!matcher.accepts(&reply, later), "one reply per query");
+
+    // Asked, but not of a configured resolver.
+    let to_stranger = dns_datagram(host, stranger, &question, false);
+    matcher.query(&udp_dns_packet(&to_stranger).unwrap(), later);
+    let from_stranger = dns_datagram(host, stranger, &answer, true);
+    assert!(!matcher.accepts(&udp_dns_packet(&from_stranger).unwrap(), later));
+
+    // A local stub needs no configuration.
+    let stub = [127, 0, 0, 53];
+    let to_stub = dns_datagram([127, 0, 0, 1], stub, &question, false);
+    matcher.query(&udp_dns_packet(&to_stub).unwrap(), later);
+    let from_stub = dns_datagram([127, 0, 0, 1], stub, &answer, true);
+    assert!(matcher.accepts(&udp_dns_packet(&from_stub).unwrap(), later));
+
+    matcher.query(&query, later);
+    assert!(!matcher.accepts(&reply, later + Duration::from_secs(31)));
+
+    // Queries sent before the capture started are answered early on.
+    let mut fresh = ReplyMatcher::new([IpAddr::from(resolver)].into(), started);
+    assert!(fresh.accepts(&reply, started + Duration::from_secs(1)));
+
+    for id in 0..u16::try_from(ReplyMatcher::CAPACITY + 10).unwrap() {
+        let mut question = question.clone();
+        question[..2].copy_from_slice(&id.to_be_bytes());
+        let query = dns_datagram(host, resolver, &question, false);
+        matcher.query(&udp_dns_packet(&query).unwrap(), later);
+    }
+    assert!(matcher.outstanding() <= ReplyMatcher::CAPACITY);
+}
+
+#[test]
+fn dns_names_lose_control_and_direction_characters() {
+    let mut msg = vec![0, 1, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
+    let label = "a\u{202e}b\n\u{7}c".as_bytes();
+    msg.push(u8::try_from(label.len()).unwrap());
+    msg.extend_from_slice(label);
+    msg.extend_from_slice(&[0, 0, 1, 0, 1]);
+    assert_eq!(read_name(&msg, 12).unwrap().0, "abc");
 }
 
 // ---- BTF --------------------------------------------------------------------
@@ -1256,6 +1351,43 @@ fn engine_live_view_rollups_and_activity() {
     let ids = engine.take_identities(uplink_core::time::now());
     assert_eq!(ids.len(), 2);
     assert!(engine.take_identities(uplink_core::time::now()).is_empty());
+}
+
+/// A 500 ms live interval with sources that deliver once a second.
+#[test]
+fn a_fast_live_interval_gives_a_steady_rate_and_a_resume_no_spike() {
+    use std::time::{Duration, Instant};
+    let curl = app(10, "/usr/bin/curl");
+    let mut engine = NetworkEngine::new(
+        NetworkSettings::default(),
+        [],
+        caps(CollectionMode::Full, true),
+    );
+    let start = Instant::now();
+    let mut clock = LiveClock::new(start);
+    assert_eq!(LiveClock::period(500), Duration::from_secs(1));
+    assert_eq!(LiveClock::period(2_000), Duration::from_secs(2));
+    let mut tick = |at_ms: u64, bytes: u64| {
+        engine.record_flow(
+            flow_event(
+                10,
+                Transport::Tcp,
+                443,
+                FlowActivity::Sent { bytes },
+                i64::try_from(at_ms).unwrap(),
+            ),
+            &curl,
+        );
+        let window = clock.close(start + Duration::from_millis(at_ms));
+        let view = engine.tick_live(i64::try_from(at_ms).unwrap(), window).view;
+        view.apps[0].tx_bps.unwrap()
+    };
+    assert_eq!(tick(1_000, 1_000), 1_000.0);
+    // A timer firing early must not inflate the rate.
+    assert_eq!(tick(1_998, 1_000), 1_000.0);
+    assert_eq!(tick(2_998, 1_000), 1_000.0);
+    // The loop was held up for ten seconds and took all of it at once.
+    assert_eq!(tick(12_998, 10_000), 1_000.0);
 }
 
 #[test]

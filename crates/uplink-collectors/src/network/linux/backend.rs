@@ -22,16 +22,17 @@ use super::dns::capture::RawDnsCapture;
 use super::dns::resolved::ResolvedMonitorObserver;
 use super::dns::FallbackDnsObserver;
 use super::ebpf::{object, EbpfFlowSource};
-use super::engine::NetworkEngine;
+use super::engine::{LiveClock, NetworkEngine};
 use super::identity::{AppResolver, SharedResolver};
 use super::now_unix_ms;
 use super::probe::{DnsBackend, EnvProbe, FlowBackend, SourcePlan};
 use super::procfs::ProcFs;
+use super::recovery::SourceRecovery;
 use super::sockets::SocketTableSource;
 use crate::network::common::{
-    forward_activity, ActivityLag, DnsObserver, FlowPersistence, FlowSource, HeldRowCap,
-    PendingIdentities, PersistHealth, PersistJob, PersistQueue, PersistReport, PersistTotals,
-    PERSIST_DRAIN_TIMEOUT, PERSIST_QUEUE_CAPACITY,
+    forward_activity, ActivityLag, DnsObservation, DnsObserver, FlowEvent, FlowPersistence,
+    FlowSource, HeldRowCap, PendingIdentities, PersistHealth, PersistJob, PersistQueue,
+    PersistReport, PersistTotals, PERSIST_DRAIN_TIMEOUT, PERSIST_QUEUE_CAPACITY,
 };
 use crate::network::enrich_worker::{EnrichedBatch, EnrichmentWorker};
 use crate::service::{settings_key, BackendContext, PillarBackend, PillarBuildContext};
@@ -76,8 +77,6 @@ fn normalize(mut settings: NetworkSettings) -> NetworkSettings {
 struct Running {
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
-    flow: Option<Arc<dyn FlowSource>>,
-    dns: Arc<FallbackDnsObserver>,
 }
 
 pub struct Shared {
@@ -179,7 +178,7 @@ impl Shared {
         &self,
         plan: &SourcePlan,
         probe: &EnvProbe,
-        events: &mpsc::Sender<crate::network::common::FlowEvent>,
+        events: &mpsc::Sender<FlowEvent>,
     ) -> (Option<Arc<dyn FlowSource>>, Vec<String>) {
         let mut failures = Vec::new();
         let mut object = if plan.flow.contains(&FlowBackend::Ebpf) {
@@ -230,7 +229,7 @@ impl Shared {
         failures: &[String],
         dns_ok: bool,
         dropped: u64,
-        persist_notes: &[String],
+        fault_notes: &[String],
     ) -> (NetworkCapabilities, bool) {
         let Some(flow) = flow else {
             let caps = NetworkCapabilities::unavailable(
@@ -246,7 +245,7 @@ impl Shared {
         };
         let mut caps = flow.capabilities();
         let mut reasons = Vec::new();
-        let mut faulted = !persist_notes.is_empty();
+        let mut faulted = !fault_notes.is_empty();
         if caps.mode != CollectionMode::Full {
             reasons.extend(plan.ebpf_blockers.iter().cloned());
             reasons.extend(failures.iter().cloned());
@@ -254,7 +253,7 @@ impl Shared {
         }
         reasons.extend(plan.warnings.iter().cloned());
         reasons.extend(caps.degraded_reason.take());
-        reasons.extend(persist_notes.iter().cloned());
+        reasons.extend(fault_notes.iter().cloned());
         caps.degraded_reason = join_reasons(reasons);
         caps.dns_names_available = dns_ok;
         caps.events_lost = caps.events_lost.saturating_add(dropped);
@@ -422,7 +421,7 @@ impl Collector for LinuxNetworkCollector {
             tracing::warn!(%blocker, "eBPF network source not used");
         }
 
-        let (flow_tx, flow_rx) = mpsc::channel(16_384);
+        let (flow_tx, flow_rx) = mpsc::channel(FLOW_CHANNEL_CAPACITY);
         let (flow, failures) = shared.start_flow_source(&plan, &probe, &flow_tx).await;
         drop(flow_tx);
 
@@ -437,7 +436,7 @@ impl Collector for LinuxNetworkCollector {
                 })
                 .collect(),
         ));
-        let (dns_tx, dns_rx) = mpsc::channel(4_096);
+        let (dns_tx, dns_rx) = mpsc::channel(DNS_CHANNEL_CAPACITY);
         let dns_ok = dns.start(dns_tx).await.is_ok();
 
         let (capabilities, faulted) =
@@ -451,10 +450,12 @@ impl Collector for LinuxNetworkCollector {
             engine,
             RunInputs {
                 plan,
+                probe,
                 failures,
                 dns_ok,
-                flow: flow.clone(),
+                flow,
                 flow_rx,
+                dns,
                 dns_rx,
                 stop: stop_rx,
             },
@@ -462,8 +463,6 @@ impl Collector for LinuxNetworkCollector {
         *running = Some(Running {
             stop: stop_tx,
             task,
-            flow,
-            dns,
         });
         Ok(())
     }
@@ -472,10 +471,6 @@ impl Collector for LinuxNetworkCollector {
         let Some(running) = self.0.running.lock().await.take() else {
             return Ok(());
         };
-        if let Some(flow) = &running.flow {
-            let _ = flow.stop().await;
-        }
-        let _ = running.dns.stop().await;
         let _ = running.stop.send(true);
         let _ = running.task.await;
         self.0
@@ -488,14 +483,112 @@ impl Collector for LinuxNetworkCollector {
     }
 }
 
+const FLOW_CHANNEL_CAPACITY: usize = 16_384;
+const DNS_CHANNEL_CAPACITY: usize = 4_096;
+
 struct RunInputs {
     plan: SourcePlan,
+    probe: EnvProbe,
     failures: Vec<String>,
+    /// Whether the DNS observer is running now.
     dns_ok: bool,
     flow: Option<Arc<dyn FlowSource>>,
-    flow_rx: mpsc::Receiver<crate::network::common::FlowEvent>,
-    dns_rx: mpsc::Receiver<crate::network::common::DnsObservation>,
+    flow_rx: mpsc::Receiver<FlowEvent>,
+    dns: Arc<FallbackDnsObserver>,
+    dns_rx: mpsc::Receiver<DnsObservation>,
     stop: watch::Receiver<bool>,
+}
+
+/// The sources' receivers and restart schedules while the loop runs. A
+/// source that stops while running closes its channel; one that never
+/// started is left alone.
+struct Sources {
+    flow_open: bool,
+    dns_open: bool,
+    flow: SourceRecovery,
+    dns: SourceRecovery,
+}
+
+impl Sources {
+    fn new(inputs: &RunInputs) -> Self {
+        Self {
+            flow_open: inputs.flow.is_some(),
+            dns_open: inputs.dns_ok,
+            flow: SourceRecovery::default(),
+            dns: SourceRecovery::default(),
+        }
+    }
+
+    fn flow_stopped(&mut self, now: Instant) {
+        tracing::warn!("network flow source stopped; restarting");
+        self.flow_open = false;
+        self.flow.stopped(now);
+    }
+
+    fn dns_stopped(&mut self, inputs: &mut RunInputs, now: Instant) {
+        tracing::warn!("DNS name source stopped; restarting");
+        self.dns_open = false;
+        inputs.dns_ok = false;
+        self.dns.stopped(now);
+    }
+
+    fn notes(&self, now: Instant) -> impl Iterator<Item = String> + use<'_> {
+        [
+            (&self.flow, "network flow source stopped unexpectedly"),
+            (&self.dns, "DNS name source stopped unexpectedly"),
+        ]
+        .into_iter()
+        .filter(move |(recovery, _)| recovery.is_faulted(now))
+        .map(|(_, note)| note.to_string())
+    }
+
+    async fn restart_due(&mut self, shared: &Shared, inputs: &mut RunInputs, now: Instant) {
+        if self.flow.is_due(now) {
+            if let Some(old) = &inputs.flow {
+                let _ = old.stop().await;
+            }
+            let (tx, rx) = mpsc::channel(FLOW_CHANNEL_CAPACITY);
+            let (flow, failures) = shared
+                .start_flow_source(&inputs.plan, &inputs.probe, &tx)
+                .await;
+            match flow {
+                Some(flow) => {
+                    inputs.flow = Some(flow);
+                    inputs.flow_rx = rx;
+                    inputs.failures = failures;
+                    self.flow_open = true;
+                    self.flow.restarted(now);
+                }
+                None => self.flow.stopped(now),
+            }
+        }
+        if self.dns.is_due(now) {
+            let _ = inputs.dns.stop().await;
+            let (tx, rx) = mpsc::channel(DNS_CHANNEL_CAPACITY);
+            if inputs.dns.start(tx).await.is_ok() {
+                inputs.dns_rx = rx;
+                inputs.dns_ok = true;
+                self.dns_open = true;
+                self.dns.restarted(now);
+            } else {
+                self.dns.stopped(now);
+            }
+        }
+    }
+}
+
+fn record_flow(shared: &Shared, engine: &Mutex<NetworkEngine>, event: FlowEvent) {
+    let app = match shared.resolver.lock() {
+        Ok(mut r) => r.observe(event.key.process, None).clone(),
+        Err(_) => return,
+    };
+    let activity = engine
+        .lock()
+        .ok()
+        .and_then(|mut e| e.record_flow(event, &app));
+    if let Some(activity) = activity {
+        shared.publish_activity(activity);
+    }
 }
 
 /// Completed (or, with `flush_all`, every) rollup row and the identities
@@ -612,7 +705,7 @@ async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInp
     let engine = Mutex::new(engine);
     let mut settings_rx = shared.settings.subscribe();
     let intervals = |s: &NetworkSettings| {
-        let mut live = tokio::time::interval(Duration::from_millis(u64::from(s.live_interval_ms)));
+        let mut live = tokio::time::interval(LiveClock::period(s.live_interval_ms));
         let mut rollup =
             tokio::time::interval(Duration::from_secs(u64::from(s.rollup_interval_secs)));
         live.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -622,8 +715,8 @@ async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInp
     let initial = shared.settings.borrow().clone();
     let (mut live, mut rollup) = intervals(&initial);
     let mut window_ms = initial.live_interval_ms;
-    let mut flow_open = true;
-    let mut dns_open = true;
+    let mut clock = LiveClock::new(Instant::now());
+    let mut sources = Sources::new(&inputs);
     let mut enrichment = EnrichmentWorker::spawn(Arc::clone(&shared.ctx.enricher));
     let mut persister = Persister::new(
         PersistQueue::spawn(Arc::clone(&shared.store), PERSIST_QUEUE_CAPACITY),
@@ -639,24 +732,15 @@ async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInp
                 window_ms = settings.live_interval_ms;
                 if let Ok(mut e) = engine.lock() { e.set_settings(settings); }
             }
-            event = inputs.flow_rx.recv(), if flow_open => match event {
-                Some(event) => {
-                    let app = match shared.resolver.lock() {
-                        Ok(mut r) => r.observe(event.key.process, None).clone(),
-                        Err(_) => continue,
-                    };
-                    let activity = engine.lock().ok().and_then(|mut e| e.record_flow(event, &app));
-                    if let Some(activity) = activity {
-                        shared.publish_activity(activity);
-                    }
-                }
-                None => flow_open = false,
+            event = inputs.flow_rx.recv(), if sources.flow_open => match event {
+                Some(event) => record_flow(&shared, &engine, event),
+                None => sources.flow_stopped(Instant::now()),
             },
-            observation = inputs.dns_rx.recv(), if dns_open => match observation {
+            observation = inputs.dns_rx.recv(), if sources.dns_open => match observation {
                 Some(observation) => {
                     if let Ok(mut e) = engine.lock() { e.record_dns(&observation); }
                 }
-                None => dns_open = false,
+                None => sources.dns_stopped(&mut inputs, Instant::now()),
             },
             Some(batch) = enrichment.recv() => {
                 log_enrichment(&batch, window_ms);
@@ -664,8 +748,17 @@ async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInp
             }
             _ = live.tick() => {
                 let started = Instant::now();
-                let mut persist_notes = persister.notes(started);
-                persist_notes.extend(shared.activity_lag.note(started));
+                sources.restart_due(&shared, &mut inputs, started).await;
+                // What already arrived belongs to the window being closed,
+                // not to the next one.
+                for _ in 0..inputs.flow_rx.len() {
+                    let Ok(event) = inputs.flow_rx.try_recv() else { break };
+                    record_flow(&shared, &engine, event);
+                }
+                let elapsed_window_ms = clock.close(Instant::now());
+                let mut fault_notes = persister.notes(started);
+                fault_notes.extend(shared.activity_lag.note(started));
+                fault_notes.extend(sources.notes(started));
                 let (tick, faulted) = {
                     let Ok(mut e) = engine.lock() else { break };
                     let (caps, faulted) = shared.compose_capabilities(
@@ -674,12 +767,12 @@ async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInp
                         &inputs.failures,
                         inputs.dns_ok,
                         e.dropped_events(),
-                        &persist_notes,
+                        &fault_notes,
                     );
                     e.set_capabilities(caps);
                     e.set_watch_thresholds(shared.ctx.throughput_watch.thresholds());
                     e.sync_enrichment_generation(shared.ctx.enricher.generation());
-                    (e.tick_live(now_unix_ms(), window_ms), faulted)
+                    (e.tick_live(now_unix_ms(), elapsed_window_ms), faulted)
                 };
                 shared.publish_capabilities(tick.view.capabilities.clone(), faulted);
                 if let Ok(mut latest) = shared.latest.lock() { *latest = tick.view; }
@@ -704,6 +797,13 @@ async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInp
             }
         }
     }
+    if let Some(flow) = &inputs.flow {
+        let _ = flow.stop().await;
+    }
+    let _ = inputs.dns.stop().await;
+    // Unblocks a source waiting for room before the final store flush.
+    inputs.flow_rx.close();
+    inputs.dns_rx.close();
     let (rows, identities) = drain_engine(&engine, true);
     persister.finish(rows, identities).await;
 }

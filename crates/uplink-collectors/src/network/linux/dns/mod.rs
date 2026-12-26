@@ -3,6 +3,7 @@
 //! observed answer are labelled `HostSource::None` (or enrichment rDNS).
 
 pub mod capture;
+pub mod matcher;
 pub mod resolved;
 pub mod wire;
 

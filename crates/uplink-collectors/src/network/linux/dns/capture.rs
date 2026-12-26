@@ -1,6 +1,7 @@
-//! Raw port-53 response capture: `AF_PACKET`/`SOCK_DGRAM` socket with a
+//! Raw port-53 capture: `AF_PACKET`/`SOCK_DGRAM` socket with a
 //! classic BPF filter (needs `CAP_NET_RAW`). Fallback when the resolved
-//! monitor is absent. Blind to DNS over TCP, DoT and DoH.
+//! monitor is absent. Queries are read too, so that only replies to them are
+//! believed. Blind to DNS over TCP, DoT and DoH.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::VecDeque;
@@ -14,9 +15,14 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
-use super::wire::{parse_dns_response, udp_dns_payload, DNS_RESPONSE_FILTER};
+use super::matcher::{configured_resolvers, ReplyMatcher};
+use super::wire::{parse_dns_response, udp_dns_packet, DNS_FILTER};
 use crate::error::SourceError;
 use crate::network::common::{DnsObservation, DnsObserver};
+use crate::network::linux::FailureStreak;
+
+/// How often the configured resolvers are re-read.
+const RESOLVER_REFRESH: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub struct RawDnsCapture {
@@ -70,7 +76,7 @@ fn open_socket() -> Result<OwnedFd, SourceError> {
     }
     // SAFETY: `raw` is a valid new descriptor.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let mut filter: Vec<libc::sock_filter> = DNS_RESPONSE_FILTER
+    let mut filter: Vec<libc::sock_filter> = DNS_FILTER
         .iter()
         .map(|&(code, jt, jf, k)| libc::sock_filter { code, jt, jf, k })
         .collect();
@@ -122,6 +128,9 @@ impl DnsObserver for RawDnsCapture {
             .spawn(move || {
                 let mut buf = vec![0u8; 65_536];
                 let mut dedupe = ResponseDeduper::default();
+                let mut read_at = Instant::now();
+                let mut matcher = ReplyMatcher::new(configured_resolvers(), read_at);
+                let mut failures = FailureStreak::default();
                 while !stop.load(Ordering::Relaxed) {
                     // SAFETY: zeroed sockaddr_ll is valid for recvfrom output.
                     let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
@@ -138,24 +147,43 @@ impl DnsObserver for RawDnsCapture {
                         )
                     };
                     if n < 0 {
-                        match io::Error::last_os_error().kind() {
+                        let error = io::Error::last_os_error();
+                        match error.kind() {
                             io::ErrorKind::WouldBlock
                             | io::ErrorKind::TimedOut
                             | io::ErrorKind::Interrupted => continue,
-                            _ => return,
+                            // Returning drops `observations`, which tells the
+                            // collector that this source stopped.
+                            _ => {
+                                if failures.fail() {
+                                    tracing::warn!(%error, "DNS capture stopped");
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(100));
+                                continue;
+                            }
                         }
                     }
-                    // Loopback delivers an outgoing and an incoming copy.
-                    if addr.sll_pkttype == libc::PACKET_OUTGOING {
-                        continue;
-                    }
-                    let Some(payload) = udp_dns_payload(&buf[..n as usize]) else {
+                    failures.clear();
+                    let Some(packet) = udp_dns_packet(&buf[..n as usize]) else {
                         continue;
                     };
-                    if dedupe.is_duplicate(payload, Instant::now()) {
+                    let now = Instant::now();
+                    if now.duration_since(read_at) >= RESOLVER_REFRESH {
+                        read_at = now;
+                        matcher.set_resolvers(configured_resolvers());
+                    }
+                    // Loopback delivers an outgoing and an incoming copy, so
+                    // queries are taken from the first and replies from the
+                    // second.
+                    if addr.sll_pkttype == libc::PACKET_OUTGOING {
+                        matcher.query(&packet, now);
                         continue;
                     }
-                    let Some(answers) = parse_dns_response(payload) else {
+                    if !matcher.accepts(&packet, now) || dedupe.is_duplicate(packet.payload, now) {
+                        continue;
+                    }
+                    let Some(answers) = parse_dns_response(packet.payload) else {
                         continue;
                     };
                     let observation = DnsObservation {

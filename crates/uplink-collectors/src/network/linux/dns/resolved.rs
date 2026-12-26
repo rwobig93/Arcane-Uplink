@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use uplink_proto::query::UnixMs;
 
-use super::wire::{address_rdata, base64_decode, parse_resource_record};
+use super::wire::{address_rdata, base64_decode, clean_name, parse_resource_record};
 use crate::error::SourceError;
 use crate::network::common::{DnsObservation, DnsObserver};
 use crate::network::linux::probe::RESOLVED_MONITOR_SOCKET;
@@ -97,7 +97,7 @@ pub fn parse_monitor_message(text: &str, ts_unix_ms: UnixMs) -> MonitorMessage {
             ttl = Some(ttl.map_or(record_ttl, |t| t.min(record_ttl)));
         }
     }
-    match query {
+    match query.map(|query| clean_name(&query)) {
         Some(query) if !answers.is_empty() => MonitorMessage::Observation(DnsObservation {
             pid: None,
             query,
