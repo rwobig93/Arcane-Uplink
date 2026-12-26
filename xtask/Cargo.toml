@@ -4,6 +4,7 @@ description = "Cross-platform build/test/lint/typecheck/dev/license/checksums en
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [[bin]]

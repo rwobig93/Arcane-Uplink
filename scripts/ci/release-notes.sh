@@ -2,16 +2,15 @@
 # Writes the release notes for $RELEASE_VERSION to <out-file>: the section
 # `cargo xtask version notes` renders with git-cliff (cliff.toml) from the
 # Conventional Commits since the previous v* tag up to CI_COMMIT_SHA (else
-# HEAD), followed by an "Install and verify" block. Used by release-publish.sh,
+# HEAD), followed by "Install" and "Verify" blocks. Used by release-publish.sh,
 # and runnable on its own for a dry run. Needs git-cliff (in the CI image) and
-# full history with tags (GIT_DEPTH: "0"; fetched here in CI).
-#
-# The heading carries the UTC publish date; nothing is written to the repo.
+# full history with tags (GIT_DEPTH: "0"; fetched here in CI). There is no title,
+# date or commit line: the release page shows them. Nothing is written to the repo.
 #
 # Usage: scripts/ci/release-notes.sh <out-file> <dist-dir>
 #        <dist-dir> holds rpm-gpg-fingerprint.txt from release-sign-rpm.sh.
 # Env:   RELEASE_VERSION (X.Y.Z), RELEASE_PROJECT_URL (release page base),
-#        CI_COMMIT_SHA (optional), RELEASE_NOTES_DATE (optional, YYYY-MM-DD).
+#        CI_COMMIT_SHA (optional).
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -29,7 +28,6 @@ ci_require_release_history
 
 release_url="$RELEASE_PROJECT_URL/-/releases/v$version"
 downloads_url="$release_url/downloads"
-date_utc="${RELEASE_NOTES_DATE:-$(date -u +%Y-%m-%d)}"
 
 rpm_key_file="$(ci_rpm_public_key_file)"
 rpm_fingerprint_path="$dist/$(ci_rpm_fingerprint_file)"
@@ -47,33 +45,44 @@ updater_public_key() {
 # change independently of the rest of the notes.
 rpm_install_block() {
 	local rpm="arcane-uplink_${version}_linux_x86_64.rpm"
-	printf '**Fedora / RHEL (rpm)**\n\n'
+	printf '### Fedora / RHEL\n\n'
 	printf 'The rpm is GPG-signed with the Arcane Uplink release key, fingerprint `%s`. Check the key, import it, then let rpm and dnf verify the package:\n\n' "$rpm_fingerprint"
-	printf '```\ncurl -LO %s/%s\ngpg --show-keys %s\nsudo rpm --import %s\nrpm -K %s\nsudo dnf install --setopt=localpkg_gpgcheck=1 ./%s\n```\n\n' \
+	printf '```sh\ncurl -LO %s/%s\ngpg --show-keys %s\nsudo rpm --import %s\nrpm -K %s\nsudo dnf install --setopt=localpkg_gpgcheck=1 ./%s\n```\n\n' \
 		"$downloads_url" "$rpm_key_file" "$rpm_key_file" "$rpm_key_file" "$rpm" "$rpm"
-	printf '`gpg --show-keys` must print the fingerprint above and `rpm -K` must report `digests signatures OK`; stop if either differs. The key is imported once and covers later releases signed with it.\n\n'
+	printf '`gpg --show-keys` must print the fingerprint above and `rpm -K` must report `digests signatures OK`; stop if either differs. The key is imported once and covers later releases signed with it\n\n'
 }
 
 install_block() {
 	local installer="arcane-uplink_${version}_windows_x86_64-setup.exe"
 	local deb="arcane-uplink_${version}_linux_amd64.deb"
 	local appimage="arcane-uplink_${version}_linux_x86_64.AppImage"
-	local public_key
+
+	printf '## Install\n\n'
+	printf '### Windows\n\n'
+	printf 'Run `%s`. The installer is not Authenticode-signed, so Windows SmartScreen may show "Windows protected your PC". Choose **More info**, then **Run anyway**. Check the download against its checksum and minisign signature first (see Verify below)\n\n' "$installer"
+	printf '### Debian / Ubuntu\n\n```sh\nsudo apt install ./%s\n```\n\n' "$deb"
+	rpm_install_block
+	printf '### AppImage\n\n```sh\nchmod +x %s\n./%s\n```\n\n' "$appimage" "$appimage"
+	printf 'The AppImage runs the desktop app only; without an installed agent service it starts in degraded mode\n\n'
+}
+
+verify_block() {
+	local public_key file
 	public_key="$(updater_public_key)"
 	[[ -n "$public_key" ]] || ci_die "could not read the minisign public key from packaging/updater/updater.pub"
 
-	printf '## Install and verify\n\n'
-	printf '**Windows**\n\n'
-	printf 'Run `%s`. The installer is not Authenticode-signed, so Windows SmartScreen may show "Windows protected your PC". Choose **More info**, then **Run anyway**. Check the download against its checksum and minisign signature first (see below).\n\n' "$installer"
-	rpm_install_block
-	printf '**Debian / Ubuntu**\n\n```\nsudo apt install ./%s\n```\n\n' "$deb"
-	printf '**AppImage**\n\n```\nchmod +x %s\n./%s\n```\n\n' "$appimage" "$appimage"
-	printf 'The AppImage runs the desktop app only; without an installed agent service it starts in degraded mode.\n\n'
-	printf '**Verify a download**\n\n'
-	printf 'Every installer and the agent tarball has a `.sha256` checksum and a minisign `.sig`. Assuming `<file>` is the installer you downloaded:\n\n'
-	printf '```\nsha256sum -c <file>.sha256\nbase64 -d <file>.sig > <file>.minisig\nminisign -Vm <file> -x <file>.minisig -P %s\n```\n\n' "$public_key"
-	printf 'The public key is also committed as `packaging/updater/updater.pub`.\n\n'
-	printf 'Downloads: %s\n\n' "$downloads_url"
+	printf '## Verify\n\n'
+	printf 'Every installer, the agent tarball and the SBOM archives have a `.sha256` checksum and a minisign `.sig`. With `<file>` standing for the file you downloaded:\n\n'
+	printf '```sh\nsha256sum -c <file>.sha256\nbase64 -d <file>.sig > <file>.minisig\nminisign -Vm <file> -x <file>.minisig -P %s\n```\n\n' "$public_key"
+	printf 'The public key is also committed as `packaging/updater/updater.pub`\n\n'
+	printf 'Other files attached to this release:\n\n'
+	while IFS= read -r file; do
+		printf -- '- `%s`: CycloneDX JSON lists of the components in each shipped binary\n' "$file"
+	done < <(ci_release_sboms "$version")
+	while IFS= read -r file; do
+		printf -- '- `%s`: source code of a bundled GPL-2.0 PawnIO component\n' "$file"
+	done < <(ci_release_sources)
+	printf '\nDownloads: %s\n\n' "$downloads_url"
 	printf 'User guide: %s/-/blob/v%s/docs/user/README.md\n' "$RELEASE_PROJECT_URL" "$version"
 }
 
@@ -81,10 +90,7 @@ section="$(cargo xtask version notes --version "$version")" || ci_die "cargo xta
 
 mkdir -p "$(dirname "$out")"
 {
-	printf '## Arcane Uplink v%s - %s\n\n' "$version" "$date_utc"
-	if [[ -n "${CI_COMMIT_SHA:-}" ]]; then
-		printf 'Commit: %s\n\n' "$CI_COMMIT_SHA"
-	fi
 	printf '%s\n\n' "$section"
 	install_block
+	verify_block
 } >"$out"

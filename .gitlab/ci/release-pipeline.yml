@@ -20,7 +20,8 @@
 # Release notes: release:manifest (latest.json summary) and release:publish
 # (release page) render them with git-cliff from cliff.toml over
 # <previous v* tag>..$CI_COMMIT_SHA (`cargo xtask version notes`), so both
-# need full history and tags.
+# need full history and tags. Commit descriptions are the notes, so they are
+# written for someone using the app.
 #
 # Clean builds: every job here sets `cache: []` (through .release:job or
 # .build), so no cache an MR pipeline could have written reaches a release.

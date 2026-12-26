@@ -5,7 +5,8 @@
 //! (from the release tag before it); otherwise the commits since the nearest
 //! release tag up to `CI_COMMIT_SHA` (else `HEAD`) are rendered as that
 //! version. Without `--version` the unreleased commits are rendered. The
-//! section heading is left out: the release page adds its own.
+//! release heading is left out (the release page adds its own) and each group
+//! is a `##` section.
 //!
 //! `--summary` prints the short plain-text form `latest.json` carries instead.
 

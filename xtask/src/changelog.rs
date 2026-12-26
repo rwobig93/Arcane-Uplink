@@ -7,6 +7,9 @@
 //! - `cargo xtask version notes` (`version_notes.rs`) renders one release's
 //!   section through [`NotesRange`], [`ReleaseSection`] and [`UpdateSummary`].
 //!
+//! Group headings are `###` under each release in the changelog and `##` in
+//! one release's notes.
+//!
 //! git-cliff gets commit SHAs, never tag names: `<previous tag sha>..<end sha>`,
 //! or the lone `<end sha>` (history up to that commit) for the first release.
 //! Range selection reads git through the [`Revisions`] seam so it is tested
@@ -19,6 +22,9 @@ use anyhow::{bail, Context, Result};
 
 /// The git-cliff release the CI image pins (`docker/ui-build/Dockerfile`).
 pub const GIT_CLIFF_VERSION: &str = "2.14.2";
+
+/// Base of the commit links `cliff.toml` writes.
+const COMMIT_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/-/commit/");
 
 /// Release tags `git describe` may pick as the previous release.
 const RELEASE_TAG_GLOB: &str = "v[0-9]*";
@@ -151,24 +157,32 @@ pub struct ReleaseSection;
 
 impl ReleaseSection {
     /// Shown when the range holds no listed change.
-    pub const EMPTY: &'static str = "No user-facing changes.";
+    pub const EMPTY: &'static str = "Maintenance release with internal improvements";
 
     /// git-cliff's section without its `## [version] - date` heading (the
-    /// release page and the changelog each add their own), trimmed, LF line
-    /// endings, or [`Self::EMPTY`] when nothing is listed.
+    /// release page and the changelog each add their own), group headings
+    /// raised from `###` to `##`, trimmed, LF line endings, or [`Self::EMPTY`]
+    /// when nothing is listed.
     pub fn normalise(raw: &str) -> String {
         let text = raw.replace("\r\n", "\n");
         let text = text.trim();
         let body = match text.split_once('\n') {
-            Some((first, rest)) if first.starts_with("## ") => rest,
-            None if text.starts_with("## ") => "",
+            Some((first, rest)) if first.starts_with("## [") => rest,
+            None if text.starts_with("## [") => "",
             _ => text,
         };
-        let body = body.trim();
-        if body.is_empty() {
+        let lines: Vec<String> = body
+            .trim()
+            .lines()
+            .map(|line| match line.strip_prefix("### ") {
+                Some(group) => format!("## {group}"),
+                None => line.to_string(),
+            })
+            .collect();
+        if lines.is_empty() {
             Self::EMPTY.to_string()
         } else {
-            body.to_string()
+            lines.join("\n")
         }
     }
 }
@@ -190,6 +204,8 @@ impl UpdateSummary {
     pub const MAX_ENTRIES: usize = 5;
     /// A listed change longer than this is cut with "...".
     pub const MAX_ENTRY_CHARS: usize = 120;
+    /// The `cliff.toml` group every breaking commit is listed under.
+    const BREAKING_GROUP: &'static str = "Breaking changes";
 
     pub fn from_section(section: &str, release_url: &str) -> String {
         let entries = Self::entries(section);
@@ -209,44 +225,43 @@ impl UpdateSummary {
         lines.join("\n")
     }
 
-    /// `- *(scope)* [**breaking**] Message` lines per `### Group`; the scope is
-    /// dropped (it names code areas, not something users see).
+    /// `- **Scope:** Message ([sha](url))` lines per `## Group`. The scope
+    /// (it names code areas) and the commit link are dropped.
     fn entries(section: &str) -> Vec<Entry> {
         let mut group = String::new();
         let mut entries = Vec::new();
         for line in section.lines() {
-            if let Some(heading) = line.strip_prefix("### ") {
+            if let Some(heading) = line.strip_prefix("## ") {
                 group = heading.trim().to_string();
                 continue;
             }
-            let Some(mut rest) = line.strip_prefix("- ") else {
+            let Some(rest) = line.strip_prefix("- ") else {
                 continue;
-            };
-            if let Some(after_scope) = rest
-                .strip_prefix("*(")
-                .and_then(|scoped| scoped.split_once(")* "))
-                .map(|(_, after)| after)
-            {
-                rest = after_scope;
-            }
-            let breaking = match rest.strip_prefix("[**breaking**] ") {
-                Some(after) => {
-                    rest = after;
-                    true
-                }
-                None => false,
             };
             entries.push(Entry {
                 group: group.clone(),
-                message: rest.trim().to_string(),
-                breaking,
+                message: Self::plain(rest).to_string(),
+                breaking: group == Self::BREAKING_GROUP,
             });
         }
         entries
     }
 
-    /// "12 features, 3 bug fixes and 1 performance improvement." plus the
-    /// breaking count, groups in section order.
+    /// An entry without its `**Scope:** ` prefix and trailing commit link.
+    fn plain(entry: &str) -> &str {
+        let entry = entry
+            .strip_prefix("**")
+            .and_then(|scoped| scoped.split_once(":** "))
+            .map_or(entry, |(_, message)| message);
+        match entry.rsplit_once(" ([") {
+            Some((message, link)) if link.contains("](") && link.ends_with("))") => message,
+            _ => entry,
+        }
+        .trim()
+    }
+
+    /// "15 new features, 3 fixes and 5 performance improvements.", groups in
+    /// section order.
     fn counts(entries: &[Entry]) -> String {
         let mut groups: Vec<(&str, usize)> = Vec::new();
         for entry in entries {
@@ -265,21 +280,15 @@ impl UpdateSummary {
             None => String::new(),
         };
         sentence.push('.');
-        let breaking = entries.iter().filter(|entry| entry.breaking).count();
-        if breaking > 0 {
-            let noun = if breaking == 1 { "change" } else { "changes" };
-            sentence.push_str(&format!(" Includes {breaking} breaking {noun}."));
-        }
         sentence
     }
 
     fn noun(group: &str, count: usize) -> String {
         let (one, many) = match group {
-            "Features" => ("feature", "features"),
-            "Bug Fixes" => ("bug fix", "bug fixes"),
+            Self::BREAKING_GROUP => ("breaking change", "breaking changes"),
+            "New features" => ("new feature", "new features"),
+            "Fixes" => ("fix", "fixes"),
             "Performance" => ("performance improvement", "performance improvements"),
-            "Refactoring" => ("refactor", "refactors"),
-            "Reverts" => ("revert", "reverts"),
             other => return format!("{} change(s)", other.to_lowercase()),
         };
         let word = if count == 1 { one } else { many };
@@ -310,7 +319,8 @@ impl GitCliff<'_> {
             .arg(self.repo_root)
             .arg("--offline")
             .current_dir(self.repo_root)
-            .env("NO_COLOR", "1");
+            .env("NO_COLOR", "1")
+            .env("RELEASE_NOTES_COMMIT_URL", COMMIT_URL);
         command
     }
 
@@ -538,51 +548,65 @@ mod tests {
 
     #[test]
     fn normalise_drops_the_release_heading_and_trims() {
-        let raw = "\r\n## [0.1.0] - 2026-12-02\r\n\r\n### Features\r\n\r\n- *(app)* Thing\r\n\r\n";
+        let raw = "\r\n## [0.1.0] - 2026-12-02\r\n\r\n### New features\r\n\r\n- Thing\r\n\r\n";
+        assert_eq!(ReleaseSection::normalise(raw), "## New features\n\n- Thing");
         assert_eq!(
-            ReleaseSection::normalise(raw),
-            "### Features\n\n- *(app)* Thing"
+            ReleaseSection::normalise("## [Unreleased]\n\n### Fixes\n\n- Fix"),
+            "## Fixes\n\n- Fix"
         );
+    }
+
+    #[test]
+    fn normalise_raises_every_group_heading() {
         assert_eq!(
-            ReleaseSection::normalise("## [Unreleased]\n\n### Bug Fixes\n\n- Fix"),
-            "### Bug Fixes\n\n- Fix"
+            ReleaseSection::normalise("### Breaking changes\n\n- A\n\n### Fixes\n\n- B"),
+            "## Breaking changes\n\n- A\n\n## Fixes\n\n- B"
         );
+    }
+
+    #[test]
+    fn normalise_keeps_a_body_without_a_release_heading_whole() {
+        let body = "## New features\n\n- Thing";
+        assert_eq!(ReleaseSection::normalise(body), body);
     }
 
     #[test]
     fn normalise_substitutes_a_placeholder_when_nothing_is_listed() {
-        assert_eq!(ReleaseSection::normalise(""), ReleaseSection::EMPTY);
-        assert_eq!(
-            ReleaseSection::normalise("## [0.2.0] - 2027-01-01\n\n"),
-            ReleaseSection::EMPTY
-        );
-        assert_eq!(
-            ReleaseSection::normalise("## [Unreleased]"),
-            ReleaseSection::EMPTY
-        );
+        for raw in ["", "## [0.2.0] - 2027-01-01\n\n", "## [Unreleased]"] {
+            assert_eq!(ReleaseSection::normalise(raw), ReleaseSection::EMPTY);
+        }
     }
 
     #[test]
-    fn summary_lists_a_small_release_without_scopes() {
-        let section = "### Features\n\n- *(app)* Add a widget\n\n### Bug Fixes\n\n- *(net)* [**breaking**] Drop the old route\n  Upgrade: re-add your targets\n- Handle timeouts";
+    fn summary_lists_a_small_release_as_plain_text() {
+        let section = "## Breaking changes\n\n- **Net:** Drop the old route. Re-add your targets ([abc1234](https://x/-/commit/abc1234def))\n\n## New features\n\n- **Log viewer:** Add a filter (by level) ([0123abc](https://x/-/commit/0123abc))\n\n## Fixes\n\n- Handle timeouts ([fedcba9](https://x/-/commit/fedcba9))";
+        let summary = UpdateSummary::from_section(section, "https://x/-/releases/v0.2.0");
         assert_eq!(
-            UpdateSummary::from_section(section, "https://x/-/releases/v0.2.0"),
-            "- Add a widget\n- Drop the old route (breaking)\n- Handle timeouts\nRelease notes: https://x/-/releases/v0.2.0"
+            summary,
+            "- Drop the old route. Re-add your targets (breaking)\n- Add a filter (by level)\n- Handle timeouts\nRelease notes: https://x/-/releases/v0.2.0"
         );
+        assert!(!summary.contains("**") && !summary.contains("]("));
     }
 
     #[test]
     fn summary_counts_a_large_release_per_group() {
-        let mut section = String::from("### Features\n\n");
+        let mut section = String::from("## New features\n\n");
         for index in 0..4 {
-            section.push_str(&format!("- *(app)* Feature {index}\n"));
+            section.push_str(&format!("- **App:** Feature {index}\n"));
         }
-        section.push_str(
-            "\n### Bug Fixes\n\n- Fix one\n\n### Performance\n\n- [**breaking**] Faster\n",
-        );
+        section.push_str("\n## Fixes\n\n- Fix one\n\n## Performance\n\n- Faster\n");
         assert_eq!(
             UpdateSummary::from_section(&section, "U"),
-            "4 features, 1 bug fix and 1 performance improvement. Includes 1 breaking change.\nRelease notes: U"
+            "4 new features, 1 fix and 1 performance improvement.\nRelease notes: U"
+        );
+    }
+
+    #[test]
+    fn summary_counts_breaking_changes_and_plural_nouns() {
+        let section = "## Breaking changes\n\n- A\n- B\n\n## New features\n\n- C\n\n## Fixes\n\n- D\n- E\n\n## Performance\n\n- F\n- G";
+        assert_eq!(
+            UpdateSummary::from_section(section, "U"),
+            "2 breaking changes, 1 new feature, 2 fixes and 2 performance improvements.\nRelease notes: U"
         );
     }
 
@@ -597,7 +621,7 @@ mod tests {
     #[test]
     fn summary_truncates_long_entries() {
         let long = "x".repeat(200);
-        let summary = UpdateSummary::from_section(&format!("### Features\n\n- {long}"), "U");
+        let summary = UpdateSummary::from_section(&format!("## New features\n\n- {long}"), "U");
         let first = summary.lines().next().unwrap();
         assert_eq!(first.chars().count(), 2 + UpdateSummary::MAX_ENTRY_CHARS);
         assert!(first.ends_with("..."));
