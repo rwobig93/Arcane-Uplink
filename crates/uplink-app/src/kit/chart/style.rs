@@ -1,10 +1,13 @@
+use std::cell::Cell;
 use std::time::Duration;
 
 use iced::Color;
 
 use super::data::Series;
+use crate::kit::oklab::{self, Oklch};
 use crate::motion::{Animate, Animated, Easing, MotionClock};
 use crate::theme::color::{lerp_color, with_alpha};
+use crate::theme::glass::contrast_ratio;
 use crate::theme::Palette;
 
 /// Colours a chart-family canvas needs, resolved from the live palette each frame so theme
@@ -23,6 +26,130 @@ pub struct ChartColors {
     pub series: [Color; 6],
     extended: [Color; EXTENDED_LEN],
     tones: [Color; 7],
+}
+
+/// Smallest OKLab distance between any two of the [`RoleColors`].
+const MIN_ROLE_DISTANCE: f32 = 0.12;
+/// Smallest OKLab distance of a generated series colour from the role colours.
+const MIN_EXTENDED_DISTANCE: f32 = 0.08;
+/// Smallest contrast of a moved role colour against the raised surface.
+const MIN_ROLE_CONTRAST: f32 = 3.0;
+
+/// The six theme roles that colour series and categories, pushed apart where a theme makes two
+/// of them look alike.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoleColors {
+    pub accent: Color,
+    pub accent2: Color,
+    pub success: Color,
+    pub warning: Color,
+    pub danger: Color,
+    pub info: Color,
+}
+
+impl RoleColors {
+    /// The distinct colours for `p`; the last palette's answer is kept, so repeated calls while
+    /// drawing do not search again.
+    pub fn of(p: &Palette) -> Self {
+        thread_local! {
+            static LAST: Cell<Option<(RoleColors, Color, RoleColors)>> = const { Cell::new(None) };
+        }
+        let roles = Self {
+            accent: p.accent,
+            accent2: p.accent2,
+            success: p.success,
+            warning: p.warning,
+            danger: p.danger,
+            info: p.info,
+        };
+        match LAST.get() {
+            Some((from, surface, to)) if from == roles && surface == p.raised => to,
+            _ => {
+                let to = roles.separated(p.raised);
+                LAST.set(Some((roles, p.raised, to)));
+                to
+            }
+        }
+    }
+
+    /// Series order.
+    pub fn series(self) -> [Color; 6] {
+        [
+            self.accent,
+            self.accent2,
+            self.success,
+            self.warning,
+            self.danger,
+            self.info,
+        ]
+    }
+
+    /// Keeps every role that is already distinct from those ahead of it in precedence (accent,
+    /// danger, warning, info, accent2, success) and moves the others.
+    fn separated(mut self, surface: Color) -> Self {
+        let slots = [
+            &mut self.accent,
+            &mut self.danger,
+            &mut self.warning,
+            &mut self.info,
+            &mut self.accent2,
+            &mut self.success,
+        ];
+        let mut taken: Vec<Color> = Vec::with_capacity(slots.len());
+        let mut close = Vec::new();
+        for (index, slot) in slots.iter().enumerate() {
+            if nearest(**slot, &taken) >= MIN_ROLE_DISTANCE {
+                taken.push(**slot);
+            } else {
+                close.push(index);
+            }
+        }
+        for index in close {
+            let moved = moved_apart(*slots[index], &taken, surface);
+            *slots[index] = moved;
+            taken.push(moved);
+        }
+        self
+    }
+}
+
+fn nearest(color: Color, others: &[Color]) -> f32 {
+    others
+        .iter()
+        .map(|&other| oklab::distance(color, other))
+        .fold(f32::INFINITY, f32::min)
+}
+
+/// The first colour near `color` that stands apart from `taken` and reads on `surface`: hue is
+/// turned first, then lightness changed, then a greyish colour given more chroma. Without one,
+/// the candidate furthest from `taken`.
+fn moved_apart(color: Color, taken: &[Color], surface: Color) -> Color {
+    const LIGHTNESS_STEPS: [f32; 11] = [0.0, -0.1, 0.1, -0.2, 0.2, -0.3, 0.3, -0.4, 0.4, -0.5, 0.5];
+    let base = Oklch::from_color(color);
+    let mut best = (color, 0.0);
+    for chroma in [base.c, base.c.max(0.14)] {
+        for lighten in LIGHTNESS_STEPS {
+            for turn in 0..=12 {
+                for side in [1.0, -1.0] {
+                    let candidate = Oklch {
+                        l: (base.l + lighten).clamp(0.0, 1.0),
+                        c: chroma,
+                        h: base.h + side * (turn as f32 * 15.0_f32).to_radians(),
+                    }
+                    .to_color();
+                    let apart = nearest(candidate, taken);
+                    let reads = contrast_ratio(candidate, surface) >= MIN_ROLE_CONTRAST;
+                    if apart >= MIN_ROLE_DISTANCE && reads {
+                        return candidate;
+                    }
+                    if reads && apart > best.1 {
+                        best = (candidate, apart);
+                    }
+                }
+            }
+        }
+    }
+    best.0
 }
 
 /// Colours generated beyond the six theme slots before the sequence wraps.
@@ -69,21 +196,29 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> Color {
     Color::from_rgb(r + m, g + m, b + m)
 }
 
-/// Hue-rotated colours derived from the accent.
-fn extended_palette(accent: Color) -> [Color; EXTENDED_LEN] {
+/// Hue-rotated colours derived from the accent, passing over any that would look like one of the
+/// role colours ahead of them.
+fn extended_palette(accent: Color, roles: [Color; 6]) -> [Color; EXTENDED_LEN] {
     let (hue, sat, _) = rgb_to_hsl(accent);
     let sat = sat.clamp(0.55, 0.85);
-    std::array::from_fn(|i| {
-        hsl_to_rgb(
-            hue + HUE_STEP * i as f32,
+    let mut step = 0;
+    std::array::from_fn(|_| loop {
+        let color = hsl_to_rgb(
+            hue + HUE_STEP * step as f32,
             sat,
-            LIGHTNESS[i % LIGHTNESS.len()],
-        )
+            LIGHTNESS[step % LIGHTNESS.len()],
+        );
+        step += 1;
+        // The bound ends the search for a theme whose roles crowd the whole sequence.
+        if nearest(color, &roles) >= MIN_EXTENDED_DISTANCE || step >= 4 * EXTENDED_LEN {
+            break color;
+        }
     })
 }
 
 impl ChartColors {
     pub fn from_palette(p: &Palette) -> Self {
+        let series = RoleColors::of(p).series();
         Self {
             grid: with_alpha(p.text_muted, 0.18),
             axis_text: p.text_secondary,
@@ -94,8 +229,8 @@ impl ChartColors {
             brush: with_alpha(p.accent, 0.18),
             track: with_alpha(p.text_muted, 0.22),
             muted: p.text_muted,
-            series: [p.accent, p.accent2, p.success, p.warning, p.danger, p.info],
-            extended: extended_palette(p.accent),
+            series,
+            extended: extended_palette(p.accent, series),
             tones: Tone::ALL.map(|tone| tone.color(p)),
         }
     }
@@ -252,6 +387,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+    use crate::theme::registry::ThemeRegistry;
 
     #[test]
     fn series_palette_stays_distinct_up_to_32_series() {
@@ -272,12 +408,60 @@ mod tests {
     fn theme_slots_come_first_and_wrapped_rounds_shift_tone() {
         let p = Palette::default();
         let colors = ChartColors::from_palette(&p);
+        let roles = RoleColors::of(&p);
+        for (index, role) in roles.series().into_iter().enumerate() {
+            assert_eq!(colors.series_color(index), role);
+        }
         assert_eq!(colors.series_color(0), p.accent);
-        assert_eq!(colors.series_color(5), p.info);
+        assert_eq!(colors.series_color(4), p.danger);
+        assert_ne!(colors.series_color(5), p.info, "too close to the accent");
         assert_ne!(
             colors.series_color(6),
             colors.series_color(6 + EXTENDED_LEN)
         );
+    }
+
+    fn assert_apart(colors: [Color; 6], theme: &str) {
+        for (i, &a) in colors.iter().enumerate() {
+            let d = nearest(a, &colors[i + 1..]);
+            assert!(d >= MIN_ROLE_DISTANCE, "{theme}: {d} from slot {i}");
+        }
+    }
+
+    #[test]
+    fn every_builtin_theme_has_six_distinct_readable_role_colours() {
+        for theme in ThemeRegistry::builtin().all() {
+            let p = theme.palette;
+            let colors = RoleColors::of(&p);
+            assert_apart(colors.series(), &theme.id);
+            for color in colors.series() {
+                let ratio = contrast_ratio(color, with_alpha(p.raised, 1.0));
+                assert!(ratio >= MIN_ROLE_CONTRAST, "{}: {ratio}", theme.id);
+            }
+            assert_eq!(colors.accent, p.accent, "{}", theme.id);
+            if oklab::distance(p.accent, p.danger) >= MIN_ROLE_DISTANCE {
+                assert_eq!(colors.danger, p.danger, "{}", theme.id);
+            }
+        }
+    }
+
+    #[test]
+    fn equal_roles_still_give_six_colours() {
+        for role in [Color::WHITE, Color::from_rgb8(63, 208, 255)] {
+            let p = Palette {
+                accent: role,
+                accent2: role,
+                success: role,
+                warning: role,
+                danger: role,
+                info: role,
+                ..Palette::default()
+            };
+            let colors = RoleColors::of(&p);
+            assert_eq!(colors.accent, role);
+            assert_apart(colors.series(), "equal roles");
+            assert_eq!(colors, RoleColors::of(&p), "deterministic");
+        }
     }
 
     #[test]

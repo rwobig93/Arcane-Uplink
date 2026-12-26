@@ -33,7 +33,7 @@ pub use decimate::{point_count_from_pixel_width, Decimator, PointCountOptions, S
 pub use easing::{is_moving, EasedPoints};
 pub use hover::{in_window, nearest_index, tooltip_origin};
 pub use program::Chart;
-pub use style::{AnimatedTone, ChartColors, Tone};
+pub use style::{AnimatedTone, ChartColors, RoleColors, Tone};
 pub use sync::{ChartId, HoverSync};
 pub use ticks::{NiceScale, TimeAxis, TimeTick};
 

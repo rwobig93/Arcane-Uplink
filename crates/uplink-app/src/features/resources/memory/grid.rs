@@ -4,6 +4,7 @@ use iced::Color;
 use uplink_proto::resources::MemoryCategory;
 
 use super::model::Model;
+use crate::kit::chart::RoleColors;
 use crate::kit::memory_grid::Slice;
 use crate::theme::color::with_alpha;
 use crate::theme::Palette;
@@ -30,12 +31,12 @@ const CONTRIBUTORS: usize = 3;
 
 pub fn color_of(category: MemoryCategory) -> fn(&Palette) -> Color {
     match category {
-        MemoryCategory::Kernel => |p| p.danger,
-        MemoryCategory::System => |p| p.warning,
-        MemoryCategory::Services => |p| p.info,
-        MemoryCategory::Apps => |p| p.accent,
-        MemoryCategory::SharedUnaccounted => |p| p.accent2,
-        MemoryCategory::CacheStandby => |p| p.success,
+        MemoryCategory::Kernel => |p| RoleColors::of(p).danger,
+        MemoryCategory::System => |p| RoleColors::of(p).warning,
+        MemoryCategory::Services => |p| RoleColors::of(p).info,
+        MemoryCategory::Apps => |p| RoleColors::of(p).accent,
+        MemoryCategory::SharedUnaccounted => |p| RoleColors::of(p).accent2,
+        MemoryCategory::CacheStandby => |p| RoleColors::of(p).success,
         MemoryCategory::Free => |p| with_alpha(p.text_muted, 0.4),
     }
 }
@@ -68,10 +69,14 @@ pub fn slices(model: &Model) -> Vec<Slice> {
 
 #[cfg(test)]
 mod tests {
+    use iced::Size;
     use uplink_proto::resources::{MemoryBreakdown, ProcessStats};
 
     use super::super::model::{build, tests::process};
     use super::*;
+    use crate::kit::memory_grid::{well_color, Layout};
+    use crate::theme::glass::{composite, contrast_ratio};
+    use crate::theme::registry::ThemeRegistry;
 
     fn app(pid: u32, name: &str, bytes: u64) -> ProcessStats {
         process(pid, name, bytes)
@@ -117,6 +122,29 @@ mod tests {
         let free = slices.iter().find(|s| s.label == "Free").unwrap();
         assert_eq!(free.processes, None);
         assert!(free.top.is_empty());
+    }
+
+    #[test]
+    fn edge_squares_show_in_every_builtin_theme_and_free_is_faintest() {
+        let layout = Layout::fit(Size::new(900.0, 150.0));
+        let edge = layout.falloff(layout.len() - 1);
+        for theme in ThemeRegistry::builtin().all() {
+            let p = theme.palette;
+            let base = with_alpha(p.base, 1.0);
+            let faded = |color: Color| with_alpha(color, color.a * edge);
+            let well = composite(faded(well_color(&p)), base);
+            let ratios: Vec<f32> = ORDER
+                .iter()
+                .map(|&c| contrast_ratio(composite(faded(color_of(c)(&p)), well), base))
+                .collect();
+            let free = ratios[ORDER.len() - 1];
+            assert!(free >= 1.5, "{}: {ratios:?}", theme.id);
+            assert!(
+                ratios[..ORDER.len() - 1].iter().all(|&r| r > free),
+                "{}: {ratios:?}",
+                theme.id
+            );
+        }
     }
 
     #[test]
