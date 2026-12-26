@@ -21,6 +21,7 @@ Commands:
                --digest <SHA256>)
   act-helper   Linux: perform one entity action for the agent (root; run only
                by arcane-uplink-act.socket, connection on stdin)
+  version      Print the version (the Windows installer checks it)
   help         Show this help
 
 Options (console/service):
@@ -83,6 +84,7 @@ pub enum CliCommand {
     ElevatedScan(Vec<String>),
     /// Linux root action helper (`arcane-uplink-act@.service`).
     ActHelper,
+    Version,
     Help,
 }
 
@@ -172,6 +174,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Stri
         Some("elevated-scan") => Ok(CliCommand::ElevatedScan(args.collect())),
         Some("act-helper") => match args.next() {
             None => Ok(CliCommand::ActHelper),
+            Some(other) => Err(format!("unknown option '{other}'")),
+        },
+        Some("version") => match args.next() {
+            None => Ok(CliCommand::Version),
             Some(other) => Err(format!("unknown option '{other}'")),
         },
         Some("help") | Some("-h") => Ok(CliCommand::Help),
@@ -325,6 +331,12 @@ mod tests {
             "abc"
         ]))
         .is_err());
+    }
+
+    #[test]
+    fn version_takes_no_arguments() {
+        assert_eq!(parse(args(&["version"])).unwrap(), CliCommand::Version);
+        assert!(parse(args(&["version", "--x"])).is_err());
     }
 
     #[test]
