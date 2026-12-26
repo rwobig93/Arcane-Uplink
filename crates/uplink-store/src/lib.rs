@@ -17,6 +17,7 @@ pub mod config;
 mod error;
 pub mod lttb;
 pub mod query;
+pub mod recovery;
 pub mod repos;
 pub mod retention;
 pub mod rollup;

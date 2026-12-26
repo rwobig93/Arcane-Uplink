@@ -48,7 +48,7 @@ Controls how long the service keeps data. Shorter periods save disk space.
 | Detailed readings kept for (hours) | Every reading as it was taken |
 | Minute history kept for (days) | One summary per minute (default 14, 1 to 365). Settings you saved earlier keep their value |
 | Hourly history kept for (days) | One summary per hour |
-| Event log kept for (days) | How long events, alert history and reachability incidents are listed |
+| Event log kept for (days) | How long events, alert history, software changes, reliability records and reachability incidents are listed. Active alerts and the latest change of each app are always kept, and the record of actions Arcane Uplink took is kept for at least a year |
 | Route change history kept for (days) | How long route changes and the paths before them are listed |
 | Reachability probe details kept for (days) | How long each probe run and its hop-by-hop results are kept (default 30, 1 to 365). Charts and the path view cannot show anything older. Incident reports for incidents older than this leave out the hop table |
 | Network connection history kept for (days) | How far back the Network map timeline can be scrolled (default 14, 1 to 90). Older connection records are deleted, and also go first among the per-connection data if the database size limit is reached |

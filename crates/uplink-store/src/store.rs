@@ -5,6 +5,7 @@ use crate::compact::{CompactOutcome, CompactPhase, Compactor};
 use crate::config::StoreConfig;
 use crate::error::StoreError;
 use crate::pool::ReaderPool;
+use crate::recovery::DamagedCopy;
 use crate::repos::alerts::AlertsRepo;
 use crate::repos::app_identity::AppIdentityRepo;
 use crate::repos::device_baseline::DeviceBaselineRepo;
@@ -85,6 +86,31 @@ impl Store {
         .await
         .map_err(|err| StoreError::Io(std::io::Error::other(err)))?;
         Ok((Self::start(config, conn)?, outcome))
+    }
+
+    /// [`Self::open_with_compaction`], starting with a new database when the
+    /// existing one is damaged. The damaged files are kept under another
+    /// name, see [`DamagedCopy`]; any other error leaves them as they are.
+    pub async fn open_or_recover(
+        config: StoreConfig,
+        compactor: &Compactor,
+    ) -> Result<(Self, Result<CompactOutcome, StoreError>), StoreError> {
+        let mut damage = None;
+        // Twice, so one bad read does not cost the user their data.
+        for _ in 0..2 {
+            match Self::open_with_compaction(config.clone(), compactor).await {
+                Err(err) if err.is_corruption() => {
+                    tracing::error!(%err, path = %config.db_path.display(), "the database is damaged");
+                    damage = Some(err);
+                }
+                other => return other,
+            }
+        }
+        if let Some(damage) = damage {
+            let copy = DamagedCopy::set_aside(&config.db_path, &damage, uplink_core::time::now())?;
+            tracing::error!(kept_as = %copy.path.display(), "starting with a new database");
+        }
+        Self::open_with_compaction(config, compactor).await
     }
 
     fn start(config: StoreConfig, conn: rusqlite::Connection) -> Result<Self, StoreError> {

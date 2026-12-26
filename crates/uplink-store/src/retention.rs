@@ -9,12 +9,17 @@
 //! queued and ingest writes queued behind a pass wait for one chunk rather
 //! than the whole pass.
 
+mod history;
+
+pub use history::{HistoryPruneStats, HistoryRetention};
+
 use std::path::Path;
 use std::time::{Duration as StdDuration, Instant};
 
 use rusqlite::{named_params, Connection, OptionalExtension, ToSql, Transaction};
 use uplink_core::time::Timestamp;
 
+use self::history::HistoryTable;
 use crate::error::StoreError;
 use crate::timeutil::to_unix_ms;
 use crate::writer::StoreWriter;
@@ -90,23 +95,35 @@ type StatSlot = fn(&mut RetentionStats) -> &mut i64;
 /// foreign key cascade), then `rollup_1m`, then `network_flows_1m`, and
 /// `rollup_1h` last since it is the most compact representation of the oldest
 /// history. Each per-app usage table follows the system table of the same
-/// granularity (the 1 hour one before `rollup_1h`).
-const SIZE_CAP_TRIM_ORDER: [(TimedTable, StatSlot); 8] = [
-    (SAMPLES_RAW, |s| &mut s.size_cap_samples_raw_trimmed),
-    (PROCESS_USAGE_10S, |s| {
+/// granularity (the 1 hour one before `rollup_1h`). Alerts, install events
+/// and reliability records are small and bounded by [`HistoryRetention`], so
+/// they go after the detailed tables. The action audit log is never trimmed.
+const SIZE_CAP_TRIM_ORDER: [CapTable; 11] = [
+    CapTable::Timed(SAMPLES_RAW, |s| &mut s.size_cap_samples_raw_trimmed),
+    CapTable::Timed(PROCESS_USAGE_10S, |s| {
         &mut s.size_cap_process_usage_10s_trimmed
     }),
-    (PROBE_RUNS, |s| &mut s.size_cap_probe_runs_trimmed),
-    (ROLLUP_1M, |s| &mut s.size_cap_rollup_1m_trimmed),
-    (PROCESS_USAGE_1M, |s| {
+    CapTable::Timed(PROBE_RUNS, |s| &mut s.size_cap_probe_runs_trimmed),
+    CapTable::Timed(ROLLUP_1M, |s| &mut s.size_cap_rollup_1m_trimmed),
+    CapTable::Timed(PROCESS_USAGE_1M, |s| {
         &mut s.size_cap_process_usage_1m_trimmed
     }),
-    (NETWORK_FLOWS_1M, |s| &mut s.size_cap_network_flows_trimmed),
-    (PROCESS_USAGE_1H, |s| {
+    CapTable::Timed(NETWORK_FLOWS_1M, |s| &mut s.size_cap_network_flows_trimmed),
+    CapTable::History(history::RELIABILITY),
+    CapTable::History(history::INSTALLS),
+    CapTable::History(history::ALERTS),
+    CapTable::Timed(PROCESS_USAGE_1H, |s| {
         &mut s.size_cap_process_usage_1h_trimmed
     }),
-    (ROLLUP_1H, |s| &mut s.size_cap_rollup_1h_trimmed),
+    CapTable::Timed(ROLLUP_1H, |s| &mut s.size_cap_rollup_1h_trimmed),
 ];
+
+/// A table the size cap trims.
+#[derive(Clone, Copy)]
+enum CapTable {
+    Timed(TimedTable, StatSlot),
+    History(HistoryTable),
+}
 
 /// Rows one retention or size cap write deletes, give or take a time step.
 const CHUNK_ROWS: usize = 10_000;
@@ -140,6 +157,8 @@ pub struct RetentionStats {
     pub size_cap_process_usage_10s_trimmed: i64,
     pub size_cap_process_usage_1m_trimmed: i64,
     pub size_cap_process_usage_1h_trimmed: i64,
+    /// Finished alerts, install events and reliability records.
+    pub size_cap_history_trimmed: i64,
     /// `series_metadata` rows deleted because no sample or rollup row
     /// referenced them any more.
     pub orphan_series_pruned: i64,
@@ -234,7 +253,8 @@ impl RetentionJob {
         }
 
         let deadline = Instant::now() + self.pass_budget;
-        self.trim_to_size_cap(writer, &mut stats, deadline).await?;
+        self.trim_to_size_cap(writer, &mut stats, now, deadline)
+            .await?;
         stats.orphan_series_pruned = self.prune_orphan_series(writer, now).await?;
         stats.orphan_process_apps_pruned = self.prune_orphan_process_apps(writer, now).await?;
         stats.pages_reclaimed = self.reclaim_until(writer, deadline).await?;
@@ -334,7 +354,8 @@ impl RetentionJob {
         stats: &mut RetentionStats,
     ) -> Result<(), StoreError> {
         let deadline = Instant::now() + self.pass_budget;
-        self.trim_to_size_cap(writer, stats, deadline).await?;
+        self.trim_to_size_cap(writer, stats, uplink_core::time::now(), deadline)
+            .await?;
         stats.pages_reclaimed += self.reclaim_until(writer, deadline).await?;
         writer.checkpoint().await
     }
@@ -343,11 +364,16 @@ impl RetentionJob {
         &self,
         writer: &StoreWriter,
         stats: &mut RetentionStats,
+        now: Timestamp,
         deadline: Instant,
     ) -> Result<(), StoreError> {
         let cap = self.max_db_size_bytes;
-        for (table, slot) in SIZE_CAP_TRIM_ORDER {
-            let mut step_ms = table.step_ms;
+        let now_ms = to_unix_ms(now);
+        for table in SIZE_CAP_TRIM_ORDER {
+            let mut step_ms = match table {
+                CapTable::Timed(timed, _) => timed.step_ms,
+                CapTable::History(_) => 0,
+            };
             loop {
                 if Instant::now() >= deadline {
                     return Ok(());
@@ -357,7 +383,11 @@ impl RetentionJob {
                         if live_bytes(tx)? <= cap {
                             return Ok(CapChunk::UnderCap);
                         }
-                        Ok(match table.trim_oldest_step(tx, step_ms)? {
+                        let trimmed = match table {
+                            CapTable::Timed(timed, _) => timed.trim_oldest_step(tx, step_ms)?,
+                            CapTable::History(history) => history.trim_oldest(tx, now_ms)?,
+                        };
+                        Ok(match trimmed {
                             None => CapChunk::Exhausted,
                             Some(rows) => CapChunk::Trimmed {
                                 rows,
@@ -370,11 +400,16 @@ impl RetentionJob {
                     CapChunk::UnderCap => return Ok(()),
                     CapChunk::Exhausted => break,
                     CapChunk::Trimmed { rows, live_after } => {
-                        *slot(stats) += rows as i64;
+                        match table {
+                            CapTable::Timed(timed, slot) => {
+                                *slot(stats) += rows as i64;
+                                step_ms = next_trim_step(timed, step_ms, rows, self.chunk_rows);
+                            }
+                            CapTable::History(_) => stats.size_cap_history_trimmed += rows as i64,
+                        }
                         if live_after <= cap {
                             return Ok(());
                         }
-                        step_ms = next_trim_step(table, step_ms, rows, self.chunk_rows);
                     }
                 }
             }
@@ -1676,7 +1711,10 @@ mod tests {
     #[test]
     fn every_retention_and_size_cap_statement_searches_a_key() {
         let conn = crate::schema::open_writer_connection(Path::new(":memory:")).expect("migrate");
-        for (table, _) in SIZE_CAP_TRIM_ORDER {
+        for table in SIZE_CAP_TRIM_ORDER {
+            let CapTable::Timed(table, _) = table else {
+                continue;
+            };
             let mut statements = vec![table.oldest_sql(), table.boundary_sql(), table.delete_sql()];
             statements.extend(table.next_partition_sql());
             for sql in statements {

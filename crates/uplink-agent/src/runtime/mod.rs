@@ -17,6 +17,7 @@ pub mod pillars;
 pub mod read_source;
 pub mod reports;
 pub mod settings;
+mod store_recovery;
 mod supervision;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -70,6 +71,7 @@ use persistence::{
 };
 use pillars::{PillarRegistrar, PillarStores};
 use settings::StoreSettingsStore;
+use store_recovery::StoreRecovery;
 use supervision::TaskSupervisor;
 
 pub struct Runtime {
@@ -92,7 +94,7 @@ impl Runtime {
         config: RuntimeConfig,
         secrets: Arc<dyn SecretStore>,
     ) -> anyhow::Result<Self> {
-        let (store, startup_compaction) = Store::open_with_compaction(
+        let (store, startup_compaction) = Store::open_or_recover(
             config.store.clone(),
             &Compactor::startup(compaction::system_free_space()),
         )
@@ -160,6 +162,7 @@ impl Runtime {
             .await;
         let (fan_in, alerts) = AlertFanIn::new(hub.clone(), mode, self.config.alert_queue_capacity);
         let fan_in = fan_in.with_events(events.clone());
+        let watched_settings = hub.watch_targets(self.settings.clone());
         let https = HttpClients::system();
         let geoip = GeoIpProvisioner::production(
             self.config.geoip_dir.clone(),
@@ -172,6 +175,16 @@ impl Runtime {
                 .context("wiring the updater")?,
         )
         .await;
+        let mut builder = builder;
+        if let Some(recovery) = StoreRecovery::find(&self.store) {
+            let now = uplink_core::time::now();
+            recovery
+                .report(&self.settings, &events, uplink_core::time::now_unix_ms())
+                .await;
+            if let Some(health) = recovery.health_collector(mode, now) {
+                builder = builder.collector(health);
+            }
+        }
         let builder = builder
             .privilege_mode(mode)
             .collector(https.health_collector(mode))
@@ -193,7 +206,7 @@ impl Runtime {
         let ctx = PillarBuildContext {
             privilege_mode: mode,
             alerts,
-            settings: self.settings.clone(),
+            settings: watched_settings,
             enricher: Arc::clone(&self.enrichment) as Arc<dyn Enricher>,
             throughput_watch: events_hub.throughput_watch().handle(),
         };

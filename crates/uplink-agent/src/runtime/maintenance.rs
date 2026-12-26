@@ -33,6 +33,7 @@ const SIZE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum Job {
     Rollup,
     Reachability,
+    History,
     Retention,
     Events,
     PathHistory,
@@ -44,6 +45,7 @@ impl Job {
         match self {
             Self::Rollup => "rollup",
             Self::Reachability => "reachability retention",
+            Self::History => "history retention",
             Self::Retention => "store retention",
             Self::Events => "event retention",
             Self::PathHistory => "route history retention",
@@ -363,8 +365,8 @@ async fn retention_pass(
 ) {
     let job = storage.retention_job(store.config());
     let events = storage.events_retention();
-    // Runs first so the job's vacuum, checkpoint and size cap see the freed
-    // pages.
+    // These two run first so the job's vacuum, checkpoint and size cap see the
+    // freed pages.
     health
         .track(
             Job::Reachability,
@@ -372,6 +374,15 @@ async fn retention_pass(
             storage
                 .reachability_retention()
                 .run_once(&store.probes(), uplink_core::time::now()),
+        )
+        .await;
+    health
+        .track(
+            Job::History,
+            interval,
+            storage
+                .history_retention()
+                .run_once(store.writer(), uplink_core::time::now()),
         )
         .await;
     health

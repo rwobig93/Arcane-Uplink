@@ -4,6 +4,7 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use rusqlite::config::DbConfig;
 use rusqlite::Connection;
 use rusqlite_migration::{Migrations, M};
 
@@ -105,6 +106,9 @@ pub(crate) const WRITER_CACHE_SIZE_KIB: i64 = -8 * 1024;
 /// local disk, so this is a non-issue in practice.
 pub(crate) fn open_writer_connection(db_path: &std::path::Path) -> Result<Connection, StoreError> {
     let mut conn = Connection::open(db_path)?;
+    // A database that fails to open is left exactly as it was found; without
+    // this, closing it would write its log back and delete the log.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     apply_common_pragmas(&conn)?;
     ensure_schema_not_newer(&conn)?;
     use_incremental_vacuum_if_new(&conn)?;
@@ -113,6 +117,7 @@ pub(crate) fn open_writer_connection(db_path: &std::path::Path) -> Result<Connec
     conn.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT_PAGES)?;
     conn.pragma_update(None, "cache_size", WRITER_CACHE_SIZE_KIB)?;
     migrations().to_latest(&mut conn)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     Ok(conn)
 }
 

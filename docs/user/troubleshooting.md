@@ -63,6 +63,23 @@ Cause: the service's data was already upgraded by a newer version, and an older 
 
 Fix: install the newer version again. To start over with no history instead, stop the service, move the service data folder (see [Where files are](#where-files-are)) somewhere else, and start the service.
 
+## Settings and history are gone after a restart
+
+Cause: the service's database was damaged, for example by a power cut or a failing disk, so the service set it aside and started with a new one. The Events page shows "Arcane Uplink started with a new database", and the service status mentions it for a day. Alert rules, channels, targets and other service settings were in the old database too, so they start over.
+
+The old database is not deleted. It is in the service data folder (see [Where files are](#where-files-are)) under a name with the date and time in UTC, for example `store.damaged-20261226-013005.db`. Files with the same name plus `-wal`, `-shm` or `-journal` belong to it, so keep them together.
+
+Fix:
+
+- Set up your rules, channels and targets again
+- Check the disk for errors, above all if this happens more than once
+- To try to get data back, copy the damaged files to another folder and use a SQLite recovery tool on the copy
+- Delete the damaged files when you no longer need them. The service never deletes them itself
+
+The service keeps at most three damaged databases. If the database is damaged again after that, the service stops, and its log says how many are kept. Check the disk, move the files with `damaged` in their name somewhere else, and start the service again.
+
+A database that is locked, not readable by the service, on a full disk or written by a newer version is never set aside.
+
 ## A setting will not save and mentions administrator
 
 Cause: some changes need elevation (see [Privacy and permissions](privacy-and-permissions.md#what-needs-administrator-rights)).
@@ -134,7 +151,7 @@ See [Updates](updates.md).
 
 ## An in-app update does not install on Linux
 
-On Ubuntu 22.04 the polkit version ignores the rule that lets the service start the update helper, so the install is refused and the app shows the reason. Download the new package from the release page and install it yourself. AppImage and tarball installs only notify you about new versions.
+On Ubuntu 22.04 the polkit version ignores the rule that lets the service start the update helper, so the install is refused and the app says "This system does not let the service install updates". Choose **Open release page** in the sidebar, download the new package and install it yourself. AppImage and tarball installs only notify you about new versions.
 
 ## CPU temperature is missing or constant on Windows
 

@@ -14,8 +14,8 @@ use uplink_collectors::service::{settings_key, SettingsStore};
 use uplink_core::collector::PrivilegeMode;
 use uplink_proto::agent::{StorageSettings, PILLAR};
 use uplink_store::retention::{
-    EventsRetention, NetworkHistoryRetention, PathHistoryRetention, ReachabilityRetention,
-    RetentionJob,
+    EventsRetention, HistoryRetention, NetworkHistoryRetention, PathHistoryRetention,
+    ReachabilityRetention, RetentionJob,
 };
 use uplink_store::{StoreConfig, StoreError, StoreMode};
 
@@ -289,6 +289,12 @@ impl StorageSettingsCell {
         }
     }
 
+    /// Alerts, install events and reliability records share the event log's
+    /// age limit.
+    pub fn history_retention(&self) -> HistoryRetention {
+        HistoryRetention::with_max_age(time::Duration::days(i64::from(self.get().event_log_days)))
+    }
+
     pub fn path_history_retention(&self) -> PathHistoryRetention {
         PathHistoryRetention {
             max_age: time::Duration::days(i64::from(self.get().path_history_days)),
@@ -397,6 +403,7 @@ mod tests {
         assert_eq!(job.rollup_1h_retention, time::Duration::days(40));
         assert_eq!(job.max_db_size_bytes, 2 * 1024 * 1024 * 1024);
         assert_eq!(cell.events_retention().max_age, time::Duration::days(10));
+        assert_eq!(cell.history_retention().max_age, time::Duration::days(10));
         assert_eq!(
             cell.path_history_retention().max_age,
             time::Duration::days(20)

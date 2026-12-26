@@ -42,6 +42,24 @@ pub enum StoreError {
          not supported"
     )]
     SchemaTooNew { found: u32, supported: u32 },
+
+    /// The database is damaged and stays where it is, because its files could
+    /// not be renamed.
+    #[error("the database is damaged ({damage}) and could not be set aside: {source}")]
+    NotSetAside {
+        damage: String,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The database is damaged and stays where it is, because as many damaged
+    /// ones as allowed are kept already.
+    #[error(
+        "the database is damaged ({damage}) and {kept} damaged databases are already kept in its \
+         folder; check the disk for errors, move the files named 'damaged' elsewhere and start \
+         the service again"
+    )]
+    TooManyDamagedCopies { damage: String, kept: usize },
 }
 
 impl StoreError {
@@ -49,5 +67,25 @@ impl StoreError {
     /// cannot fix.
     pub fn is_schema_too_new(&self) -> bool {
         matches!(self, StoreError::SchemaTooNew { .. })
+    }
+
+    /// Whether the store stays closed until somebody acts, so starting again
+    /// cannot help.
+    pub fn needs_user_action(&self) -> bool {
+        self.is_schema_too_new() || matches!(self, StoreError::TooManyDamagedCopies { .. })
+    }
+
+    /// Whether SQLite found the database file itself damaged. A lock, a
+    /// permission error, a full disk or a failed read is not corruption.
+    pub(crate) fn is_corruption(&self) -> bool {
+        let err = match self {
+            StoreError::Sqlite(err)
+            | StoreError::Migration(rusqlite_migration::Error::RusqliteError { err, .. }) => err,
+            _ => return false,
+        };
+        matches!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+        )
     }
 }

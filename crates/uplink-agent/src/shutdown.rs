@@ -23,7 +23,7 @@ pub fn failure_exit_code(err: &anyhow::Error) -> u8 {
     let unrecoverable = err.chain().any(|cause| {
         cause
             .downcast_ref::<uplink_store::StoreError>()
-            .is_some_and(uplink_store::StoreError::is_schema_too_new)
+            .is_some_and(uplink_store::StoreError::needs_user_action)
     });
     if unrecoverable {
         UNRECOVERABLE_EXIT_CODE
