@@ -20,7 +20,7 @@ use uplink_core::time::now_unix_ms;
 use uplink_proto::query::UnixMs;
 use uplink_proto::resources::{
     CpuStats, DiskStats, InterfaceStats, LoadAverage, MemoryStats, ProcessSort, ProcessStats,
-    ResourceCapabilities, ResourceSettings, ResourceSnapshot, SmartHealth, SystemStats,
+    ResourceCapabilities, ResourceSettings, ResourceSnapshot, SystemStats,
 };
 
 use super::amdgpu::read_amdgpu_cards;
@@ -31,7 +31,7 @@ use super::net_link::SysfsLinkSource;
 use super::nvml::NvmlSource;
 use super::process_table::{LiveProcessContext, ProcessUsageSource};
 use super::psi::PsiReader;
-use super::smart::query_smart_health;
+use super::smart::SmartMonitor;
 use crate::error::SourceError;
 use crate::network::linux::procfs::ProcFs;
 use crate::resources::common::virt::VirtualMachine;
@@ -56,7 +56,7 @@ pub struct LinuxResourceSampler {
     /// Machine-wide GPU readings averaged between usage ticks.
     gpu_window: GpuWindow,
     nvml: Option<NvmlSource>,
-    smart_enabled_capable: bool,
+    smart: SmartMonitor,
     proc_root: PathBuf,
     sys_root: PathBuf,
     psi: PsiReader,
@@ -86,7 +86,11 @@ impl LinuxResourceSampler {
             drm_usage: DrmUsage::new(PathBuf::from("/proc")),
             gpu_window: GpuWindow::default(),
             nvml: NvmlSource::probe(),
-            smart_enabled_capable: ctx.privilege_mode == PrivilegeMode::Privileged,
+            smart: SmartMonitor::new(
+                ctx.privilege_mode == PrivilegeMode::Privileged,
+                PathBuf::from("/sys"),
+                Instant::now(),
+            ),
             proc_root: PathBuf::from("/proc"),
             sys_root: PathBuf::from("/sys"),
             psi: PsiReader::new(PathBuf::from("/proc"), PathBuf::from("/sys/fs/cgroup")),
@@ -122,7 +126,7 @@ impl LinuxResourceSampler {
             pressure_requires: self.psi.unavailable_reason().map(str::to_owned),
             load_average_available: true,
             temperatures_available: true,
-            smart_available: self.smart_enabled_capable,
+            smart_available: self.smart.is_available(),
             // Temperatures come straight from `hwmon`; the reason is only
             // set where no sensor can exist (a virtual machine).
             cpu_temps_requires: self.virtual_machine.map(VirtualMachine::no_sensor_reason),
@@ -266,7 +270,9 @@ impl ResourceSampler for LinuxResourceSampler {
             speed_mts: self.memory_speed_mts,
         };
 
-        let smart_enabled = self.smart_enabled_capable && settings.smart_enabled;
+        if settings.smart_enabled {
+            self.smart.refresh_access(Instant::now());
+        }
         // One read of `/proc/diskstats` for the whole tick, keyed by kernel
         // device name; correlated onto each sysinfo disk below.
         let disk_busy = self.disk_busy.sample(&self.proc_root, ts);
@@ -280,9 +286,10 @@ impl ResourceSampler for LinuxResourceSampler {
             let write_bps =
                 self.disk_rates
                     .update((name.clone(), "w"), usage.total_written_bytes, ts);
-            let smart = smart_enabled.then(|| {
-                query_smart_health(Path::new(disk.name())).unwrap_or(SmartHealth::Unknown)
-            });
+            // Only device nodes: `tmpfs`, `overlay` and the like have no SMART.
+            let smart = (settings.smart_enabled && name.starts_with("/dev/"))
+                .then(|| self.smart.health(&name, Instant::now()))
+                .flatten();
             // Unknown (no second sample yet, or no `/proc/diskstats` row for
             // this device) stays `None` - never a fabricated `0`.
             let busy_pct =
