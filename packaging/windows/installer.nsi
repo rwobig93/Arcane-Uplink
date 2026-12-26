@@ -27,6 +27,11 @@ Unicode true
 ${StrCase}
 ${StrLoc}
 
+; Arcane Uplink: NSIS skips a file it cannot write in a silent run and still
+; reports success, which would mix two versions. Off, the install stops with
+; exit code 2 and .onInstFailed puts the previous version back.
+AllowSkipFiles off
+
 !define MANUFACTURER "{{manufacturer}}"
 !define PRODUCTNAME "{{product_name}}"
 !define VERSION "{{version}}"
@@ -52,15 +57,31 @@ ${StrLoc}
 !define ESTIMATEDSIZE "{{estimated_size}}"
 
 ; Arcane Uplink: agent service hooks. All service, firewall and ACL logic lives
-; in the PowerShell scripts staged to $INSTDIR\resources\scripts (resources in
-; the packager config); NSIS only orchestrates and owns the ProgramData prompt.
-; PowerShell is called by full path so a planted powershell.exe next to the
-; installer or in the working directory is never run elevated.
+; in the PowerShell scripts of packaging/windows/scripts (resources in the
+; packager config); NSIS only orchestrates and owns the ProgramData prompt.
+; The install hooks run from $PLUGINSDIR, which only administrators can write
+; to; the copies in $INSTDIR\resources\scripts serve the uninstaller and
+; repairs by hand. PowerShell is called by full path so a planted
+; powershell.exe next to the installer or in the working directory is never
+; run elevated.
+;
+; Exit codes besides NSIS's own (0 success, 1 cancelled, 2 stopped by an error):
+; 3 installed but the service setup failed, 4 install folder refused, 5 agent
+; or files still in use, 6 new agent or data folder check failed. After 2, 4, 5
+; and 6 the previous version is still installed.
+;
+; Hook results are compared as strings: nsExec reports "error" when PowerShell
+; cannot be started, and IntCmp would read that as 0.
 ;
 ; Every MessageBox carries /SD: without it NSIS shows the dialog even in a
 ; silent run, and the agent's in-app update (`/S /UPDATE` as SYSTEM in
 ; session 0) would block forever on an invisible dialog.
-!define UPLINK_POWERSHELL '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File'
+!define UPLINK_POWERSHELL '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File'
+!define UPLINK_HOOKS "$PLUGINSDIR\resources\scripts"
+
+; 0 nothing to undo, 1 the agent was stopped, 2 the previous files are saved.
+Var UplinkStage
+Var UplinkPreviousVersion
 
 ; Arcane Uplink: optional PawnIO driver for the CPU package temperature.
 ; scripts/ci/Build-Windows.ps1 stages the pinned official PawnIO installer,
@@ -125,31 +146,82 @@ ${StrLoc}
   RMDir "$INSTDIR\pawnio"
 !macroend
 
-; Before file copy: stop an existing service so its binary can be replaced.
-; No-op on a fresh install (the script does not exist yet).
+; Before anything is written: create or restrict the install folder, then stop
+; the agent. A refused folder (4) leaves the running agent alone, so an in-app
+; update can still report the failure.
 !macro UPLINK_HOOK_PREINSTALL
-  DetailPrint "Arcane Uplink: stopping existing agent service (if any)..."
-  nsExec::ExecToLog '${UPLINK_POWERSHELL} "$INSTDIR\resources\scripts\preinstall-stop-service.ps1"'
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  {{#each resources_dirs}}
+    CreateDirectory "$PLUGINSDIR\\{{this}}"
+  {{/each}}
+  {{#each resources}}
+    File /a "/oname={{this}}" "{{@key}}"
+  {{/each}}
+  ; A working directory nobody can plant files in, and one that does not keep
+  ; $PLUGINSDIR from being removed.
+  SetOutPath "$SYSDIR"
+
+  ReadRegStr $UplinkPreviousVersion SHCTX "${UNINSTKEY}" "DisplayVersion"
+
+  uplink_preinstall:
+  DetailPrint "Arcane Uplink: securing the install folder and stopping the agent (if any)..."
+  nsExec::ExecToLog '${UPLINK_POWERSHELL} "${UPLINK_HOOKS}\preinstall-stop-service.ps1" -InstallDir "$INSTDIR"'
   Pop $0
+  ${If} $0 == 5
+    StrCpy $UplinkStage 1
+    MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "The Arcane Uplink service could not be stopped, so nothing was changed. Wait a moment, then choose Retry." /SD IDCANCEL IDRETRY uplink_preinstall
+    SetErrorLevel 5
+    Call UplinkRollback
+    Abort
+  ${ElseIf} $0 != 0
+    MessageBox MB_ICONSTOP|MB_OK "Arcane Uplink cannot be installed to $INSTDIR. The folder already has files in it that were not put there by an administrator, or its permissions could not be restricted. Nothing was changed. Choose a new folder, for example under Program Files, and run the installer as an administrator." /SD IDOK
+    SetErrorLevel 4
+    Abort
+  ${EndIf}
+  StrCpy $UplinkStage 1
 !macroend
 
-; After files, registry keys and shortcuts: register or reconfigure and start
-; the service, secure ProgramData, add the firewall rules.
+; Once the agent and the app are closed: check that every installed file can
+; be replaced and save a copy to go back to.
+!macro UPLINK_HOOK_BACKUP
+  uplink_backup:
+  DetailPrint "Arcane Uplink: saving the installed files..."
+  nsExec::ExecToLog '${UPLINK_POWERSHELL} "${UPLINK_HOOKS}\preinstall-backup.ps1" -InstallDir "$INSTDIR" -BackupDir "$PLUGINSDIR\previous"'
+  Pop $0
+  ${If} $0 != 0
+    MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "Some Arcane Uplink files are in use or could not be saved, so nothing was replaced. Close other programs that use $INSTDIR, then choose Retry." /SD IDCANCEL IDRETRY uplink_backup
+    SetErrorLevel 5
+    Call UplinkRollback
+    Abort
+  ${EndIf}
+  StrCpy $UplinkStage 2
+!macroend
+
+; After files, registry keys and shortcuts: check the installed agent, secure
+; ProgramData, register or reconfigure and start the service, add the firewall
+; rules. 2 and 6 come from before the new agent ran, so the previous version is
+; put back; after that its database may be upgraded and there is no way back.
 !macro UPLINK_HOOK_POSTINSTALL
   DetailPrint "Arcane Uplink: registering agent service, firewall rules, ProgramData..."
-  nsExec::ExecToLog '${UPLINK_POWERSHELL} "$INSTDIR\resources\scripts\postinstall.ps1" -InstallDir "$INSTDIR"'
+  nsExec::ExecToLog '${UPLINK_POWERSHELL} "${UPLINK_HOOKS}\postinstall.ps1" -InstallDir "$INSTDIR" -ExpectedVersion "${VERSION}"'
   Pop $0
-  IntCmp $0 0 uplink_postinstall_ok
-  IntCmp $0 2 uplink_postinstall_acl_failed
-    MessageBox MB_ICONEXCLAMATION|MB_OK "Arcane Uplink installed, but the agent service, firewall rule, or ProgramData setup reported an error (exit code $0). Run $INSTDIR\resources\scripts\postinstall.ps1 -InstallDir $\"$INSTDIR$\" as Administrator to retry." /SD IDOK
-  Goto uplink_postinstall_ok
-  uplink_postinstall_acl_failed:
-    ; Exit code 2: the install directory could not be restricted to
-    ; administrators, so the SYSTEM service and update scripts would be
-    ; modifiable by standard users. The install fails rather than continuing.
+  ${If} $0 == 2
+    ; The SYSTEM service and update scripts would be modifiable by standard
+    ; users, so the install fails rather than continuing.
     MessageBox MB_ICONSTOP|MB_OK "Arcane Uplink could not restrict permissions on $INSTDIR, so the installation was stopped. Install to a folder under Program Files, or run the installer as an administrator." /SD IDOK
+    SetErrorLevel 2
+    Call UplinkRollback
     Abort
-  uplink_postinstall_ok:
+  ${ElseIf} $0 == 6
+    MessageBox MB_ICONSTOP|MB_OK "The new Arcane Uplink service could not be checked, or its data folder could not be secured, so the installation was stopped. Restart Windows and run the installer again." /SD IDOK
+    SetErrorLevel 6
+    Call UplinkRollback
+    Abort
+  ${ElseIf} $0 != 0
+    SetErrorLevel 3
+    MessageBox MB_ICONEXCLAMATION|MB_OK "Arcane Uplink installed, but the agent service, firewall rule, or ProgramData setup reported an error (exit code $0). Run $INSTDIR\resources\scripts\postinstall.ps1 -InstallDir $\"$INSTDIR$\" as Administrator to retry." /SD IDOK
+  ${EndIf}
 !macroend
 
 ; Before any file is removed: stop and delete the service, remove the firewall
@@ -563,6 +635,8 @@ FunctionEnd
 
 Var PassiveMode
 Function .onInit
+  StrCpy $UplinkStage 0
+
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   IfErrors +2 0
     StrCpy $PassiveMode 1
@@ -666,12 +740,15 @@ SectionEnd
 !macroend
 
 Section Install
-  SetOutPath $INSTDIR
-
-  ; Arcane Uplink: stop the agent before the UI is killed and files are copied.
+  ; Arcane Uplink: secure $INSTDIR and stop the agent before the UI is killed
+  ; and files are copied.
   !insertmacro UPLINK_HOOK_PREINSTALL
 
   !insertmacro CheckIfAppIsRunning
+
+  !insertmacro UPLINK_HOOK_BACKUP
+
+  SetOutPath $INSTDIR
 
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
@@ -775,6 +852,34 @@ Function .onInstSuccess
     IfErrors run_done 0
       Exec '"$INSTDIR\${MAINBINARYNAME}.exe"'
   run_done:
+FunctionEnd
+
+; Arcane Uplink: also reached when a file cannot be written or the running app
+; cannot be closed. With pages shown it runs when the user closes the window.
+Function .onInstFailed
+  Call UplinkRollback
+FunctionEnd
+
+; Arcane Uplink: puts the previous version back and starts its service again.
+; Does nothing the second time.
+Function UplinkRollback
+  ${If} $UplinkStage == 0
+    Return
+  ${EndIf}
+  DetailPrint "Arcane Uplink: going back to the previous version (if any)..."
+  StrCpy $1 ""
+  ${If} $UplinkStage == 2
+    StrCpy $1 '-BackupDir "$PLUGINSDIR\previous"'
+    ${If} $UplinkPreviousVersion != ""
+      WriteRegStr SHCTX "${UNINSTKEY}" "DisplayVersion" "$UplinkPreviousVersion"
+    ${EndIf}
+  ${EndIf}
+  StrCpy $UplinkStage 0
+  nsExec::ExecToLog '${UPLINK_POWERSHELL} "${UPLINK_HOOKS}\rollback.ps1" -InstallDir "$INSTDIR" $1'
+  Pop $0
+  ${If} $0 != 0
+    MessageBox MB_ICONSTOP|MB_OK "The previous version of Arcane Uplink could not be started again. Restart Windows, then run the installer again." /SD IDOK
+  ${EndIf}
 FunctionEnd
 
 Function un.onInit

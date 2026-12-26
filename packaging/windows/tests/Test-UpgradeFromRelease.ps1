@@ -292,6 +292,13 @@ try {
 
 	[void][Results]::Check("service Running after the upgrade", { [Product]::WaitServiceStatus("Running", 60) })
 	[void][Results]::Check("Add/Remove shows $ExpectedVersion", { [Product]::RegisteredVersion() -eq $ExpectedVersion })
+	[void][Results]::Check("installed agent reports $ExpectedVersion", {
+		"$(& (Join-Path $InstallDir "uplink-agent.exe") version)".Trim() -eq $ExpectedVersion
+	})
+	[void][Results]::Check("data folder was not moved aside", {
+		@(Get-ChildItem -LiteralPath $env:ProgramData -Filter "ArcaneUplink.untrusted-*").Count -eq 0 -and
+		@(Get-ChildItem -LiteralPath ([Product]::DataDir) -Filter "*.untrusted-*").Count -eq 0
+	})
 	[void][Results]::Check("exactly one Add/Remove entry named Arcane Uplink", {
 		@(Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall" | Where-Object {
 			(Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue).DisplayName -eq "Arcane Uplink"

@@ -1,29 +1,34 @@
-# UPLINK_HOOK_PREINSTALL: stop a pre-existing ArcaneUplinkAgent service before
-# the installer overwrites its binary, so the upgrade doesn't fail with a
-# file-in-use error. No-op on a fresh install. Always exits 0 (a slow/failed
-# stop should not abort the install - the file copy will simply retry/fail
-# loudly on its own if the binary is still locked, which is more visible
-# than a silent installer abort here).
+# UPLINK_HOOK_PREINSTALL: restricts the install directory, then stops the
+# agent so its files can be replaced. The installer runs it from its own
+# temporary folder, never from the install directory, whose content cannot be
+# trusted yet.
+#
+# Exit codes: 0 ready to copy, 4 the install directory is not safe to use
+# (nothing was stopped or changed), 5 the agent is still running.
+#
+# Installers up to 1.4.0 run the installed copy without parameters when they
+# are used to go back to an older version, so $InstallDir must stay optional.
 
-$ErrorActionPreference = 'Continue'
+param(
+    [string] $InstallDir = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
+)
+
+$ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'common.ps1')
 
-$svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-if ($null -eq $svc) {
-    Write-Output "Arcane Uplink: no existing '$ServiceName' service - fresh install."
-    exit 0
+try {
+    Protect-UplinkInstallDirectory -InstallDir $InstallDir
+} catch {
+    Write-Warning "Arcane Uplink: the install folder cannot be used: $_"
+    exit 4
 }
 
-if ($svc.Status -ne 'Stopped') {
-    Write-Output "Arcane Uplink: stopping existing '$ServiceName' service for upgrade..."
-    try {
-        Stop-Service -Name $ServiceName -Force -ErrorAction Stop
-    } catch {
-        Write-Warning "Arcane Uplink: Stop-Service failed: $_"
-    }
-    if (-not (Wait-ServiceState -Name $ServiceName -Status ([System.ServiceProcess.ServiceControllerStatus]::Stopped) -TimeoutSeconds 30)) {
-        Write-Warning "Arcane Uplink: '$ServiceName' did not reach Stopped state within 30s; continuing anyway."
-    }
+try {
+    Stop-UplinkService
+    Stop-UplinkAgentProcess -InstallDir $InstallDir
+} catch {
+    Write-Warning "Arcane Uplink: the agent could not be stopped: $_"
+    exit 5
 }
 
 exit 0

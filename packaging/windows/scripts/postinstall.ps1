@@ -4,11 +4,20 @@
 # $InstallDir\<agent exe> already exists. Idempotent - safe to re-run on
 # upgrade (installer.nsi invokes this on every install, not just fresh ones).
 #
-# Exit code is surfaced to the user via a MessageBox in installer.nsi, so this
-# never throws past its own try/catch; it returns 1 on failure instead.
+# Exit codes, read by UPLINK_HOOK_POSTINSTALL in installer.nsi (this never
+# throws past its own try/catch):
+#   0 done
+#   1 the files are in place, but the service could not be set up or started
+#   2 the install directory could not be restricted to administrators
+#   6 the installed agent is missing, does not run or is not the expected
+#     version, or the data directory could not be secured
+# 2 and 6 are only returned before the service is registered or started, so
+# the installer can put the previous version back.
 
 param(
-    [Parameter(Mandatory)] [string] $InstallDir
+    [Parameter(Mandatory)] [string] $InstallDir,
+    # Left out when a person runs the script again to repair the service.
+    [string] $ExpectedVersion
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,7 +27,8 @@ $exitCode = 0
 
 try {
     $agentExe = Join-Path $InstallDir $AgentExeName
-    if (-not (Test-Path $agentExe)) {
+    if (-not (Test-Path -LiteralPath $agentExe)) {
+        $exitCode = 6
         throw "agent executable not found at '$agentExe' - check the packager binaries in crates/uplink-app/Cargo.toml match `$AgentExeName in common.ps1"
     }
 
@@ -27,37 +37,33 @@ try {
     #    the in-app update) live here, so a standard user must not be able to
     #    modify them. A non-default directory such as C:\Tools inherits
     #    Authenticated Users Modify from the drive root; the protected DACL
-    #    below drops that. Applied on every install, including under
-    #    %ProgramFiles%, and propagated to existing children. A failure aborts
-    #    before the service is registered or started (exit code 2).
+    #    drops that. The installer already did this before copying; repeated
+    #    here for a script that a person runs again after an error.
     try {
-        $installAcl = New-Object System.Security.AccessControl.DirectorySecurity
-        $installAcl.SetSecurityDescriptorSddlForm($InstallDirectorySddl)
-        Set-Acl -Path $InstallDir -AclObject $installAcl
-        # Children only: /reset on the directory itself would re-enable
-        # inheritance and undo the protected DACL.
-        & icacls.exe "$InstallDir\*" /reset /T /C /Q | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "icacls /reset exited with code $LASTEXITCODE"
-        }
+        Protect-UplinkInstallDirectory -InstallDir $InstallDir
     } catch {
         Write-Warning "Arcane Uplink: could not restrict permissions on '$InstallDir': $_"
         $exitCode = 2
         throw
     }
 
-    # 1. ProgramData\ArcaneUplink, owned by Administrators with a protected
-    #    DACL (see common.ps1 $SecureDirectorySddl). The agent re-validates
-    #    this itself on first start (crates/uplink-agent/src/secure_dir.rs)
-    #    and quarantines anything it doesn't trust, so this must produce a
-    #    directory owned by SYSTEM or Administrators, not the installing user.
-    if (-not (Test-Path $ProgramDataDir)) {
-        Write-Output "Arcane Uplink: creating '$ProgramDataDir'..."
-        New-Item -ItemType Directory -Path $ProgramDataDir -Force | Out-Null
+    try {
+        if ($ExpectedVersion) {
+            Assert-UplinkAgentVersion -AgentPath $agentExe -ExpectedVersion $ExpectedVersion
+        }
+
+        # 1. ProgramData\ArcaneUplink, owned by Administrators with a protected
+        #    DACL (see common.ps1 $SecureDirectorySddl). The agent re-validates
+        #    this itself on every start (crates/uplink-agent/src/secure_dir.rs)
+        #    and quarantines anything it doesn't trust, so this must produce a
+        #    directory owned by SYSTEM or Administrators, not the installing
+        #    user. A folder with any other owner is moved aside, not taken
+        #    over: the agent would then trust whatever was planted in it.
+        Protect-UplinkDataDirectory
+    } catch {
+        $exitCode = 6
+        throw
     }
-    $acl = New-Object System.Security.AccessControl.DirectorySecurity
-    $acl.SetSecurityDescriptorSddlForm($SecureDirectorySddl)
-    Set-Acl -Path $ProgramDataDir -AclObject $acl
 
     # 2. Register the service. `install` mirrors `cargo xtask agent-install` /
     #    service_windows.rs `install()`: creates an AutoStart LocalSystem
