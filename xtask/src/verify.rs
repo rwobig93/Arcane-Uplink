@@ -466,8 +466,9 @@ impl SystemRunner {
         "bash".to_string()
     }
 
+    /// Windows PowerShell first: the perf scripts and their tests are written for it.
     fn powershell() -> Option<&'static str> {
-        ["pwsh", "powershell.exe"]
+        ["powershell.exe", "pwsh"]
             .into_iter()
             .find(|candidate| Self::tool_exists(candidate, &["-NoProfile", "-Command", "exit 0"]))
     }
@@ -510,7 +511,7 @@ impl Runner for SystemRunner {
             Action::Pester => {
                 let Some(powershell) = Self::powershell() else {
                     return Outcome::Skipped(
-                        "no PowerShell (pwsh or powershell.exe) on PATH".into(),
+                        "no PowerShell (powershell.exe or pwsh) on PATH".into(),
                     );
                 };
                 self.spawn(
