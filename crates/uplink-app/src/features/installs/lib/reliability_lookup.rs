@@ -68,7 +68,7 @@ pub fn journalctl_command(event: &ReliabilityEvent) -> String {
     // A desktop app's unit is the whole user manager, and the core dump record is written by
     // systemd-coredump, so only the two process id fields find both sides of a crash.
     let pid = (event.kind == ReliabilityKind::Crash)
-        .then(|| process_id(event))
+        .then(|| numeric_detail(event, "Process id"))
         .flatten();
     if let Some(pid) = pid {
         command.push_str(&format!(
@@ -80,8 +80,22 @@ pub fn journalctl_command(event: &ReliabilityEvent) -> String {
         // `-u` never matches units of a user manager.
         let user_unit = matches!(event.provider.as_str(), "systemd" | "systemd-oomd")
             && event.details.contains_key("User id");
-        let option = if user_unit { "--user-unit" } else { "-u" };
-        command.push_str(&format!(" {option} {}", quote(unit)));
+        // `--user-unit` also matches the caller's own user id, so under `sudo` it finds nothing.
+        // The record's "User id" is the `_UID` of the user manager, so match on it directly.
+        if let Some(uid) = user_unit
+            .then(|| numeric_detail(event, "User id"))
+            .flatten()
+        {
+            let uid = quote(&format!("_UID={uid}"));
+            command.push_str(&format!(
+                " {} {uid} + {} {uid}",
+                quote(&format!("_SYSTEMD_USER_UNIT={unit}")),
+                quote(&format!("USER_UNIT={unit}"))
+            ));
+        } else {
+            let option = if user_unit { "--user-unit" } else { "-u" };
+            command.push_str(&format!(" {option} {}", quote(unit)));
+        }
     } else if matches!(event.kind, ReliabilityKind::Crash | ReliabilityKind::Hang)
         && !event.app_name.is_empty()
     {
@@ -92,10 +106,10 @@ pub fn journalctl_command(event: &ReliabilityEvent) -> String {
     command
 }
 
-/// The record's process id, only when it is purely numeric.
-fn process_id(event: &ReliabilityEvent) -> Option<&str> {
-    let pid = event.details.get("Process id")?.trim();
-    (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())).then_some(pid)
+/// A process or user id from the record's details, only when it is purely numeric.
+fn numeric_detail<'a>(event: &'a ReliabilityEvent, key: &str) -> Option<&'a str> {
+    let id = event.details.get(key)?.trim();
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
 }
 
 /// The record's boot id, only when it has the 32 hex digit form `-b` accepts.
@@ -107,7 +121,7 @@ fn boot_id(event: &ReliabilityEvent) -> Option<&str> {
 /// `coredumpctl info <pid>` for a journal record of a crashed process. Only a purely numeric
 /// process id is used, so the command can never carry anything else.
 pub fn coredumpctl_command(event: &ReliabilityEvent) -> Option<String> {
-    let pid = process_id(event)?;
+    let pid = numeric_detail(event, "Process id")?;
     (is_journal_record(event) && event.details.contains_key("Signal"))
         .then(|| format!("coredumpctl info {pid}"))
 }
@@ -198,8 +212,17 @@ mod tests {
             event.details.insert("User id".into(), "1000".into());
             assert_eq!(
                 journalctl_command(&event),
-                format!("{WINDOW} --user-unit 'backup.service'")
+                format!(
+                    "{WINDOW} '_SYSTEMD_USER_UNIT=backup.service' '_UID=1000' + 'USER_UNIT=backup.service' '_UID=1000'"
+                )
             );
+            for bad in ["", "alice", "1000; rm"] {
+                event.details.insert("User id".into(), bad.into());
+                assert_eq!(
+                    journalctl_command(&event),
+                    format!("{WINDOW} --user-unit 'backup.service'")
+                );
+            }
         }
     }
 
@@ -279,6 +302,13 @@ mod tests {
             .insert("Unit".into(), "a'; rm -rf / #\nnext".into());
         let command = journalctl_command(&event);
         assert!(command.ends_with(r" -u 'a'\''; rm -rf / #next'"));
+        assert!(!command.contains('\n'));
+        event.provider = "systemd".into();
+        event.details.insert("User id".into(), "1000".into());
+        let command = journalctl_command(&event);
+        assert!(command.ends_with(
+            r" '_SYSTEMD_USER_UNIT=a'\''; rm -rf / #next' '_UID=1000' + 'USER_UNIT=a'\''; rm -rf / #next' '_UID=1000'"
+        ));
         assert!(!command.contains('\n'));
     }
 }
