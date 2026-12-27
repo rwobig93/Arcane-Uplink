@@ -18,7 +18,7 @@
 	{ "name": "settings-updates", "route": "settings/updates", "mask": [ [ 262, 240, 400, 24 ] ] },
 	{ "name": "about", "route": "about", "mask": [ [ 396, 224, 320, 20 ] ] },
 	{ "name": "widget-desktop", "target": "widget", "note": "run with -WidgetsJson pointing at a widgets.json that has one open full widget" },
-	{ "name": "widget-memory-grid", "target": "widget", "pending": true, "widgets": "widgets-memory-grid.json" },
+	{ "name": "widget-memory-grid", "target": "widget", "widgets": "widgets-memory-grid.json" },
 	{ "name": "widget-menu", "target": "popup", "clicks": [ { "target": "widget", "x": 100, "y": 24, "button": "right" } ], "settleMs": 800, "after": [ { "key": 27 } ], "note": "run with -WidgetsJson pointing at a widgets.json that has one open full widget" },
 	{ "name": "network-map", "route": "network/map", "homeLocation": { "lat": 52.52, "lon": 13.405 }, "settleMs": 6000 },
 	{ "name": "overview-hacker", "route": "overview", "theme": "hacker" },

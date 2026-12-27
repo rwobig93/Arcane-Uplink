@@ -57,6 +57,8 @@ Full, Compact (horizontal) and Compact (vertical) set the widget's default size 
 
 The Memory grid widget shows the same grid and seven categories as the [Memory tab](screens.md#memory) on the **Resources** page, with the legend below the grid.
 
+![A Memory grid widget](images/widget-memory-grid.png)
+
 Expand the widget's row on the Widgets page to choose what the legend shows after each name. Both switches are on by default, and with both off the legend shows names only:
 
 - **Show percentage:** the category's share of the total physical memory of this PC. Each share is rounded on its own, so they need not add up to exactly 100%
