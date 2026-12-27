@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "keepOpenWhenMainClosed": true,
+  "widgets": [
+    {
+      "id": "docmemory01",
+      "kind": "memory-grid",
+      "mode": "alwaysOnTop",
+      "open": true,
+      "geometry": {
+        "x": 40.0,
+        "y": 700.0,
+        "width": 440.0,
+        "height": 240.0
+      },
+      "minSize": {
+        "width": 380.0,
+        "height": 150.0
+      },
+      "settings": {
+        "showPercent": true,
+        "showValue": true
+      }
+    }
+  ]
+}

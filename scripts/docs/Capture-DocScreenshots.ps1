@@ -10,7 +10,7 @@
 	PrintWindow (or a screen crop for popups that live outside the window).
 
 	Each plan entry is { name, route, theme, target, clicks, after, settleMs,
-	uiState, uiConfig, mask, env, holder } where
+	uiState, uiConfig, mask, env, holder, widgets } where
 	  route    - passed to `uplink-ui --route <name>` (omit to stay put); a
 	             `route/tab` deep link (for example settings/appearance,
 	             events/types) also selects a tab, so tab bars are never clicked
@@ -59,6 +59,10 @@
 	             removed again) so no repository path shows in the shot
 	  holder   - true starts the Storage demo tree's file-holder helper for the
 	             group and stops it afterwards (needs "{storageRoot}" in env)
+	  widgets  - file name in scripts/docs of the widgets.json to seed for the
+	             entry, also when it captures no widget; a widget seed holds
+	             exactly one widget (entries with different files launch
+	             separately)
 	An entry with "skip": true is ignored; one that cannot be scripted carries a
 	"manual" reason. "pending": true marks a shot the docs do not reference yet,
 	and "note" holds hints for re-deriving its inputs (both are read only by the
@@ -80,7 +84,8 @@
 	up before the first edit and restored byte-identically afterwards, even on
 	failure; SHA-256 values before and after are printed. -WidgetsJson points at
 	a widgets.json to seed (default scripts/docs/widgets-demo.json, one fictional
-	open widget); it is only written for groups with widget shots.
+	open widget); it is only written for groups with widget shots. An entry's
+	"widgets" file takes precedence.
 
 	The script refuses to start while another uplink-ui is running and never
 	touches the installed agent service.
@@ -108,7 +113,8 @@
 
 .PARAMETER WidgetsJson
 	widgets.json content file to seed before launching groups with widget shots;
-	defaults to scripts/docs/widgets-demo.json.
+	defaults to scripts/docs/widgets-demo.json. Entries with a "widgets" field
+	use that file instead.
 
 .PARAMETER Build
 	Build the debug app (and, with -Demo, the demo agent) before capturing.
@@ -680,7 +686,7 @@ class ShotPlan {
 		$envVars = $entry.env | ConvertTo-Json -Compress
 		$holder = [bool]$entry.holder
 		$widgets = [ShotPlan]::NeedsWidgets($entry)
-		return "$themeId|$($entry.endpoint)|$homeLocation|$uiState|$uiConfig|$envVars|$holder|$widgets"
+		return "$themeId|$($entry.endpoint)|$homeLocation|$uiState|$uiConfig|$envVars|$holder|$widgets|$($entry.widgets)"
 	}
 
 	# The entry's env object as an ordered name -> value table (empty without one).
@@ -713,6 +719,18 @@ class ShotPlan {
 			if ($step -and $step.target -eq "widget") { return $true }
 		}
 		return $false
+	}
+
+	# The widgets.json to seed for the entry: its own file in $docsDir, else $fallback for a widget
+	# shot; empty when the entry needs none.
+	static [string] WidgetsSeed([object]$entry, [string]$docsDir, [string]$fallback) {
+		if ($entry.widgets) {
+			$path = Join-Path $docsDir $entry.widgets
+			if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "$($entry.name): widgets file not found: $path" }
+			return $path
+		}
+		if ([ShotPlan]::NeedsWidgets($entry)) { return $fallback }
+		return ""
 	}
 
 	# Flattens the entry's mask rects into x, y, w, h quadruples; throws on a malformed rect.
@@ -972,7 +990,8 @@ try {
 			if ($Demo) { $ui | Add-Member -NotePropertyName "time_zone" -NotePropertyValue "UTC" -Force }
 			[ShotPlan]::ApplyUiConfig($ui, $first.uiConfig)
 		[System.IO.File]::WriteAllText((Join-Path $configDir "ui.json"), ($ui | ConvertTo-Json -Depth 10), (New-Object System.Text.UTF8Encoding($false)))
-		if ([ShotPlan]::NeedsWidgets($first)) { Copy-Item $WidgetsJson (Join-Path $configDir "widgets.json") -Force }
+		$widgetsSeed = [ShotPlan]::WidgetsSeed($first, $PSScriptRoot, $WidgetsJson)
+		if ($widgetsSeed) { Copy-Item -LiteralPath $widgetsSeed -Destination (Join-Path $configDir "widgets.json") -Force }
 		if ($first.endpoint) { [Environment]::SetEnvironmentVariable("ARCANE_UPLINK_ENDPOINT", [string]$first.endpoint, "Process") }
 		$session = [UiSession]::new($exePath, $Width, $Height)
 		$session.Start()

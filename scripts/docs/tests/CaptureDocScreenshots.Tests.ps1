@@ -232,9 +232,47 @@ Describe "ShotPlan env, holder and widgets" {
 		[ShotPlan]::NeedsWidgets((New-Entry '{ "name": "c", "clicks": [ { "x": 1, "y": 2 } ] }')) | Should Be $false
 	}
 
-	It "ships a widget seed with one open widget" {
-		$seed = Get-Content (Join-Path (Split-Path -Parent $PSScriptRoot) "widgets-demo.json") -Raw | ConvertFrom-Json
+	It "ships widget seeds with one open widget each" {
+		$docsDir = Split-Path -Parent $PSScriptRoot
+		$entries = @((Get-Content (Join-Path $docsDir "doc-screenshots.json") -Raw | ConvertFrom-Json) | ForEach-Object { $_ })
+		$fallback = Join-Path $docsDir "widgets-demo.json"
+		$paths = @($entries | Where-Object { -not $_.skip -and [ShotPlan]::NeedsWidgets($_) } | ForEach-Object { [ShotPlan]::WidgetsSeed($_, $docsDir, $fallback) } | Sort-Object -Unique)
+		$paths.Count | Should Be 2
+		foreach ($path in $paths) {
+			$seed = Get-Content $path -Raw | ConvertFrom-Json
+			@($seed.widgets).Count | Should Be 1
+			$seed.widgets[0].open | Should Be $true
+		}
+	}
+}
+
+Describe "ShotPlan widgets file" {
+	It "separates entries with different widgets files" {
+		$plain = New-Entry '{ "name": "a", "target": "widget" }'
+		$named = New-Entry '{ "name": "b", "target": "widget", "widgets": "one.json" }'
+		$other = New-Entry '{ "name": "c", "target": "widget", "widgets": "two.json" }'
+		[ShotPlan]::GroupKey($plain, "glass") | Should Not Be ([ShotPlan]::GroupKey($named, "glass"))
+		[ShotPlan]::GroupKey($named, "glass") | Should Not Be ([ShotPlan]::GroupKey($other, "glass"))
+	}
+
+	It "resolves the named file, the fallback or nothing" {
+		$docsDir = Split-Path -Parent $PSScriptRoot
+		$named = New-Entry '{ "name": "a", "widgets": "widgets-page.json" }'
+		[ShotPlan]::WidgetsSeed($named, $docsDir, "fallback.json") | Should Be (Join-Path $docsDir "widgets-page.json")
+		[ShotPlan]::WidgetsSeed((New-Entry '{ "name": "b", "target": "widget" }'), $docsDir, "fallback.json") | Should Be "fallback.json"
+		[ShotPlan]::WidgetsSeed((New-Entry '{ "name": "c" }'), $docsDir, "fallback.json") | Should Be ""
+	}
+
+	It "throws for a missing file" {
+		$entry = New-Entry '{ "name": "a", "widgets": "no-such-widgets.json" }'
+		{ [ShotPlan]::WidgetsSeed($entry, (Split-Path -Parent $PSScriptRoot), "fallback.json") } | Should Throw "widgets file not found"
+	}
+
+	It "seeds the Widgets page with one closed full strip" {
+		$docsDir = Split-Path -Parent $PSScriptRoot
+		$seed = Get-Content (Join-Path $docsDir "widgets-page.json") -Raw | ConvertFrom-Json
 		@($seed.widgets).Count | Should Be 1
-		$seed.widgets[0].open | Should Be $true
+		$seed.widgets[0].kind | Should Be "full"
+		$seed.widgets[0].open | Should Be $false
 	}
 }

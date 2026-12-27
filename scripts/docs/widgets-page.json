@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "keepOpenWhenMainClosed": true,
+  "widgets": [
+    {
+      "id": "docpage01",
+      "kind": "full",
+      "mode": "alwaysOnTop",
+      "open": false,
+      "geometry": {
+        "x": 40.0,
+        "y": 900.0,
+        "width": 1100.0,
+        "height": 48.0
+      },
+      "minSize": {
+        "width": 572.0,
+        "height": 48.0
+      },
+      "settings": {
+        "tiles": [
+          "cpu-load",
+          "memory",
+          "network-in",
+          "network-out",
+          "waiting-cpu",
+          "waiting-memory",
+          "waiting-disk"
+        ]
+      }
+    }
+  ]
+}
