@@ -34,6 +34,7 @@ use ferrisetw::provider::{EventFilter, Provider, TraceFlags};
 use ferrisetw::trace::{stop_trace_by_name, LoggingMode, TraceError, TraceProperties, UserTrace};
 use ferrisetw::{EventRecord, SchemaLocator};
 use tokio::sync::mpsc;
+use uplink_core::build_identity::BuildIdentity;
 use uplink_core::identity::ProcessKey;
 use uplink_proto::network::{CollectionMode, NetworkCapabilities};
 use windows::core::PCWSTR;
@@ -52,7 +53,9 @@ use super::lifecycle::ProcessLifecycle;
 use super::process::{ProcessKeyCache, Win32ProcessInfo};
 use crate::error::SourceError;
 
-pub const SESSION_NAME: &str = "ArcaneUplink-Net";
+/// This build's session name. Starting stops a session of the same name, so a
+/// development build must not share the installed one.
+pub const SESSION_NAME: &str = BuildIdentity::current().etw_session;
 
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_WMI_INSTANCE_NOT_FOUND: u32 = 4201;

@@ -201,8 +201,10 @@ impl From<Refusal> for HelperOutcome {
     }
 }
 
-/// The agent's own pipe, trusted only when the server runs as SYSTEM or an
-/// administrator. Never the endpoint override a development app honours.
+/// The default endpoint of this build, so a development helper reaches only a
+/// development agent. The server is trusted only when it runs as SYSTEM or an
+/// administrator, and the endpoint override a development app honours is never
+/// used.
 pub struct PipeAgentClient;
 
 #[async_trait]

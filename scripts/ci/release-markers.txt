@@ -11,3 +11,8 @@ ARCANE_UPLINK_STORAGE_ROOT
 # The demo-data cargo feature (`uplink-agent console --demo`) serves fictional
 # host data for documentation screenshots; it must never ship.
 arcane-uplink-demo-data.marker
+# Names only a development build uses beside an installed app
+# (crates/uplink-core/src/build_identity.rs): the app id is in uplink-ui, the
+# endpoint in both binaries.
+dev.arcaneuplink.app-dev
+arcane-uplink-dev

@@ -4,13 +4,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Once, OnceLock};
 
 use tauri_winrt_notification::Toast as WinToast;
+use uplink_core::build_identity::BuildIdentity;
 use uplink_host::hostlog::HostLog;
 
 use super::bridge::{Activation, Bridge};
 use super::toast::Toast;
 
-const APP_USER_MODEL_ID: &str = "dev.arcaneuplink.app";
-const SHORTCUT_PREFIX: &str = "Arcane Uplink";
+const APP_USER_MODEL_ID: &str = BuildIdentity::current().app_id;
+const SHORTCUT_PREFIX: &str = BuildIdentity::current().shortcut_prefix;
 
 /// Resolves the app id on first use and reuses it afterwards.
 struct AppIdCache {

@@ -7,7 +7,9 @@
 //!   [`crate::secure_dir`]).
 //! - Linux daemon: `/var/log/arcane-uplink` (systemd `LogsDirectory=`).
 //! - Console/dev mode: stdout plus `%LOCALAPPDATA%\ArcaneUplink\logs` or
-//!   `$XDG_STATE_HOME/arcane-uplink/logs` (fallback `~/.local/state/...`).
+//!   `$XDG_STATE_HOME/arcane-uplink/logs` (fallback `~/.local/state/...`);
+//!   development builds use the folders of their own
+//!   [`BuildIdentity`](uplink_core::build_identity::BuildIdentity).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,6 +21,7 @@ use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{fmt, reload, Registry};
+use uplink_core::build_identity::BuildIdentity;
 use uplink_proto::agent::LogLevel;
 
 use crate::agent_pillar::LogControl;
@@ -113,9 +116,13 @@ pub fn service_log_dir() -> PathBuf {
 
 /// Per-user log directory for console/dev mode, if one can be determined.
 pub fn console_log_dir() -> Option<PathBuf> {
+    let identity = BuildIdentity::current();
     if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|base| PathBuf::from(base).join("ArcaneUplink").join("logs"))
+        std::env::var_os("LOCALAPPDATA").map(|base| {
+            PathBuf::from(base)
+                .join(identity.windows_log_folder)
+                .join("logs")
+        })
     } else {
         std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
@@ -123,6 +130,6 @@ pub fn console_log_dir() -> Option<PathBuf> {
                 std::env::var_os("HOME")
                     .map(|home| PathBuf::from(home).join(".local").join("state"))
             })
-            .map(|base| base.join("arcane-uplink").join("logs"))
+            .map(|base| base.join(identity.linux_log_folder).join("logs"))
     }
 }

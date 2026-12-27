@@ -24,5 +24,11 @@ pdf-writer = "0.15.0"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_System_LibraryLoader"] }
 
+[features]
+# Gives an optimised build the development names of `src/build_identity.rs`;
+# debug builds always use them. Never enabled by release builds:
+# `scripts/ci/release-markers.txt` makes the release guard fail on one.
+dev-identity = []
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "test-util"] }

@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use iced::widget::{column, row, text};
 use iced::{Alignment, Element, Task};
+use uplink_core::build_identity::BuildIdentity;
 use uplink_host::hostlog::HostLog;
 use uplink_host::tray_extension::{InstallOutcome, TrayHost, TrayHostState};
 
@@ -31,6 +32,9 @@ const CREATE_WAITS: &str = "Until Arcane Uplink runs as administrator once, Wind
                             administrator rights when it starts at sign-in.";
 const DELETE_WAITS: &str = "Arcane Uplink keeps starting as administrator at sign-in until it \
                             runs as administrator once more.";
+const DEV_BUILD_SIGN_IN: &str =
+    "This is a development build, so it never starts at sign-in and leaves \
+                                 the installed app's setting alone.";
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -71,7 +75,8 @@ impl LoginItem for LaunchAtLogin {
     }
 }
 
-/// Stands in for the real entries in unit tests, which must never read or change them.
+/// Stands in for the real entries in development builds and unit tests, which must never read or
+/// change them: the entries carry fixed names an installed app uses.
 struct Detached;
 
 impl LoginItem for Detached {
@@ -116,6 +121,8 @@ struct LoginSync {
 
 pub struct State {
     login: Result<Box<dyn LoginItem>, String>,
+    /// Launch at sign-in cannot be turned on because this is a development build.
+    dev_build: bool,
     admin: AdminAccess,
     entries: Option<LoginEntries>,
     autostart: Option<bool>,
@@ -146,15 +153,26 @@ impl State {
         if cfg!(test) {
             return Self::with_login(Ok(Box::new(Detached)), admin, ctx);
         }
-        let login = LaunchAtLogin::new(admin.offers_run_elevated())
-            .map(|a| Box::new(a) as Box<dyn LoginItem>)
-            .map_err(|e| e.to_string());
-        let mut state = Self::with_login(login, admin, ctx);
+        let mut state = if BuildIdentity::current().is_dev() {
+            Self::for_dev_build(admin, ctx)
+        } else {
+            let login = LaunchAtLogin::new(admin.offers_run_elevated())
+                .map(|a| Box::new(a) as Box<dyn LoginItem>)
+                .map_err(|e| e.to_string());
+            Self::with_login(login, admin, ctx)
+        };
         if TrayHost::is_gnome() {
             state.tray_host = TrayHostState::GnomeWithHost;
         }
         state.sync_at_start(ctx.ui.run_elevated);
         state
+    }
+
+    fn for_dev_build(admin: AdminAccess, ctx: &AppCtx) -> Self {
+        Self {
+            dev_build: true,
+            ..Self::with_login(Ok(Box::new(Detached)), admin, ctx)
+        }
     }
 
     fn with_login(
@@ -164,6 +182,7 @@ impl State {
     ) -> Self {
         let mut state = Self {
             login,
+            dev_build: false,
             admin,
             entries: None,
             autostart: None,
@@ -321,6 +340,10 @@ impl State {
         match message {
             Message::Autostart(enabled) => {
                 self.autostart_error = None;
+                if self.dev_build {
+                    ctx.toast(ToastOptions::info(DEV_BUILD_SIGN_IN).title(AUTOSTART_FAILED));
+                    return Task::none();
+                }
                 self.sync_and_report(Some(enabled), ctx);
             }
             Message::ShowWindowAtSignIn(show) => {
@@ -971,6 +994,21 @@ mod tests {
         let _ = state.update(Message::Autostart(true), &mut ctx);
         assert_eq!(flag.get(), entries(true, false));
         assert_eq!(state.autostart, Some(true));
+    }
+
+    #[test]
+    fn a_development_build_never_starts_at_sign_in_and_says_why() {
+        let (_rt, mut ctx) = ctx();
+        ctx.update_config(|c| c.run_elevated = true);
+        let mut state = State::for_dev_build(AdminAccess::Elevated, &ctx);
+        state.sync_at_start(true);
+        assert_eq!(state.entries, Some(entries(false, false)));
+        assert_eq!(ctx.toasts.options().count(), 0);
+
+        let _ = state.update(Message::Autostart(true), &mut ctx);
+        assert_eq!(state.autostart, Some(false));
+        let messages: Vec<_> = ctx.toasts.options().map(|t| t.message.clone()).collect();
+        assert_eq!(messages, [DEV_BUILD_SIGN_IN]);
     }
 
     #[test]

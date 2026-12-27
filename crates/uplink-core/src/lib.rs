@@ -8,6 +8,7 @@
 //! [`time::Timestamp`] alias.
 
 pub mod action;
+pub mod build_identity;
 pub mod checks;
 pub mod collector;
 pub mod display_path;

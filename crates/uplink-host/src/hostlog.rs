@@ -33,6 +33,8 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use uplink_core::build_identity::BuildIdentity;
+
 /// Current log file name inside [`HostLog::directory`].
 pub const FILE_NAME: &str = "uplink-ui.log";
 /// Previous generation, kept when the current file reaches [`MAX_BYTES`].
@@ -103,9 +105,13 @@ impl HostLog {
     /// console-mode log uses, so both halves of the app land together.
     /// `None` when the platform's base directory variable is unset.
     pub fn directory() -> Option<PathBuf> {
+        let identity = BuildIdentity::current();
         if cfg!(windows) {
-            std::env::var_os("LOCALAPPDATA")
-                .map(|base| PathBuf::from(base).join("ArcaneUplink").join("logs"))
+            std::env::var_os("LOCALAPPDATA").map(|base| {
+                PathBuf::from(base)
+                    .join(identity.windows_log_folder)
+                    .join("logs")
+            })
         } else {
             std::env::var_os("XDG_STATE_HOME")
                 .map(PathBuf::from)
@@ -113,7 +119,7 @@ impl HostLog {
                     std::env::var_os("HOME")
                         .map(|home| PathBuf::from(home).join(".local").join("state"))
                 })
-                .map(|base| base.join("arcane-uplink").join("logs"))
+                .map(|base| base.join(identity.linux_log_folder).join("logs"))
         }
     }
 

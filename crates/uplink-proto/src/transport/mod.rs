@@ -30,12 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
-
-/// Default Windows endpoint.
-pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\arcane-uplink";
-/// Default Unix endpoint. `/run/arcane-uplink/` must be created by the
-/// service manager (systemd `RuntimeDirectory=arcane-uplink`), not the agent.
-pub const DEFAULT_SOCKET_PATH: &str = "/run/arcane-uplink/agent.sock";
+use uplink_core::build_identity::BuildIdentity;
 
 /// Address of the agent: a named pipe path on Windows, a socket path on Unix.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -46,13 +41,11 @@ impl Endpoint {
         Self(path.into())
     }
 
-    /// The production endpoint for the current OS.
+    /// This build's default endpoint for the current OS. On Unix the socket's
+    /// directory must be created by the service manager (systemd
+    /// `RuntimeDirectory=arcane-uplink`), not the agent.
     pub fn platform_default() -> Self {
-        if cfg!(windows) {
-            Self::new(DEFAULT_PIPE_NAME)
-        } else {
-            Self::new(DEFAULT_SOCKET_PATH)
-        }
+        Self::new(BuildIdentity::current().endpoint())
     }
 
     /// A process-unique endpoint for tests and side-by-side dev agents

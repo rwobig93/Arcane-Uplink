@@ -43,6 +43,10 @@ tray-icon = { version = "0.28", default-features = false }
 png = "0.18"
 sha2 = "0.11"
 
+[features]
+# Development names for an optimised build; see `crates/uplink-core/Cargo.toml`.
+dev-identity = ["uplink-core/dev-identity"]
+
 [dev-dependencies]
 # `iced` does not re-export what turns a task into the stream its event loop polls.
 iced_runtime = "0.14"

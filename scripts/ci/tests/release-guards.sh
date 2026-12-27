@@ -43,6 +43,14 @@ demo="$work/demo.bin"
 { head -c 1024 /dev/urandom; printf 'arcane-uplink-demo-data.marker'; head -c 1024 /dev/urandom; } >"$demo"
 check "guard fails a binary with the demo data marker" 1 "$(run bash "$guard" "$demo")"
 
+for name in dev.arcaneuplink.app-dev '\\.\pipe\arcane-uplink-dev' /run/arcane-uplink-dev/agent.sock; do
+	{ head -c 1024 /dev/urandom; printf '%s' "$name"; head -c 1024 /dev/urandom; } >"$work/dev.bin"
+	check "guard fails a binary with the dev name $name" 1 "$(run bash "$guard" "$work/dev.bin")"
+done
+installed="$work/installed.bin"
+printf '%s\n' dev.arcaneuplink.app '\\.\pipe\arcane-uplink' /run/arcane-uplink/agent.sock ArcaneUplink-Net >"$installed"
+check "guard passes a binary with the installed names" 0 "$(run bash "$guard" "$installed")"
+
 sizes="$here/scripts/ci/check-artifact-sizes.sh"
 mkdir "$work/dist"
 head -c 1000 /dev/zero >"$work/dist/a.deb"

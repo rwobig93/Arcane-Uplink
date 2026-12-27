@@ -6,11 +6,13 @@
 //! [`HostEvents`] as [`HostEvent::Connection`] and [`HostEvent::Agent`];
 //! the agent status subscription is re-established after every reconnect.
 
+use std::ffi::OsString;
 use std::sync::Arc;
 
 use serde::Serialize;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use uplink_core::build_identity::BuildIdentity;
 use uplink_proto::agent;
 use uplink_proto::client::{
     Backoff, ClientError, Connection, ConnectionConfig, ConnectionStatus, ReconnectingClient,
@@ -22,7 +24,7 @@ use crate::events::{HostEvent, HostEvents};
 
 const AGENT_STATUS_INTERVAL_MS: u32 = 2_000;
 
-/// Debug builds only: override the endpoint to reach a console-mode agent
+/// Development builds only: override the endpoint to reach a console-mode agent
 /// started with `uplink-agent console --endpoint <path>`.
 const ENDPOINT_OVERRIDE_ENV: &str = "ARCANE_UPLINK_ENDPOINT";
 
@@ -57,8 +59,10 @@ impl From<ClientError> for IpcCommandError {
     }
 }
 
-fn server_trust() -> ServerTrust {
-    if cfg!(debug_assertions) {
+/// A shipped build must accept only a privileged server; anything weaker lets
+/// any process of the user pose as the service.
+fn server_trust(identity: &BuildIdentity) -> ServerTrust {
+    if identity.is_dev() {
         // Allows a console-mode agent running as the developer's own user.
         ServerTrust::PrivilegedOrCurrentUser
     } else {
@@ -66,13 +70,14 @@ fn server_trust() -> ServerTrust {
     }
 }
 
-fn endpoint() -> Endpoint {
-    if cfg!(debug_assertions) {
-        if let Some(path) = std::env::var_os(ENDPOINT_OVERRIDE_ENV) {
+/// `requested` reads the override. A shipped build never calls it.
+fn endpoint(identity: &BuildIdentity, requested: impl FnOnce() -> Option<OsString>) -> Endpoint {
+    if identity.is_dev() {
+        if let Some(path) = requested() {
             return Endpoint::new(path);
         }
     }
-    Endpoint::platform_default()
+    Endpoint::new(identity.endpoint())
 }
 
 /// The reconnecting agent client plus its status forwarders.
@@ -84,12 +89,13 @@ impl IpcClient {
     /// Starts connecting and forwarding. Must be called inside a tokio
     /// runtime; never fails because the agent is missing.
     pub fn start(events: Arc<dyn HostEvents>) -> Arc<Self> {
+        let identity = BuildIdentity::current();
         let client = ReconnectingClient::spawn(
             PlatformTransport::new(TransportOptions {
-                server_trust: server_trust(),
+                server_trust: server_trust(identity),
                 unix_socket_group: None,
             }),
-            endpoint(),
+            endpoint(identity, || std::env::var_os(ENDPOINT_OVERRIDE_ENV)),
             ConnectionConfig {
                 client_name: "uplink-ui".to_string(),
                 ..ConnectionConfig::default()
@@ -257,6 +263,27 @@ mod tests {
             json,
             r#"{"kind":"rejected","code":"PermissionDenied","message":"nope"}"#
         );
+    }
+
+    #[test]
+    fn a_shipped_build_trusts_only_a_privileged_server_and_ignores_the_override() {
+        let installed = &BuildIdentity::INSTALLED;
+        assert_eq!(server_trust(installed), ServerTrust::Privileged);
+        let endpoint = endpoint(installed, || panic!("the override was read"));
+        assert_eq!(endpoint, Endpoint::new(installed.endpoint()));
+    }
+
+    #[test]
+    fn the_trust_and_override_of_this_build_follow_its_identity() {
+        let current = BuildIdentity::current();
+        let requested = Endpoint::new("requested");
+        let endpoint_used = endpoint(current, || Some("requested".into()));
+        assert_eq!(endpoint_used == requested, current.is_dev());
+        assert_eq!(
+            server_trust(current) == ServerTrust::PrivilegedOrCurrentUser,
+            current.is_dev()
+        );
+        assert_eq!(endpoint(current, || None), Endpoint::platform_default());
     }
 
     fn status(uptime_secs: u64) -> agent::AgentStatus {

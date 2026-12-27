@@ -19,12 +19,13 @@ use interprocess::local_socket::{ListenerOptions, Name};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use uplink_host::hostlog::HostLog;
+use uplink_host::paths::APP_IDENTIFIER;
 
 use crate::shell::bridge::ReceiverSlot;
 use crate::shell::ctx::AppCtx;
 use crate::shell::destination::Destination;
 
-const SOCKET_STEM: &str = "dev.arcaneuplink.app";
+const SOCKET_STEM: &str = APP_IDENTIFIER;
 const MAX_LINE: u64 = 256;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a replacement launch waits for the previous instance to hand over and exit.

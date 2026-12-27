@@ -99,3 +99,6 @@ https-checks = ["uplink-collectors/https-checks"]
 # Never enabled by release builds; `scripts/ci/release-markers.txt` makes the
 # release guard fail on a binary that contains it.
 demo-data = []
+
+# Development names for an optimised build; see `crates/uplink-core/Cargo.toml`.
+dev-identity = ["uplink-core/dev-identity"]

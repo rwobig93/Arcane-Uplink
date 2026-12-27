@@ -47,7 +47,7 @@ pub struct StorageCache {
 }
 
 impl StorageCache {
-    /// The signed-in user's cache under `<cache dir>/dev.arcaneuplink.app/storage`.
+    /// The signed-in user's cache under `<app cache dir>/storage`.
     pub fn for_current_user() -> Option<Self> {
         let dir = uplink_host::paths::app_cache_dir()?.join("storage");
         Some(Self::with(dir, current_user_id(), process_elevated()))

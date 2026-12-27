@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::Context;
+use uplink_core::build_identity::BuildIdentity;
 use uplink_core::collector::PrivilegeMode;
 use uplink_proto::agent::LogLevel;
 use uplink_proto::transport::{Endpoint, PlatformTransport, TransportOptions};
@@ -44,13 +45,19 @@ pub fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 /// elevated; see `elevation::require_privileged_elevation`. Because
 /// `RuntimeConfig::resolve_with_override` gives `Privileged` the same
 /// machine-wide data root a service uses, a privileged console run shares
-/// that root and the default pipe name with an installed service: the pipe
-/// bind's `FILE_FLAG_FIRST_PIPE_INSTANCE` check (`uplink_proto::transport`)
-/// makes the second process to start fail loudly rather than silently
-/// double-serving the same endpoint.
+/// that root with an installed service. A release build also shares the default
+/// pipe name, so the pipe bind's `FILE_FLAG_FIRST_PIPE_INSTANCE` check
+/// (`uplink_proto::transport`) makes the second process to start fail loudly; a
+/// development build has its own pipe and is stopped by
+/// `elevation::require_unused_data_root` instead.
 pub fn console(options: RunOptions) -> anyhow::Result<StopReason> {
     let privilege_mode = if options.privileged {
         elevation::require_privileged_elevation(elevation::is_process_elevated)?;
+        elevation::require_unused_data_root(
+            BuildIdentity::current(),
+            options.data_dir.is_some(),
+            elevation::installed_agent_is_serving,
+        )?;
         PrivilegeMode::Privileged
     } else {
         PrivilegeMode::Degraded
@@ -77,9 +84,9 @@ pub fn console(options: RunOptions) -> anyhow::Result<StopReason> {
     if privilege_mode == PrivilegeMode::Privileged {
         tracing::warn!(
             "console mode running PRIVILEGED (--privileged, elevated process confirmed) - \
-             this is a developer console, not the installed service, but it uses the same \
-             machine-wide data root and default pipe name; do not run alongside an installed \
-             service instance"
+             this is a developer console, not the installed service, but without --data-dir it \
+             uses the same machine-wide data root; do not run alongside an installed service \
+             instance"
         );
     }
 

@@ -40,8 +40,8 @@ Options (console only):
                           Degraded. Requires a genuinely elevated process
                           (Administrator on Windows, root on Linux) - exits
                           with an error rather than silently degrading if the
-                          process is not elevated. Shares the machine-wide
-                          data root and pipe name with an installed service.
+                          process is not elevated. Without --data-dir it shares
+                          the machine-wide data root with an installed service.
   --demo                  Serve fixed, fictional host data instead of
                           collecting from this machine (documentation
                           screenshots). Needs a build with the demo-data
