@@ -1,4 +1,5 @@
 using module '.\PerfCommon.psm1'
+using module '.\lib\DevIdentity.psm1'
 
 <#
 .SYNOPSIS
@@ -21,13 +22,16 @@ using module '.\PerfCommon.psm1'
 	the per-widget figure is expected to fall as N rises; the marginal cost
 	between consecutive counts is printed as well.
 
+	Only development builds are driven (see lib/DevIdentity.psm1), so an
+	installed Arcane Uplink and its service may stay running.
+
 	`<app config dir>/widgets.json` and `<app config dir>/tray.json` are
 	backed up before the first write and restored afterwards, even on
 	failure, so a run never loses a real widget layout or leaves close-to-tray
 	enabled. `uplink-ui` is stopped and relaunched once per N so each
 	measurement starts from a clean, cold process - never left running when
-	the script exits. The script refuses to start while another `uplink-ui`
-	is running (the app is single-instance, so a second launch would hand off
+	the script exits. The script refuses to start while another development
+	`uplink-ui` is running (the app is single-instance, so a second launch would hand off
 	to the running one and measure nothing).
 
 	Each sampling window is checked for unrelated system load:
@@ -51,14 +55,17 @@ using module '.\PerfCommon.psm1'
 	with it visible on purpose.
 
 	Unless -SkipAgent is passed or -Feed is Fallback, the script starts a scratch
-	`uplink-agent console` against a freshly stamped data directory (deleted
-	afterwards) and stops it afterwards - unless an agent process is already
-	running, in which case it is left alone. A scratch agent that does not
-	stay up is reported loudly (console and `agentStartFailed` in the JSON),
-	never silently treated as "no agent configured".
+	`uplink-agent console` on its own endpoint against a freshly stamped data
+	directory (deleted afterwards) and stops it afterwards - unless an agent
+	already serves the development endpoint, in which case it is used and left
+	alone. A scratch agent that does not stay up is reported loudly (console and
+	`agentStartFailed` in the JSON), never silently treated as "no agent
+	configured".
 
-	Needs a built UI: `cargo build --release -p uplink-app` (or
-	`cargo xtask build --release`) produces `target/release/uplink-ui.exe`.
+	Needs a UI and agent built with the dev identity into their own target
+	folder: `cargo build --release -p uplink-app -p uplink-agent --features
+	uplink-app/dev-identity,uplink-agent/dev-identity --target-dir
+	target/dev-identity`.
 
 .PARAMETER Kind
 	Widget kind id (full, compact-horizontal, compact-vertical, gauges or
@@ -71,14 +78,12 @@ using module '.\PerfCommon.psm1'
 
 .PARAMETER Feed
 	Which data route the widgets run on. Agent: widgets are fed by the agent
-	through the host router - an agent already running (the installed service,
-	or a console agent) is used as is, otherwise a scratch console agent is
-	started (debug UI builds only: a release UI accepts only a privileged
-	agent, which a plain console agent is not). Fallback: no agent is reached,
-	so the in-process collectors feed the widgets. A release UI always finds the
-	installed service, so Fallback needs it stopped; a debug UI is pointed at a
-	nonexistent endpoint instead. A combination the machine cannot produce is
-	refused with the reason, never measured as the other route.
+	through the host router - an agent already serving the development endpoint
+	(or ARCANE_UPLINK_ENDPOINT) is used as is, otherwise a scratch console agent
+	is started. Fallback: the UI is pointed at a nonexistent endpoint, so the
+	in-process collectors feed the widgets. A combination the machine cannot
+	produce is refused with the reason, never measured as the other route. The
+	installed service is never used.
 
 .PARAMETER Counts
 	Widget counts to measure. Default 0, 1, 2, 4 (0 is the required
@@ -95,13 +100,15 @@ using module '.\PerfCommon.psm1'
 	least two clean windows.
 
 .PARAMETER UiExe
-	Path to uplink-ui's executable. Defaults to target/release/uplink-ui.exe,
-	falling back to target/debug/uplink-ui.exe.
+	Path to uplink-ui's executable. Defaults to
+	target/dev-identity/release/uplink-ui.exe, falling back to
+	target/debug/uplink-ui.exe. A build without the dev identity is refused.
 
 .PARAMETER AgentExe
 	Path to uplink-agent's executable, for the auto-started agent (see
-	-SkipAgent). Defaults to target/dev-agent/uplink-agent.exe, falling back
-	to target/debug then target/release.
+	-SkipAgent). Defaults to target/dev-identity/release/uplink-agent.exe,
+	falling back to target/dev-agent then target/debug. A build without the dev
+	identity is refused.
 
 .PARAMETER SkipAgent
 	Do not start or stop an agent - use whatever is already running (or
@@ -381,17 +388,16 @@ class TraySettingsWriter {
 # already-fetched process list, so it is unit-testable without a live
 # process - see scripts/perf/tests/InstancePrecondition.Tests.ps1.
 class InstancePrecondition {
-	# $existingProcesses: whatever `Get-Process -Name
-	# ([UiProcessSampler]::HostNames)` already returned (live I/O stays in
-	# the caller) - any objects exposing `.Id`. Both $null and an empty list
-	# mean "nothing already running".
+	# $existingProcesses: whatever [DevIdentity]::RunningUi() returned (live
+	# I/O stays in the caller) - any objects exposing `.Id`. Both $null and an
+	# empty list mean "nothing already running".
 	static [psobject] Evaluate([array]$existingProcesses) {
 		$existing = @($existingProcesses | Where-Object { $_ })
 		if ($existing.Count -eq 0) {
 			return [pscustomobject]@{ mustAbort = $false; message = $null }
 		}
 		$ids = ($existing | ForEach-Object { $_.Id }) -join ", "
-		$message = "an uplink-ui process is already running (PID(s): $ids) - close it first. " + `
+		$message = "a development uplink-ui process is already running (PID(s): $ids) - close it first. " + `
 			"This harness only ever stops the uplink-ui process it itself starts (never an unrelated one), and " + `
 			"uplink-ui is single-instance - a second launch hands off to the running one - so it refuses to " + `
 			"start rather than produce an invalid measurement or contend with your own running app."
@@ -447,6 +453,8 @@ class WidgetProcessController {
 	[System.Diagnostics.Process]$AgentProcess
 	[string]$AgentDataDir
 	[string]$AgentLogDir
+	# The scratch agent's own endpoint; the UI is pointed at the same one.
+	[string]$AgentEndpoint
 	# Set by EnsureAgent when the scratch agent it tried to start did not
 	# stay running (see [AgentStartupCheck]) - kept distinct from
 	# `StartedAgent` staying $false, which also (and ambiguously) covers
@@ -478,11 +486,6 @@ class WidgetProcessController {
 
 	[void] EnsureAgent() {
 		if ($this.SkipAgent) { return }
-		$existing = Get-Process -Name "uplink-agent" -ErrorAction SilentlyContinue
-		if ($existing) {
-			[Logger]::Logger.Log("an uplink-agent is already running (PID $($existing[0].Id)) - leaving it alone", "DarkGray")
-			return
-		}
 		# A freshly-stamped scratch data dir every run - never a fixed,
 		# reused path (defect 3, 2026-09-20 investigation): a
 		# differently-versioned uplink-agent build (fewer migrations than
@@ -494,13 +497,16 @@ class WidgetProcessController {
 		# CleanupAgentData() removes it again once this run is done.
 		New-Item -ItemType Directory -Force -Path $this.AgentDataDir | Out-Null
 		New-Item -ItemType Directory -Force -Path $this.AgentLogDir | Out-Null
-		[Logger]::Logger.Log("starting scratch agent: $($this.AgentExe) console --data-dir $($this.AgentDataDir) --log-dir $($this.AgentLogDir)", "DarkGray")
+		[Logger]::Logger.Log("starting scratch agent: $($this.AgentExe) console --endpoint $($this.AgentEndpoint) --data-dir $($this.AgentDataDir) --log-dir $($this.AgentLogDir)", "DarkGray")
 		$this.AgentProcess = Start-Process -FilePath $this.AgentExe `
-			-ArgumentList @("console", "--data-dir", $this.AgentDataDir, "--log-dir", $this.AgentLogDir) `
+			-ArgumentList @("console", "--endpoint", $this.AgentEndpoint, "--data-dir", $this.AgentDataDir, "--log-dir", $this.AgentLogDir) `
 			-WindowStyle Hidden -PassThru
 		$this.StartedAgent = $true
-		Start-Sleep -Seconds 3
-		$this.AgentProcess.Refresh()
+		$deadline = (Get-Date).AddSeconds(30)
+		do {
+			Start-Sleep -Seconds 3
+			$this.AgentProcess.Refresh()
+		} while (-not $this.AgentProcess.HasExited -and -not [DevIdentity]::IsListening($this.AgentEndpoint) -and (Get-Date) -lt $deadline)
 		$hasExited = $this.AgentProcess.HasExited
 		$exitCode = $null
 		if ($hasExited) {
@@ -994,24 +1000,22 @@ class WidgetBudgetReport {
 }
 
 # Decides whether the requested -Feed can be produced on this machine and how:
-# whether a scratch agent must be started and whether a debug UI must be
-# pointed away from the installed service. Pure decision over already-fetched
-# facts, so it is unit-testable without a live service or process - see
+# whether a scratch agent must be started and whether the UI must be pointed at
+# another endpoint. Pure decision over already-fetched facts, so it is
+# unit-testable without a live process - see
 # scripts/perf/tests/WidgetFeedPlan.Tests.ps1.
 #
-# A release UI always connects to the platform-default endpoint and accepts
-# only a privileged agent, so on a machine with the service installed and
-# running it cannot be made to use the fallback route, and a plain scratch
-# console agent is refused by it. A debug UI honours ARCANE_UPLINK_ENDPOINT
-# (crates/uplink-host/src/ipc/client.rs), which makes both routes reachable.
+# Every UI the script accepts is a development build, which honours
+# ARCANE_UPLINK_ENDPOINT and accepts a plain console agent
+# (crates/uplink-host/src/ipc/client.rs), so both routes are reachable.
 class WidgetFeedPlan {
 	static [string] UnreachableEndpoint() {
-		return "\.\pipe\arcane-uplink-perf-nofeed-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+		return [DevIdentity]::ScratchEndpoint("perf-nofeed")
 	}
 
-	# $agentRunning: the service or any uplink-agent process is already up.
+	# $agentRunning: an agent already serves the UI's endpoint.
 	# $scratchAgentAllowed: false under -SkipAgent.
-	static [psobject] Evaluate([string]$feed, [bool]$debugBuild, [bool]$agentRunning, [bool]$scratchAgentAllowed) {
+	static [psobject] Evaluate([string]$feed, [bool]$agentRunning, [bool]$scratchAgentAllowed) {
 		$plan = [pscustomobject]@{ canRun = $true; reason = $null; startScratchAgent = $false; endpointOverride = $null }
 		if ($feed -eq "Agent") {
 			if ($agentRunning) { return $plan }
@@ -1019,23 +1023,13 @@ class WidgetFeedPlan {
 				$plan.canRun = $false
 				$plan.reason = "-Feed Agent needs an agent but none is running and -SkipAgent forbids starting one"
 			}
-			elseif (-not $debugBuild) {
-				$plan.canRun = $false
-				$plan.reason = "-Feed Agent needs a privileged agent for a release UI (the installed service, or an elevated uplink-agent console --privileged) and none is running; a scratch console agent is refused by a release UI, so the run would silently measure the fallback route"
-			}
 			else {
 				$plan.startScratchAgent = $true
 			}
 			return $plan
 		}
 		if ($feed -eq "Fallback") {
-			if ($debugBuild) {
-				$plan.endpointOverride = [WidgetFeedPlan]::UnreachableEndpoint()
-			}
-			elseif ($agentRunning) {
-				$plan.canRun = $false
-				$plan.reason = "-Feed Fallback cannot be produced: an agent is running and a release UI always reaches the platform-default endpoint. Stop the agent (the ArcaneUplinkAgent service needs elevation) or use a debug UI build, which honours ARCANE_UPLINK_ENDPOINT"
-			}
+			$plan.endpointOverride = [WidgetFeedPlan]::UnreachableEndpoint()
 			return $plan
 		}
 		throw "unknown feed '$feed'"
@@ -1045,15 +1039,11 @@ class WidgetFeedPlan {
 # Reports which data route the run is expected to exercise, so a number
 # measured with no agent is never mistaken for one measured against one.
 class WidgetRunPreflight {
-	static [string]$AgentServiceName = "ArcaneUplinkAgent"
-
-	# "service-agent" (the installed service), "console-agent" (an
-	# `uplink-agent console` process, scratch or the developer's own) or
-	# "fallback" (no agent: the app serves pillars from in-process
-	# collectors, which changes what is being measured).
-	static [string] FeedRoute([bool]$serviceRunning, [bool]$agentProcessRunning) {
-		if ($serviceRunning) { return "service-agent" }
-		if ($agentProcessRunning) { return "console-agent" }
+	# "console-agent" (an `uplink-agent console` process, scratch or the
+	# developer's own) or "fallback" (no agent: the app serves pillars from
+	# in-process collectors, which changes what is being measured).
+	static [string] FeedRoute([bool]$agentListening) {
+		if ($agentListening) { return "console-agent" }
 		return "fallback"
 	}
 }
@@ -1296,42 +1286,44 @@ try {
 	# (out of range, non-numeric, no 0 baseline) must never launch anything.
 	$parsedCounts = [WidgetCountsParser]::Parse($Counts)
 
-	# Refuse to start at all while an uplink-ui process is already running -
-	# checked before touching a single process. See [InstancePrecondition].
-	$existingUi = @(Get-Process -Name ([UiProcessSampler]::HostNames) -ErrorAction SilentlyContinue)
+	# Refuse to start at all while a development uplink-ui process is already
+	# running - checked before touching a single process. See
+	# [InstancePrecondition].
+	$existingUi = @([DevIdentity]::RunningUi())
 	$instanceCheck = [InstancePrecondition]::Evaluate($existingUi)
 	if ($instanceCheck.mustAbort) {
 		[ScriptControl]::StopOnFailure($instanceCheck.message)
 	}
 
-	if (-not $UiExe) {
-		$release = Join-Path $repoRoot "target\release\uplink-ui.exe"
-		$debug = Join-Path $repoRoot "target\debug\uplink-ui.exe"
-		if (Test-Path $release) { $UiExe = $release }
-		elseif (Test-Path $debug) { $UiExe = $debug }
-	}
+	$UiExe = [UiLauncher]::ResolveExe($repoRoot, $UiExe)
 	if (-not $UiExe -or -not (Test-Path $UiExe)) {
-		[ScriptControl]::StopOnFailure("uplink-ui not found. Build it first: cargo build --release -p uplink-app (or cargo xtask build --release)")
+		[ScriptControl]::StopOnFailure("uplink-ui not found. Build it first: $([DevIdentity]::BuildCommand)")
 	}
+	$problem = [DevIdentity]::BinaryProblem($UiExe, [DevIdentity]::AppId)
+	if ($problem) { [ScriptControl]::StopOnFailure($problem) }
 	if ($UiExe -match "\\debug\\") {
 		[Logger]::Logger.Log("measuring a debug build - not representative of a release build's cost", "Yellow")
 	}
 
-	$serviceRunning = [bool](Get-Service -Name ([WidgetRunPreflight]::AgentServiceName) -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq "Running" })
-	$agentRunning = $serviceRunning -or [bool](Get-Process -Name "uplink-agent" -ErrorAction SilentlyContinue)
-	$plan = [WidgetFeedPlan]::Evaluate($Feed, [bool]($UiExe -match "\\debug\\"), $agentRunning, (-not [bool]$SkipAgent))
+	$endpoint = [DevIdentity]::Endpoint()
+	$agentRunning = [DevIdentity]::IsListening($endpoint)
+	$plan = [WidgetFeedPlan]::Evaluate($Feed, $agentRunning, (-not [bool]$SkipAgent))
 	if (-not $plan.canRun) {
 		[ScriptControl]::StopOnFailure($plan.reason)
 	}
 
 	if ($plan.startScratchAgent -and -not $AgentExe) {
-		foreach ($candidate in @("target\dev-agent\uplink-agent.exe", "target\debug\uplink-agent.exe", "target\release\uplink-agent.exe")) {
+		foreach ($candidate in @("target\dev-identity\release\uplink-agent.exe", "target\dev-agent\uplink-agent.exe", "target\debug\uplink-agent.exe")) {
 			$full = Join-Path $repoRoot $candidate
 			if (Test-Path $full) { $AgentExe = $full; break }
 		}
 	}
 	if ($plan.startScratchAgent -and (-not $AgentExe -or -not (Test-Path $AgentExe))) {
-		[ScriptControl]::StopOnFailure("uplink-agent not found and none is running. Build it first (cargo xtask agent, or cargo build -p uplink-agent)")
+		[ScriptControl]::StopOnFailure("uplink-agent not found and none is running. Build it first: $([DevIdentity]::BuildCommand)")
+	}
+	if ($plan.startScratchAgent) {
+		$problem = [DevIdentity]::BinaryProblem($AgentExe, [DevIdentity]::AgentMarker)
+		if ($problem) { [ScriptControl]::StopOnFailure($problem) }
 	}
 
 	$machine = [MachineState]::Capture()
@@ -1345,8 +1337,7 @@ try {
 	[Logger]::Logger.Log("Machine: $($machine.cpuModel), $($machine.logicalCores) logical cores", "DarkGray")
 	[Logger]::Logger.Log("feed=$Feed kind=$Kind mode=$Mode counts=$($parsedCounts -join ',') UiExe=$UiExe", "DarkGray")
 
-	$identifier = [UiProcessSampler]::Identifier
-	$appConfigDir = Join-Path $env:APPDATA $identifier
+	$appConfigDir = [DevIdentity]::ConfigDirectory()
 	$widgetsJsonPath = Join-Path $appConfigDir "widgets.json"
 	$trayJsonPath = Join-Path $appConfigDir "tray.json"
 	[Logger]::Logger.Log("widgets config: $widgetsJsonPath", "DarkGray")
@@ -1366,6 +1357,11 @@ try {
 	if ($plan.endpointOverride) {
 		$controller.UiEnvironment["ARCANE_UPLINK_ENDPOINT"] = $plan.endpointOverride
 	}
+	if ($plan.startScratchAgent) {
+		$endpoint = [DevIdentity]::ScratchEndpoint("perf-widget")
+		$controller.AgentEndpoint = $endpoint
+		$controller.UiEnvironment["ARCANE_UPLINK_ENDPOINT"] = $endpoint
+	}
 
 	$report = [WidgetBudgetReport]::new($repoRoot, $machine, $Kind, $Mode, $ExternalLoadDeviationThresholdPercent, $ExternalLoadAbsoluteCeilingPercent)
 
@@ -1374,9 +1370,8 @@ try {
 		$machine.agentStartFailed = $controller.AgentStartFailed
 		$machine.agentStartFailureReason = $controller.AgentStartFailureReason
 
-		$serviceRunning = [bool](Get-Service -Name ([WidgetRunPreflight]::AgentServiceName) -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq "Running" })
-		$agentRunning = [bool](Get-Process -Name "uplink-agent" -ErrorAction SilentlyContinue)
-		$machine.feedRoute = if ($plan.endpointOverride) { "fallback" } else { [WidgetRunPreflight]::FeedRoute($serviceRunning, $agentRunning) }
+		$agentRunning = [DevIdentity]::IsListening($endpoint)
+		$machine.feedRoute = if ($plan.endpointOverride) { "fallback" } else { [WidgetRunPreflight]::FeedRoute($agentRunning) }
 		$machine.endpointOverride = $plan.endpointOverride
 		$routeIsAgent = ($machine.feedRoute -ne "fallback")
 		if (($Feed -eq "Agent") -ne $routeIsAgent) {

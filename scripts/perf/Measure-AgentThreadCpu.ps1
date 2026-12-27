@@ -1,3 +1,5 @@
+using module '.\lib\DevIdentity.psm1'
+
 <#
 .SYNOPSIS
 	Decomposes uplink-agent idle CPU by OS thread, to attribute the agent-idle
@@ -104,11 +106,18 @@ try {
 	}
 
 	if (-not $AttachPid -and -not $AgentExe) {
-		$AgentExe = Join-Path $repoRoot "target\release\uplink-agent.exe"
+		$AgentExe = Join-Path $repoRoot "target\dev-identity\release\uplink-agent.exe"
 	}
 	if (-not $AttachPid -and -not (Test-Path $AgentExe)) {
-		Write-Host "FAILURE: uplink-agent not found at '$AgentExe'. Build it first: cargo build --release -p uplink-agent" -ForegroundColor Red
+		Write-Host "FAILURE: uplink-agent not found at '$AgentExe'. Build it first: $([DevIdentity]::BuildCommand)" -ForegroundColor Red
 		Exit 1
+	}
+	if (-not $AttachPid) {
+		$problem = [DevIdentity]::BinaryProblem($AgentExe, [DevIdentity]::AgentMarker)
+		if ($problem) {
+			Write-Host "FAILURE: $problem" -ForegroundColor Red
+			Exit 1
+		}
 	}
 
 	$results = New-Object System.Collections.Generic.List[psobject]

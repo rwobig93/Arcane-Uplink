@@ -52,21 +52,22 @@ cargo xtask dev
 
 `cargo xtask dev` runs `cargo run -p uplink-app`.
 
-- Debug builds of the app accept an agent running as your own user. Release builds only trust a privileged agent (the installed service, or `console --privileged`), so a release build does not show live data from a plain `cargo xtask agent`.
+- Debug builds of the app accept an agent running as your own user. Packaged builds only trust a privileged agent (the installed service, or `console --privileged`).
+- Development builds (debug, or built with the `dev-identity` feature) can run beside an installed Arcane Uplink: they have their own settings, logs and agent endpoint, so they do not see the installed service. To connect one to it on purpose, set `$env:ARCANE_UPLINK_ENDPOINT = "\\.\pipe\arcane-uplink"` before starting the app.
 - If no agent is reachable the app still starts, in degraded mode with install and start guidance instead of live data.
 
 ## Data and log locations
 
 - The agent's data lives under `%ProgramData%\ArcaneUplink` (Windows) or `/var/lib/arcane-uplink` (Linux) when it runs as a privileged service, and under a per-user data directory in console mode. Override either with `--data-dir`; a console agent without `--privileged` also accepts the `ARCANE_UPLINK_DATA_DIR` environment variable.
 - Country and ASN need the DB-IP Lite databases in `<data root>/geoip/`, installed as versioned files (`dbip-city-lite-<version>.mmdb`, `dbip-asn-lite-<version>.mmdb`; the unversioned `dbip-city-lite.mmdb` / `dbip-asn-lite.mmdb` of earlier releases still load). The agent maps the newest version that opens, downloads missing or stale ones while GeoIP downloads are on, and deletes older versions after switching. It logs a `geoip databases not installed` warning at startup when they are missing. Install them by hand with `scripts/update-geoip-db.ps1` (Windows) or `scripts/update-geoip-db.sh`, passing `--data-dir <dir>` for a non-default data root; a running agent picks that version up at its next start. Never overwrite a database file in place: it is memory-mapped.
-- The app's own files live in the per-user config directory `dev.arcaneuplink.app` (`ui.json`, `tray.json`, `widgets.json`, `themes/`).
-- The app's lifecycle log is `uplink-ui.log` in the per-user logs directory (`%LOCALAPPDATA%\ArcaneUplink\logs` on Windows, `$XDG_STATE_HOME/arcane-uplink/logs` on Linux).
+- The app's own files live in the per-user config directory `dev.arcaneuplink.app` (`ui.json`, `tray.json`, `widgets.json`, `themes/`), or `dev.arcaneuplink.app-dev` for a development build.
+- The app's lifecycle log is `uplink-ui.log` in the per-user logs directory (`%LOCALAPPDATA%\ArcaneUplink\logs` on Windows, `$XDG_STATE_HOME/arcane-uplink/logs` on Linux). Development builds use `ArcaneUplink-Dev` and `arcane-uplink-dev`, for the app and console-mode agent.
 
 ## Diagnostic environment variables
 
 | Variable | Read by | Purpose |
 | --- | --- | --- |
-| `ARCANE_UPLINK_ENDPOINT` | UI | Connect to an agent on another pipe or socket; release builds still refuse a user-owned pipe server |
+| `ARCANE_UPLINK_ENDPOINT` | UI (development builds) | Connect to an agent on another pipe or socket; packaged builds ignore it |
 | `ARCANE_UPLINK_DATA_DIR` | non-privileged agent | Data directory override; a privileged agent ignores it and only honours `--data-dir` |
 | `UPLINK_FRAME_PROBE=<path>` | UI | Writes frame timings for `scripts/perf` (shipped on purpose) |
 | `UPLINK_PRESENT_MODE` | UI | `mailbox`, `fifo_relaxed` or `auto` swap-chain present mode |

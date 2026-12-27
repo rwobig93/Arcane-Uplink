@@ -1,3 +1,5 @@
+using module '.\lib\DevIdentity.psm1'
+
 <#
 .SYNOPSIS
 	Shared classes for the `scripts/perf/Measure-*.ps1` harnesses that sample
@@ -101,9 +103,6 @@ class SampleFailureClassifier {
 # process: the iced app hosts the main window and every widget window in a
 # single process, so there is no child-process tree to walk.
 class UiProcessSampler {
-	# Names the per-user config directory (`%APPDATA%\<identifier>`), see
-	# crates/uplink-host/src/paths.rs.
-	static [string]$Identifier = "dev.arcaneuplink.app"
 	static [string[]]$HostNames = @("uplink-ui")
 
 	[int]$HostProcessId
@@ -288,7 +287,7 @@ class UiRunConfig {
 	[ConfigFileGuard]$Widgets
 
 	UiRunConfig() {
-		$this.Directory = Join-Path $env:APPDATA ([UiProcessSampler]::Identifier)
+		$this.Directory = [DevIdentity]::ConfigDirectory()
 		$this.Ui = [ConfigFileGuard]::new((Join-Path $this.Directory "ui.json"))
 		$this.Tray = [ConfigFileGuard]::new((Join-Path $this.Directory "tray.json"))
 		$this.Widgets = [ConfigFileGuard]::new((Join-Path $this.Directory "widgets.json"))
@@ -476,11 +475,18 @@ class UiWindows {
 # Launches and stops the one `uplink-ui` process a harness measures. The app is
 # single-instance, so a second launch hands off to a running one and exits.
 class UiLauncher {
-	# Returns the reason a measurement cannot start, or $null.
+	# Returns the reason a measurement cannot start, or $null. An installed app
+	# does not count: a development build has its own single-instance guard.
 	static [string] Preflight() {
-		$running = @(Get-Process -Name "uplink-ui" -ErrorAction SilentlyContinue)
+		$running = @([DevIdentity]::RunningUi())
 		if ($running.Count -gt 0) {
-			return "uplink-ui is already running (PID $($running[0].Id)); close it first - a second launch would hand off to it and measure nothing"
+			return "a development uplink-ui is already running (PID $($running[0].Id)); close it first - a second launch would hand off to it and measure nothing"
+		}
+		try {
+			[DevIdentity]::Endpoint() | Out-Null
+		}
+		catch {
+			return $PSItem.Exception.Message
 		}
 		return $null
 	}
@@ -498,7 +504,7 @@ class UiLauncher {
 
 	static [string] ResolveExe([string]$repoRoot, [string]$override) {
 		if ($override) { return $override }
-		foreach ($candidate in @("target\release\uplink-ui.exe", "target\debug\uplink-ui.exe")) {
+		foreach ($candidate in @("target\dev-identity\release\uplink-ui.exe", "target\debug\uplink-ui.exe")) {
 			$full = Join-Path $repoRoot $candidate
 			if (Test-Path $full) { return $full }
 		}
@@ -530,7 +536,7 @@ class UiLauncher {
 	# recorded with every number because software and GPU rendering differ by
 	# an order of magnitude; "unknown" when the log has none.
 	static [string] RendererLine() {
-		$log = Join-Path $env:LOCALAPPDATA "ArcaneUplink\logs\uplink-ui.log"
+		$log = [DevIdentity]::LogFile("uplink-ui.log")
 		if (-not (Test-Path $log)) { return "unknown" }
 		$line = Select-String -Path $log -Pattern "renderer: setting=" | Select-Object -Last 1
 		if (-not $line) { return "unknown" }
@@ -544,16 +550,12 @@ class UiLauncher {
 	}
 }
 
-# Which agent the UI can reach. A release UI only accepts a privileged agent
-# (the installed service, or `console --privileged` from an elevated shell), so
-# a plain console agent does not count.
+# Which agent the UI can reach: whatever serves the development endpoint (or
+# ARCANE_UPLINK_ENDPOINT). A development UI accepts a plain console agent; the
+# installed service serves another pipe and does not count.
 class AgentAvailability {
-	static [string]$ServiceName = "ArcaneUplinkAgent"
-
 	static [string] Describe() {
-		$service = Get-Service -Name ([AgentAvailability]::ServiceName) -ErrorAction SilentlyContinue
-		if ($service -and $service.Status -eq "Running") { return "service" }
-		if (Get-Process -Name "uplink-agent" -ErrorAction SilentlyContinue) { return "console-process" }
+		if ([DevIdentity]::IsListening([DevIdentity]::Endpoint())) { return "console-process" }
 		return "none"
 	}
 }

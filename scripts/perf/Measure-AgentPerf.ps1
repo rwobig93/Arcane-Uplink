@@ -1,3 +1,5 @@
+using module '.\lib\DevIdentity.psm1'
+
 <#
 .SYNOPSIS
 	Measures uplink-agent CPU, RSS and store growth against its resource budgets.
@@ -127,6 +129,10 @@ try {
 	}
 	if (-not $AttachPid -and -not (Test-Path $AgentExe)) {
 		[ScriptControl]::StopOnFailure("uplink-agent not found at '$AgentExe'. Build it first: cargo build -p uplink-agent")
+	}
+	if (-not $AttachPid) {
+		$problem = [DevIdentity]::BinaryProblem($AgentExe, [DevIdentity]::AgentMarker)
+		if ($problem) { [ScriptControl]::StopOnFailure($problem) }
 	}
 
 	# DB-growth measurement needs `cargo xtask checkpoint-db` (WAL-aware -

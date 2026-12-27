@@ -1,5 +1,6 @@
 using module '.\PerfCommon.psm1'
 using module '.\lib\UiInput.psm1'
+using module '.\lib\DevIdentity.psm1'
 
 <#
 .SYNOPSIS
@@ -26,9 +27,13 @@ using module '.\lib\UiInput.psm1'
 	restored byte-identically afterwards, even on failure. Every result row
 	records the renderer, motion mode, widget state and executable path.
 
+	Only development builds are driven (see lib/DevIdentity.psm1), so an
+	installed Arcane Uplink and its service may stay running.
+
 	-WarmUp starts the UI against a fresh data directory: a temporary
 	ARCANE_UPLINK_DATA_DIR root with its own `uplink-agent console --privileged`
-	(needs an elevated shell, and no other agent may be running). It repeats the
+	on its own endpoint (needs an elevated shell, and no other development agent
+	may be running). It repeats the
 	click probe, reads the UPLINK_FRAME_PROBE summary and samples the UI and
 	agent process CPU in one-minute buckets for -WarmUpMinutes, then optionally
 	re-measures the same install with -SteadyState. Every row states its phase.
@@ -41,7 +46,8 @@ using module '.\lib\UiInput.psm1'
 
 .PARAMETER ExePath
 	Path to uplink-ui. Defaults to target/triage-opt/release/uplink-ui.exe, then
-	target/release/uplink-ui.exe.
+	target/dev-identity/release/uplink-ui.exe. A build without the dev identity
+	is refused.
 
 .PARAMETER AgentExePath
 	Path to uplink-agent for -WarmUp. Defaults to the file next to the UI exe.
@@ -445,14 +451,16 @@ try {
 
 	$exe = $ExePath
 	if (-not $exe) {
-		foreach ($candidate in @("target\triage-opt\release\uplink-ui.exe", "target\release\uplink-ui.exe")) {
+		foreach ($candidate in @("target\triage-opt\release\uplink-ui.exe", "target\dev-identity\release\uplink-ui.exe")) {
 			$full = Join-Path $repoRoot $candidate
 			if (Test-Path $full) { $exe = $full; break }
 		}
 	}
 	if (-not $exe -or -not (Test-Path $exe)) {
-		[ScriptControl]::StopOnFailure("uplink-ui not found. Pass -ExePath, or build the optimised measurement build: cargo build --release --config profile.release.lto=false --config profile.release.codegen-units=16 --target-dir target/triage-opt")
+		[ScriptControl]::StopOnFailure("uplink-ui not found. Pass -ExePath, or build the optimised measurement build: cargo build --release -p uplink-app -p uplink-agent --features uplink-app/dev-identity,uplink-agent/dev-identity --config profile.release.lto=false --config profile.release.codegen-units=16 --target-dir target/triage-opt")
 	}
+	$problem = [DevIdentity]::BinaryProblem($exe, [DevIdentity]::AppId)
+	if ($problem) { [ScriptControl]::StopOnFailure($problem) }
 	if ($exe -match "\\debug\\") {
 		[Logger]::Logger.Log("measuring a debug build - not representative of a release build", "Yellow")
 	}
@@ -470,20 +478,24 @@ try {
 
 	$environment = @{ UPLINK_FRAME_PROBE = $probePath }
 	if ($WarmUp) {
-		if (Get-Process -Name "uplink-agent" -ErrorAction SilentlyContinue) {
-			[ScriptControl]::StopOnFailure("uplink-agent is already running; a fresh-data warm-up needs to start its own agent - stop it first")
+		if (@([DevIdentity]::RunningAgents()).Count -gt 0) {
+			[ScriptControl]::StopOnFailure("a development uplink-agent is already running; a fresh-data warm-up needs to start its own agent - stop it first")
 		}
 		$agentExe = if ($AgentExePath) { $AgentExePath } else { Join-Path (Split-Path -Parent $exe) "uplink-agent.exe" }
 		if (-not (Test-Path $agentExe)) {
 			[ScriptControl]::StopOnFailure("uplink-agent not found at $agentExe - pass -AgentExePath")
 		}
+		$problem = [DevIdentity]::BinaryProblem($agentExe, [DevIdentity]::AgentMarker)
+		if ($problem) { [ScriptControl]::StopOnFailure($problem) }
 		$freshDir = [FreshDataDirectory]::NewPath()
 		if (-not [FreshDataDirectory]::IsTemporary($freshDir)) {
 			[ScriptControl]::StopOnFailure("refusing to use $freshDir as a fresh data directory: it is not a temporary location")
 		}
 		New-Item -ItemType Directory -Force -Path $freshDir | Out-Null
 		[Logger]::Logger.Log("fresh agent data directory: $freshDir", "DarkGray")
-		$agentProcess = [UiLauncher]::Launch($agentExe, @("console", "--privileged", "--data-dir", $freshDir), @{ ARCANE_UPLINK_DATA_DIR = $freshDir })
+		$endpoint = [DevIdentity]::ScratchEndpoint("perf-latency")
+		$environment["ARCANE_UPLINK_ENDPOINT"] = $endpoint
+		$agentProcess = [UiLauncher]::Launch($agentExe, @("console", "--privileged", "--endpoint", $endpoint, "--data-dir", $freshDir), @{ ARCANE_UPLINK_DATA_DIR = $freshDir })
 		Start-Sleep -Seconds 5
 		if ($agentProcess.HasExited) {
 			[ScriptControl]::StopOnFailure("uplink-agent exited right after launch (exit code $($agentProcess.ExitCode)) - --privileged needs an elevated shell")
@@ -511,7 +523,7 @@ try {
 	[Logger]::Logger.Log("renderer=$Renderer motion=$ReducedMotion widget=$([bool]$WidgetWindow) mode=$Mode exe=$exe", "DarkGray")
 
 	$probe = [ClickProbe]::new($main.Handle, $SidebarWidth, $TitleBarHeight, $Threshold)
-	$log = [LogCounter]::new((Join-Path $env:LOCALAPPDATA "ArcaneUplink\logs\uplink-ui.log"))
+	$log = [LogCounter]::new([DevIdentity]::LogFile("uplink-ui.log"))
 	$titleBar = $Mode -eq "NavPlusTitleBar"
 	$agentId = if ($agentProcess) { $agentProcess.Id } else { $null }
 	$rows = New-Object System.Collections.Generic.List[object]
@@ -543,7 +555,7 @@ try {
 		machine      = [MachineState]::Capture()
 		rendererLine = $rendererLine
 		threshold    = $Threshold
-		dataDir      = if ($freshDir) { "temporary: $freshDir" } else { "operator's existing data" }
+		dataDir      = if ($freshDir) { "temporary: $freshDir" } else { "existing development data" }
 		rows         = $rows.ToArray()
 	}
 	$outPath = Join-Path $OutputDir "input-latency-$stamp.json"

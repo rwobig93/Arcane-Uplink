@@ -13,8 +13,40 @@ if (-not $match.Success) {
 }
 Invoke-Expression $match.Value
 
+$backupMatch = [regex]::Match($content, "(?s)class Logger \{.*?\r?\n\}\r?\n\s*class ConfigBackup \{.*?\r?\n\}\r?\n")
+if (-not $backupMatch.Success) {
+	throw "no 'class ConfigBackup' block found in $scriptPath"
+}
+Invoke-Expression $backupMatch.Value
+
 function New-Entry([string]$json) {
 	return $json | ConvertFrom-Json
+}
+
+Describe "ConfigBackup on a first run" {
+	It "seeds ui.json into a missing folder and removes it again" {
+		$dir = Join-Path $TestDrive "no-settings-yet"
+		$backup = [ConfigBackup]::new($dir)
+		$backup.Save()
+		$ui = $backup.UiSettings()
+		$ui.version | Should Be 1
+		[ShotPlan]::ApplyUiConfig($ui, (New-Entry '{ "theme_id": "glass", "title_bar": "themed" }'))
+		$backup.WriteUi($ui)
+		$path = Join-Path $dir "ui.json"
+		([System.IO.File]::ReadAllBytes($path))[0] | Should Be ([byte][char]"{")
+		(Get-Content $path -Raw | ConvertFrom-Json).theme_id | Should Be "glass"
+		$backup.Restore()
+		Test-Path $path | Should Be $false
+	}
+
+	It "reads an existing ui.json that starts with a byte-order mark" {
+		$dir = Join-Path $TestDrive "existing"
+		New-Item -ItemType Directory -Force -Path $dir | Out-Null
+		[System.IO.File]::WriteAllText((Join-Path $dir "ui.json"), '{"version":1,"theme_id":"tron"}', (New-Object System.Text.UTF8Encoding($true)))
+		$backup = [ConfigBackup]::new($dir)
+		$backup.Save()
+		$backup.UiSettings().theme_id | Should Be "tron"
+	}
 }
 
 Describe "ShotPlan.GroupKey" {

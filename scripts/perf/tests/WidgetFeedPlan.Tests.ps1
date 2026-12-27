@@ -15,53 +15,34 @@ $classesPath = Import-PerfScriptClasses `
 
 Describe "WidgetFeedPlan.Evaluate Agent" {
 	It "uses a running agent as is" {
-		$plan = [WidgetFeedPlan]::Evaluate("Agent", $false, $true, $true)
+		$plan = [WidgetFeedPlan]::Evaluate("Agent", $true, $true)
 		$plan.canRun | Should Be $true
 		$plan.startScratchAgent | Should Be $false
 		$plan.endpointOverride | Should BeNullOrEmpty
 	}
 
-	It "starts a scratch agent for a debug UI when none runs" {
-		$plan = [WidgetFeedPlan]::Evaluate("Agent", $true, $false, $true)
+	It "starts a scratch agent when none serves the endpoint" {
+		$plan = [WidgetFeedPlan]::Evaluate("Agent", $false, $true)
 		$plan.canRun | Should Be $true
 		$plan.startScratchAgent | Should Be $true
 	}
 
-	It "refuses a release UI with no agent, because it rejects a plain console agent" {
-		$plan = [WidgetFeedPlan]::Evaluate("Agent", $false, $false, $true)
-		$plan.canRun | Should Be $false
-		$plan.reason | Should Match "privileged"
-	}
-
 	It "refuses when no agent runs and -SkipAgent forbids starting one" {
-		$plan = [WidgetFeedPlan]::Evaluate("Agent", $true, $false, $false)
+		$plan = [WidgetFeedPlan]::Evaluate("Agent", $false, $false)
 		$plan.canRun | Should Be $false
 		$plan.reason | Should Match "SkipAgent"
 	}
 }
 
 Describe "WidgetFeedPlan.Evaluate Fallback" {
-	It "runs a release UI on the fallback when no agent is running" {
-		$plan = [WidgetFeedPlan]::Evaluate("Fallback", $false, $false, $true)
-		$plan.canRun | Should Be $true
-		$plan.startScratchAgent | Should Be $false
-		$plan.endpointOverride | Should BeNullOrEmpty
-	}
-
-	It "refuses a release UI while an agent is running" {
-		$plan = [WidgetFeedPlan]::Evaluate("Fallback", $false, $true, $true)
-		$plan.canRun | Should Be $false
-		$plan.reason | Should Match "Fallback"
-	}
-
-	It "points a debug UI at an unreachable endpoint even with an agent running" {
-		$plan = [WidgetFeedPlan]::Evaluate("Fallback", $true, $true, $true)
+	It "points the UI at an unreachable endpoint even with an agent running" {
+		$plan = [WidgetFeedPlan]::Evaluate("Fallback", $true, $true)
 		$plan.canRun | Should Be $true
 		$plan.endpointOverride | Should Match "pipe.arcane-uplink-perf-nofeed-"
 	}
 
 	It "never starts a scratch agent" {
-		[WidgetFeedPlan]::Evaluate("Fallback", $true, $false, $true).startScratchAgent | Should Be $false
+		[WidgetFeedPlan]::Evaluate("Fallback", $false, $true).startScratchAgent | Should Be $false
 	}
 }
 

@@ -10,6 +10,12 @@ cargo xtask build
 
 Runs `cargo build -p uplink-agent -p uplink-app`. A plain build stays default-featured, so it needs no C toolchain.
 
+A release build that runs beside an installed Arcane Uplink, for measurements, needs the `dev-identity` feature and its own target folder, never `target/release`, which packaging reads:
+
+```powershell
+cargo build --release -p uplink-app -p uplink-agent --features uplink-app/dev-identity,uplink-agent/dev-identity --target-dir target/dev-identity
+```
+
 ## Release packages
 
 ```powershell

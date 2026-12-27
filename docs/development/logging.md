@@ -26,4 +26,4 @@ Rules:
 | App log (`uplink-ui.log`) | Lifecycle lines only | Rolls to `uplink-ui.log.1` at 1 MiB, so at most 2 MiB |
 | Fatal startup log (`uplink-agent-fatal.log`) | Failures that stop the service from starting | Restarted once it passes 256 KiB |
 
-Locations are listed in [troubleshooting](../user/troubleshooting.md#where-files-are).
+Locations are listed in [troubleshooting](../user/troubleshooting.md#where-files-are). Development builds write their per-user logs to `ArcaneUplink-Dev` (`arcane-uplink-dev` on Linux) instead, so they never mix with an installed app's.

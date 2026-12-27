@@ -43,16 +43,12 @@ Describe "TraySettingsWriter.EnableCloseToTray" {
 }
 
 Describe "WidgetRunPreflight.FeedRoute" {
-	It "prefers the installed service over a console agent" {
-		[WidgetRunPreflight]::FeedRoute($true, $true) | Should Be "service-agent"
-	}
-
-	It "reports a console agent when only a process is running" {
-		[WidgetRunPreflight]::FeedRoute($false, $true) | Should Be "console-agent"
+	It "reports a console agent when one serves the endpoint" {
+		[WidgetRunPreflight]::FeedRoute($true) | Should Be "console-agent"
 	}
 
 	It "reports the in-process fallback when no agent is running" {
-		[WidgetRunPreflight]::FeedRoute($false, $false) | Should Be "fallback"
+		[WidgetRunPreflight]::FeedRoute($false) | Should Be "fallback"
 	}
 }
 

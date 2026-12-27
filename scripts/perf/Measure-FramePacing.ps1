@@ -1,4 +1,5 @@
 using module '.\PerfCommon.psm1'
+using module '.\lib\DevIdentity.psm1'
 using module '.\lib\UiInput.psm1'
 
 <#
@@ -17,25 +18,30 @@ using module '.\lib\UiInput.psm1'
 
 	Two passes, picked from the agent that is reachable:
 	  detached - no agent: the app idles on its disconnected feed.
-	  attached - a privileged agent: the installed service or an elevated
-	             `uplink-agent console --privileged`. A release UI refuses a
-	             plain console agent, so that does not count.
-	Only one of them can run on a machine where the agent state cannot be
-	changed (an installed service needs elevation to stop); the script says
-	which pass it skipped and why, and prints the delta only when both ran.
+	  attached - an agent serves the development endpoint (or
+	             ARCANE_UPLINK_ENDPOINT): `uplink-agent console`, with
+	             --privileged for the privileged collectors. The installed
+	             service is never used.
+	One run makes one of the two passes, whichever the running agent allows;
+	the script says which pass it skipped and why, and prints the delta only
+	when both ran.
 	Passes are never faked: a skipped pass is reported as skipped.
 
 	ui.json (theme, motion), tray.json and widgets.json are backed up before
 	the first write and restored afterwards, even on failure; their SHA-256
 	before and after is printed and stored in the result JSON. The script
-	refuses to start while another `uplink-ui` is running.
+	refuses to start while another development `uplink-ui` is running.
 
 	With -HoverSidebar the collapsed sidebar is measured instead (sidebar_collapsed
 	is seeded in ui.json): per agent state, one run with the cursor parked outside
 	the window and one with it sweeping down the collapsed nav icons, one dwell
 	per icon, so the hover cost shows as the difference between the two.
 
-	Needs a built UI: `cargo build --release -p uplink-app`.
+	Needs a UI built with the dev identity (see lib/DevIdentity.psm1), so an
+	installed Arcane Uplink and its service may stay running:
+	`cargo build --release -p uplink-app -p uplink-agent --features
+	uplink-app/dev-identity,uplink-agent/dev-identity --target-dir
+	target/dev-identity`.
 
 .PARAMETER Seconds
 	Measured span per pass, after the probe's own 10 s warmup. Default 60.
@@ -69,7 +75,8 @@ using module '.\lib\UiInput.psm1'
 	Logical height of the sidebar toggle row above the entries. Default 20.
 
 .PARAMETER UiExe
-	Path to uplink-ui. Defaults to target/release/uplink-ui.exe, then debug.
+	Path to uplink-ui. Defaults to target/dev-identity/release/uplink-ui.exe,
+	then debug. A build without the dev identity is refused.
 
 .PARAMETER OutputDir
 	Directory for the result JSON. Default target/perf/results.
@@ -197,8 +204,10 @@ try {
 	if ($blocked) { [ScriptControl]::StopOnFailure($blocked) }
 	$exe = [UiLauncher]::ResolveExe($repoRoot, $UiExe)
 	if (-not $exe -or -not (Test-Path $exe)) {
-		[ScriptControl]::StopOnFailure("uplink-ui not found. Build it first: cargo build --release -p uplink-app")
+		[ScriptControl]::StopOnFailure("uplink-ui not found. Build it first: $([DevIdentity]::BuildCommand)")
 	}
+	$problem = [DevIdentity]::BinaryProblem($exe, [DevIdentity]::AppId)
+	if ($problem) { [ScriptControl]::StopOnFailure($problem) }
 	if ($exe -match "\\debug\\") {
 		[Logger]::Logger.Log("measuring a debug build - not representative of a release build's pacing", "Yellow")
 	}
@@ -211,11 +220,11 @@ try {
 	$skipped = @{}
 	if ($agent -eq "none") {
 		$passes.Add("detached")
-		$skipped["attached"] = "no privileged agent is running: start the service or an elevated 'uplink-agent console --privileged' and run again"
+		$skipped["attached"] = "no development agent is running: start one ('cargo xtask agent') and run again"
 	}
 	else {
 		$passes.Add("attached")
-		$skipped["detached"] = "an agent ($agent) is running and stopping it needs elevation: stop it and run again"
+		$skipped["detached"] = "an agent ($agent) is running: stop it and run again"
 	}
 	foreach ($name in $skipped.Keys) {
 		[Logger]::Logger.Log("pass '$name' skipped: $($skipped[$name])", "Yellow")

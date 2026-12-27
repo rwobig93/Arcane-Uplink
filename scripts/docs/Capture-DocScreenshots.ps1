@@ -1,3 +1,5 @@
+using module '..\perf\lib\DevIdentity.psm1'
+
 <#
 .SYNOPSIS
 	Captures the user-guide screenshots in docs/user/images from a built
@@ -87,8 +89,11 @@
 	open widget); it is only written for groups with widget shots. An entry's
 	"widgets" file takes precedence.
 
-	The script refuses to start while another uplink-ui is running and never
-	touches the installed agent service.
+	Only development builds are driven, so an installed Arcane Uplink and its
+	service may stay running: the script uses the development settings folder
+	(created when missing) and endpoint, refuses a binary without the dev
+	identity and the installed service's pipe, and refuses to start while another
+	development uplink-ui is running.
 
 .PARAMETER Plan
 	Path to the shot plan JSON.
@@ -106,7 +111,8 @@
 	Main window outer height in physical pixels.
 
 .PARAMETER Exe
-	uplink-ui executable; defaults to target/debug/uplink-ui.exe.
+	uplink-ui executable; defaults to target/debug/uplink-ui.exe. A build
+	without the dev identity is refused.
 
 .PARAMETER Only
 	Capture only the named entries.
@@ -432,6 +438,20 @@ class ConfigBackup {
 		$this.Dir = $dir
 	}
 
+	# The saved ui.json as an object; a first run has none, so it starts from
+	# the smallest file the app accepts.
+	[object] UiSettings() {
+		$bytes = $this.Saved["ui.json"]
+		if ($null -eq $bytes) { return ('{"version":1}' | ConvertFrom-Json) }
+		return ([System.Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xFEFF) | ConvertFrom-Json)
+	}
+
+	# No BOM: serde_json does not skip one.
+	[void] WriteUi([object]$ui) {
+		New-Item -ItemType Directory -Force -Path $this.Dir | Out-Null
+		[System.IO.File]::WriteAllText((Join-Path $this.Dir "ui.json"), ($ui | ConvertTo-Json -Depth 10), (New-Object System.Text.UTF8Encoding($false)))
+	}
+
 	[void] Save() {
 		foreach ($name in $this.Names) {
 			$path = Join-Path $this.Dir $name
@@ -551,6 +571,8 @@ class DemoAgent {
 	[void] Start([string]$variant) {
 		$this.Build()
 		if (-not (Test-Path $this.Exe)) { throw "demo agent not found: $($this.Exe)" }
+		$problem = [DevIdentity]::BinaryProblem($this.Exe, [DevIdentity]::AgentMarker)
+		if ($problem) { throw $problem }
 		if (Test-Path $this.DataDir) { Remove-Item $this.DataDir -Recurse -Force }
 		New-Item -ItemType Directory -Force -Path $this.DataDir | Out-Null
 		$this.Variant = $variant
@@ -934,22 +956,30 @@ try {
 	if (-not $OutputDir) { $OutputDir = Join-Path $repoRoot "docs\user\images" }
 	if (-not $Exe) { $Exe = Join-Path $repoRoot "target\debug\uplink-ui.exe" }
 	if (-not $WidgetsJson) { $WidgetsJson = Join-Path $PSScriptRoot "widgets-demo.json" }
-	if (Get-Process -Name "uplink-ui" -ErrorAction SilentlyContinue) {
-		throw "an uplink-ui process is already running; close it first"
+	if (@([DevIdentity]::RunningUi()).Count -gt 0) {
+		throw "a development uplink-ui process is already running; close it first"
 	}
 	if ($Build) {
 		& cargo build -p uplink-app --manifest-path (Join-Path $repoRoot "Cargo.toml")
 		if ($LASTEXITCODE -ne 0) { throw "uplink-app build failed" }
 	}
 	$exePath = (Resolve-Path $Exe).Path
+	$problem = [DevIdentity]::BinaryProblem($exePath, [DevIdentity]::AppId)
+	if ($problem) { throw $problem }
+	# Refused before anything is written: the inherited endpoint and every one the
+	# plan names.
+	[DevIdentity]::Endpoint() | Out-Null
 	$entries = @((Get-Content $Plan -Raw | ConvertFrom-Json) | Where-Object { -not $_.skip })
 	if ($Only) {
 		$wanted = @($Only | ForEach-Object { $_ -split "," })
 		$entries = @($entries | Where-Object { $wanted -contains $_.name })
 	}
+	foreach ($entry in $entries) {
+		if ($entry.endpoint) { [DevIdentity]::RequireNotInstalled([string]$entry.endpoint) }
+	}
 	New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 	$outDir = (Resolve-Path $OutputDir).Path
-	$configDir = Join-Path $env:APPDATA "dev.arcaneuplink.app"
+	$configDir = [DevIdentity]::ConfigDirectory()
 	$backup = [ConfigBackup]::new($configDir)
 	$backup.Save()
 
@@ -982,14 +1012,13 @@ try {
 			if ($pair.Key -eq "ARCANE_UPLINK_DEMO_VARIANT") { continue }
 			$envScope.Set($pair.Key, $pair.Value.Replace("{storageRoot}", $storageRoot))
 		}
-		$ui = [System.Text.Encoding]::UTF8.GetString($backup.Saved["ui.json"]).TrimStart([char]0xFEFF) | ConvertFrom-Json
-		$ui.theme_id = $themeId
-		$ui.title_bar = "themed"
-		if ($first.homeLocation) { $ui.home_location = $first.homeLocation }
-			[ShotPlan]::ApplyUiState($ui, $first.uiState)
-			if ($Demo) { $ui | Add-Member -NotePropertyName "time_zone" -NotePropertyValue "UTC" -Force }
-			[ShotPlan]::ApplyUiConfig($ui, $first.uiConfig)
-		[System.IO.File]::WriteAllText((Join-Path $configDir "ui.json"), ($ui | ConvertTo-Json -Depth 10), (New-Object System.Text.UTF8Encoding($false)))
+		$ui = $backup.UiSettings()
+		[ShotPlan]::ApplyUiConfig($ui, [pscustomobject]@{ theme_id = $themeId; title_bar = "themed" })
+		if ($first.homeLocation) { [ShotPlan]::ApplyUiConfig($ui, [pscustomobject]@{ home_location = $first.homeLocation }) }
+		[ShotPlan]::ApplyUiState($ui, $first.uiState)
+		if ($Demo) { $ui | Add-Member -NotePropertyName "time_zone" -NotePropertyValue "UTC" -Force }
+		[ShotPlan]::ApplyUiConfig($ui, $first.uiConfig)
+		$backup.WriteUi($ui)
 		$widgetsSeed = [ShotPlan]::WidgetsSeed($first, $PSScriptRoot, $WidgetsJson)
 		if ($widgetsSeed) { Copy-Item -LiteralPath $widgetsSeed -Destination (Join-Path $configDir "widgets.json") -Force }
 		if ($first.endpoint) { [Environment]::SetEnvironmentVariable("ARCANE_UPLINK_ENDPOINT", [string]$first.endpoint, "Process") }

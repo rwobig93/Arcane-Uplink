@@ -1,3 +1,5 @@
+using module '..\lib\DevIdentity.psm1'
+
 <#
 .SYNOPSIS
 	Pester spec for the pure parts of scripts/perf/Measure-InputLatency.ps1:
@@ -130,6 +132,7 @@ Describe "FreshDataDirectory" {
 
 	It "never accepts the operator's data roots" {
 		[FreshDataDirectory]::IsTemporary((Join-Path $env:APPDATA "dev.arcaneuplink.app")) | Should Be $false
+		[FreshDataDirectory]::IsTemporary([DevIdentity]::ConfigDirectory()) | Should Be $false
 		[FreshDataDirectory]::IsTemporary($env:APPDATA) | Should Be $false
 		[FreshDataDirectory]::IsTemporary((Join-Path $env:ProgramData "ArcaneUplink")) | Should Be $false
 		[FreshDataDirectory]::IsTemporary("") | Should Be $false

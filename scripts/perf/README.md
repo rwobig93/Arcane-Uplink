@@ -30,6 +30,16 @@ Budgets under test:
 | `Measure-StoreWriterBisect.ps1` | Store writer benchmark (`bench_writer`) at several git refs on one machine (default `main` vs `17472ce^`): wall-clock proxy and process CPU percent, bytes written, machine load before and during | Yes - run on a quiet machine, ideally the physical one |
 | `../bench-resources.ps1` / `.sh` | Resources sampler CPU only | No |
 
+## Development builds only
+
+The UI and agent scripts drive development builds only, so an installed Arcane Uplink and its service may stay running. A development build has its own settings (`%APPDATA%\dev.arcaneuplink.app-dev`), logs (`%LOCALAPPDATA%\ArcaneUplink-Dev\logs`) and agent endpoint (`\\.\pipe\arcane-uplink-dev`). Debug builds are development builds. For release numbers, build into a separate target folder, never `target/release`, which packaging reads:
+
+```powershell
+cargo build --release -p uplink-app -p uplink-agent --features uplink-app/dev-identity,uplink-agent/dev-identity --target-dir target/dev-identity
+```
+
+The scripts refuse a binary without the development names, and an `ARCANE_UPLINK_ENDPOINT` that names the installed service's pipe. Only other development processes count as already running; the shared values and checks live in `lib/DevIdentity.psm1`. `-AttachPid` samples whatever process you name.
+
 `PerfCommon.psm1` holds `Logger`/`ScriptControl`/`MachineState`/`UiProcessSampler` and the UI run helpers (`UiRunConfig`, `UiLauncher`, `UiWindows`, `UiBudget`, `FramePacingSummary`),
 used by the `Measure-*.ps1` UI scripts via `using module` (not dot-sourcing - see that file's own
 doc comment for why PowerShell classes need it). It is not a script to run on its own.
@@ -57,7 +67,8 @@ powershell -ExecutionPolicy Bypass -File scripts/perf/Measure-AgentPerf.ps1
 
 Starts `uplink-agent console` against a scratch data dir, warms up, samples
 for 60s, repeats 3 times per scenario, and writes JSON to
-`target/perf/results/`. Build the agent first (`cargo build -p uplink-agent`).
+`target/perf/results/`. Build the agent first (`cargo build -p uplink-agent`), or
+pass the release development build with `-AgentExe`.
 
 One thing changes what this measures, and it is recorded in the JSON:
 
@@ -90,14 +101,14 @@ read off a process of its own. `Measure-WidgetPerf.ps1` measures by difference
 instead, and the input is a config file, not clicking through the app:
 
 ```powershell
-cargo build --release -p uplink-app    # or `cargo xtask build --release`
+# build the development binaries first, see "Development builds only"
 powershell -ExecutionPolicy Bypass -File scripts/perf/Measure-WidgetPerf.ps1 -Kind full -Mode window -Counts 0,1,2,4 -Repeats 3
 ```
 
 For each widget count N it:
 
-1. backs up the real `<app config dir>/widgets.json` and `tray.json`
-   (`%APPDATA%\dev.arcaneuplink.app`), writes N widgets of `-Kind`/`-Mode` and
+1. backs up the development `<app config dir>/widgets.json` and `tray.json`
+   (`%APPDATA%\dev.arcaneuplink.app-dev`), writes N widgets of `-Kind`/`-Mode` and
    `closeToTrayEnabled`, and launches `uplink-ui`;
 2. hides the main window through the app's own close-to-tray path (WM_CLOSE to
    the window titled exactly `Arcane Uplink`; widget windows are titled
@@ -119,21 +130,22 @@ common to every N and cancels out. The final line is one verdict: `PASS`,
 
 Behaviours worth knowing:
 
-- **Close your own `uplink-ui` first.** The script refuses to start while one is
-  running: the app is single-instance, so a second launch would hand off to
+- **Close your development `uplink-ui` first.** The script refuses to start while
+  one is running (the installed app does not count): the app is single-instance, so a second launch would hand off to
   the running one and measure nothing. It only ever stops the process it
   launched.
 - **Config files are restored.** `widgets.json` and `tray.json` are restored
   byte-identically on success and failure (or removed again if they did not
   exist), so a run never changes the operator's layout or close-to-tray
   preference. The SHA-256 before and after is printed (`ConfigFileGuard`).
-- **Builds.** `target/release/uplink-ui.exe` is preferred, falling back to
-  `target/debug` with a warning (debug CPU is not a product number). `-UiExe`
-  overrides.
+- **Builds.** `target/dev-identity/release/uplink-ui.exe` is preferred, falling
+  back to `target/debug` with a warning (debug CPU is not a product number).
+  `-UiExe` and `-AgentExe` override.
 - **Agent.** Unless `-SkipAgent`, a scratch `uplink-agent console` is started
-  against a freshly stamped data directory under `target/perf/` and removed
-  afterwards (an agent already running is left alone). The route is recorded
-  as `machine.feedRoute` (`service-agent`, `console-agent` or `fallback`); a
+  on its own endpoint against a freshly stamped data directory under
+  `target/perf/` and removed afterwards (an agent already serving the
+  development endpoint is used and left alone). The route is recorded
+  as `machine.feedRoute` (`console-agent` or `fallback`); a
   scratch agent that does not stay up is reported loudly as
   `agentStartFailed`/`agentStartFailureReason`, never silently treated as no
   agent.
@@ -143,13 +155,10 @@ Behaviours worth knowing:
   accepted too; `on-desktop` is Windows only). Repeat per combination of
   interest.
 - **Feed.** `-Feed Agent` (default) measures widgets fed by the agent through
-  the host router: an agent already running (the installed service, or a console
-  agent) is used as is, otherwise a scratch console agent is started - debug UI
-  builds only, because a release UI accepts only a privileged agent.
-  `-Feed Fallback` measures the in-process collectors: a debug UI is pointed at
-  an unreachable `ARCANE_UPLINK_ENDPOINT`, a release UI needs no agent running
-  (it always reaches the platform-default endpoint, so the installed service must
-  be stopped, which needs elevation). A combination the machine cannot produce
+  the host router: an agent already serving the development endpoint is used as
+  is, otherwise a scratch console agent is started. `-Feed Fallback` measures the
+  in-process collectors: the UI is pointed at an unreachable
+  `ARCANE_UPLINK_ENDPOINT`. A combination the machine cannot produce
   is refused with the reason (`[WidgetFeedPlan]`), never recorded under the wrong
   route; the feed is in the result JSON (`machine.feed`) and its file name.
   Matrix example: `foreach ($m in "window","always-on-top","on-desktop") { Measure-WidgetPerf.ps1 -Feed Agent -Mode $m -Counts 0,1,3 -WindowSeconds 60 }`.
@@ -197,8 +206,8 @@ guessed number) or something else threw while sampling.
 
 ## Measure UI frame pacing and UI CPU and memory
 
-Both scripts drive the release UI (`cargo build --release -p uplink-app`),
-refuse to start while another `uplink-ui` runs, and back up `ui.json`,
+Both scripts drive the release development UI (see "Development builds only"),
+refuse to start while another development `uplink-ui` runs, and back up `ui.json`,
 `tray.json` and `widgets.json`, restore them byte-identically even on failure and
 print their SHA-256 before and after. Record the renderer with every number: the
 result JSON carries the `renderer:` line of `uplink-ui.log`, and a
@@ -214,11 +223,10 @@ theme (`-Theme`, default `tron`) and `UPLINK_FRAME_PROBE=<path>`. The in-app
 probe (`crates/uplink-app/src/platform/frame_probe.rs`) records the interval
 between redraws of the main window after a 10 s warmup and writes p50, p95, p99,
 max and missed frames (interval over 1.5x the median) as JSON every 10 s and on
-exit. It runs a `detached` pass (no agent) and an `attached` pass (a privileged
-agent feeding pillar data: the installed service or an elevated
-`uplink-agent console --privileged`; a release UI refuses a plain console
-agent). Which pass is possible depends on the agent already running, because
-stopping a service needs elevation: the other pass is reported as skipped with
+exit. It has a `detached` pass (no agent) and an `attached` pass (an agent serving
+the development endpoint feeding pillar data; run it with `--privileged` for the
+privileged collectors). Which pass is possible depends on the agent already
+running: the other pass is reported as skipped with
 the reason, and the delta is printed only when both ran.
 
 With `-HoverSidebar` it seeds `sidebar_collapsed` in `ui.json` and runs the reachable agent state twice: cursor parked outside the window, then the cursor sweeping down the ten collapsed nav icons (`-DwellMs`, default 600 ms per icon), and prints the sweep minus outside delta. `-Page` picks the route (default `overview`); `-TitleBarHeight` and `-ToggleRowHeight` position the icons. The Win32 input helpers and sweep geometry live in `lib/UiInput.psm1`, shared with `Measure-InputLatency.ps1`. `-ExpandedSidebar` keeps the sidebar expanded and sweeps Reachability (the one entry with a tooltip) and the entry below it, to measure tooltip wakes.

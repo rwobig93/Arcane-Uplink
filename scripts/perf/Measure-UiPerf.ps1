@@ -1,4 +1,5 @@
 using module '.\PerfCommon.psm1'
+using module '.\lib\DevIdentity.psm1'
 
 <#
 .SYNOPSIS
@@ -19,15 +20,19 @@ using module '.\PerfCommon.psm1'
 	state. ui.json (theme, motion), tray.json and widgets.json are backed up
 	before the first write and restored afterwards, even on failure; their
 	SHA-256 before and after is printed and stored in the result JSON. The
-	script refuses to start while another `uplink-ui` is running, and fails
-	rather than measure a visible window as hidden when the hide is not
-	confirmed (no tray icon on the machine).
+	script refuses to start while another development `uplink-ui` is running,
+	and fails rather than measure a visible window as hidden when the hide is
+	not confirmed (no tray icon on the machine).
 
 	The result JSON records the renderer line from uplink-ui.log and the agent
 	that was reachable, because software rendering and an agent feed change the
 	numbers.
 
-	Needs a built UI: `cargo build --release -p uplink-app`.
+	Needs a UI built with the dev identity (see lib/DevIdentity.psm1), so an
+	installed Arcane Uplink and its service may stay running:
+	`cargo build --release -p uplink-app -p uplink-agent --features
+	uplink-app/dev-identity,uplink-agent/dev-identity --target-dir
+	target/dev-identity`.
 
 .PARAMETER Seconds
 	Sampling window per state and repeat. Default 60.
@@ -49,7 +54,8 @@ using module '.\PerfCommon.psm1'
 	the app's own default route.
 
 .PARAMETER UiExe
-	Path to uplink-ui. Defaults to target/release/uplink-ui.exe, then debug.
+	Path to uplink-ui. Defaults to target/dev-identity/release/uplink-ui.exe,
+	then debug. A build without the dev identity is refused.
 
 .PARAMETER OutputDir
 	Directory for the result JSON. Default target/perf/results.
@@ -117,8 +123,10 @@ try {
 	if ($blocked) { [ScriptControl]::StopOnFailure($blocked) }
 	$exe = [UiLauncher]::ResolveExe($repoRoot, $UiExe)
 	if (-not $exe -or -not (Test-Path $exe)) {
-		[ScriptControl]::StopOnFailure("uplink-ui not found. Build it first: cargo build --release -p uplink-app")
+		[ScriptControl]::StopOnFailure("uplink-ui not found. Build it first: $([DevIdentity]::BuildCommand)")
 	}
+	$problem = [DevIdentity]::BinaryProblem($exe, [DevIdentity]::AppId)
+	if ($problem) { [ScriptControl]::StopOnFailure($problem) }
 	if ($exe -match "\\debug\\") {
 		[Logger]::Logger.Log("measuring a debug build - not representative of a release build's cost", "Yellow")
 	}
