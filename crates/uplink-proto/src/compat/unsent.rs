@@ -71,6 +71,7 @@ impl SettingsCommand for agent::Command {
         match self {
             Self::Configure(Set::SetLocalApi(_)) => Some(Self::Read(Read::LocalApi)),
             Self::Configure(Set::SetStorage(_)) => Some(Self::Read(Read::Storage)),
+            Self::Configure(Set::SetProxy(_)) => Some(Self::Read(Read::Proxy)),
             _ => None,
         }
     }
@@ -80,6 +81,10 @@ impl SettingsCommand for agent::Command {
         match reply {
             Response::LocalApi(view) => Some(Self::Configure(Set::SetLocalApi(view.config))),
             Response::Storage(stored) => Some(Self::Configure(Set::SetStorage(stored))),
+            Response::Proxy(view) => Some(Self::Configure(Set::SetProxy(agent::ProxyChange {
+                config: view.config,
+                login: agent::ProxyLoginChange::Keep,
+            }))),
             _ => None,
         }
     }

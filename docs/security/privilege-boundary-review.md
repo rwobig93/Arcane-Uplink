@@ -271,7 +271,7 @@ which reads the command's `ConsentClass`:
 |---|---|---|
 | `LocalSetting` | any caller the tier check admitted | rules, quiet hours, acknowledge/snooze, delete channel/target, toast `UpsertChannel`/`TestChannel`, log level, updates `CheckNow`/`Install`/`SetSettings` (enabling auto-update included since 2026-12-03), agent `SetGeoipDownload`/`RefreshGeoip` (since 2026-12-03), agent `ReportConnectionLoss` (clamped, rate limited and deduplicated in `crates/uplink-agent/src/connection_loss.rs`), agent `Restart` (changes no setting, and updates `Install` already restarts the agent), resources, network and installs `SetSettings`, installs `Rescan` (they choose what the agent reads and how often, within upper bounds, and `Rescan` takes no input; decided 2026-12-25; Linux differs, see below) |
 | `Egress` | an interactive token, an elevated administrator or SYSTEM; refused for a non-interactive token (service, network or batch logon) and for an unidentified caller | reachability `UpsertTarget`, `RunNow`; alerts `UpsertChannel` (remote kinds), `SetChannelSecret`, `TestChannel` (remote kinds, and an id with no stored channel) |
-| `Privileged` | an elevated administrator or SYSTEM only | `SetLocalApi`, `RotateLocalApiToken`, `SetStorage`, `CompactStore` (rewrites the machine-wide database and holds history writes), events `SetWatchPaths`; **the default for any unclassified command** |
+| `Privileged` | an elevated administrator or SYSTEM only | `SetLocalApi`, `RotateLocalApiToken`, `SetStorage`, `CompactStore` (rewrites the machine-wide database and holds history writes), `SetProxy`, `TestProxy` (see "Requests through a proxy"), events `SetWatchPaths`; **the default for any unclassified command** |
 
 The class and the platform rule are defined once, in
 `crates/uplink-collectors/src/reachability/consent.rs` (`ConsentClass::windows_decision`), with
@@ -1121,7 +1121,27 @@ directly and unpinned when it returns an error.
 `http://` proxy they cross the network in clear text. HTTP 407 is reported as a proxy error, and an HTTP
 check shows no address when it went through a proxy.
 
-Tests: `crates/uplink-core/tests/proxy_routing.rs`, `crates/uplink-agent/tests/proxy_environment.rs`,
+**The saved setting.** `ProxyService` (`crates/uplink-agent/src/runtime/proxy.rs`) loads it before the agent
+sends anything. `SetProxy` and `TestProxy` are `Privileged`: whoever chooses the proxy sees the host names the
+agent contacts for every user and can block updates.
+
+- **Where it is.** Mode, address and bypass list are the settings row `agent.proxy`. User name and password are
+  one secret store entry, `arcane-uplink.proxy-login`, a reserved id no alert channel can name.
+- **Write-only.** `ReadCommand::Proxy` is `Read` tier and returns the address, the bypass list, the proxy in
+  use and whether a user name and password are stored. Any local user can therefore see the internal names in
+  the bypass list. The local REST API has no proxy resource.
+- **Bound to one address.** The entry names the scheme, host and port it belongs to and is used for no other.
+  Saving another address without a new password deletes it, `https://` to `http://` included. If the service
+  stops between the two writes, the entry does not match the saved address, and the next start deletes it.
+- **Unreadable setting.** Requests that would need a proxy fail instead of connecting directly, until an
+  administrator saves the setting again.
+- **Test.** `TestProxy` takes no input. It requests the fixed update address with the saved setting, at most
+  once in 10 seconds for all callers, and returns whether the proxy was used and a fixed text or the HTTP status.
+- **Limits.** Address 300 bytes, 128 bypass entries of 255 bytes, user name 128 bytes, password 256 bytes.
+
+Tests: `runtime::proxy::tests`, `crates/uplink-agent/tests/proxy_setting.rs`,
+`alerts::service::tests::reserved_ids`, `authz::tests::privileged_rows_are_exactly_the_standing_machine_wide_changes`,
+`crates/uplink-core/tests/proxy_routing.rs`, `crates/uplink-agent/tests/proxy_environment.rs`,
 `alerts::service::tests::proxy`, `http_clients::tests`, `updates::download::tests` and
 `reachability::checks::http::tests`.
 

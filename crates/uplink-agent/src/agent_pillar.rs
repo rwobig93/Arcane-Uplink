@@ -1,7 +1,7 @@
 //! Built-in `agent` pillar: status + collector health (Read), log level,
 //! local REST API configuration, storage, database compaction, GeoIP
-//! downloads, restart and app connection loss reports (Configure) and
-//! periodic status pushes.
+//! downloads, the proxy, restart and app connection loss reports (Configure)
+//! and periodic status pushes.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -12,7 +12,8 @@ use tokio::sync::mpsc;
 use uplink_core::collector::{CollectorRegistry, PrivilegeMode};
 use uplink_proto::agent::{
     AgentStatus, CollectorStatus, Command, CompactionView, ConfigureCommand, Event, GeoIpView,
-    LocalApiToken, LogLevel, ReadCommand, Response, StorageSettings, Topic, MIN_STATUS_INTERVAL_MS,
+    LocalApiToken, LogLevel, ProxyChange, ProxyTest, ProxyView, ReadCommand, Response,
+    StorageSettings, Topic, MIN_STATUS_INTERVAL_MS,
 };
 use uplink_proto::error::{ErrorCode, RemoteError};
 
@@ -149,6 +150,49 @@ impl GeoIpControl for UnavailableGeoIp {
     }
 }
 
+/// The pillar's handle on the proxy setting (implemented by
+/// `runtime::proxy::ProxyService`). Nothing here returns the stored user name
+/// or password, and no error may contain them.
+#[async_trait]
+pub trait ProxyControl: Send + Sync + 'static {
+    async fn view(&self) -> Result<ProxyView, RemoteError>;
+
+    /// Validates, stores and applies `change`; the next request uses it.
+    async fn set(&self, change: ProxyChange) -> Result<ProxyView, RemoteError>;
+
+    /// Requests the fixed update address with the saved setting.
+    async fn test(&self) -> Result<ProxyTest, RemoteError>;
+}
+
+/// Default for hosts that wire no proxy setting: every command is refused as
+/// unimplemented.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnavailableProxy;
+
+impl UnavailableProxy {
+    fn refused() -> RemoteError {
+        RemoteError::new(
+            ErrorCode::Unimplemented,
+            "this agent host has no proxy setting",
+        )
+    }
+}
+
+#[async_trait]
+impl ProxyControl for UnavailableProxy {
+    async fn view(&self) -> Result<ProxyView, RemoteError> {
+        Err(Self::refused())
+    }
+
+    async fn set(&self, _change: ProxyChange) -> Result<ProxyView, RemoteError> {
+        Err(Self::refused())
+    }
+
+    async fn test(&self) -> Result<ProxyTest, RemoteError> {
+        Err(Self::refused())
+    }
+}
+
 /// Receives agent lifecycle transitions as they happen; the events adapter
 /// implements it so the pillar carries no event logic.
 pub trait ServiceLifecycle: Send + Sync + 'static {
@@ -229,6 +273,7 @@ pub struct AgentPillarService {
     shutdown: Option<Arc<dyn ShutdownControl>>,
     connection_loss: ConnectionLossGate,
     compaction: Arc<dyn CompactionControl>,
+    proxy: Arc<dyn ProxyControl>,
 }
 
 impl AgentPillarService {
@@ -245,7 +290,13 @@ impl AgentPillarService {
             shutdown: None,
             connection_loss: ConnectionLossGate::new(),
             compaction: Arc::new(UnavailableCompaction),
+            proxy: Arc::new(UnavailableProxy),
         }
+    }
+
+    pub fn with_proxy(mut self, proxy: Arc<dyn ProxyControl>) -> Self {
+        self.proxy = proxy;
+        self
     }
 
     pub fn with_compaction(mut self, compaction: Arc<dyn CompactionControl>) -> Self {
@@ -383,6 +434,27 @@ impl AgentPillarService {
                 tracing::info!(peer = %ctx.peer, "database compaction requested over ipc");
                 Ok(Response::Compaction(view))
             }
+            ConfigureCommand::SetProxy(change) => {
+                // On a task of its own, because a caller that disconnects
+                // would otherwise stop it between storing and applying.
+                let proxy = Arc::clone(&self.proxy);
+                let view = tokio::spawn(async move { proxy.set(change).await })
+                    .await
+                    .map_err(|_| Self::failed("the proxy setting was not applied".into()))??;
+                tracing::info!(
+                    peer = %ctx.peer,
+                    mode = ?view.config.mode,
+                    address = %view.config.address,
+                    signs_in = view.username_set,
+                    "proxy setting changed over ipc"
+                );
+                Ok(Response::Proxy(view))
+            }
+            ConfigureCommand::TestProxy => {
+                let test = self.proxy.test().await?;
+                tracing::info!(peer = %ctx.peer, ?test, "proxy tested over ipc");
+                Ok(Response::ProxyTest(test))
+            }
         }
     }
 }
@@ -411,6 +483,7 @@ impl PillarService for AgentPillarService {
             Command::Read(ReadCommand::Compaction) => {
                 Ok(Response::Compaction(self.compaction.view().await?))
             }
+            Command::Read(ReadCommand::Proxy) => Ok(Response::Proxy(self.proxy.view().await?)),
             Command::Configure(command) => {
                 // Second, narrower gate than the tier check: on Windows the
                 // commands that make the LocalSystem agent listen (the local

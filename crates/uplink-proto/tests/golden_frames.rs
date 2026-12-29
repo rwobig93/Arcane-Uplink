@@ -11,8 +11,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use uplink_proto::actions::{self, JobId, JobKind, JobState, JobView};
+use uplink_proto::agent;
 use uplink_proto::alerts::{
-    self, ChannelConfig, ChannelKind, ChannelView, ConfigureCommand, SmtpTls,
+    self, ChannelConfig, ChannelKind, ChannelView, ConfigureCommand, Secret, SmtpTls,
 };
 use uplink_proto::codec::FrameCodec;
 use uplink_proto::compat::PeerCompat;
@@ -31,7 +32,7 @@ use uplink_proto::updates::{self, InstallState, UpdateStatus};
 
 /// The frames the current version's fixtures hold: the six the previous
 /// version's fixtures hold, then frames appended since.
-const FRAMES: [&str; 13] = [
+const FRAMES: [&str; 17] = [
     "client_hello",
     "server_hello",
     "read_request",
@@ -45,6 +46,10 @@ const FRAMES: [&str; 13] = [
     "network_live_push",
     "cancelled_delete_reply",
     "overdue_install_push",
+    "set_proxy_request",
+    "proxy_reply",
+    "test_proxy_request",
+    "proxy_test_reply",
 ];
 
 fn fixture_dir(version: u16) -> PathBuf {
@@ -202,6 +207,47 @@ fn overdue_install() -> UpdateStatus {
     }
 }
 
+fn proxy_config() -> agent::ProxyConfig {
+    agent::ProxyConfig {
+        mode: agent::ProxyMode::Manual,
+        address: "http://proxy.example.com:3128".into(),
+        bypass: vec!["example.net".into(), "10.0.0.0/8".into()],
+    }
+}
+
+fn set_proxy() -> agent::Command {
+    agent::Command::Configure(agent::ConfigureCommand::SetProxy(agent::ProxyChange {
+        config: proxy_config(),
+        login: agent::ProxyLoginChange::Set {
+            username: Secret("svc-user".into()),
+            password: Secret("example-password".into()),
+        },
+    }))
+}
+
+fn proxy_view() -> agent::ProxyView {
+    let proxy = |origin| agent::EffectiveProxy {
+        address: Some(proxy_config().address),
+        signs_in: true,
+        origin,
+    };
+    agent::ProxyView {
+        config: proxy_config(),
+        username_set: true,
+        password_set: true,
+        http: Some(proxy(agent::ProxyOrigin::Setting)),
+        https: Some(proxy(agent::ProxyOrigin::Variable("HTTPS_PROXY".into()))),
+        problem: None,
+    }
+}
+
+fn proxy_test() -> agent::ProxyTest {
+    agent::ProxyTest {
+        proxied: true,
+        problem: Some("the proxy could not be reached".into()),
+    }
+}
+
 fn reply_body(envelope: &Envelope) -> &[u8] {
     match &envelope.message {
         Message::Response(Response::Ok { body }) => body,
@@ -235,6 +281,7 @@ fn current_frames() -> Vec<Vec<u8>> {
     let configure = events::Command::Configure(events::ConfigureCommand::SetSettings(settings));
     let memory = resources::Command::Read(resources::ReadCommand::MemoryBreakdown);
     let mail = alerts::Command::Configure(ConfigureCommand::UpsertChannel(mail_channel()));
+    let test_proxy = agent::Command::Configure(agent::ConfigureCommand::TestProxy);
     vec![
         encode(&ClientHello::new("uplink-ui")),
         encode(&ServerHello::Accepted {
@@ -300,6 +347,26 @@ fn current_frames() -> Vec<Vec<u8>> {
             Message::Event(EventPush {
                 subscription: SubscriptionId(3),
                 body: encode(&updates::Event::Status(overdue_install())),
+            }),
+        )),
+        encode(&Envelope::new(
+            7,
+            Message::Request(Request::from_command(&set_proxy()).unwrap()),
+        )),
+        encode(&Envelope::new(
+            7,
+            Message::Response(Response::Ok {
+                body: encode(&agent::Response::Proxy(proxy_view())),
+            }),
+        )),
+        encode(&Envelope::new(
+            8,
+            Message::Request(Request::from_command(&test_proxy).unwrap()),
+        )),
+        encode(&Envelope::new(
+            8,
+            Message::Response(Response::Ok {
+                body: encode(&agent::Response::ProxyTest(proxy_test())),
             }),
         )),
     ]
@@ -395,6 +462,34 @@ fn previous_version_frames_decode_with_the_current_types() {
             assert_eq!(entry.detail.as_deref(), Some(r"C:\Apps\Code.exe"));
         }
         other => panic!("expected event settings, got {other:?}"),
+    }
+}
+
+#[test]
+fn proxy_frames_decode_to_the_appended_types() {
+    let frame = |name| FrameCodec::decode::<Envelope>(&fixture(PROTOCOL_VERSION, name)).unwrap();
+    let test_proxy = agent::Command::Configure(agent::ConfigureCommand::TestProxy);
+    for (name, command) in [
+        ("set_proxy_request", set_proxy()),
+        ("test_proxy_request", test_proxy),
+    ] {
+        let Message::Request(request) = frame(name).message else {
+            panic!("expected a request");
+        };
+        assert_eq!(request.pillar, agent::PILLAR);
+        assert_eq!(
+            FrameCodec::decode::<agent::Command>(&request.body).unwrap(),
+            command
+        );
+    }
+    for (name, response) in [
+        ("proxy_reply", agent::Response::Proxy(proxy_view())),
+        ("proxy_test_reply", agent::Response::ProxyTest(proxy_test())),
+    ] {
+        assert_eq!(
+            FrameCodec::decode::<agent::Response>(reply_body(&frame(name))).unwrap(),
+            response
+        );
     }
 }
 

@@ -65,8 +65,8 @@ pub use policy::{
     MAX_TIMEOUT_MS, MIN_INTERVAL_SECS, MIN_TIMEOUT_MS,
 };
 pub use proxy::{
-    BypassList, ProxyConfigError, ProxyError, ProxyLogin, ProxyRouter, ProxyServer, ProxySetting,
-    Route, RouteError, Via,
+    BypassList, EffectiveProxy, ProxyConfigError, ProxyError, ProxyLogin, ProxyOrigin, ProxyRouter,
+    ProxyServer, ProxySetting, Route, RouteError, Via,
 };
 pub use url::SafeUrl;
 

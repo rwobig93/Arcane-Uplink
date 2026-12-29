@@ -59,6 +59,8 @@ pub enum ProxyConfigError {
 pub enum ProxyError {
     #[error("the proxy in the environment variables cannot be used; it needs an http:// or https:// address")]
     Unusable,
+    #[error("the saved proxy setting could not be read; save it again")]
+    Unreadable,
     #[error("the proxy is a {class} address, which the agent refuses to use")]
     Blocked { class: AddressClass },
     #[error("the name of the proxy could not be resolved")]
@@ -384,13 +386,31 @@ pub enum ProxySetting {
         bypass: BypassList,
     },
     Off,
+    /// A saved setting that cannot be read. Requests that could need a proxy
+    /// fail, because it may have named one.
+    Unreadable,
+}
+
+/// Where a proxy was set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyOrigin {
+    Setting,
+    /// The environment variable with this name.
+    Variable(&'static str),
+}
+
+/// The proxy for one URL scheme, or why it cannot be used.
+#[derive(Debug, Clone)]
+pub struct EffectiveProxy {
+    pub origin: ProxyOrigin,
+    pub server: Result<ProxyServer, ProxyError>,
 }
 
 /// A [`ProxySetting`] resolved into what a decision needs.
 #[derive(Default)]
 struct Rules {
-    http: Option<Result<ProxyServer, ProxyError>>,
-    https: Option<Result<ProxyServer, ProxyError>>,
+    http: Option<EffectiveProxy>,
+    https: Option<EffectiveProxy>,
     bypass: BypassList,
 }
 
@@ -398,46 +418,64 @@ impl Rules {
     fn new(setting: &ProxySetting) -> Self {
         match setting {
             ProxySetting::System => Self::from_environment(|name| std::env::var(name).ok()),
-            ProxySetting::Manual { server, bypass } => Self {
-                http: Some(Ok(server.clone())),
-                https: Some(Ok(server.clone())),
-                bypass: bypass.clone(),
-            },
+            ProxySetting::Manual { server, bypass } => {
+                Self::for_both(Ok(server.clone()), bypass.clone())
+            }
             ProxySetting::Off => Self::default(),
+            ProxySetting::Unreadable => {
+                Self::for_both(Err(ProxyError::Unreadable), BypassList::default())
+            }
+        }
+    }
+
+    fn for_both(server: Result<ProxyServer, ProxyError>, bypass: BypassList) -> Self {
+        let proxy = Some(EffectiveProxy {
+            origin: ProxyOrigin::Setting,
+            server,
+        });
+        Self {
+            http: proxy.clone(),
+            https: proxy,
+            bypass,
         }
     }
 
     /// An unusable proxy is kept as an error: going direct instead would
     /// silently ignore what the administrator configured.
     fn from_environment(read: impl Fn(&str) -> Option<String>) -> Self {
-        let first = |names: [&str; 2]| {
+        let first = |names: [&'static str; 2]| {
             names
                 .into_iter()
-                .find_map(&read)
-                .filter(|value| !value.trim().is_empty())
+                .find_map(|name| Some((name, read(name)?)))
+                .filter(|(_, value)| !value.trim().is_empty())
         };
         let server = |names| {
             first(names)
                 .or_else(|| first(["ALL_PROXY", "all_proxy"]))
-                .map(|value| {
-                    ProxyServer::from_environment(&value).map_err(|_| ProxyError::Unusable)
+                .map(|(name, value)| EffectiveProxy {
+                    origin: ProxyOrigin::Variable(name),
+                    server: ProxyServer::from_environment(&value).map_err(|_| ProxyError::Unusable),
                 })
         };
         Self {
             http: server(["HTTP_PROXY", "http_proxy"]),
             https: server(["HTTPS_PROXY", "https_proxy"]),
             bypass: first(["NO_PROXY", "no_proxy"])
-                .map(|value| BypassList::from_environment(&value))
+                .map(|(_, value)| BypassList::from_environment(&value))
                 .unwrap_or_default(),
         }
     }
 
-    fn server_for(&self, scheme: &str) -> Option<&Result<ProxyServer, ProxyError>> {
+    fn proxy_for(&self, scheme: &str) -> Option<&EffectiveProxy> {
         match scheme {
             "http" => self.http.as_ref(),
             "https" => self.https.as_ref(),
             _ => None,
         }
+    }
+
+    fn server_for(&self, scheme: &str) -> Option<&Result<ProxyServer, ProxyError>> {
+        self.proxy_for(scheme).map(|proxy| &proxy.server)
     }
 }
 
@@ -471,6 +509,16 @@ impl ProxyRouter {
     /// Replaces the setting. Requests already under way keep their route.
     pub fn set(&self, setting: &ProxySetting) {
         *self.rules.write() = Arc::new(Rules::new(setting));
+    }
+
+    /// The proxy for `scheme` addresses, `None` when all of them go direct.
+    /// Single destinations may still go direct, see [`Self::route`].
+    pub fn effective(&self, scheme: &str) -> Option<EffectiveProxy> {
+        let rules = self.rules.read();
+        rules
+            .proxy_for(scheme)
+            .filter(|_| !rules.bypass.everything)
+            .cloned()
     }
 
     /// Both gates for a raw URL and the way to it; the counterpart of
@@ -628,6 +676,32 @@ mod tests {
             address(&rules, "http").as_deref(),
             Some("http://fallback.example:8080")
         );
+    }
+
+    #[test]
+    fn the_effective_proxy_names_its_variable_and_hides_the_sign_in_data() {
+        let router = |variables: &[(&str, &str)]| ProxyRouter {
+            rules: Arc::new(RwLock::new(Arc::new(rules(variables)))),
+        };
+        let variables = [
+            ("https_proxy", "http://me:hunter2@secure.example:3128"),
+            ("ALL_PROXY", "socks5://me:hunter2@old.example"),
+        ];
+        let found = router(&variables);
+        let https = found.effective("https").expect("set");
+        assert_eq!(https.origin, ProxyOrigin::Variable("https_proxy"));
+        assert!(https
+            .server
+            .as_ref()
+            .is_ok_and(|server| server.login().is_some()));
+        let http = found.effective("http").expect("set");
+        assert_eq!(http.origin, ProxyOrigin::Variable("ALL_PROXY"));
+        assert_eq!(http.server, Err(ProxyError::Unusable));
+        let rendered = format!("{http:?} {https:?}");
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+
+        let everything = [variables[0], ("NO_PROXY", "*")];
+        assert!(router(&everything).effective("https").is_none());
     }
 
     #[test]

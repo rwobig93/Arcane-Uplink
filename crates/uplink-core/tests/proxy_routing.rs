@@ -370,6 +370,15 @@ async fn a_changed_setting_applies_to_every_holder_at_once() {
     assert!(!proxied(held_by_a_client).await);
 }
 
+#[tokio::test]
+async fn an_unreadable_setting_fails_instead_of_connecting_directly() {
+    let guard = guard(GuardPolicy::strict(), &[("www.example.com", &[PUBLIC])]);
+    let err = route(ProxySetting::Unreadable, &guard, "https://www.example.com/")
+        .await
+        .expect_err("the setting may name a proxy");
+    assert_eq!(err, ProxyError::Unreadable.into());
+}
+
 #[test]
 fn a_proxy_address_is_checked_when_it_is_entered() {
     for (address, shown) in [

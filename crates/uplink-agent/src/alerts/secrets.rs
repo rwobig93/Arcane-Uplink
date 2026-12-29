@@ -45,6 +45,7 @@ use uplink_core::build_identity::BuildIdentity;
 
 use super::channel_cipher::DATA_KEY_ENTRY;
 use crate::runtime::local_api::TOKEN_KEY;
+use crate::runtime::proxy::LOGIN_KEY;
 
 #[derive(Debug, Error)]
 pub enum SecretStoreError {
@@ -78,7 +79,7 @@ impl ReservedIds {
     pub const PREFIX: &'static str = "arcane-uplink.";
 
     /// Every internal entry in use, whether or not it has the prefix.
-    pub const ENTRIES: [&'static str; 2] = [DATA_KEY_ENTRY, TOKEN_KEY];
+    pub const ENTRIES: [&'static str; 3] = [DATA_KEY_ENTRY, TOKEN_KEY, LOGIN_KEY];
 
     /// Windows Credential Manager reads `LegacyGeneric:target=<name>` as
     /// `<name>`.

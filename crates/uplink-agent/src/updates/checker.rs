@@ -117,6 +117,21 @@ impl ReleaseEndpoints {
         }
     }
 
+    /// Requests to these endpoints. `total` limits all redirects together.
+    pub(crate) fn client(&self, clients: &HttpClients, total: Duration) -> RedirectingClient {
+        let require_https = self.require_https;
+        clients
+            .redirecting(
+                release_policy(require_https, FETCH_TIMEOUT),
+                move |builder| {
+                    builder
+                        .https_only(require_https)
+                        .user_agent(concat!("arcane-uplink-agent/", env!("CARGO_PKG_VERSION")))
+                },
+            )
+            .with_total_timeout(total)
+    }
+
     pub fn release_page_url(&self, version: &semver::Version) -> String {
         match self.layout {
             UrlLayout::GitHub => format!("{}tag/v{version}", self.release_base_url),
@@ -220,19 +235,8 @@ impl HttpManifestFetcher {
         timeout: Duration,
         max_bytes: usize,
     ) -> Self {
-        let require_https = endpoints.require_https;
-        let client = clients
-            .redirecting(
-                release_policy(require_https, FETCH_TIMEOUT),
-                move |builder| {
-                    builder
-                        .https_only(require_https)
-                        .user_agent(concat!("arcane-uplink-agent/", env!("CARGO_PKG_VERSION")))
-                },
-            )
-            .with_total_timeout(timeout);
         Self {
-            client,
+            client: endpoints.client(clients, timeout),
             url: endpoints.manifest_url.clone(),
             max_bytes,
         }

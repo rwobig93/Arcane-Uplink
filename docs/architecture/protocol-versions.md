@@ -43,6 +43,10 @@ Every change inside a protocol version is additive, as the append-only rules in 
 - `actions` `JobView.deleted_items`, serde-defaulted and absent when unknown. A cancelled delete carries the number of items it had already removed. An older app ignores it, and an app that gets no number from an older service says only that the action was cancelled. Golden frame `cancelled_delete_reply` pins the bytes.
 - `updates` `UpdateStatus.install_overdue`, serde-defaulted and absent when false. It marks an `Installing` state whose installer still runs past the usual time. An older app ignores it and goes on showing the install as running. Golden frame `overdue_install_push` pins the bytes.
 
+- `agent` `ReadCommand::Proxy`, `ConfigureCommand::SetProxy(ProxyChange)`, `ConfigureCommand::TestProxy`, `Response::Proxy(ProxyView)` and `Response::ProxyTest(ProxyTest)`, appended last. The replies only reach a peer that sent the command, and an older service answers the commands with `BadRequest`. Golden frames `set_proxy_request`, `proxy_reply`, `test_proxy_request` and `proxy_test_reply` pin the bytes.
+  - The user name and password only travel towards the service, in `ProxyLoginChange::Set`. `ProxyView` says whether they are stored.
+  - `ProxyLoginChange::Keep`, also the meaning of an absent `login`, keeps them only while the address stays the same.
+
 ## Settings an older app does not know
 
 A settings command replaces the whole stored value, and an older app drops the fields it does not know when it reads the settings. Before the service runs such a command, `crates/uplink-proto/src/compat/unsent.rs` finds the fields the request does not contain, and the dispatcher (`crates/uplink-agent/src/dispatch.rs`) reads the stored value and fills them in. If the stored value cannot be read, the save is refused.
@@ -53,6 +57,7 @@ Covered types:
 |---|---|---|
 | `agent` | `SetLocalApi` | `LocalApiConfig` |
 | `agent` | `SetStorage` | `StorageSettings` |
+| `agent` | `SetProxy` | `ProxyChange` with `ProxyConfig`; the login is never filled in |
 | `alerts` | `UpsertRule` | `Rule` |
 | `alerts` | `UpsertChannel` | `ChannelConfig` with `ChannelKind` |
 | `alerts` | `SetQuietHours` | `QuietHours` |

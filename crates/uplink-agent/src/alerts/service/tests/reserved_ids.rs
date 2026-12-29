@@ -4,6 +4,7 @@ use super::*;
 use crate::alerts::channel_cipher::DATA_KEY_ENTRY;
 use crate::alerts::secrets::SecretStoreError;
 use crate::runtime::local_api::TOKEN_KEY;
+use crate::runtime::proxy::LOGIN_KEY;
 
 const API_TOKEN: &str = "XXAPITOKENXX";
 const SERVICE: &str = "arcane-uplink-alerts";
@@ -127,7 +128,7 @@ impl Agent {
 /// Each internal entry in every spelling that reaches it, plus the prefix kept
 /// for later ones.
 fn reserved_ids() -> Vec<String> {
-    let mut ids: Vec<String> = [DATA_KEY_ENTRY, TOKEN_KEY]
+    let mut ids: Vec<String> = [DATA_KEY_ENTRY, TOKEN_KEY, LOGIN_KEY]
         .into_iter()
         .flat_map(|entry| {
             [

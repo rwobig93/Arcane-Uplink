@@ -226,6 +226,12 @@ impl RedirectingClient {
         self
     }
 
+    /// Whether [`Self::get`] would send its first request through a proxy.
+    pub async fn uses_proxy(&self, url: &str) -> Result<bool, FetchError> {
+        let deciding = self.clients.proxy.route_url(&self.fixed_host, url);
+        Ok(deciding.await?.is_proxied())
+    }
+
     /// The first response that is not a redirect, whatever its status.
     pub async fn get(&self, url: &str) -> Result<Response, FetchError> {
         self.clients.require_certificates()?;

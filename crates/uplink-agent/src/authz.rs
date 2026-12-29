@@ -163,7 +163,7 @@ impl Authorizer for WindowsAuthorizer {
 /// alert channels, channel secrets, test-sends) to any *interactive* user,
 /// and kept elevation only for standing machine-wide changes to the
 /// LocalSystem agent ([`ConsentClass::Privileged`] - the local REST API, its
-/// token, storage retention, the system-file watch). Enabling auto-update
+/// token, storage retention, the proxy, the system-file watch). Enabling auto-update
 /// shared that class
 /// until 2026-12-03, when it became a local setting like a manual install.
 /// Linux follows the same split through polkit
@@ -202,6 +202,11 @@ impl ConsentPolicy {
         // Rewrites the machine-wide database and holds every user's history
         // writes until it ends, so it keeps elevation like `SetStorage`.
         ("agent", "CompactStore", ConsentClass::Privileged),
+        // Whoever chooses the proxy sees the host names the agent contacts
+        // for every user and can block updates and notifications. A test
+        // signs in there with the stored password.
+        ("agent", "SetProxy", ConsentClass::Privileged),
+        ("agent", "TestProxy", ConsentClass::Privileged),
         // An orderly stop that the service manager turns into a restart. It
         // changes no setting, and `updates` `Install` already lets any
         // interactive user restart the agent.
@@ -490,6 +495,8 @@ impl ConsentClassified for uplink_proto::agent::ConfigureCommand {
             C::RefreshGeoip => "RefreshGeoip",
             C::ReportConnectionLoss(_) => "ReportConnectionLoss",
             C::CompactStore => "CompactStore",
+            C::SetProxy(_) => "SetProxy",
+            C::TestProxy => "TestProxy",
         }
     }
 }
@@ -1053,6 +1060,11 @@ mod tests {
                 ConsentClass::LocalSetting,
             ),
             (ag::ConfigureCommand::CompactStore, ConsentClass::Privileged),
+            (
+                ag::ConfigureCommand::SetProxy(ag::ProxyChange::default()),
+                ConsentClass::Privileged,
+            ),
+            (ag::ConfigureCommand::TestProxy, ConsentClass::Privileged),
         ];
 
         let rule = a::Rule {
@@ -1568,6 +1580,8 @@ mod tests {
                 ("agent", "RotateLocalApiToken"),
                 ("agent", "SetStorage"),
                 ("agent", "CompactStore"),
+                ("agent", "SetProxy"),
+                ("agent", "TestProxy"),
                 ("events", "SetWatchPaths"),
             ]
         );
@@ -2569,6 +2583,10 @@ mod tests {
             class_of(&ag::Command::Configure(ag::ConfigureCommand::SetStorage(
                 ag::StorageSettings::default(),
             ))),
+            class_of(&ag::Command::Configure(ag::ConfigureCommand::SetProxy(
+                ag::ProxyChange::default(),
+            ))),
+            class_of(&ag::Command::Configure(ag::ConfigureCommand::TestProxy)),
             class_of(&ev::Command::Configure(
                 ev::ConfigureCommand::SetWatchPaths(ev::WatchGuard::default()),
             )),

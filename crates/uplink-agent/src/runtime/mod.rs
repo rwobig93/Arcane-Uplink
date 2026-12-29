@@ -15,6 +15,7 @@ pub mod maintenance;
 pub mod network_caps;
 pub mod persistence;
 pub mod pillars;
+pub mod proxy;
 pub mod read_source;
 pub mod reports;
 pub mod settings;
@@ -28,6 +29,7 @@ pub use config::{
 };
 pub use local_api::LocalApiService;
 pub use pillars::{PillarBackends, PillarFactories, PillarFactory};
+pub use proxy::ProxyService;
 pub use read_source::PillarReadSource;
 pub use reports::IncidentReportBackend;
 
@@ -46,7 +48,9 @@ use uplink_store::Store;
 
 use crate::actions::audit::StoreActionAudit;
 use crate::actions::{ActionPolicy, ActionsHandle, ActionsService};
-use crate::agent_pillar::{AgentState, CompactionControl, GeoIpControl, StorageControl};
+use crate::agent_pillar::{
+    AgentState, CompactionControl, GeoIpControl, ProxyControl, StorageControl,
+};
 use crate::alerts::fan_in::AlertFanIn;
 use crate::alerts::local_clock::LocalClock;
 use crate::alerts::persistence::StoreAlertsPersistence;
@@ -63,6 +67,7 @@ use crate::http_clients::HttpClients;
 use crate::instance_lock::{InstanceLock, LockError};
 use crate::local_api::control::LocalApiControl;
 use crate::shutdown::StopReason;
+use crate::updates::checker::UpdateSource;
 use crate::updates::{UpdatesDeps, UpdatesHub, UpdatesService};
 use compaction::StoreCompaction;
 use enrich::EnrichmentAdapter;
@@ -176,6 +181,13 @@ impl Runtime {
             .context("seeding demo data")?;
         }
         let https = HttpClients::system();
+        let proxy = ProxyService::load(
+            self.settings.clone(),
+            self.secrets.clone(),
+            https.clone(),
+            UpdateSource::github().endpoints,
+        )
+        .await;
         let hub = AlertsHub::load(AlertsHubDeps {
             persistence: StoreAlertsPersistence::new(self.store.alerts()),
             settings: self.settings.clone(),
@@ -302,6 +314,7 @@ impl Runtime {
             .local_api(Arc::clone(&local_api) as Arc<dyn LocalApiControl>)
             .storage(Arc::clone(&storage) as Arc<dyn StorageControl>)
             .compaction(compaction as Arc<dyn CompactionControl>)
+            .proxy(proxy as Arc<dyn ProxyControl>)
             .geoip(
                 GeoIpControlService::new(Arc::clone(&geoip), self.settings.clone())
                     as Arc<dyn GeoIpControl>,

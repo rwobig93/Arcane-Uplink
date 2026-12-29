@@ -29,7 +29,8 @@ use uplink_proto::transport::{Endpoint, Transport};
 
 use crate::agent_pillar::{
     AgentPillarService, AgentState, CompactionControl, GeoIpControl, LogControl, NoLogControl,
-    StorageControl, UnavailableCompaction, UnavailableGeoIp, UnavailableStorage,
+    ProxyControl, StorageControl, UnavailableCompaction, UnavailableGeoIp, UnavailableProxy,
+    UnavailableStorage,
 };
 use crate::authz::{platform_authorizer, Authorizer};
 use crate::dispatch::{Dispatcher, PillarService, RegistrationError};
@@ -49,6 +50,7 @@ pub struct AgentHostBuilder {
     storage: Arc<dyn StorageControl>,
     geoip: Arc<dyn GeoIpControl>,
     compaction: Arc<dyn CompactionControl>,
+    proxy: Arc<dyn ProxyControl>,
     shutdown: Option<Arc<dyn ShutdownControl>>,
     session: SessionConfig,
     pillars: Vec<PillarRegistration>,
@@ -109,6 +111,13 @@ impl AgentHostBuilder {
         self
     }
 
+    /// Wires the proxy setting into the `agent` pillar. Left unset, reading,
+    /// changing and testing it are refused.
+    pub fn proxy(mut self, proxy: Arc<dyn ProxyControl>) -> Self {
+        self.proxy = proxy;
+        self
+    }
+
     /// Lets the `agent` pillar's `Restart` ask the host to stop. Left unset,
     /// `Restart` is refused.
     pub fn shutdown(mut self, shutdown: Arc<dyn ShutdownControl>) -> Self {
@@ -137,7 +146,8 @@ impl AgentHostBuilder {
             .with_local_api(self.local_api)
             .with_storage(self.storage)
             .with_geoip(self.geoip)
-            .with_compaction(self.compaction);
+            .with_compaction(self.compaction)
+            .with_proxy(self.proxy);
         if let Some(shutdown) = self.shutdown {
             agent_pillar = agent_pillar.with_shutdown(shutdown);
         }
@@ -170,6 +180,7 @@ impl AgentHost {
             storage: Arc::new(UnavailableStorage),
             geoip: Arc::new(UnavailableGeoIp),
             compaction: Arc::new(UnavailableCompaction),
+            proxy: Arc::new(UnavailableProxy),
             shutdown: None,
             session: SessionConfig::default(),
             pillars: Vec::new(),

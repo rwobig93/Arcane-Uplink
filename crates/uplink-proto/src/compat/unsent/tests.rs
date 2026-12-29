@@ -232,6 +232,21 @@ fn every_settings_type_keeps_what_the_app_does_not_know() {
     };
     assert!(keeps_every_unknown_field(&storage, &Response::Storage(stored)) > 0);
 
+    let config = agent::ProxyConfig {
+        mode: agent::ProxyMode::Manual,
+        address: "http://proxy.example.com:3128".into(),
+        bypass: vec!["example.net".into()],
+    };
+    let proxy = Command::Configure(Set::SetProxy(agent::ProxyChange {
+        config: config.clone(),
+        login: agent::ProxyLoginChange::Keep,
+    }));
+    let reply = Response::Proxy(agent::ProxyView {
+        config,
+        ..agent::ProxyView::default()
+    });
+    assert!(keeps_every_unknown_field(&proxy, &reply) > 0);
+
     let hours = alerts::QuietHours {
         enabled: true,
         start_minute_of_day: 60,

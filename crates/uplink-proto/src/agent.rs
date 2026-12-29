@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use uplink_core::collector::{CollectorHealth, PrivilegeMode};
 use uplink_core::tier::PermissionTier;
 
+use crate::alerts::Secret;
 use crate::error::{ErrorCode, RemoteError};
 use crate::network::GeoIpStatus;
 use crate::pillar::{PillarCommand, PillarTopic};
@@ -39,6 +40,9 @@ pub enum ReadCommand {
     Geoip,
     /// The database compaction state ([`Response::Compaction`]).
     Compaction,
+    /// The proxy setting and the proxy in use ([`Response::Proxy`]). Never
+    /// carries the user name or password.
+    Proxy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +86,13 @@ pub enum ConfigureCommand {
     /// [`ReadCommand::Compaction`]. While one runs, another request replies
     /// with the running one.
     CompactStore,
+    /// Replaces the proxy the service uses for its HTTP requests, from the
+    /// next request on. Replies [`Response::Proxy`].
+    SetProxy(ProxyChange),
+    /// Requests the fixed update address with the saved proxy setting.
+    /// Replies [`Response::ProxyTest`], or `ResourceExhausted` when the last
+    /// test was only seconds ago.
+    TestProxy,
 }
 
 /// An app's account of one lost connection to the agent. Carries no free text.
@@ -123,6 +134,8 @@ pub enum Response {
     Storage(StorageSettings),
     Geoip(GeoIpView),
     Compaction(CompactionView),
+    Proxy(ProxyView),
+    ProxyTest(ProxyTest),
 }
 
 /// Database compaction: the one running, the last outcome and whether the
@@ -370,6 +383,169 @@ impl std::fmt::Debug for LocalApiToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("LocalApiToken(<redacted>)")
     }
+}
+
+pub const MAX_PROXY_ADDRESS_BYTES: usize = 300;
+pub const MAX_PROXY_BYPASS_ENTRIES: usize = 128;
+pub const MAX_PROXY_BYPASS_ENTRY_BYTES: usize = 255;
+/// With the password and the address this has to fit into one entry of the
+/// Windows Credential Manager, which holds 2560 bytes of UTF-16.
+pub const MAX_PROXY_USERNAME_BYTES: usize = 128;
+pub const MAX_PROXY_PASSWORD_BYTES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ProxyMode {
+    /// The proxy environment variables of the service.
+    #[default]
+    System,
+    /// [`ProxyConfig::address`], except for [`ProxyConfig::bypass`].
+    Manual,
+    Off,
+}
+
+/// The proxy setting without sign-in data.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyConfig {
+    pub mode: ProxyMode,
+    /// `http://` or `https://`, host and port. Kept while another mode is
+    /// chosen; only `Manual` needs one.
+    pub address: String,
+    /// Hosts, domains, IP addresses and address ranges that are always
+    /// contacted directly.
+    pub bypass: Vec<String>,
+}
+
+/// An address that was typed with a password in it is refused, but only after
+/// it has been in here.
+impl std::fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let address = match self.address.rsplit_once('@') {
+            Some((_, host)) => format!("<redacted>@{host}"),
+            None => self.address.clone(),
+        };
+        f.debug_struct("ProxyConfig")
+            .field("mode", &self.mode)
+            .field("address", &address)
+            .field("bypass", &self.bypass)
+            .finish()
+    }
+}
+
+/// What [`ConfigureCommand::SetProxy`] does with the stored user name and
+/// password.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ProxyLoginChange {
+    /// Keeps them while the address stays the same. They belong to one
+    /// address, so any other scheme, host or port deletes them.
+    #[default]
+    Keep,
+    Remove,
+    Set {
+        username: Secret,
+        /// May be empty.
+        password: Secret,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyChange {
+    pub config: ProxyConfig,
+    pub login: ProxyLoginChange,
+}
+
+impl ProxyChange {
+    /// Refuses values over the length limits. Whether the address and the
+    /// bypass entries can be used is checked by the service.
+    pub fn validate(&self) -> Result<(), RemoteError> {
+        let too_long = |what: &str, limit: usize| {
+            Err(RemoteError::new(
+                ErrorCode::BadRequest,
+                format!("{what} must not be longer than {limit} bytes"),
+            ))
+        };
+        let ProxyConfig {
+            address, bypass, ..
+        } = &self.config;
+        if address.len() > MAX_PROXY_ADDRESS_BYTES {
+            return too_long("the proxy address", MAX_PROXY_ADDRESS_BYTES);
+        }
+        if bypass.len() > MAX_PROXY_BYPASS_ENTRIES {
+            return Err(RemoteError::new(
+                ErrorCode::BadRequest,
+                format!(
+                    "at most {MAX_PROXY_BYPASS_ENTRIES} addresses can be excluded from the proxy"
+                ),
+            ));
+        }
+        if bypass
+            .iter()
+            .any(|entry| entry.len() > MAX_PROXY_BYPASS_ENTRY_BYTES)
+        {
+            return too_long(
+                "an address excluded from the proxy",
+                MAX_PROXY_BYPASS_ENTRY_BYTES,
+            );
+        }
+        if let ProxyLoginChange::Set { username, password } = &self.login {
+            if username.0.len() > MAX_PROXY_USERNAME_BYTES {
+                return too_long("the proxy user name", MAX_PROXY_USERNAME_BYTES);
+            }
+            if password.0.len() > MAX_PROXY_PASSWORD_BYTES {
+                return too_long("the proxy password", MAX_PROXY_PASSWORD_BYTES);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a client may learn about the proxy: that a user name and password are
+/// stored, never their values.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyView {
+    pub config: ProxyConfig,
+    pub username_set: bool,
+    pub password_set: bool,
+    /// The proxy in use for `http://` addresses, `None` for a direct
+    /// connection. Local and bypassed destinations always go direct.
+    pub http: Option<EffectiveProxy>,
+    /// The same for `https://` addresses.
+    pub https: Option<EffectiveProxy>,
+    /// Why the saved setting, user name or password is not in use.
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveProxy {
+    /// Without sign-in data. `None` when the proxy cannot be used; requests
+    /// that need it fail instead of connecting directly.
+    pub address: Option<String>,
+    /// Whether the service sends a user name and password to it.
+    pub signs_in: bool,
+    pub origin: ProxyOrigin,
+}
+
+/// Where the proxy in use was set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProxyOrigin {
+    /// [`ProxyConfig`].
+    Setting,
+    /// The environment variable with this name.
+    Variable(String),
+}
+
+/// The outcome of [`ConfigureCommand::TestProxy`]. Carries nothing the update
+/// server or the proxy sent except the HTTP status.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyTest {
+    /// Whether the request went to the proxy; `false` for a direct
+    /// connection.
+    pub proxied: bool,
+    /// Why the update address was not reached; `None` when it was.
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -824,6 +1000,71 @@ mod tests {
             FrameCodec::decode::<ReadCommand>(&encoded).unwrap(),
             ReadCommand::Status
         );
+    }
+
+    #[test]
+    fn proxy_debug_output_hides_sign_in_data() {
+        let change = ProxyChange {
+            config: ProxyConfig {
+                address: "http://svc-user:hunter2@proxy.example.com:3128".into(),
+                ..ProxyConfig::default()
+            },
+            login: ProxyLoginChange::Set {
+                username: Secret("svc-user".into()),
+                password: Secret("hunter2".into()),
+            },
+        };
+        let rendered = format!("{:?}", ConfigureCommand::SetProxy(change));
+        assert!(rendered.contains("proxy.example.com:3128"), "{rendered}");
+        for secret in ["svc-user", "hunter2"] {
+            assert!(!rendered.contains(secret), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn proxy_settings_have_length_limits() {
+        let config = |address: usize, entries: usize, entry: usize| ProxyChange {
+            config: ProxyConfig {
+                address: "a".repeat(address),
+                bypass: vec!["b".repeat(entry); entries],
+                ..ProxyConfig::default()
+            },
+            login: ProxyLoginChange::Keep,
+        };
+        let login = |username: usize, password: usize| ProxyChange {
+            login: ProxyLoginChange::Set {
+                username: Secret("u".repeat(username)),
+                password: Secret("p".repeat(password)),
+            },
+            ..ProxyChange::default()
+        };
+        assert_eq!(config(300, 128, 255).validate(), Ok(()));
+        assert_eq!(login(128, 256).validate(), Ok(()));
+        for too_long in [
+            config(301, 0, 0),
+            config(0, 129, 1),
+            config(0, 1, 256),
+            login(129, 1),
+            login(1, 257),
+        ] {
+            let err = too_long.validate().expect_err("over a limit");
+            assert_eq!(err.code, ErrorCode::BadRequest);
+        }
+    }
+
+    #[test]
+    fn a_proxy_change_without_a_login_keeps_the_stored_one() {
+        #[derive(Serialize)]
+        struct Partial {
+            config: ProxyConfig,
+        }
+        let encoded = FrameCodec::encode(&Partial {
+            config: ProxyConfig::default(),
+        })
+        .unwrap();
+        let change: ProxyChange = FrameCodec::decode(&encoded).unwrap();
+        assert_eq!(change.login, ProxyLoginChange::Keep);
+        assert_eq!(change.config.mode, ProxyMode::System);
     }
 
     #[test]
