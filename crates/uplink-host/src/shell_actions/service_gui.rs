@@ -188,10 +188,20 @@ mod tests {
             Self(path)
         }
 
+        /// Written by a child process: a write handle in this one could be inherited by a program
+        /// another test starts, and Linux refuses to run a file open for writing.
         fn script(&self, name: &str, body: &str) {
-            let path = self.0.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let status = Command::new("sh")
+                .args([
+                    "-c",
+                    r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 755 "$1""#,
+                ])
+                .arg("sh")
+                .arg(self.0.join(name))
+                .arg(body)
+                .status()
+                .unwrap();
+            assert!(status.success());
         }
 
         fn dirs(&self) -> Vec<PathBuf> {
