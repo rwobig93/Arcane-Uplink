@@ -10,6 +10,7 @@ pub mod format;
 pub mod kit;
 pub mod motion;
 pub mod platform;
+pub mod scale;
 pub mod shell;
 pub mod theme;
 pub mod widgets;

@@ -29,6 +29,7 @@ use crate::kit::context_area::ContextArea;
 use crate::kit::resize_edges::ResizeEdges;
 use crate::motion::{FramePace, MotionClock};
 use crate::platform::icon;
+use crate::scale::{keep_inside, AppScale, Scales};
 use crate::shell::ctx::SecondaryTransparency;
 use crate::theme::color::with_alpha;
 use crate::theme::Palette;
@@ -116,6 +117,7 @@ pub fn creation_settings(
     visible: bool,
     min_size: Size,
     transparency: SecondaryTransparency,
+    app: AppScale,
 ) -> window::Settings {
     let geometry = config.geometry;
     let mut settings = window::Settings {
@@ -124,7 +126,8 @@ pub fn creation_settings(
             (geometry.height as f32).max(min_size.height),
         ),
         position: restore_position(&geometry, screens().as_deref()),
-        min_size: Some(min_size),
+        // Unlike the size, iced does not apply the interface scale to it.
+        min_size: Some(app.to_points(min_size)),
         visible,
         resizable: true,
         decorations: false,
@@ -195,7 +198,8 @@ fn screens() -> Option<Vec<ScreenRect>> {
     None
 }
 
-/// The work area of the monitor showing a window, in logical pixels.
+/// The work area of the monitor showing a window, in points; the sizes it is asked about and
+/// answers with are points too.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WorkArea {
     pub rect: Rectangle,
@@ -231,8 +235,8 @@ impl WorkArea {
         }
     }
 
-    /// The area of the display a window (`window`, physical pixels) mostly sits on, in logical
-    /// pixels at `scale`. Built from display bounds where there is no per-monitor work area
+    /// The area of the display a window (`window`, physical pixels) mostly sits on, in points at
+    /// the system `scale`. Built from display bounds where there is no per-monitor work area
     /// (X11), so panels and docks on that display are not subtracted: a strip pinned to it stays
     /// inside the display, not clear of its panels. `None` when no display is listed.
     pub fn of_display(displays: &[DisplayInfo], window: DisplayRect, scale: f32) -> Option<Self> {
@@ -339,6 +343,7 @@ struct PinJob {
     pin: Arc<WidthPin>,
     turn: u64,
     min_width: f32,
+    app: AppScale,
     desktop: Arc<dyn DesktopLayer>,
 }
 
@@ -351,29 +356,35 @@ impl PinJob {
         if !self.pin.is_latest(self.turn) {
             return Task::none();
         }
-        pin_lookup(self.window, Arc::clone(&self.desktop)).then(move |lookup| match lookup {
-            // Checked again later rather than fought now: a move inside the drag loop is
-            // undone by the next pointer motion.
-            Some(PinLookup::Moving) => self.clone().after_settling(),
-            Some(PinLookup::Found {
-                position,
-                size,
-                area,
-            }) => self.apply(position, size, &area),
-            None => Task::none(),
-        })
+        pin_lookup(self.window, self.app, Arc::clone(&self.desktop)).then(
+            move |lookup| match lookup {
+                // Checked again later rather than fought now: a move inside the drag loop is
+                // undone by the next pointer motion.
+                Some(PinLookup::Moving) => self.clone().after_settling(),
+                Some(PinLookup::Found {
+                    position,
+                    size,
+                    area,
+                }) => self.apply(position, self.app.to_points(size), &area),
+                None => Task::none(),
+            },
+        )
     }
 
     fn apply(&self, position: Point, size: Size, area: &WorkArea) -> Task<Message> {
         if !self.pin.is_latest(self.turn) {
             return Task::none();
         }
-        let target = self.pin.settle(area, position, size, self.min_width);
+        let min_width = self.min_width * self.app.factor();
+        let target = self.pin.settle(area, position, size, min_width);
         let mut steps = Vec::new();
         if let Some(target) = target {
             steps.push(window::move_to(self.window, target.position()));
             if (target.width - size.width).abs() > PIN_TOLERANCE {
-                steps.push(window::resize(self.window, target.size()));
+                steps.push(window::resize(
+                    self.window,
+                    self.app.to_content(target.size()),
+                ));
             }
         }
         steps.push(hold_fit_width(
@@ -423,7 +434,11 @@ fn hold_fit_width(_id: window::Id, _desktop: &Arc<dyn DesktopLayer>, _hold: bool
 
 /// Reads where window `id` is and the area it should span; `None` where positions cannot be
 /// read (Wayland) or no area is known.
-fn pin_lookup(id: window::Id, desktop: Arc<dyn DesktopLayer>) -> Task<Option<PinLookup>> {
+fn pin_lookup(
+    id: window::Id,
+    app: AppScale,
+    desktop: Arc<dyn DesktopLayer>,
+) -> Task<Option<PinLookup>> {
     window::position(id).then(move |position| {
         let Some(position) = position else {
             return Task::done(None);
@@ -431,8 +446,10 @@ fn pin_lookup(id: window::Id, desktop: Arc<dyn DesktopLayer>) -> Task<Option<Pin
         let desktop = Arc::clone(&desktop);
         window::size(id).then(move |size| {
             let desktop = Arc::clone(&desktop);
-            window::scale_factor(id)
-                .then(move |scale| area_to_pin(id, position, size, scale, Arc::clone(&desktop)))
+            window::scale_factor(id).then(move |system| {
+                let scales = Scales::new(system, app);
+                area_to_pin(id, position, size, scales, Arc::clone(&desktop))
+            })
         })
     })
 }
@@ -443,7 +460,7 @@ fn area_to_pin(
     id: window::Id,
     position: Point,
     size: Size,
-    scale: f32,
+    scales: Scales,
     _desktop: Arc<dyn DesktopLayer>,
 ) -> Task<Option<PinLookup>> {
     window::run(id, move |handle| {
@@ -456,7 +473,7 @@ fn area_to_pin(
         if monitor::in_move_loop(hwnd) {
             return Some(PinLookup::Moving);
         }
-        let area = logical_area(monitor::work_area(hwnd)?, scale);
+        let area = area_of(scales, monitor::work_area(hwnd)?);
         Some(PinLookup::Found {
             position,
             size,
@@ -471,11 +488,11 @@ fn area_to_pin(
     _id: window::Id,
     position: Point,
     size: Size,
-    scale: f32,
+    scales: Scales,
     desktop: Arc<dyn DesktopLayer>,
 ) -> Task<Option<PinLookup>> {
-    let window = to_physical(position, size, scale);
-    let area = WorkArea::of_display(&desktop.displays(), window, scale);
+    let window = scales.physical_rect(position, size);
+    let area = WorkArea::of_display(&desktop.displays(), window, scales.system());
     Task::done(area.map(|area| PinLookup::Found {
         position,
         size,
@@ -483,39 +500,41 @@ fn area_to_pin(
     }))
 }
 
-/// A work area `[left, top, right, bottom]` in physical pixels, in logical pixels at `scale`.
+/// A work area `[left, top, right, bottom]` in physical pixels, in points.
 #[cfg(windows)]
-fn logical_area([left, top, right, bottom]: [i32; 4], scale: f32) -> WorkArea {
-    let scale = if scale > 0.0 { scale } else { 1.0 };
+fn area_of(scales: Scales, [left, top, right, bottom]: [i32; 4]) -> WorkArea {
     WorkArea {
-        rect: Rectangle::new(
-            Point::new(left as f32 / scale, top as f32 / scale),
-            Size::new((right - left) as f32 / scale, (bottom - top) as f32 / scale),
-        ),
+        rect: scales.area_points(DisplayRect {
+            x: left,
+            y: top,
+            width: (right - left).max(0) as u32,
+            height: (bottom - top).max(0) as u32,
+        }),
         origin_known: true,
     }
 }
 
-/// Looks up the work area of the monitor showing window `id`.
+/// Looks up the work area of the monitor showing window `id`, drawn at the interface scale `app`.
 #[cfg(windows)]
-fn work_area(id: window::Id) -> Task<Option<WorkArea>> {
-    window::scale_factor(id).then(move |scale| {
+pub(crate) fn work_area(id: window::Id, app: AppScale) -> Task<Option<WorkArea>> {
+    window::scale_factor(id).then(move |system| {
         window::run(id, move |handle| {
             use iced::window::raw_window_handle::RawWindowHandle;
             let raw = handle.window_handle().ok()?.as_raw();
             let RawWindowHandle::Win32(win32) = raw else {
                 return None;
             };
-            Some(logical_area(monitor::work_area(win32.hwnd.get())?, scale))
+            let scales = Scales::new(system, app);
+            Some(area_of(scales, monitor::work_area(win32.hwnd.get())?))
         })
     })
 }
 
 #[cfg(not(windows))]
-fn work_area(id: window::Id) -> Task<Option<WorkArea>> {
-    window::monitor_size(id).map(|size| {
+pub(crate) fn work_area(id: window::Id, app: AppScale) -> Task<Option<WorkArea>> {
+    window::monitor_size(id).map(move |size| {
         size.map(|size| WorkArea {
-            rect: Rectangle::new(Point::ORIGIN, size),
+            rect: Rectangle::new(Point::ORIGIN, app.to_points(size)),
             origin_known: false,
         })
     })
@@ -603,13 +622,15 @@ pub struct Placement {
     pub monitor: Option<String>,
     /// The saved floating geometry; its height is also the docked height.
     pub geometry: WidgetGeometry,
+    pub app: AppScale,
 }
 
 impl Placement {
-    pub fn of(config: &WidgetConfig) -> Self {
+    pub fn of(config: &WidgetConfig, app: AppScale) -> Self {
         Self {
             monitor: config.monitor.clone(),
             geometry: config.geometry,
+            app,
         }
     }
 }
@@ -651,7 +672,8 @@ fn dock_window(
 ) -> Task<Result<(), String>> {
     let desktop = Arc::clone(desktop);
     let monitor = placement.monitor.clone();
-    let height = placement.geometry.height;
+    // The desktop layer multiplies by the system scale alone.
+    let height = placement.geometry.height * f64::from(placement.app.factor());
     window::scale_factor(id).then(move |scale| {
         let request = DockRequest {
             monitor: monitor.clone(),
@@ -733,26 +755,16 @@ pub fn display_to_pin(
 
 /// The window's outer rectangle in physical pixels; `None` where the session does not report
 /// window positions (Wayland).
-fn physical_rect(id: window::Id) -> Task<Option<DisplayRect>> {
+fn physical_rect(id: window::Id, app: AppScale) -> Task<Option<DisplayRect>> {
     window::position(id).then(move |position| {
         let Some(position) = position else {
             return Task::done(None);
         };
         window::size(id).then(move |size| {
-            window::scale_factor(id).map(move |scale| Some(to_physical(position, size, scale)))
+            window::scale_factor(id)
+                .map(move |system| Some(Scales::new(system, app).physical_rect(position, size)))
         })
     })
-}
-
-/// A logical window rectangle in physical pixels at `scale`.
-fn to_physical(position: Point, size: Size, scale: f32) -> DisplayRect {
-    let scale = if scale > 0.0 { scale } else { 1.0 };
-    DisplayRect {
-        x: (position.x * scale).round() as i32,
-        y: (position.y * scale).round() as i32,
-        width: (size.width * scale).round() as u32,
-        height: (size.height * scale).round() as u32,
-    }
 }
 
 /// Docks a window that has no saved display on the display it currently sits on, and saves
@@ -771,7 +783,7 @@ pub fn dock_on_current_display(
     let desktop = Arc::clone(desktop);
     let placement = placement.clone();
     let manager = Arc::clone(manager);
-    physical_rect(id).then(move |rect| {
+    physical_rect(id, placement.app).then(move |rect| {
         let pinned = rect.and_then(|rect| {
             display_to_pin(placement.monitor.as_deref(), &desktop.displays(), rect)
         });
@@ -834,6 +846,11 @@ pub struct WidgetWindow {
     pub size: Size,
     pub position: Option<Point>,
     pub min_size: Size,
+    /// The interface scale the window is drawn at.
+    pub app: AppScale,
+    /// Where the window was moved to keep it on screen at a larger scale; arriving there is not
+    /// the user moving it.
+    held: Option<Point>,
     expanded_from: Option<(Point, Size)>,
     pin: Arc<WidthPin>,
     last_press: Option<Instant>,
@@ -870,6 +887,8 @@ impl WidgetWindow {
                 .zip(config.geometry.y)
                 .map(|(x, y)| Point::new(x as f32, y as f32)),
             min_size,
+            app: AppScale::default(),
+            held: None,
             expanded_from: None,
             pin: Arc::default(),
             last_press: None,
@@ -1004,22 +1023,78 @@ impl WidgetWindow {
         chain(steps)
     }
 
-    /// Records a move; `false` for the parking position of a minimised window.
+    /// Records a move to `position` (points); `false` when there is nothing to save: the parking
+    /// position of a minimised window, or where [`Self::keep_on_screen`] put it.
     pub fn moved(&mut self, position: Point) -> bool {
         if position.x <= PARKED_COORDINATE || position.y <= PARKED_COORDINATE {
             return false;
         }
         self.position = Some(position);
+        let near = |held: Point| {
+            (held.x - position.x).abs() <= PIN_TOLERANCE
+                && (held.y - position.y).abs() <= PIN_TOLERANCE
+        };
+        if self.held.is_some_and(near) {
+            return false;
+        }
+        self.held = None;
         true
     }
 
-    /// Records a resize; `false` for the zero size a minimised window reports.
+    /// Records a resize; `false` for the zero size a minimised window reports, and for the
+    /// rounding of a size through both scales, which would otherwise creep into the saved one.
     pub fn resized(&mut self, size: Size) -> bool {
-        if size.width <= 0.0 || size.height <= 0.0 {
+        if size.width <= 0.0
+            || size.height <= 0.0
+            || ((size.width - self.size.width).abs() < PIN_TOLERANCE
+                && (size.height - self.size.height).abs() < PIN_TOLERANCE)
+        {
             return false;
         }
         self.size = size;
         true
+    }
+
+    /// Lays the window out for the interface scale `app`: the same content, so a larger or
+    /// smaller window. A fit-width strip keeps its width on screen. A docked window is sized by
+    /// docking it again.
+    pub fn rescale(&mut self, app: AppScale) -> Task<Message> {
+        self.app = app;
+        let min_size = window::set_min_size(self.window, Some(self.min_size));
+        if self.docked() {
+            return min_size;
+        }
+        if let Some(width) = self.pin.fitted() {
+            self.size.width = width / app.factor();
+        }
+        min_size.chain(window::resize(self.window, self.size))
+    }
+
+    /// Asks for the work area the window is on, which [`Self::keep_within`] needs.
+    pub fn keep_on_screen(&self, desktop: &Arc<dyn DesktopLayer>) -> Task<Message> {
+        let id = self.widget.clone();
+        pin_lookup(self.window, self.app, Arc::clone(desktop)).then(move |lookup| match lookup {
+            Some(PinLookup::Found { area, .. }) => Task::done(Message::Area(id.clone(), area)),
+            _ => Task::none(),
+        })
+    }
+
+    /// Where the window belongs on `area` given the `saved` position: there, or pulled back far
+    /// enough that the interface scale does not push it off screen. `None` when it is already.
+    pub fn keep_within(&mut self, saved: Option<Point>, area: &WorkArea) -> Option<Point> {
+        let current = self.position?;
+        if self.docked() || !area.origin_known {
+            return None;
+        }
+        let saved = saved.unwrap_or(current);
+        let target = keep_inside(
+            saved,
+            AppScale::smallest(self.size),
+            self.app.to_points(self.size),
+            area.rect,
+        );
+        self.held = (target != saved).then_some(target);
+        (target != current).then_some(target)
     }
 
     /// Starts a window drag on a press. The second press of a double-click starts none, so the
@@ -1054,9 +1129,10 @@ impl WidgetWindow {
         }
         let widget = self.widget.clone();
         let id = self.window;
+        let app = self.app;
         window::position(id).then(move |position| {
             let widget = widget.clone();
-            work_area(id).map(move |area| Message::Expand {
+            work_area(id, app).map(move |area| Message::Expand {
                 id: widget.clone(),
                 position,
                 area,
@@ -1073,7 +1149,8 @@ impl WidgetWindow {
         let (Some(position), Some(area)) = (position, area) else {
             return Task::none();
         };
-        if self.size.width + 1.0 >= area.rect.width {
+        let size = self.app.to_points(self.size);
+        if size.width + 1.0 >= area.rect.width {
             self.pin.set_fitted(None);
             return window::resize(
                 self.window,
@@ -1081,11 +1158,12 @@ impl WidgetWindow {
             );
         }
         self.expanded_from = Some((position, self.size));
-        let target = area.expanded(position, self.size.height, self.min_size.width);
+        let min_width = self.min_size.width * self.app.factor();
+        let target = area.expanded(position, size.height, min_width);
         self.pin.set_fitted(Some(target.width));
         chain(vec![
             window::move_to(self.window, target.position()),
-            window::resize(self.window, target.size()),
+            window::resize(self.window, self.app.to_content(target.size())),
         ])
     }
 
@@ -1106,6 +1184,7 @@ impl WidgetWindow {
             pin: Arc::clone(&self.pin),
             turn: self.pin.next_turn(),
             min_width: self.min_size.width,
+            app: self.app,
             desktop: Arc::clone(desktop),
         }
         .after_settling()

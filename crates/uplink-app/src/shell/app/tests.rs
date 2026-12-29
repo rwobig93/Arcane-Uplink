@@ -26,6 +26,39 @@ fn app(runtime: &tokio::runtime::Runtime) -> App {
 }
 
 #[test]
+fn the_interface_scale_follows_the_screen_and_leaves_the_stored_geometry_alone() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut app = app(&runtime);
+    let _guard = runtime.enter();
+    let saved = WindowGeometry {
+        x: 120.0,
+        y: 60.0,
+        width: 1100.0,
+        height: 700.0,
+        scale: 1.25,
+        maximized: false,
+    };
+    app.ctx
+        .ui
+        .set_ui_state_or(keys::MAIN_WINDOW, Some(saved), None);
+    let main = app.main;
+    let _ = app.update(Message::ScreenMeasured(Some(Size::new(1920.0, 1040.0))));
+
+    app.ctx.ui.interface_scale = 150;
+    let _ = app.update(Message::Guidance(false));
+    assert_eq!(app.scale_factor(main), 1.5);
+    assert_eq!(app.ctx.ui.main_window(), Some(saved));
+
+    let _ = app.update(Message::ScreenMeasured(Some(Size::new(1366.0, 728.0))));
+    assert_eq!(app.scale_factor(main), 1.1);
+    assert_eq!(app.ctx.ui.interface_scale, 150, "the choice is kept");
+    assert_eq!(app.ctx.ui.main_window(), Some(saved));
+
+    let _ = app.update(Message::ScreenMeasured(Some(Size::new(1920.0, 1040.0))));
+    assert_eq!(app.scale_factor(main), 1.5);
+}
+
+#[test]
 fn one_frame_stream_serves_every_animating_source() {
     use crate::features::settings;
     use crate::kit::toast::ToastOptions;

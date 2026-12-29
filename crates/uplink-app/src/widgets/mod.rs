@@ -51,6 +51,8 @@ pub enum Message {
         position: Option<Point>,
         area: Option<window::WorkArea>,
     },
+    /// The work area of a widget window after it was opened or the interface scale changed.
+    Area(String, window::WorkArea),
     /// Outcome of attaching a window to the desktop layer.
     LayerApplied {
         id: String,
@@ -95,6 +97,8 @@ pub enum MenuRequest {
 pub enum WindowEvent {
     Moved(Point),
     Resized(iced::Size),
+    /// The system scale changed.
+    Rescaled,
     CloseRequested,
     Closed,
 }

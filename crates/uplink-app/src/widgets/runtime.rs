@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use iced::futures::stream::{self, Stream};
 use iced::window::{self, Mode};
-use iced::{event, Element, Event, Size, Subscription, Task};
+use iced::{event, Element, Event, Point, Size, Subscription, Task};
 use uplink_host::hostlog::HostLog;
 use uplink_host::widgets::config::{WidgetConfig, WidgetMode};
 use uplink_host::widgets::{WidgetFeed, WidgetFeedHub, WidgetManager};
@@ -26,6 +26,7 @@ use crate::config::HomeLocation;
 use crate::features::network::SharedLiveFeed;
 use crate::features::Route;
 use crate::kit::toast::ToastOptions;
+use crate::scale::AppScale;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::popup::{Anchor, PopupKind, PopupRequest};
 use crate::shell::WindowKind;
@@ -64,6 +65,8 @@ pub struct Runtime {
     network_seen: Option<(u64, Option<HomeLocation>)>,
     /// The one memory poll of all memory grid windows.
     memory: MemoryFeed,
+    /// The interface scale the open windows are laid out for.
+    scale: AppScale,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -94,6 +97,7 @@ impl Runtime {
             network: ctx.network_live.clone(),
             network_seen: None,
             memory: MemoryFeed::new(ctx.host.clone()),
+            scale: ctx.app_scale,
         }
     }
 
@@ -127,6 +131,9 @@ impl Runtime {
         }
 
         let mut tasks = Vec::new();
+        if self.scale != ctx.app_scale {
+            tasks.push(self.rescale(ctx.app_scale));
+        }
         let mut changed = self.keep_open.is_none();
         for _ in 0..MAX_DRAIN_ROUNDS {
             let commands = self.handle.take_commands();
@@ -217,7 +224,7 @@ impl Runtime {
                     open.layer = to;
                     return None;
                 }
-                let placement = self.placement(&id)?;
+                let placement = self.placement(&id, ctx.app_scale)?;
                 let entry = self.windows.get_mut(&id)?;
                 entry.layer = to;
                 entry.monitor = placement.monitor.clone();
@@ -275,6 +282,7 @@ impl Runtime {
                     let placement = Placement {
                         monitor: view.monitor.clone(),
                         geometry: view.geometry,
+                        app: ctx.app_scale,
                     };
                     relayer(
                         &view.id,
@@ -304,12 +312,54 @@ impl Runtime {
     }
 
     /// Where widget `id` docks and returns to, from its saved config.
-    fn placement(&self, id: &str) -> Option<Placement> {
+    fn placement(&self, id: &str, app: AppScale) -> Option<Placement> {
         let view = self.handle.manager().view(id).ok()?;
         Some(Placement {
             monitor: view.monitor,
             geometry: view.geometry,
+            app,
         })
+    }
+
+    /// Lays every open window out for a new interface scale, where it is.
+    fn rescale(&mut self, app: AppScale) -> Task<Message> {
+        self.scale = app;
+        let manager = Arc::clone(self.handle.manager());
+        let desktop = Arc::clone(self.handle.desktop());
+        let docked: HashMap<String, Placement> = self
+            .windows
+            .values()
+            .filter(|entry| entry.docked())
+            .filter_map(|entry| Some((entry.widget.clone(), self.placement(&entry.widget, app)?)))
+            .collect();
+        let tasks: Vec<Task<Message>> = self
+            .windows
+            .values_mut()
+            .map(|entry| {
+                let width = entry.size.width;
+                let resized = entry.rescale(app);
+                // A fit-width strip keeps its width on screen, so its content width changed.
+                if entry.size.width != width {
+                    let (width, height) = (entry.size.width, entry.size.height);
+                    manager.record_size(&entry.widget, f64::from(width), f64::from(height));
+                }
+                let placed = match docked.get(&entry.widget) {
+                    Some(placement) => relayer(
+                        &entry.widget,
+                        entry.window,
+                        WidgetMode::Dock,
+                        WidgetMode::Dock,
+                        &desktop,
+                        placement,
+                    ),
+                    None => entry
+                        .keep_on_screen(&desktop)
+                        .chain(entry.keep_fit_width(&desktop)),
+                };
+                resized.chain(placed)
+            })
+            .collect();
+        Task::batch(tasks)
     }
 
     fn open(
@@ -340,6 +390,7 @@ impl Runtime {
         if entry.reads_network() {
             entry.apply_network(&self.network.snapshot(), ctx.ui.home_location);
         }
+        entry.app = ctx.app_scale;
         entry.refresh(ctx.ui.network_rate_unit, &ctx.clock);
         if let Some(wanted) = entry.wanted_min_size() {
             min_size = wanted;
@@ -355,6 +406,7 @@ impl Runtime {
             visible,
             min_size,
             ctx.secondary_transparency,
+            ctx.app_scale,
         );
         entry.size = settings.size;
         let (window_id, opened) = window::open(settings);
@@ -364,6 +416,12 @@ impl Runtime {
         }
         // A restored strip may no longer fit the displays it comes back to.
         let fit_width = entry.keep_fit_width(&desktop);
+        // A position saved at a smaller interface scale may not hold the larger window.
+        let on_screen = if ctx.app_scale == AppScale::default() {
+            Task::none()
+        } else {
+            entry.keep_on_screen(&desktop)
+        };
         shell_windows.insert(window_id, WindowKind::Widget(config.id.clone()));
         HostLog::record(format_args!(
             "widget: window 'widget-{}' created ({:?})",
@@ -378,7 +436,7 @@ impl Runtime {
                 window_id,
                 WidgetMode::Window,
                 &desktop,
-                &Placement::of(&config),
+                &Placement::of(&config, ctx.app_scale),
                 self.handle.manager(),
             ));
         } else if matches!(layer, WidgetMode::OnDesktop | WidgetMode::Dock) {
@@ -388,12 +446,13 @@ impl Runtime {
                 WidgetMode::Window,
                 layer,
                 &desktop,
-                &Placement::of(&config),
+                &Placement::of(&config, ctx.app_scale),
             ));
         }
         if config.click_through {
             steps.push(passthrough(window_id, true));
         }
+        steps.push(on_screen);
         steps.push(fit_width);
         chain(steps)
     }
@@ -460,7 +519,7 @@ impl Runtime {
                     "This widget shows as a normal window because {reason}."
                 )));
                 self.handle.manager().layer_failed(&id, &reason);
-                let placement = self.placement(&id);
+                let placement = self.placement(&id, ctx.app_scale);
                 match self.windows.get_mut(&id) {
                     Some(entry) if entry.docked() => {
                         entry.layer = WidgetMode::Window;
@@ -471,6 +530,7 @@ impl Runtime {
                                 f64::from(entry.size.height),
                                 None,
                             ),
+                            app: ctx.app_scale,
                         });
                         let desktop = Arc::clone(self.handle.desktop());
                         relayer(
@@ -486,6 +546,19 @@ impl Runtime {
                         entry.layer = WidgetMode::Window;
                         window::set_level(entry.window, window::Level::Normal)
                     }
+                    None => Task::none(),
+                }
+            }
+            Message::Area(id, area) => {
+                let saved = manager.view(&id).ok().and_then(|view| {
+                    let (x, y) = view.geometry.x.zip(view.geometry.y)?;
+                    Some(Point::new(x as f32, y as f32))
+                });
+                let Some(entry) = self.windows.get_mut(&id) else {
+                    return Task::none();
+                };
+                match entry.keep_within(saved, &area) {
+                    Some(target) => window::move_to(entry.window, target),
                     None => Task::none(),
                 }
             }
@@ -613,6 +686,7 @@ impl Runtime {
             WindowEvent::Moved(position) => {
                 // A docked window is placed by the dock; its saved floating position stays.
                 if let Some(entry) = self.windows.get_mut(&id) {
+                    let position = entry.app.moved_to(position);
                     if entry.moved(position) && !entry.docked() {
                         manager.record_position(&id, f64::from(position.x), f64::from(position.y));
                         return entry.keep_fit_width(self.handle.desktop());
@@ -629,6 +703,10 @@ impl Runtime {
                 }
                 Task::none()
             }
+            // A minimum set while running is in physical pixels, so it is set again.
+            WindowEvent::Rescaled => self.windows.get(&id).map_or_else(Task::none, |entry| {
+                window::set_min_size(entry.window, Some(entry.min_size))
+            }),
             // The shell closes the window itself; only the bookkeeping happens here.
             WindowEvent::CloseRequested => {
                 let Some(entry) = self.windows.remove(&id) else {
@@ -692,6 +770,7 @@ fn window_event(
     let event = match event {
         window::Event::Moved(position) => WindowEvent::Moved(position),
         window::Event::Resized(size) => WindowEvent::Resized(size),
+        window::Event::Rescaled(_) => WindowEvent::Rescaled,
         window::Event::CloseRequested => WindowEvent::CloseRequested,
         window::Event::Closed => WindowEvent::Closed,
         _ => return None,

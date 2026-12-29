@@ -31,6 +31,7 @@ use crate::features::Route;
 use crate::kit::toast::{ToastActionKind, ToastHost, ToastOptions};
 use crate::motion::{system_prefers_reduced_motion, MotionClock, MotionPreference};
 use crate::platform::{notifications, single_instance, tray};
+use crate::scale::AppScale;
 use crate::theme::{Palette, ThemeRuntime};
 use crate::widgets::WidgetsHandle;
 
@@ -136,6 +137,10 @@ pub struct AppCtx {
     pub main_visible: bool,
     /// Size of the main window, kept current by the effects host.
     pub window_size: WindowSize,
+    /// The interface scale in use: the saved one, or a smaller one the screen has room for.
+    pub app_scale: AppScale,
+    /// The work area of the monitor the main window is on, in points; `None` until measured.
+    pub screen: Option<Size>,
     /// Fixed once the main window's settings are built.
     pub secondary_transparency: SecondaryTransparency,
     pub startup: StartupState,
@@ -183,8 +188,9 @@ impl AppCtx {
         let widgets = WidgetsHandle::new(paths::app_config_dir(), Arc::clone(&feed_hub));
         let tray_settings =
             paths::app_config_dir().map(|dir| Arc::new(TraySettingsStore::in_dir(&dir)));
+        let app_scale = AppScale::nearest(f64::from(ui.interface_scale));
         let window_size = ui.main_window().map_or_else(WindowSize::default, |g| {
-            WindowSize::new(Size::new(g.width, g.height))
+            WindowSize::new(app_scale.to_content(Size::new(g.width, g.height)))
         });
         Self {
             connection: host.connection_status(),
@@ -208,6 +214,8 @@ impl AppCtx {
             tray_settings,
             main_visible: false,
             window_size,
+            app_scale,
+            screen: None,
             secondary_transparency: SecondaryTransparency::default(),
             startup: StartupState::default(),
             chrome: ChromeState::default(),
@@ -385,6 +393,9 @@ pub struct ViewCtx<'a> {
     pub service_restarting: bool,
     /// Main window size, when known.
     pub window_size: Option<Size>,
+    pub app_scale: AppScale,
+    /// See [`AppCtx::screen`].
+    pub screen: Option<Size>,
 }
 
 impl<'a> ViewCtx<'a> {
@@ -400,6 +411,8 @@ impl<'a> ViewCtx<'a> {
             sidebar: &ctx.sidebar,
             service_restarting: ctx.service_restart_since.is_some(),
             window_size: ctx.window_size.get(),
+            app_scale: ctx.app_scale,
+            screen: ctx.screen,
         }
     }
 }

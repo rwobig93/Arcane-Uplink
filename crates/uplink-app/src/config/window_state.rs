@@ -6,6 +6,7 @@ use uplink_host::widgets::desktop::DisplayInfo;
 
 use super::keys;
 use super::model::UiConfig;
+use crate::scale::AppScale;
 
 /// Height of the strip along the top edge that has to stay reachable on a display.
 const TITLE_STRIP: f32 = 40.0;
@@ -14,8 +15,8 @@ const TITLE_STRIP_MIN_WIDTH: f32 = 100.0;
 /// Windows parks a minimised window at this coordinate; anything at or beyond it is not a position.
 const PARKED_COORDINATE: f32 = -30_000.0;
 
-/// The main window's normal bounds in logical points, the scale factor they were measured at, and
-/// whether the window was maximised when last seen.
+/// The main window's normal bounds in points, the system scale factor they were measured at, and
+/// whether the window was maximised when last seen. The interface scale does not enter them.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WindowGeometry {
     pub x: f32,
@@ -31,6 +32,7 @@ pub struct WindowGeometry {
 pub struct WindowSample {
     /// `None` where the platform cannot read a window position (Wayland).
     pub position: Option<Point>,
+    /// In points, like `position`.
     pub size: Size,
     pub scale: f32,
     pub maximized: bool,
@@ -111,14 +113,17 @@ pub struct Placement {
 pub struct WindowPlacement;
 
 impl WindowPlacement {
-    /// Placement for the next launch. Display bounds are physical pixels, geometry is logical, so
-    /// the saved scale converts between them. An unusable saved rect counts as none.
+    /// Placement for the next launch. Display bounds are physical pixels, geometry is in points, so
+    /// the saved scale converts between them. An unusable saved rect counts as none. `default`,
+    /// `min` and the returned size are content units at the interface scale `app`.
     pub fn resolve(
         saved: Option<&WindowGeometry>,
         displays: &[DisplayInfo],
         default: Size,
         min: Size,
+        app: AppScale,
     ) -> Placement {
+        let (default, min) = (app.to_points(default), app.to_points(min));
         let saved = saved.filter(|g| g.is_usable());
         let scale = saved.map_or(1.0, |g| g.scale);
         let wanted = saved.map_or(default, |g| Size::new(g.width, g.height));
@@ -129,7 +134,7 @@ impl WindowPlacement {
             .max_by_key(|d| u64::from(d.bounds.width) * u64::from(d.bounds.height))
         else {
             return Placement {
-                size: fit(wanted, scale, None, min),
+                size: app.to_content(fit(wanted, scale, None, min)),
                 anchor: if saved.is_some() {
                     Anchor::Default
                 } else {
@@ -143,7 +148,7 @@ impl WindowPlacement {
         if let Some(g) = saved {
             if title_strip_reachable(g, size, displays) {
                 return Placement {
-                    size,
+                    size: app.to_content(size),
                     anchor: Anchor::At(Point::new(g.x, g.y)),
                     maximized,
                 };
@@ -155,7 +160,7 @@ impl WindowPlacement {
             .or(displays.first())
             .unwrap_or(largest);
         Placement {
-            size: fit(wanted, scale, Some(primary), min),
+            size: app.to_content(fit(wanted, scale, Some(primary), min)),
             anchor: Anchor::Centered,
             maximized,
         }
@@ -226,7 +231,7 @@ mod tests {
     }
 
     fn resolve(saved: Option<WindowGeometry>, displays: &[DisplayInfo]) -> Placement {
-        WindowPlacement::resolve(saved.as_ref(), displays, DEFAULT, MIN)
+        WindowPlacement::resolve(saved.as_ref(), displays, DEFAULT, MIN, AppScale::default())
     }
 
     #[test]
@@ -359,6 +364,31 @@ mod tests {
         assert!(placed.maximized);
         assert_eq!(placed.size, Size::new(1000.0, 700.0));
         assert_eq!(placed.anchor, Anchor::At(Point::new(100.0, 80.0)));
+    }
+
+    #[test]
+    fn the_interface_scale_changes_the_content_size_but_not_the_place_on_screen() {
+        let displays = [primary(), side()];
+        // Saved on a display at system scale 1.25, which is not the interface scale.
+        let saved = WindowGeometry {
+            scale: 1.25,
+            ..geometry(1700.0, 60.0, 1100.0, 660.0)
+        };
+        for percent in [100.0, 150.0] {
+            let app = AppScale::nearest(percent);
+            let placed = WindowPlacement::resolve(Some(&saved), &displays, DEFAULT, MIN, app);
+            assert_eq!(placed.anchor, Anchor::At(Point::new(1700.0, 60.0)));
+            let points = app.to_points(placed.size);
+            // 150% needs 1440x960 points, but the 1080 physical pixels hold 864 points at
+            // system scale 1.25, so the height stops at the minimum.
+            let wanted = if percent > 100.0 {
+                Size::new(1440.0, 960.0)
+            } else {
+                Size::new(1100.0, 660.0)
+            };
+            assert!((points.width - wanted.width).abs() < 0.01, "{points:?}");
+            assert!((points.height - wanted.height).abs() < 0.01, "{points:?}");
+        }
     }
 
     #[test]

@@ -40,10 +40,9 @@ fn a_restored_dock_without_a_monitor_pins_the_display_under_its_saved_geometry()
         display(r"\\.\DISPLAY2", false, 1920, 1920),
     ];
     let saved = geometry(Some(2400.0), Some(100.0));
-    let window = to_physical(
+    let window = Scales::new(1.0, AppScale::default()).physical_rect(
         Point::new(saved.x.unwrap() as f32, saved.y.unwrap() as f32),
         Size::new(saved.width as f32, saved.height as f32),
-        1.0,
     );
     assert_eq!(
         display_to_pin(None, &displays, window).as_deref(),
@@ -475,6 +474,49 @@ fn a_widget_that_is_not_smooth_snaps_its_values_even_when_the_app_allows_motion(
 }
 
 #[test]
+fn a_widget_stays_at_its_saved_place_through_a_scale_change_and_back() {
+    let mut window = strip();
+    window.resized(Size::new(360.0, 48.0));
+    // Flush with the bottom right of a second display at system scale 1.5, in points.
+    let area = WorkArea {
+        rect: Rectangle::new(Point::new(1280.0, 0.0), Size::new(1706.0, 920.0)),
+        origin_known: true,
+    };
+    let saved = Point::new(2626.0, 872.0);
+    assert!(window.moved(saved));
+    assert_eq!(window.keep_within(Some(saved), &area), None);
+
+    let _ = window.rescale(AppScale::nearest(150.0));
+    let pulled = Point::new(2446.0, 848.0);
+    assert_eq!(window.keep_within(Some(saved), &area), Some(pulled));
+    assert!(
+        !window.moved(pulled),
+        "the app moved it, so nothing is saved"
+    );
+    assert_eq!(window.size, Size::new(360.0, 48.0));
+
+    let _ = window.rescale(AppScale::default());
+    assert_eq!(window.keep_within(Some(saved), &area), Some(saved));
+    assert!(window.moved(saved));
+    assert!(window.moved(Point::new(1400.0, 100.0)), "a drag is saved");
+}
+
+#[test]
+fn a_widget_is_created_with_its_minimum_size_at_the_interface_scale() {
+    let settings = creation_settings(
+        &strip_config(),
+        Level::Normal,
+        true,
+        Size::new(96.0, 48.0),
+        SecondaryTransparency::default(),
+        AppScale::nearest(150.0),
+    );
+    assert_eq!(settings.min_size, Some(Size::new(144.0, 72.0)));
+    // iced applies the scale to the size itself.
+    assert_eq!(settings.size, Size::new(940.0, 48.0));
+}
+
+#[test]
 fn widget_windows_take_the_secondary_transparency_and_never_blur() {
     let config = strip_config();
     for transparent in [true, false] {
@@ -484,6 +526,7 @@ fn widget_windows_take_the_secondary_transparency_and_never_blur() {
             true,
             Size::new(100.0, 48.0),
             SecondaryTransparency::new(true, transparent),
+            AppScale::default(),
         );
         assert_eq!(settings.transparent, transparent);
         assert!(!settings.blur);

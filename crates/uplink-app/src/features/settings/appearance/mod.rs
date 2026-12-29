@@ -113,6 +113,8 @@ pub enum Message {
     CancelDelete,
     ConfirmDelete,
     TitleBar(TitleBar),
+    /// In percent.
+    InterfaceScale(u16),
     Renderer(Renderer),
     SmoothChartScroll(bool),
     RoundedCorners(bool),
@@ -306,6 +308,7 @@ impl State {
             Message::CancelDelete => self.confirm_delete = None,
             Message::ConfirmDelete => self.delete(ctx),
             Message::TitleBar(mode) => ctx.update_config(|c| c.title_bar = mode),
+            Message::InterfaceScale(percent) => ctx.update_config(|c| c.interface_scale = percent),
             Message::Renderer(renderer) => {
                 ctx.update_config(|c| c.renderer = renderer);
                 if self.renderer_restart_pending(renderer) {

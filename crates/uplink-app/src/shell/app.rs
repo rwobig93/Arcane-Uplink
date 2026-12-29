@@ -51,12 +51,13 @@ use crate::widgets;
 use self::update_restart::UpdateRestart;
 
 mod elevation;
+mod scaling;
 pub(crate) mod update_restart;
 mod view;
 mod windows;
 
 const MAIN_SIZE: Size = Size::new(1280.0, 800.0);
-const MAIN_MIN_SIZE: Size = Size::new(960.0, 640.0);
+pub(crate) const MAIN_MIN_SIZE: Size = Size::new(960.0, 640.0);
 const APP_TITLE: &str = "Arcane Uplink";
 const RESTART_FAILED: &str =
     "Could not start a new copy of the app. Close it and open it again from the Start menu or launcher.";
@@ -126,6 +127,12 @@ pub enum Message {
     /// The geometry timer tagged with this generation ran out.
     GeometrySettled(u64),
     GeometrySampled(WindowSample),
+    /// The work area of the main window's monitor in points; `None` when it cannot be told.
+    ScreenMeasured(Option<Size>),
+    /// The main window and its work area after an interface scale change.
+    MainRefit(WindowSample, Option<iced::Rectangle>),
+    /// The system scale of the main window changed.
+    MainRescaled(window::Id),
     Effects(EffectsMessage),
     Glass(GlassEvent),
     Popup(PopupMessage),
@@ -217,6 +224,15 @@ fn geometry_event(event: iced::Event, _status: event::Status, id: window::Id) ->
         iced::Event::Window(
             window::Event::Moved(_) | window::Event::Resized(_) | window::Event::Rescaled(_),
         ) if crate::motion::is_main_window(id) => Some(Message::GeometryChanged(id)),
+        _ => None,
+    }
+}
+
+fn rescaled_event(event: iced::Event, _status: event::Status, id: window::Id) -> Option<Message> {
+    match event {
+        iced::Event::Window(window::Event::Rescaled(_)) if crate::motion::is_main_window(id) => {
+            Some(Message::MainRescaled(id))
+        }
         _ => None,
     }
 }
@@ -375,6 +391,7 @@ pub fn run(startup_warning: Option<String>) -> iced::Result {
         App::view,
     )
     .title(App::title)
+    .scale_factor(App::scale_factor)
     .subscription(App::subscription)
     .theme(App::theme)
     .style(App::style)
@@ -424,16 +441,18 @@ fn main_window_settings(
         &platform_desktop_layer().displays(),
         MAIN_SIZE,
         MAIN_MIN_SIZE,
+        ctx.app_scale,
     );
     let mut settings = window::Settings {
         size: placement.size,
         position: match placement.anchor {
             Anchor::Default => window::Position::Default,
-            Anchor::Centered => window::Position::Centered,
+            Anchor::Centered => window::Position::SpecificWith(ctx.app_scale.centred()),
             Anchor::At(point) => window::Position::Specific(point),
         },
         maximized: placement.maximized,
-        min_size: Some(MAIN_MIN_SIZE),
+        // Unlike the size, iced does not apply the interface scale to it.
+        min_size: Some(ctx.app_scale.to_points(MAIN_MIN_SIZE)),
         // Revealed by the startup plan once the host has decided.
         visible: false,
         exit_on_close_request: false,
@@ -583,6 +602,10 @@ impl App {
         )
     }
 
+    fn scale_factor(&self, _id: window::Id) -> f32 {
+        self.ctx.app_scale.factor()
+    }
+
     fn title(&self, id: window::Id) -> String {
         match self.windows.get(&id) {
             Some(WindowKind::Widget(widget)) => {
@@ -678,6 +701,7 @@ impl App {
             self.themes.subscription().map(Message::ThemeReload),
             window::close_requests().map(Message::CloseRequested),
             window::close_events().map(Message::WindowClosed),
+            event::listen_with(rescaled_event),
             chrome::subscription(),
             event::listen_with(geometry_event),
             if self.session.hide == HideStrategy::CloseWindow {
@@ -755,6 +779,7 @@ impl App {
         task = Task::batch([task, self.drain_requests()]);
         // After every message, since whatever held the restart back ends through one.
         task = Task::batch([task, self.restart_after_update()]);
+        task = Task::batch([task, self.sync_scale()]);
         let widget_windows = self
             .widgets
             .sync(&mut self.ctx, &mut self.windows)
@@ -872,6 +897,12 @@ impl App {
                 self.on_geometry_sampled(&sample);
                 Task::none()
             }
+            Message::ScreenMeasured(screen) => {
+                self.ctx.screen = screen.or(self.ctx.screen);
+                Task::none()
+            }
+            Message::MainRefit(sample, area) => self.on_main_refit(&sample, area),
+            Message::MainRescaled(id) => self.apply_main_min_size(id),
             Message::Effects(message) => self
                 .effects
                 .update(message, self.main)
@@ -907,6 +938,7 @@ impl App {
                     main: self.main,
                     windows: &mut self.windows,
                     transparency: self.ctx.secondary_transparency,
+                    scale: self.ctx.app_scale,
                 },
             ),
             Message::Guidance(open) => {

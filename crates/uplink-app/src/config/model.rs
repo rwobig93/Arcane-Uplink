@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::format::time::ClockStyle;
+use crate::scale::AppScale;
 use uplink_core::{LookupKind, LookupProviders};
 
 pub const CONFIG_VERSION: u32 = 1;
@@ -186,6 +187,9 @@ pub struct UiConfig {
     /// Corner radius in logical pixels; read it through [`UiConfig::effective_corner_radius`].
     #[serde(deserialize_with = "corner_radius_from_any")]
     pub corner_radius: u8,
+    /// Interface scale in percent, one of [`crate::scale::CHOICES`].
+    #[serde(deserialize_with = "interface_scale_from_any")]
+    pub interface_scale: u16,
     /// Feature-owned UI state such as expanded sections, keyed by dotted names in `config::keys`.
     /// Sites opened by IP lookups, host lookups and web searches.
     pub lookup_providers: LookupProviders,
@@ -221,6 +225,7 @@ impl Default for UiConfig {
             time_format: ClockStyle::default(),
             rounded_corners: false,
             corner_radius: UiConfig::DEFAULT_CORNER_RADIUS,
+            interface_scale: crate::scale::DEFAULT_PERCENT,
             lookup_providers: LookupProviders::default(),
             ui_state: BTreeMap::new(),
         }
@@ -254,9 +259,34 @@ fn corner_radius_from_any<'de, D: Deserializer<'de>>(deserializer: D) -> Result<
         }))
 }
 
+/// Takes the nearest offered scale, so a hand-edited value cannot leave the app unusably small or
+/// large; a value that is not a number falls back to the default.
+fn interface_scale_from_any<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_f64()
+        .map_or(crate::scale::DEFAULT_PERCENT, |percent| {
+            AppScale::nearest(percent).percent()
+        }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_interface_scale_loads_as_an_offered_percentage() {
+        let scale = |json| {
+            serde_json::from_str::<UiConfig>(json)
+                .unwrap()
+                .interface_scale
+        };
+        assert_eq!(scale("{}"), 100);
+        assert_eq!(scale(r#"{"interface_scale":125}"#), 125);
+        assert_eq!(scale(r#"{"interface_scale":1000}"#), 150);
+        assert_eq!(scale(r#"{"interface_scale":1.5}"#), 90);
+        assert_eq!(scale(r#"{"interface_scale":"big"}"#), 100);
+    }
 
     fn radius_from(json: &str) -> u8 {
         serde_json::from_str::<UiConfig>(json)

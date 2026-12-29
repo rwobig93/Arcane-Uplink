@@ -20,6 +20,8 @@ use crate::kit::toggle::toggle;
 use crate::kit::tooltip::Tooltip;
 use crate::platform::renderer::RendererInfo;
 use crate::platform::window_shape::CornerSupport;
+use crate::scale::AppScale;
+use crate::shell::app::MAIN_MIN_SIZE;
 use crate::shell::ctx::ViewCtx;
 use crate::shell::rounded_surface::RoundedSurface;
 use crate::theme::color::parse_hex;
@@ -394,6 +396,31 @@ fn setting_row<'a>(
     .into()
 }
 
+fn offered_scales(ctx: &ViewCtx) -> Vec<AppScale> {
+    AppScale::offered(ctx.screen, MAIN_MIN_SIZE)
+}
+
+fn scale_label(percent: u16) -> &'static str {
+    match percent {
+        90 => "90%",
+        110 => "110%",
+        125 => "125%",
+        150 => "150%",
+        _ => "100%",
+    }
+}
+
+/// Says so when the saved scale is too large for this screen.
+fn scale_help(saved: u16, used: u16) -> Cow<'static, str> {
+    let base =
+        "Sizes text and controls in every window. Only the sizes that fit this screen are listed.";
+    if saved > used {
+        format!("{base} {saved}% does not fit it, so {used}% is used.").into()
+    } else {
+        base.into()
+    }
+}
+
 fn window_panel<'a>(state: &State, ctx: &ViewCtx, p: Palette) -> Element<'a, Message> {
     let title_bar = choices(
         &[
@@ -414,6 +441,11 @@ fn window_panel<'a>(state: &State, ctx: &ViewCtx, p: Palette) -> Element<'a, Mes
         Message::Renderer,
         p,
     );
+    let scales: Vec<(u16, &'static str)> = offered_scales(ctx)
+        .into_iter()
+        .map(|scale| (scale.percent(), scale_label(scale.percent())))
+        .collect();
+    let scale = choices(&scales, ctx.app_scale.percent(), Message::InterfaceScale, p);
     let info = RendererInfo::current();
     let running = if state.renderer_restart_pending(ctx.config.renderer) {
         format!(
@@ -428,6 +460,12 @@ fn window_panel<'a>(state: &State, ctx: &ViewCtx, p: Palette) -> Element<'a, Mes
     };
     Panel::new(
         column![
+            setting_row(
+                "Interface scale",
+                scale_help(ctx.config.interface_scale, ctx.app_scale.percent()),
+                scale,
+                p
+            ),
             setting_row(
                 "Window frame",
                 "Match theme draws the window frame in the app theme; System uses the native frame. Applies immediately.",

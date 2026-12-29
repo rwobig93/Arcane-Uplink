@@ -88,20 +88,23 @@ impl App {
             return Task::none();
         }
         let main = self.main;
-        window::position(main).then(move |position| {
+        let app = self.ctx.app_scale;
+        let sample = window::position(main).then(move |position| {
             window::size(main).then(move |size| {
                 window::scale_factor(main).then(move |scale| {
                     window::is_maximized(main).map(move |maximized| {
                         Message::GeometrySampled(WindowSample {
                             position,
-                            size,
+                            size: app.to_points(size),
                             scale,
                             maximized,
                         })
                     })
                 })
             })
-        })
+        });
+        // It may have moved to another monitor.
+        Task::batch([sample, self.measure_screen()])
     }
 
     pub(super) fn on_geometry_sampled(&mut self, sample: &WindowSample) {
@@ -265,7 +268,7 @@ impl App {
             self.glass.on_main_opened(id, alpha).map(Message::Glass)
         };
         let chrome = chrome::on_main_opened(&mut self.ctx, id, self.rounded.created_transparent());
-        Task::batch([glass, chrome])
+        Task::batch([glass, chrome, self.measure_screen()])
     }
 
     pub(super) fn on_window_closed(&mut self, id: window::Id) -> Task<Message> {

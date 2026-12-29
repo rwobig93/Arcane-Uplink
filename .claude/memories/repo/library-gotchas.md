@@ -43,6 +43,7 @@ Hard-won facts about third-party libraries this repo uses, confirmed against the
 - Chart time labels are UTC until a local offset source exists (`ChartState::with_time_axis(TimeAxis::new(offset))`).
 - `DesktopLayer::attach/detach(RawWindowHandle)` must run on the window's own thread; on Wayland the on-desktop widget mode is unavailable.
 - One pending redraw time per window: `RedrawRequest::At` replaces the slot (`iced_winit-0.14.1/src/window.rs:205`), so `iced::widget::tooltip` arming `request_redraw_at(now + delay)` from a mouse event pushes back an animation's sooner frame request (the effects scene stalled for the 450 ms tooltip delay). Wake early from mouse events and schedule later wakes from redraw events; `kit/hover_label.rs` does this and `kit::tooltip::Tooltip` is built on it. Avoid `iced::widget::tooltip`; callers without a palette use `HoverLabel::styled`.
+- iced_winit 0.14.1 with an app scale factor: `window::size`, `resize`, `Resized` and `monitor_size` are in content units (system x app scale), `position`, `move_to` and `scale_factor` use the system scale only, but `Moved` is divided by both. `min_size` at creation ignores the app scale, `set_min_size` applies it once in physical pixels, `Position::Centered` centres the unscaled size, and a scale change at runtime sends no `Resized`.
 - A paced canvas whose cache key holds `clock.now()` rebuilds every frame; while a continuous scroll is the only motion, key it on a quantised pixel offset (`SparkKey.scroll_step`, `SCROLL_STEP` in `kit/sparkline.rs`).
 
 ## wgpu / cargo

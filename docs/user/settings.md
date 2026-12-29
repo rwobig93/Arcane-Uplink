@@ -6,7 +6,7 @@ Open **Settings** in the sidebar. It has seven tabs. Settings that belong to the
 
 | Tab | What it controls |
 |---|---|
-| [Appearance](#appearance) | Theme, window frame, graphics mode, animations, background effects, the disk shown on Overview |
+| [Appearance](#appearance) | Theme, interface scale, window frame, graphics mode, animations, background effects, the disk shown on Overview |
 | [Data storage](#data-storage) | How long history is kept and how often readings are taken |
 | [Network](#network) | Home location, idle connections, speed units, adapter speeds |
 | [Notifications](#notifications) | Desktop notifications |
@@ -16,13 +16,16 @@ Open **Settings** in the sidebar. It has seven tabs. Settings that belong to the
 
 ## Appearance
 
-Themes, the window frame, the graphics mode, motion and effects, and the Overview disk. See [Themes](themes.md).
+Themes, the interface scale, the window frame, the graphics mode, motion and effects, and the Overview disk. See [Themes](themes.md).
 
 - **Background animation speed**: None, Slow, Default or Fast. Sets how fast the animated background of the current theme moves, and None keeps it still. It applies to every theme and has no effect when Background effects is Off or Animations is Off
 - **Control fill**: Glassy, Default or Solid. Sets how solid buttons, inputs and chips look. Glassy lets the most of the surface behind them show through, Solid the least. It applies to every theme
 - **Graphics mode**: Automatic, GPU or Software. Software is slower but works on any computer. Choosing a different mode asks "Restart now?": choose **Restart now** to reopen the app on the same page in the new mode, or **Later** to apply it the next time the app starts. Until then the setting shows "Applies after a restart". Choosing the mode that is already running asks nothing
 - **Glass blur**: when you pick a glass theme in a window that started without glass, the app asks "Restart now?" once. Choose **Restart now** to reopen the app with real glass blur, or **Later** to keep the theme painted opaque until the next start; the Theme panel shows "Glass blur applies after the app restarts" meanwhile
 - **Tray badge colours**: Theme or High-contrast red. Theme draws the unread badge on the tray icon in the theme's danger colour, with digits chosen to stay readable. High-contrast red uses the same red and white digits in every theme
+- **Interface scale**: 90%, 100% (default), 110%, 125% or 150%. Makes text and controls larger or smaller in the main window, widgets and menus, on top of the scaling set in your operating system. It applies immediately and needs no restart
+  - Widgets and menus grow and shrink with their content and keep their place on screen. A widget that would grow past the edge of its screen is moved inside, and goes back to its own place at a smaller scale. The main window keeps its size on screen, unless the larger scale needs a bigger window
+  - Only the scales whose smallest main window fits your screen are listed. On a 1366 x 768 screen these are 90%, 100% and 110%. If you move to a smaller screen, the largest scale that fits is used and your choice is kept for the larger one
 - **Rounded window corners**: off by default. Rounds the corners of the app window, and **Corner radius** sets how far they curve, from 4 to 24 pixels. It has no effect with the System window frame, which draws its own corners, and the window stays square while it is maximised or, on Windows, snapped to fill the screen's height or width
   - On Windows, rounded corners need the GPU graphics mode, and they appear after the app restarts unless the current theme already uses glass blur. When you turn the setting on, the app asks "Restart now?": choose **Restart now** to reopen the app on the same page with rounded corners, or **Later** to apply them the next time the app starts. Once the window is rounded, the radius changes immediately and turning the setting off squares the window without a restart. With the Software graphics mode the setting is unavailable, and the reason is shown beside it
   - On Linux, rounded corners need a running desktop compositor and the GPU graphics mode, and they appear after the app restarts. When you turn the setting on, the app asks "Restart now?": choose **Restart now** to reopen the app on the same page with rounded corners, or **Later** to apply them the next time the app starts. Once the window is rounded, the radius changes immediately and turning the setting off squares the window without a restart. Without a compositor or with the Software graphics mode the setting is unavailable, and the reason is shown beside it. The window stays square while it is maximised or uses the System frame, and some window managers draw no shadow around it

@@ -283,6 +283,7 @@ impl Shell {
             main: self.main,
             windows: &mut self.windows,
             transparency: SecondaryTransparency::default(),
+            scale: AppScale::default(),
         }
     }
 

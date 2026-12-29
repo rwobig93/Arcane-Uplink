@@ -25,6 +25,7 @@ use super::app::{Message, WindowKind};
 use super::ctx::SecondaryTransparency;
 use crate::kit::context_menu::{ContextMenu, MenuFrame, MenuKey, MenuMessage};
 use crate::platform::icon;
+use crate::scale::AppScale;
 use crate::theme::Palette;
 
 /// Focus lost sooner than this after showing is re-checked instead of closing at once.
@@ -203,6 +204,8 @@ pub struct PopupEnv<'a> {
     pub main: window::Id,
     pub windows: &'a mut HashMap<window::Id, WindowKind>,
     pub transparency: SecondaryTransparency,
+    /// The interface scale, which positions and the pointer's place in a window differ by.
+    pub scale: AppScale,
 }
 
 /// How popups are shown. Each platform picks one at runtime; all are compiled everywhere so their
@@ -492,7 +495,7 @@ impl PopupHost {
                 let prefer = popup.kind.prefer();
                 opened.then(move |id| place_physical(id, target, prefer))
             }
-            Strategy::Logical => resolve_logical(popup.owner, anchor, popup.seq),
+            Strategy::Logical => resolve_logical(popup.owner, anchor, popup.seq, env.scale),
             Strategy::Inline => match popup.inline_surface() {
                 Some(surface) => {
                     popup.surface = surface;
@@ -524,8 +527,9 @@ impl PopupHost {
             return self.fall_back_inline(now);
         };
         let size = popup.menu.size();
+        let placed = env.scale.to_points(size);
         let origin = match popup.kind.prefer() {
-            Prefer::AboveLeft => Point::new(at.x - size.width, at.y - size.height),
+            Prefer::AboveLeft => Point::new(at.x - placed.width, at.y - placed.height),
             Prefer::BelowRight => at,
         };
         let (id, opened) = open_window(size, window::Position::Specific(origin), env.transparency);
@@ -742,12 +746,18 @@ fn place_physical(
     .map(placed)
 }
 
-/// Asks for the logical screen position of the anchor: the owner's position plus the pointer's
-/// position inside it, or a physical point scaled by the owner's factor.
-fn resolve_logical(owner: Option<window::Id>, anchor: Anchor, seq: u64) -> Task<Message> {
+/// Asks for the screen position of the anchor in points: the owner's position plus the pointer's
+/// place inside it, or a physical point divided by the owner's system scale.
+fn resolve_logical(
+    owner: Option<window::Id>,
+    anchor: Anchor,
+    seq: u64,
+    app: AppScale,
+) -> Task<Message> {
     let resolved = move |at| Message::Popup(PopupMessage::Resolved { seq, at });
     match (owner, anchor) {
         (Some(owner), Anchor::Pointer { local }) => window::position(owner).map(move |origin| {
+            let local = app.moved_to(local);
             resolved(origin.map(|origin| Point::new(origin.x + local.x, origin.y + local.y)))
         }),
         (Some(owner), Anchor::Screen { point, .. }) => {
