@@ -95,7 +95,7 @@ impl Xtask {
     /// themselves (the agent with its `https-checks` feature on where the
     /// script enables it): `scripts/ci/Build-Windows.ps1` (NSIS installer
     /// into `target/release/dist`) on Windows,
-    /// `packaging/linux/build-packages.sh` (deb, rpm, AppImage into
+    /// `packaging/linux/build-packages.sh` (deb, rpm, AppImage, Flatpak into
     /// `target/release/bundle`) elsewhere. Those scripts need cargo-packager
     /// (and cargo-generate-rpm on Linux); see `packaging/*/README.md`.
     fn build(&self, release: bool) -> Result<()> {
@@ -1187,7 +1187,7 @@ fn print_usage() {
     eprintln!(
         "cargo xtask <command>\n\n\
          Commands:\n  \
-         build [--release]    cargo build -p uplink-agent -p uplink-app; --release instead packages via scripts/ci/Build-Windows.ps1 (NSIS, target/release/dist) or packaging/linux/build-packages.sh (deb/rpm/AppImage, target/release/bundle)\n  \
+         build [--release]    cargo build -p uplink-agent -p uplink-app; --release instead packages via scripts/ci/Build-Windows.ps1 (NSIS, target/release/dist) or packaging/linux/build-packages.sh (deb/rpm/AppImage/Flatpak, target/release/bundle)\n  \
          test [--all-features]   cargo test --workspace + the scripts/perf Pester specs; --all-features additionally runs `cargo test --workspace --all-features` (needs a C toolchain - see CONTRIBUTING.md)\n  \
          lint [--clippy-only]   fmt --check, clippy -D warnings, cargo deny check (advisories/bans/licenses/sources), notices --check; --clippy-only runs just clippy (CI runs the rest on Linux only)\n  \
          dev          cargo run -p uplink-app (start an agent separately with `agent`)\n  \

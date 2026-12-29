@@ -64,8 +64,8 @@ build:linux:
     # linuxdeploy (AppImage) is itself an AppImage; no FUSE in the container.
     APPIMAGE_EXTRACT_AND_RUN: "1"
   # Stripped release binaries ship; their split debug files (debug-symbols/)
-  # exceed the artifact size limit (100 MB per job, dist is about 74 MB; ceilings in
-  # scripts/ci/artifact-size-ceilings.txt), so they stay on the build host only.
+  # are large and not part of a release, so they stay on the build host only.
+  # dist/ is held to scripts/ci/artifact-size-ceilings.txt.
   artifacts:
     paths:
       - dist/

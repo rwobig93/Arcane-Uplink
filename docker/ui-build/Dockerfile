@@ -8,7 +8,7 @@
 # it is pushed as `$CI_REGISTRY_IMAGE/ui-build:<tag>` and additionally carries a pinned cargo-deny and git-cliff, the pinned toolchain's
 # rustfmt/clippy/Windows std target (what `rust-toolchain.toml` asks for),
 # cargo-packager and cargo-generate-rpm (packaging/linux/build-packages.sh
-# checks the exact versions), the AppImage tools cargo-packager would
+# checks the exact versions), flatpak for the bundle, the AppImage tools cargo-packager would
 # otherwise download unpinned. Changing anything in this directory changes its
 # git tree hash - update `UI_BUILD_TAG` in `.gitlab/ci/templates.yml`
 # (`python scripts/ci/check-gitlab-ci.py` prints the expected value). The image
@@ -65,6 +65,7 @@ RUN apt-get update \
         zstd \
         dpkg-dev \
         appstream \
+        flatpak \
         libssl-dev \
         libdbus-1-dev \
         libxkbcommon-dev \

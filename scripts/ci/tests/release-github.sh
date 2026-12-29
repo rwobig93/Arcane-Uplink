@@ -256,9 +256,10 @@ fi
 printf 'deb bytes\n' >"$remote/a.deb"
 (cd "$remote" && sha256sum a.deb >a.deb.sha256)
 printf 'signature\n' >"$remote/b.sig"
+printf 'bundle bytes\n' >"$remote/c.flatpak"
 printf '{"gitlab": true}\n' >"$remote/latest.json"
 links=""
-for file in a.deb a.deb.sha256 b.sig latest.json; do
+for file in a.deb a.deb.sha256 b.sig c.flatpak latest.json; do
 	links+="${links:+,}{\"name\":\"$file\",\"url\":\"$api/projects/1/packages/generic/pkg/$version/$file\",\"direct_asset_path\":\"/$file\",\"link_type\":\"other\"}"
 done
 printf '[%s]\n' "$links" >"$work/release/assets-links.json"
@@ -308,10 +309,11 @@ run_github
 check "fresh: exits 0" 0 "$rc"
 check "fresh: tag pushed at the commit" "$commit" "$(cat "$gh/tag-$tag" 2>/dev/null)"
 check "fresh: one release created" 1 "$(requests '^POST /repos/o/r/releases$')"
-check "fresh: every asset uploaded once" 4 "$(requests '^UPLOAD ')"
+check "fresh: every asset uploaded once" 5 "$(requests '^UPLOAD ')"
 check "fresh: release published as latest" 1 "$(inspect | grep -c "^release 1000 $tag draft=false make_latest=true$")"
 check "fresh: notes become the body" 1 "$(inspect | grep -c '^body 1000 Release notes line$')"
 check "fresh: latest.json is the GitHub manifest" 1 "$(inspect | grep -c "^asset 1000 latest.json $(digest "$manifest") uploaded$")"
+check "fresh: Flatpak bundle uploaded intact" 1 "$(inspect | grep -c "^asset 1000 c.flatpak $(digest "$remote/c.flatpak") uploaded$")"
 check "fresh: deb uploaded intact" 1 "$(inspect | grep -c "^asset 1000 a.deb $(digest "$remote/a.deb") uploaded$")"
 
 # Retry of the finished release: verified, nothing changes.
@@ -343,9 +345,9 @@ check "draft retry: bad asset deleted" 1 "$(requests '^DELETE /repos/o/r/release
 check "draft retry: stale asset deleted" 1 "$(requests '^DELETE /repos/o/r/releases/assets/73$')"
 check "draft retry: good asset kept" 0 "$(requests '^(UPLOAD a\.deb|DELETE /repos/o/r/releases/assets/71)$')"
 check "draft retry: bad asset re-uploaded" 1 "$(requests '^UPLOAD b\.sig$')"
-check "draft retry: missing assets uploaded" 2 "$(requests '^UPLOAD (a\.deb\.sha256|latest\.json)$')"
+check "draft retry: missing assets uploaded" 3 "$(requests '^UPLOAD (a\.deb\.sha256|c\.flatpak|latest\.json)$')"
 check "draft retry: published" 1 "$(inspect | grep -c "^release 7 $tag draft=false make_latest=true$")"
-check "draft retry: final asset set" "a.deb a.deb.sha256 b.sig latest.json" "$(inspect | awk '$1 == "asset" && $2 == 7 { print $3 }' | sort | tr '\n' ' ' | sed 's/ $//')"
+check "draft retry: final asset set" "a.deb a.deb.sha256 b.sig c.flatpak latest.json" "$(inspect | awk '$1 == "asset" && $2 == 7 { print $3 }' | sort | tr '\n' ' ' | sed 's/ $//')"
 
 # An upload that fails half way leaves a partial asset; the run replaces it.
 seed '[]'

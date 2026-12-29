@@ -207,6 +207,7 @@ run() {
 	hard-link) ln -f /builds/group/project.tmp/RPM_GPG_PRIVATE_KEY "$rpm" ;;
 	presigned) echo signed >"$rpm.sig" ;;
 	missing) rm "$rpm" ;;
+	no-flatpak) rm "$project"/dist/*.flatpak ;;
 	skip) export RELEASE_SKIP=1 && rm -rf "$project/dist" ;;
 	esac
 	local rc=0
@@ -244,15 +245,16 @@ job() { # scenario expected-exit expected-output-part
 
 in_container bash /test/driver.sh prepare
 job skip 0 "RELEASE_SKIP=1"
-job clean 0 "signed 7 artifact(s) for 1.2.3"
+job clean 0 "signed 8 artifact(s) for 1.2.3"
 job token 0 "WARNING: WT_GITHUB_MIRROR_TOKEN is visible to release:sign"
-job hijack 0 "signed 7 artifact(s) for 1.2.3"
+job hijack 0 "signed 8 artifact(s) for 1.2.3"
 job xtask 1 "does not match XTASK_SHA256"
 job file-link 1 "is a symbolic link - refusing"
 job dir-link 1 "dist is a symbolic link - refusing"
 job hard-link 1 "more than one hard link"
 job presigned 1 "came from a build job"
 job missing 1 "is missing, empty or not a regular file"
+job no-flatpak 1 "linux_x86_64.flatpak is missing"
 
 [[ "$failures" -eq 0 ]] || { printf '%s test(s) failed\n' "$failures" >&2; exit 1; }
 printf 'all tests passed\n'

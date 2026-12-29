@@ -3,6 +3,7 @@
 # crates/uplink-app/Cargo.toml:
 #   deb, AppImage - cargo-packager ([package.metadata.packager] + .deb/.appimage)
 #   rpm           - cargo-generate-rpm ([package.metadata.generate-rpm])
+#   Flatpak       - flatpak/build-bundle.sh (desktop app only)
 # cargo-packager cannot attach Debian maintainer scripts, so this script adds
 # packaging/linux/agent/debian/{postinst,prerm,postrm} to the built deb with
 # dpkg-deb. Always build through this script: a bare `cargo packager` deb
@@ -10,10 +11,10 @@
 #
 # Output layout (consumed by test-matrix.sh and scripts/ci/build-linux.sh):
 #   <out-dir>/deb/*.deb, <out-dir>/rpm/*.rpm,
-#   <out-dir>/appimage/*.AppImage
+#   <out-dir>/appimage/*.AppImage, <out-dir>/flatpak/*.flatpak
 #
 # Prerequisites: cargo-packager 0.11.8, cargo-generate-rpm 0.21.1, dpkg-deb,
-# appstreamcli (validates the AppStream metainfo), and for the eBPF object
+# flatpak, appstreamcli (validates the AppStream metainfo), and for the eBPF object
 # nightly + rust-src + bpf-linker (or UPLINK_EBPF_OBJECT=<prebuilt object>).
 # Usage: packaging/linux/build-packages.sh [--skip-build] [out-dir]
 #   --skip-build  package the binaries already in the cargo release dir and
@@ -50,6 +51,13 @@ fi
 out_dir="${1:-target/release/bundle}"
 mkdir -p "$out_dir"
 out_dir="$(cd "$out_dir" && pwd)"
+
+workspace_version() {
+	local version
+	version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p}' Cargo.toml | head -n1)"
+	[[ -n "$version" ]] || die "cannot read the workspace version from Cargo.toml"
+	printf '%s\n' "$version"
+}
 
 require_tool_version() {
 	local name="$1" expected="$2" actual
@@ -112,8 +120,7 @@ render_metainfo() {
 	local src="packaging/linux/app/dev.arcaneuplink.app.metainfo.xml"
 	local dest_dir="packaging/linux/app/generated"
 	local version date
-	version="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p}' Cargo.toml | head -n1)"
-	[[ -n "$version" ]] || die "cannot read the workspace version from Cargo.toml"
+	version="$(workspace_version)"
 	date="$(date -u -d "@${SOURCE_DATE_EPOCH:-$(date +%s)}" +%F)"
 	mkdir -p "$dest_dir"
 	sed -e "s/@VERSION@/$version/" -e "s/@DATE@/$date/" "$src" >"$dest_dir/dev.arcaneuplink.app.metainfo.xml"
@@ -142,6 +149,8 @@ require_tool_version cargo-packager "$PACKAGER_VERSION"
 require_tool_version cargo-generate-rpm "$GENERATE_RPM_VERSION"
 command -v dpkg-deb >/dev/null || die "dpkg-deb not found"
 command -v appstreamcli >/dev/null || die "appstreamcli not found (install the appstream package)"
+command -v flatpak >/dev/null ||
+	die "flatpak not found (install the flatpak package; in CI the ui-build image must be republished, see docs/development/building.md)"
 
 if [[ $skip_build -eq 0 ]]; then
 	log "building uplink-ui and uplink-agent (release, https-checks)"
@@ -164,7 +173,7 @@ if [[ $skip_build -eq 0 ]]; then
 fi
 [[ -f "$EBPF_OBJECT" ]] || die "$EBPF_OBJECT missing - run packaging/linux/build-ebpf.sh first"
 
-rm -rf "$out_dir/deb" "$out_dir/rpm" "$out_dir/appimage" "$out_dir/packager"
+rm -rf "$out_dir/deb" "$out_dir/rpm" "$out_dir/appimage" "$out_dir/flatpak" "$out_dir/packager"
 mkdir -p "$out_dir/deb" "$out_dir/rpm" "$out_dir/appimage"
 
 # cargo-packager globs **/packager.{toml,json} under the working directory
@@ -204,5 +213,11 @@ if command -v rpm >/dev/null; then
 	done
 fi
 
+log "Flatpak bundle"
+bash packaging/linux/flatpak/build-bundle.sh "${CARGO_TARGET_DIR:-target}/release/uplink-ui" \
+	packaging/linux/app/generated/dev.arcaneuplink.app.metainfo.xml \
+	"$out_dir/flatpak/arcane-uplink_$(workspace_version)_linux_x86_64.flatpak" ||
+	die "building the Flatpak bundle failed"
+
 log "packages:"
-ls -l "$out_dir"/deb "$out_dir"/rpm "$out_dir"/appimage >&2
+ls -l "$out_dir"/deb "$out_dir"/rpm "$out_dir"/appimage "$out_dir"/flatpak >&2

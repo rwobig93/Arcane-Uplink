@@ -66,6 +66,11 @@ ci_release_tarball() {
 	printf '%s\n' "arcane-uplink-agent-${1}-linux-x86_64.tar.gz"
 }
 
+# The Flatpak bundle of the desktop app for version $1. Not an updater asset.
+ci_release_flatpak() {
+	printf '%s\n' "arcane-uplink_${1}_linux_x86_64.flatpak"
+}
+
 # Per-OS SBOM archives for version $1 (CycloneDX JSON, one per shipped binary),
 # made by release-sbom.sh in a secret-free job. release:sign signs them like the installers.
 ci_release_sboms() {
@@ -75,11 +80,13 @@ ci_release_sboms() {
 		"arcane-uplink_${v}_linux_x86_64.sbom.tar.gz"
 }
 
-# Every file release:sign signs for version $1: installers, the tarball and the
-# SBOM archives. The SBOMs are not updater assets (not in latest.json).
+# Every file release:sign signs for version $1: installers, the tarball, the
+# Flatpak bundle and the SBOM archives. Only the installers are updater assets
+# (in latest.json).
 ci_release_signed() {
 	ci_release_installers "$1"
 	ci_release_tarball "$1"
+	ci_release_flatpak "$1"
 	ci_release_sboms "$1"
 }
 
