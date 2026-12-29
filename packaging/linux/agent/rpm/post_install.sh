@@ -12,7 +12,7 @@
 set -e
 
 UNIT_NAME="arcane-uplink-agent.service"
-ACT_SOCKET="arcane-uplink-act.socket"
+HELPERS="arcane-uplink-act arcane-uplink-smart"
 SYSUSERS_CONF="/usr/lib/sysusers.d/arcane-uplink.conf"
 TMPFILES_CONF="/usr/lib/tmpfiles.d/arcane-uplink.conf"
 
@@ -46,17 +46,17 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         systemctl enable "$UNIT_NAME" || true
         systemctl start "$UNIT_NAME" || echo "Arcane Uplink: the service did not start; see 'systemctl status $UNIT_NAME'" >&2
     fi
-    # The root action helper's socket: install and upgrade alike, unless the
-    # administrator masked it. Mirrors arcane_uplink_enable_act_socket in
+    # The sockets of the root helpers: install and upgrade alike, unless the
+    # administrator masked one. Mirrors arcane_uplink_enable_helper_sockets in
     # agent/scripts/common.sh. Safe here although the old %preun runs next:
-    # it stops the socket only when $1 = 0.
-    case "$(systemctl is-enabled "$ACT_SOCKET" 2>/dev/null || true)" in
-        masked*) ;;
-        *)
-            systemctl enable "$ACT_SOCKET" >/dev/null 2>&1 || true
-            systemctl start "$ACT_SOCKET" || echo "Arcane Uplink: the action helper socket did not start; see 'systemctl status $ACT_SOCKET'" >&2
-            ;;
-    esac
+    # it stops a socket only when $1 = 0.
+    for helper in $HELPERS; do
+        case "$(systemctl is-enabled "$helper.socket" 2>/dev/null || true)" in
+            masked*) continue ;;
+        esac
+        systemctl enable "$helper.socket" >/dev/null 2>&1 || true
+        systemctl start "$helper.socket" || echo "Arcane Uplink: a helper socket did not start; see 'systemctl status $helper.socket'" >&2
+    done
 fi
 
 # rpm and dnf allow a downgrade only when asked; this only says what it can

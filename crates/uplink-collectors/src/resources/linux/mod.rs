@@ -4,8 +4,8 @@
 //! (`/proc/pressure/*`, or the agent's own cgroup v2 pressure files where
 //! the system-wide ones are not exposed); `hwmon` reads temperature/fan sensors; `amdgpu`
 //! and `nvml` cover AMD/NVIDIA GPUs; `fdinfo` adds per-process GPU engine
-//! time for the processes actually being returned; `smart` is a privileged,
-//! optional `smartctl` subprocess. `dmi_memory` reads the memory speed udev
+//! time for the processes actually being returned; `smart` reads disk health
+//! through a root helper that runs `smartctl`. `dmi_memory` reads the memory speed udev
 //! publishes for DMI. `net_link` reads link speed from
 //! `/sys/class/net` and the primary interface from `/proc/net/*route` on a
 //! slow cadence.
@@ -20,7 +20,7 @@ mod nvml;
 mod process_table;
 mod psi;
 mod sampler;
-mod smart;
+pub mod smart;
 mod taskstats;
 
 pub use meminfo::LinuxMemoryBreakdown;

@@ -10,7 +10,7 @@ Report privately by email to `security@wobigtech.net`; do not open a public issu
 
 | Document | Read it when |
 |---|---|
-| [Privilege boundary review](privilege-boundary-review.md) | You change code that crosses a trust boundary (IPC, tiers, consent classes, updates, helpers, drivers) or want the reasoning behind one. Start with its trust boundary table (B1 to B20), then the findings status table |
+| [Privilege boundary review](privilege-boundary-review.md) | You change code that crosses a trust boundary (IPC, tiers, consent classes, updates, helpers, drivers) or want the reasoning behind one. Start with its trust boundary table (B1 to B22), then the findings status table |
 | [Local API threat model](local-api-threat-model.md) | You change or enable the optional loopback REST API |
 | [Architecture overview](../architecture/overview.md) | You need the process and privilege picture before reading the review |
 | [Protocol versions](../architecture/protocol-versions.md) | You change the handshake or wire types |

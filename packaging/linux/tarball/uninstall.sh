@@ -15,9 +15,11 @@ fi
 prefix="${PREFIX:-/usr/local}"
 
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-    systemctl stop arcane-uplink-act.socket >/dev/null 2>&1 || true
-    systemctl stop 'arcane-uplink-act@*.service' >/dev/null 2>&1 || true
-    systemctl disable arcane-uplink-act.socket >/dev/null 2>&1 || true
+    for helper in arcane-uplink-act arcane-uplink-smart; do
+        systemctl stop "$helper.socket" >/dev/null 2>&1 || true
+        systemctl stop "$helper@*.service" >/dev/null 2>&1 || true
+        systemctl disable "$helper.socket" >/dev/null 2>&1 || true
+    done
     systemctl stop arcane-uplink-agent.service >/dev/null 2>&1 || true
     systemctl disable arcane-uplink-agent.service >/dev/null 2>&1 || true
 fi
@@ -25,6 +27,8 @@ fi
 rm -f /etc/systemd/system/arcane-uplink-agent.service
 rm -f /etc/systemd/system/arcane-uplink-act.socket
 rm -f "/etc/systemd/system/arcane-uplink-act@.service"
+rm -f /etc/systemd/system/arcane-uplink-smart.socket
+rm -f "/etc/systemd/system/arcane-uplink-smart@.service"
 rm -f /usr/lib/sysusers.d/arcane-uplink.conf
 rm -f /usr/lib/tmpfiles.d/arcane-uplink.conf
 rm -f /usr/share/polkit-1/actions/dev.arcaneuplink.policy

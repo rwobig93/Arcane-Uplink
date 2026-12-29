@@ -21,6 +21,8 @@ Commands:
                --digest <SHA256>)
   act-helper   Linux: perform one entity action for the agent (root; run only
                by arcane-uplink-act.socket, connection on stdin)
+  smart-helper  Linux: report disk health to the agent (root; run only by
+               arcane-uplink-smart.socket, connection on stdin)
   version      Print the version (the Windows installer checks it)
   help         Show this help
 
@@ -35,9 +37,9 @@ Options (console/service):
 
 Options (console only):
   --privileged            Run with PrivilegeMode::Privileged (ETW network
-                          attribution, raw-socket reachability probing,
-                          Linux SMART) instead of the console default of
-                          Degraded. Requires a genuinely elevated process
+                          attribution, raw-socket reachability probing)
+                          instead of the console default of Degraded.
+                          Requires a genuinely elevated process
                           (Administrator on Windows, root on Linux) - exits
                           with an error rather than silently degrading if the
                           process is not elevated. Without --data-dir it shares
@@ -84,6 +86,8 @@ pub enum CliCommand {
     ElevatedScan(Vec<String>),
     /// Linux root action helper (`arcane-uplink-act@.service`).
     ActHelper,
+    /// Linux root disk health helper (`arcane-uplink-smart@.service`).
+    SmartHelper,
     Version,
     Help,
 }
@@ -174,6 +178,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Stri
         Some("elevated-scan") => Ok(CliCommand::ElevatedScan(args.collect())),
         Some("act-helper") => match args.next() {
             None => Ok(CliCommand::ActHelper),
+            Some(other) => Err(format!("unknown option '{other}'")),
+        },
+        Some("smart-helper") => match args.next() {
+            None => Ok(CliCommand::SmartHelper),
             Some(other) => Err(format!("unknown option '{other}'")),
         },
         Some("version") => match args.next() {
@@ -343,6 +351,15 @@ mod tests {
     fn act_helper_takes_no_arguments() {
         assert_eq!(parse(args(&["act-helper"])).unwrap(), CliCommand::ActHelper);
         assert!(parse(args(&["act-helper", "--request", "x"])).is_err());
+    }
+
+    #[test]
+    fn smart_helper_takes_no_arguments() {
+        assert_eq!(
+            parse(args(&["smart-helper"])).unwrap(),
+            CliCommand::SmartHelper
+        );
+        assert!(parse(args(&["smart-helper", "/dev/sda"])).is_err());
     }
 
     #[test]

@@ -10,7 +10,7 @@ set -e
 case "$1" in
     remove)
         # Permanent removal (not an upgrade): stop and disable.
-        arcane_uplink_stop_act_socket
+        arcane_uplink_stop_helper_sockets
         arcane_uplink_stop_service 1
         ;;
     upgrade | deconfigure | failed-upgrade)

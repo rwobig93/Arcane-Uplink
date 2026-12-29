@@ -5,9 +5,9 @@
 #      polkit-rules.test.mjs): the agent account may start exactly
 #      arcane-uplink-update.service and nothing else.
 #   2. systemd units - `systemd-analyze verify` for arcane-uplink-agent.service,
-#      arcane-uplink-update.service, arcane-uplink-act.socket and an instance
-#      of arcane-uplink-act@.service inside a throwaway Debian container
-#      (systemd is not in docker/ui-build; a stub /usr/bin/uplink-agent and
+#      arcane-uplink-update.service, the sockets of the root helpers
+#      (arcane-uplink-act, arcane-uplink-smart) and an instance of each
+#      helper's service inside a throwaway Debian container (systemd is not in docker/ui-build; a stub /usr/bin/uplink-agent and
 #      the service account satisfy verify's ExecStart/User checks).
 #   3. maintainer scripts - scriptlet-upgrade-test.sh, which builds throwaway
 #      deb/rpm packages around the real postinst/prerm/%post/%preun/%postun
@@ -46,10 +46,12 @@ docker run --rm -e DEBIAN_FRONTEND=noninteractive -v "${REPO_ROOT}:/workspace:ro
     chmod 644 /tmp/units/*
     systemctl --version | head -1
     # Fails on errors (bad directives, missing ExecStart binary, bad values);
-    # prints warnings for unknown settings. The action helper template is
-    # verified as an instance (its socket spawns one per connection).
-    cp "/tmp/units/arcane-uplink-act@.service" "/tmp/units/arcane-uplink-act@verify.service"
-    out="$(systemd-analyze verify /tmp/units/arcane-uplink-agent.service /tmp/units/arcane-uplink-update.service /tmp/units/arcane-uplink-act.socket "/tmp/units/arcane-uplink-act@verify.service" 2>&1)" || { echo "$out"; exit 1; }
+    # prints warnings for unknown settings. The helper templates are
+    # verified as an instance (their sockets spawn one per connection).
+    for helper in act smart; do
+        cp "/tmp/units/arcane-uplink-$helper@.service" "/tmp/units/arcane-uplink-$helper@verify.service"
+    done
+    out="$(systemd-analyze verify /tmp/units/arcane-uplink-agent.service /tmp/units/arcane-uplink-update.service /tmp/units/arcane-uplink-act.socket "/tmp/units/arcane-uplink-act@verify.service" /tmp/units/arcane-uplink-smart.socket "/tmp/units/arcane-uplink-smart@verify.service" 2>&1)" || { echo "$out"; exit 1; }
     echo "${out:-no findings}"
     if grep -Ei "unknown|invalid|failed" <<<"$out"; then
         echo "systemd-analyze reported problems" >&2

@@ -34,7 +34,7 @@ cargo xtask agent
 
 On Windows a running process locks its own exe, so `cargo xtask agent` builds `uplink-agent` and runs it from `target/dev-agent/` instead of `target/debug/`. That keeps `target/debug/` free for `cargo build` and `cargo xtask` commands to keep overwriting while the agent runs.
 
-For the privileged collectors (per-app network byte rates, reachability raw-socket probing, Linux SMART), use `--privileged` instead:
+For the privileged collectors (per-app network byte rates, reachability raw-socket probing), use `--privileged` instead:
 
 ```powershell
 cargo xtask agent --privileged

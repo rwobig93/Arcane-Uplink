@@ -1,0 +1,66 @@
+# Root disk health helper for Arcane Uplink, one instance per connection of
+# arcane-uplink-smart.socket (Accept=yes). Installed to
+# /usr/lib/systemd/system/arcane-uplink-smart@.service by the deb/rpm next to
+# the socket. Never enabled or started directly.
+#
+# Asking a disk for its SMART status needs capabilities that also allow
+# writing to every disk. The agent talks to the network and does not get
+# them; this helper does, and gives the agent no way to steer it:
+# - SO_PEERCRED on the connection must be the `arcane-uplink` account, or it
+#   exits without opening a disk;
+# - it reads nothing from the connection, finds the disks in /sys itself and
+#   answers with one line: disk name and result;
+# - it starts only /usr/sbin/smartctl, and only while nobody but root can
+#   change that file.
+# See crates/uplink-agent/src/smart_helper/ and B22 in
+# docs/security/privilege-boundary-review.md.
+[Unit]
+Description=Arcane Uplink disk health helper (root, read once)
+Documentation=https://gitlab.wobig.tech/applications/arcane-uplink
+# Failed instances would otherwise stay loaded until the next daemon-reload.
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/bin/uplink-agent smart-helper
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+# Runs as root (no User=), limited to what smartctl needs: CAP_SYS_RAWIO sends
+# ATA commands to SATA disks, CAP_SYS_ADMIN reads the health log of NVMe disks.
+CapabilityBoundingSet=CAP_SYS_RAWIO CAP_SYS_ADMIN
+NoNewPrivileges=yes
+UMask=0077
+
+# Only SCSI/SATA disks (sd) and NVMe disks (blkext, which partitions of other
+# disks can also use), opened read-only. This limits which devices can be
+# opened, not the commands the capabilities above allow on them.
+# PrivateDevices= is deliberately absent: it hides the disks and drops
+# CAP_SYS_RAWIO.
+DevicePolicy=closed
+DeviceAllow=block-sd r
+DeviceAllow=block-blkext r
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# Leaves out @mount, so CAP_SYS_ADMIN cannot undo the read-only file system.
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX
+PrivateNetwork=yes
+
+# Every smartctl gets 10 s; a disk that never answers cannot keep this alive.
+RuntimeMaxSec=2min
+Nice=10

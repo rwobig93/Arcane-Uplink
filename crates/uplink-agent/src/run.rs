@@ -37,8 +37,8 @@ pub fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 /// restart, which exits with [`StopReason::exit_code`] and is not restarted.
 ///
 /// `--privileged` requests `PrivilegeMode::Privileged` instead
-/// of the default `Degraded`, so ETW network attribution, raw-socket
-/// reachability probing and Linux SMART are attempted from a developer
+/// of the default `Degraded`, so ETW network attribution and raw-socket
+/// reachability probing are attempted from a developer
 /// console rather than only from an installed service. The request is
 /// refused - never silently downgraded - unless the process is genuinely
 /// elevated; see `elevation::require_privileged_elevation`. Without

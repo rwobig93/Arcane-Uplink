@@ -24,7 +24,7 @@ pub mod ops;
 pub mod protocol;
 pub mod session;
 #[cfg(test)]
-mod shipped;
+pub(crate) mod shipped;
 #[cfg(test)]
 mod tests;
 
@@ -57,7 +57,7 @@ pub fn run_main() -> u8 {
 /// stdout is the socket, so logs go to stderr, which the unit sends to the
 /// journal (which adds its own timestamps).
 #[cfg(target_os = "linux")]
-fn init_logging() {
+pub(crate) fn init_logging() {
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(false)
@@ -67,7 +67,8 @@ fn init_logging() {
 }
 
 #[cfg(target_os = "linux")]
-mod linux {
+pub(crate) mod linux {
+    use std::future::Future;
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::fs::FileTypeExt;
     use std::sync::Arc;
@@ -84,8 +85,33 @@ mod linux {
     use crate::polkit::ZbusPolkitAuthority;
 
     pub fn serve_stdin() -> anyhow::Result<SessionEnd> {
+        with_connection("act", |gate, peer, socket| async move {
+            let operations = LinuxOperations::system(OpsContext {
+                agent_pid: peer.pid,
+                helper_pid: std::process::id(),
+            });
+            let session = HelperSession::new(
+                gate,
+                ActionPolicy::new(uplink_osops::env::HostPathEnv::system(), OsFlavor::Linux),
+                SubjectAuthority::new(
+                    Arc::new(ZbusPolkitAuthority::default()),
+                    Arc::new(ProcSubjectProbe),
+                ),
+                Arc::new(operations),
+            );
+            let (reader, writer) = socket.into_split();
+            session.serve(peer, reader, writer).await
+        })
+    }
+
+    /// Runs `serve` as root on the connection systemd passed on stdin.
+    /// `serve` has to ask the gate about the peer before it does anything.
+    pub(crate) fn with_connection<T, F: Future<Output = T>>(
+        helper: &str,
+        serve: impl FnOnce(PeerGate, PeerCred, tokio::net::UnixStream) -> F,
+    ) -> anyhow::Result<T> {
         if !geteuid().is_root() {
-            bail!("act-helper must run as root (arcane-uplink-act@.service)");
+            bail!("{helper}-helper must run as root (arcane-uplink-{helper}@.service)");
         }
         // SAFETY: fd 0 is the accepted connection systemd passed in
         // (StandardInput=socket); nothing else in this process owns it.
@@ -96,7 +122,9 @@ mod linux {
             .file_type()
             .is_socket()
         {
-            bail!("stdin is not a socket; act-helper runs only from arcane-uplink-act.socket");
+            bail!(
+                "stdin is not a socket; {helper}-helper runs only from arcane-uplink-{helper}.socket"
+            );
         }
         let agent_uid = User::from_name(AGENT_SERVICE_ACCOUNT)
             .ok()
@@ -119,21 +147,7 @@ mod linux {
                 uid: cred.uid(),
                 pid: cred.pid().and_then(|pid| u32::try_from(pid).ok()),
             };
-            let operations = LinuxOperations::system(OpsContext {
-                agent_pid: peer.pid,
-                helper_pid: std::process::id(),
-            });
-            let session = HelperSession::new(
-                PeerGate::new(agent_uid),
-                ActionPolicy::new(uplink_osops::env::HostPathEnv::system(), OsFlavor::Linux),
-                SubjectAuthority::new(
-                    Arc::new(ZbusPolkitAuthority::default()),
-                    Arc::new(ProcSubjectProbe),
-                ),
-                Arc::new(operations),
-            );
-            let (reader, writer) = socket.into_split();
-            Ok(session.serve(peer, reader, writer).await)
+            Ok(serve(PeerGate::new(agent_uid), peer, socket).await)
         })
     }
 }

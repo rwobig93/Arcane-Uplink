@@ -1135,7 +1135,12 @@ pub fn install_command(
         }
         PackageFormat::Rpm => {
             if let Some(dnf) = runner.locate("dnf") {
-                Ok((dnf, args(&["install", "-y"])))
+                // Like apt above: a package that is only recommended must not
+                // have to be downloaded for an update.
+                Ok((
+                    dnf,
+                    args(&["install", "-y", "--setopt=install_weak_deps=False"]),
+                ))
             } else {
                 let rpm = runner
                     .locate("rpm")
@@ -1717,7 +1722,10 @@ mod tests {
 
     #[test]
     fn rpm_requests_use_dnf_or_fall_back_to_rpm() {
-        for (with_dnf, program) in [(true, "dnf install -y"), (false, "rpm -U -v")] {
+        for (with_dnf, program) in [
+            (true, "dnf install -y --setopt=install_weak_deps=False"),
+            (false, "rpm -U -v"),
+        ] {
             let staged = Staged::with(&rpm_request(), RPM, RPM_BYTES);
             let runner = Arc::new(FakeRunner::rpm_host(with_dnf));
             staged.helper(runner.clone()).run().unwrap();

@@ -11,7 +11,8 @@
 #   restart, stop and upgrade          -> /run/arcane-uplink is the same folder
 #   remove                             -> /run/arcane-uplink is gone
 #
-# and, for the root action helper's socket (arcane-uplink-act.socket):
+# and, for the sockets of the root helpers (arcane-uplink-act.socket,
+# arcane-uplink-smart.socket):
 #
 #   fresh install and every upgrade    -> socket enabled and listening
 #   remove                             -> socket stopped and not enabled
@@ -51,7 +52,7 @@ cd "$SCRIPT_DIR/../.."
 
 ARCANE_REPO_ROOT="$(arcane_repo_root)"
 UNIT="arcane-uplink-agent.service"
-ACT_SOCKET="arcane-uplink-act.socket"
+HELPER_SOCKETS=(arcane-uplink-act.socket arcane-uplink-smart.socket)
 DEB_IMAGE="${ARCANE_DEB_IMAGE:-debian:13}"
 RPM_IMAGE="${ARCANE_RPM_IMAGE:-fedora:latest}"
 # Neither the debian:* nor the fedora:* base image ships systemd, so there
@@ -68,16 +69,18 @@ fail() { echo "  FAIL - $*" >&2; return 1; }
 
 assert_state() { docker_systemd_assert_state "$1" "$UNIT" "$2" "$3"; }
 # assert_socket <container> <active|inactive> <what>: active also means
-# enabled, inactive also means not enabled.
+# enabled, inactive also means not enabled. Checks every helper socket.
 assert_socket() {
-    local name="$1" expected="$2" what="$3"
-    docker_systemd_assert_state "$name" "$ACT_SOCKET" "$expected" "$what"
-    if docker exec "$name" systemctl is-enabled "$ACT_SOCKET" >/dev/null 2>&1; then
-        [[ "$expected" == active ]] || fail "$what: $ACT_SOCKET is still enabled"
-    else
-        [[ "$expected" == inactive ]] || fail "$what: $ACT_SOCKET is not enabled"
-    fi
-    ok "$what: $ACT_SOCKET enablement matches"
+    local name="$1" expected="$2" what="$3" socket
+    for socket in "${HELPER_SOCKETS[@]}"; do
+        docker_systemd_assert_state "$name" "$socket" "$expected" "$what"
+        if docker exec "$name" systemctl is-enabled "$socket" >/dev/null 2>&1; then
+            [[ "$expected" == active ]] || fail "$what: $socket is still enabled"
+        else
+            [[ "$expected" == inactive ]] || fail "$what: $socket is not enabled"
+        fi
+        ok "$what: $socket enablement matches"
+    done
 }
 cexec() { docker exec "$1" bash -euo pipefail -c "$2"; }
 
@@ -145,11 +148,14 @@ stub_unit() {
         /workspace/crates/uplink-agent/dist/linux/arcane-uplink-agent.service > "$1"
     chmod 644 "$1"
 }
-# The action helper socket and template as shipped; the stub binary behind
+# The helper sockets and templates as shipped; the stub binary behind
 # ExecStart is never started because nothing connects.
-act_units() {
-    install -m644 /workspace/crates/uplink-agent/dist/linux/arcane-uplink-act.socket "$1/arcane-uplink-act.socket"
-    install -m644 "/workspace/crates/uplink-agent/dist/linux/arcane-uplink-act@.service" "$1/arcane-uplink-act@.service"
+helper_units() {
+    for helper in act smart; do
+        for unit in "arcane-uplink-$helper.socket" "arcane-uplink-$helper@.service"; do
+            install -m644 "/workspace/crates/uplink-agent/dist/linux/$unit" "$1/$unit"
+        done
+    done
 }
 # Announces its version on stdout so journalctl shows which build the
 # currently-running service came from.
@@ -173,7 +179,7 @@ build_deb() {
     install -m644 "$S/sysusers.d/arcane-uplink.conf" "$root/usr/lib/sysusers.d/arcane-uplink.conf"
     install -m644 "$S/tmpfiles.d/arcane-uplink.conf" "$root/usr/lib/tmpfiles.d/arcane-uplink.conf"
     stub_unit  "$root/usr/lib/systemd/system/arcane-uplink-agent.service"
-    act_units  "$root/usr/lib/systemd/system"
+    helper_units  "$root/usr/lib/systemd/system"
     stub_agent "$root/usr/bin/uplink-agent" "$v"
     cat > "$root/DEBIAN/control" <<CTL
 Package: arcane-uplink
@@ -198,7 +204,7 @@ build_rpm() {
     install -m644 "$S/sysusers.d/arcane-uplink.conf" "$root/usr/lib/sysusers.d/arcane-uplink.conf"
     install -m644 "$S/tmpfiles.d/arcane-uplink.conf" "$root/usr/lib/tmpfiles.d/arcane-uplink.conf"
     stub_unit  "$root/usr/lib/systemd/system/arcane-uplink-agent.service"
-    act_units  "$root/usr/lib/systemd/system"
+    helper_units  "$root/usr/lib/systemd/system"
     stub_agent "$root/usr/bin/uplink-agent" "$v"
 
     # cargo-generate-rpm writes these bodies straight into the rpm header,
@@ -222,6 +228,8 @@ build_rpm() {
         echo "/usr/lib/systemd/system/arcane-uplink-agent.service"
         echo "/usr/lib/systemd/system/arcane-uplink-act.socket"
         echo "/usr/lib/systemd/system/arcane-uplink-act@.service"
+        echo "/usr/lib/systemd/system/arcane-uplink-smart.socket"
+        echo "/usr/lib/systemd/system/arcane-uplink-smart@.service"
         echo "/usr/lib/sysusers.d/arcane-uplink.conf"
         echo "/usr/lib/tmpfiles.d/arcane-uplink.conf"
         echo "%post"

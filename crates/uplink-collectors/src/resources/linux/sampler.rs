@@ -4,10 +4,11 @@
 //! `psi` adds PSI pressure; `hwmon` adds temperatures;
 //! `amdgpu`+`nvml` add GPU stats; `fdinfo` adds per-process GPU engine time
 //! for the top-N processes only (never the whole process table, per the
-//! plan's per-process-read budget); `smart` is privileged-only and gated by
-//! [`ResourceSettings::smart_enabled`] + [`PrivilegeMode::Privileged`].
+//! plan's per-process-read budget); `smart` asks a root helper for the disk
+//! health, gated by [`ResourceSettings::smart_enabled`] +
+//! [`PrivilegeMode::Privileged`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -89,7 +90,6 @@ impl LinuxResourceSampler {
             smart: SmartMonitor::new(
                 ctx.privilege_mode == PrivilegeMode::Privileged,
                 PathBuf::from("/sys"),
-                Instant::now(),
             ),
             proc_root: PathBuf::from("/proc"),
             sys_root: PathBuf::from("/sys"),
@@ -117,6 +117,7 @@ impl LinuxResourceSampler {
     }
 
     fn capabilities(&self) -> ResourceCapabilities {
+        let smart_problem = self.smart.problem();
         ResourceCapabilities {
             cpu_frequency_available: true,
             disk_io_available: true,
@@ -126,13 +127,15 @@ impl LinuxResourceSampler {
             pressure_requires: self.psi.unavailable_reason().map(str::to_owned),
             load_average_available: true,
             temperatures_available: true,
-            smart_available: self.smart.is_available(),
+            smart_available: smart_problem.is_none(),
             // Temperatures come straight from `hwmon`; the reason is only
             // set where no sensor can exist (a virtual machine).
             cpu_temps_requires: self.virtual_machine.map(VirtualMachine::no_sensor_reason),
             cpu_temps_action_url: None,
             process_io: self.process_usage.io_scope(),
             cpu_sensor: None,
+            smart_problem,
+            smart_details: BTreeMap::new(),
         }
     }
 
@@ -271,8 +274,9 @@ impl ResourceSampler for LinuxResourceSampler {
         };
 
         if settings.smart_enabled {
-            self.smart.refresh_access(Instant::now());
+            self.smart.refresh(Instant::now());
         }
+        let mut smart_details = BTreeMap::new();
         // One read of `/proc/diskstats` for the whole tick, keyed by kernel
         // device name; correlated onto each sysinfo disk below.
         let disk_busy = self.disk_busy.sample(&self.proc_root, ts);
@@ -288,8 +292,12 @@ impl ResourceSampler for LinuxResourceSampler {
                     .update((name.clone(), "w"), usage.total_written_bytes, ts);
             // Only device nodes: `tmpfs`, `overlay` and the like have no SMART.
             let smart = (settings.smart_enabled && name.starts_with("/dev/"))
-                .then(|| self.smart.health(&name, Instant::now()))
-                .flatten();
+                .then(|| self.smart.health(&name))
+                .flatten()
+                .map(|(health, detail)| {
+                    smart_details.insert(name.clone(), detail);
+                    health
+                });
             // Unknown (no second sample yet, or no `/proc/diskstats` row for
             // this device) stays `None` - never a fabricated `0`.
             let busy_pct =
@@ -378,7 +386,10 @@ impl ResourceSampler for LinuxResourceSampler {
             },
             pressure: self.psi.read(),
             temperatures: read_hwmon_dir(&self.sys_root.join("class/hwmon")),
-            capabilities: self.capabilities(),
+            capabilities: ResourceCapabilities {
+                smart_details,
+                ..self.capabilities()
+            },
         })
     }
 
@@ -524,7 +535,7 @@ fn busy_pct_from_io_ms_per_sec(ms_per_sec: f64) -> Option<f64> {
 /// between these two files. A name that is not a device path at all (`tmpfs`,
 /// an overlay) simply never matches a `/proc/diskstats` row, so that disk's
 /// busy percent stays unknown.
-fn kernel_device_name(disk_name: &str) -> Option<String> {
+pub(super) fn kernel_device_name(disk_name: &str) -> Option<String> {
     let path = Path::new(disk_name);
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let device = resolved.strip_prefix("/dev").unwrap_or(&resolved);

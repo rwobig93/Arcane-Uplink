@@ -66,9 +66,9 @@ require_tool_version() {
 	[[ "$actual" == "$expected" ]] || die "$name $expected required, found ${actual:-none}"
 }
 
-# A missing script must fail the build rather than ship a deb that never
-# provisions or enables the service.
-add_debian_maintainer_scripts() {
+# Adds what cargo-packager cannot write. A missing script must fail the build
+# rather than ship a deb that never provisions or enables the service.
+complete_deb() {
 	local deb="$1" work script
 	work="$(mktemp -d)"
 	dpkg-deb --raw-extract "$deb" "$work/pkg"
@@ -76,6 +76,8 @@ add_debian_maintainer_scripts() {
 		[[ -f "packaging/linux/agent/debian/$script" ]] || die "missing debian/$script"
 		install -m 0755 "packaging/linux/agent/debian/$script" "$work/pkg/DEBIAN/$script"
 	done
+	sed -i '/^Depends: /a Recommends: smartmontools' "$work/pkg/DEBIAN/control"
+	grep -qx 'Recommends: smartmontools' "$work/pkg/DEBIAN/control" || die "the deb has no Depends line to add the recommendation after"
 	dpkg-deb --root-owner-group --build "$work/pkg" "$deb" >/dev/null
 	rm -rf "$work"
 }
@@ -200,7 +202,7 @@ assert_no_windows_resources "AppImage" \
 
 assert_ebpf_object "deb" "$(dpkg-deb --contents "${debs[0]}")"
 
-add_debian_maintainer_scripts "${debs[0]}"
+complete_deb "${debs[0]}"
 mv "${debs[0]}" "$out_dir/deb/"
 mv "${appimages[0]}" "$out_dir/appimage/"
 rm -rf "$out_dir/packager"

@@ -60,7 +60,8 @@ D=/workspace/crates/uplink-agent/dist/linux
 # Type=notify and the watchdog need the real agent.
 sed -e "s#^Type=notify\$#Type=exec#" -e "s#^WatchdogSec=.*##" \
     $D/arcane-uplink-agent.service > /opt/stage/arcane-uplink-agent.service
-cp $D/arcane-uplink-act.socket "$D/arcane-uplink-act@.service" $D/dev.arcaneuplink.policy \
+cp $D/arcane-uplink-act.socket "$D/arcane-uplink-act@.service" $D/arcane-uplink-smart.socket \
+    "$D/arcane-uplink-smart@.service" $D/dev.arcaneuplink.policy \
     $D/50-arcane-uplink.rules $D/dev.arcaneuplink.pkla /opt/stage/
 cp $S/agent/sysusers.d/arcane-uplink.conf /opt/stage/sysusers.d/
 cp $S/agent/tmpfiles.d/arcane-uplink.conf /opt/stage/tmpfiles.d/

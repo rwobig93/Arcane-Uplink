@@ -32,7 +32,7 @@ use uplink_proto::updates::{self, InstallState, UpdateStatus};
 
 /// The frames the current version's fixtures hold: the six the previous
 /// version's fixtures hold, then frames appended since.
-const FRAMES: [&str; 17] = [
+const FRAMES: [&str; 18] = [
     "client_hello",
     "server_hello",
     "read_request",
@@ -50,6 +50,7 @@ const FRAMES: [&str; 17] = [
     "proxy_reply",
     "test_proxy_request",
     "proxy_test_reply",
+    "disk_health_push",
 ];
 
 fn fixture_dir(version: u16) -> PathBuf {
@@ -248,6 +249,47 @@ fn proxy_test() -> agent::ProxyTest {
     }
 }
 
+/// A volume whose disk sits behind a USB bridge.
+fn disk_health() -> resources::ResourceSnapshot {
+    resources::ResourceSnapshot {
+        ts_unix_ms: 1_765_620_000_000,
+        cpu: resources::CpuStats::default(),
+        memory: resources::MemoryStats::default(),
+        disks: vec![resources::DiskStats {
+            name: "/dev/sdb1".into(),
+            mount_point: Some("/mnt/backup".into()),
+            total_bytes: 2_000,
+            used_bytes: 1_000,
+            read_bps: None,
+            write_bps: None,
+            smart: Some(resources::SmartHealth::Unknown),
+            busy_pct: None,
+            is_system: false,
+        }],
+        interfaces: Vec::new(),
+        gpus: Vec::new(),
+        top_processes: Vec::new(),
+        system: resources::SystemStats {
+            uptime_secs: 60,
+            load_average: None,
+        },
+        pressure: None,
+        temperatures: Vec::new(),
+        capabilities: resources::ResourceCapabilities {
+            smart_problem: Some(resources::SmartProblem::ToolMissing),
+            smart_details: [(
+                "/dev/sdb1".to_owned(),
+                resources::SmartDetail {
+                    disk: Some("sdb".into()),
+                    unknown: Some(resources::SmartUnknownReason::UsbBridge),
+                },
+            )]
+            .into(),
+            ..resources::ResourceCapabilities::default()
+        },
+    }
+}
+
 fn reply_body(envelope: &Envelope) -> &[u8] {
     match &envelope.message {
         Message::Response(Response::Ok { body }) => body,
@@ -367,6 +409,13 @@ fn current_frames() -> Vec<Vec<u8>> {
             8,
             Message::Response(Response::Ok {
                 body: encode(&agent::Response::ProxyTest(proxy_test())),
+            }),
+        )),
+        encode(&Envelope::new(
+            0,
+            Message::Event(EventPush {
+                subscription: SubscriptionId(4),
+                body: encode(&resources::Event::Snapshot(Box::new(disk_health()))),
             }),
         )),
     ]

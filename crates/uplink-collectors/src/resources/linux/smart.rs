@@ -1,196 +1,209 @@
-//! SMART health via `smartctl --json=c -H <device>` (privileged only,
-//! agent-side; never attempted from the unprivileged UI-process fallback -
-//! see `PrivilegeMode`). Reported unavailable when `smartctl` is missing or
-//! no disk can be opened (a sandbox hiding `/dev`); a device without a
-//! standard SMART status reads `SmartHealth::Unknown` - never a hard
-//! collector failure.
+//! Disk health (SMART). The agent maps volumes to disks through `/sys`
+//! ([`sys_block`]) and asks the root helper behind [`SOCKET_PATH`] for the
+//! results; only the helper opens disks and runs `smartctl` ([`smartctl`]).
+
+pub mod smartctl;
+mod sys_block;
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use uplink_proto::resources::SmartHealth;
+use parking_lot::Mutex;
+use uplink_proto::resources::{SmartDetail, SmartHealth, SmartProblem, SmartUnknownReason};
 
-use crate::error::SourceError;
+use self::smartctl::{DiskHealth, DiskReport, SMARTCTL};
+use self::sys_block::SysBlock;
 
-/// Extracts `smart_status.passed` from smartctl's `--json` output without a
-/// full JSON parser (this crate has none) - a small, deliberately narrow
-/// text scan is enough for the one field callers need.
-pub fn parse_smart_status(json: &str) -> SmartHealth {
-    let Some(status_start) = json.find("\"smart_status\"") else {
-        return SmartHealth::Unknown;
-    };
-    let Some(passed_rel) = json[status_start..].find("\"passed\"") else {
-        return SmartHealth::Unknown;
-    };
-    let after = &json[status_start + passed_rel + "\"passed\"".len()..];
-    let after = after.trim_start();
-    let Some(value) = after.strip_prefix(':') else {
-        return SmartHealth::Unknown;
-    };
-    let value = value.trim_start();
-    if value.starts_with("true") {
-        SmartHealth::Passed
-    } else if value.starts_with("false") {
-        SmartHealth::Failing
-    } else {
-        SmartHealth::Unknown
-    }
+/// Where systemd listens for the agent (`arcane-uplink-smart.socket`).
+pub const SOCKET_PATH: &str = "/run/arcane-uplink-smart.sock";
+/// Disk health changes slowly.
+const CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
+/// systemd closes a second connection at once, so an empty answer usually
+/// means that another check is still running.
+const RETRY_AFTER: Duration = Duration::from_secs(30);
+/// Checks without an answer in a row that count as a broken helper.
+const MAX_FAILURES: u32 = 5;
+/// Longer than the helper may run (`RuntimeMaxSec=` in its unit).
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(130);
+const MAX_ANSWER_BYTES: u64 = 1024 * 1024;
+
+/// The helper's answer. It takes no request: connecting is asking.
+fn ask_helper() -> std::io::Result<DiskReport> {
+    let socket = UnixStream::connect(SOCKET_PATH)?;
+    socket.set_read_timeout(Some(ANSWER_TIMEOUT))?;
+    let mut answer = Vec::new();
+    socket.take(MAX_ANSWER_BYTES).read_to_end(&mut answer)?;
+    Ok(serde_json::from_slice(&answer)?)
 }
 
-/// SMART status changes slowly and a query wakes the disk.
-const CACHE_FOR: Duration = Duration::from_secs(10 * 60);
-const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
-/// How often disk access is checked again while there is none.
-const ACCESS_CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
+type Ask = fn() -> std::io::Result<DiskReport>;
 
-/// Runs `command` and returns its stdout, killing it after `timeout`.
-fn run_bounded(mut command: Command, timeout: Duration) -> Result<String, SourceError> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let deadline = Instant::now() + timeout;
-    // The short report fits the pipe buffer, so it can be read after exit.
-    while child.try_wait()?.is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(SourceError::Unavailable("smartctl timed out".into()));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let mut stdout = Vec::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        pipe.read_to_end(&mut stdout)?;
-    }
-    Ok(String::from_utf8_lossy(&stdout).into_owned())
-}
-
-fn query_smart_health(device: &Path) -> SmartHealth {
-    let mut command = Command::new("smartctl");
-    command.arg("--json=c").arg("-H").arg(device);
-    run_bounded(command, QUERY_TIMEOUT)
-        .map_or(SmartHealth::Unknown, |json| parse_smart_status(&json))
-}
-
-/// Whether the device node exists and may be opened.
-fn can_open(device: &Path) -> bool {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(device)
-        .is_ok()
-}
-
-fn smartctl_installed() -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("smartctl").is_file()))
-}
-
-/// The device nodes of the block devices backed by hardware.
-fn disk_devices(sys_root: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(sys_root.join("block"))
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().join("device").exists())
-        .map(|entry| Path::new("/dev").join(entry.file_name()))
-        .collect()
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Reading {
-    health: SmartHealth,
-    /// When the last query started.
-    queried: Instant,
+#[derive(Debug, Default)]
+struct Checks {
+    disks: DiskReport,
+    failures: u32,
+    /// Nobody listens on the socket: its file outlives a masked unit.
+    turned_off: bool,
     running: bool,
+    /// `None` before the first check.
+    due: Option<Instant>,
 }
 
-type Query = fn(&Path) -> SmartHealth;
+impl Checks {
+    fn finish(&mut self, answer: std::io::Result<DiskReport>, started: Instant) {
+        self.running = false;
+        match answer {
+            Ok(mut disks) => {
+                for (disk, health) in &mut disks {
+                    // A sleeping disk is not woken; its last result stays.
+                    if *health == DiskHealth::Unknown(SmartUnknownReason::Asleep) {
+                        if let Some(last @ (DiskHealth::Passed | DiskHealth::Failing)) =
+                            self.disks.get(disk)
+                        {
+                            *health = *last;
+                        }
+                    }
+                }
+                self.disks = disks;
+                self.failures = 0;
+                self.turned_off = false;
+                self.due = Some(started + CHECK_EVERY);
+            }
+            Err(err) => {
+                tracing::debug!(%err, "no answer from the disk health helper");
+                self.failures = self.failures.saturating_add(1);
+                self.turned_off = err.kind() == std::io::ErrorKind::ConnectionRefused;
+                let wait = if self.failures < MAX_FAILURES {
+                    RETRY_AFTER
+                } else {
+                    CHECK_EVERY
+                };
+                self.due = Some(started + wait);
+            }
+        }
+    }
+}
 
-/// Per-disk SMART verdicts, refreshed off the sampling thread.
+/// Volume health, refreshed off the sampling thread.
 pub struct SmartMonitor {
+    /// False for an agent that is not the installed service.
     capable: bool,
-    available: bool,
-    access_checked: Instant,
-    sys_root: PathBuf,
-    readings: Arc<Mutex<HashMap<String, Reading>>>,
-    query: Query,
+    socket: PathBuf,
+    tool: PathBuf,
+    sys: SysBlock,
+    checks: Arc<Mutex<Checks>>,
+    /// The disks of each volume and why one is never asked, looked up again
+    /// with every check.
+    volumes: HashMap<String, Vec<(String, Option<SmartUnknownReason>)>>,
+    ask: Ask,
 }
 
 impl SmartMonitor {
-    /// `capable` is false for a caller that must never query disks.
-    pub fn new(capable: bool, sys_root: PathBuf, now: Instant) -> Self {
-        let mut monitor = Self {
+    pub fn new(capable: bool, sys_root: PathBuf) -> Self {
+        Self {
             capable,
-            available: false,
-            access_checked: now,
-            sys_root,
-            readings: Arc::default(),
-            query: query_smart_health,
-        };
-        monitor.check_access(now);
-        monitor
-    }
-
-    fn check_access(&mut self, now: Instant) {
-        self.access_checked = now;
-        self.available = self.capable
-            && smartctl_installed()
-            && disk_devices(&self.sys_root).iter().any(|d| can_open(d));
-    }
-
-    pub fn is_available(&self) -> bool {
-        self.available
-    }
-
-    /// Looks again for disk access if there was none.
-    pub fn refresh_access(&mut self, now: Instant) {
-        if !self.available && now.duration_since(self.access_checked) >= ACCESS_CHECK_EVERY {
-            self.check_access(now);
+            socket: SOCKET_PATH.into(),
+            tool: SMARTCTL.into(),
+            sys: SysBlock::new(sys_root),
+            checks: Arc::default(),
+            volumes: HashMap::new(),
+            ask: ask_helper,
         }
     }
 
-    /// The last verdict for `device`, `None` when SMART is unavailable and
-    /// `Unknown` until the first query ends.
-    pub fn health(&mut self, device: &str, now: Instant) -> Option<SmartHealth> {
-        if !self.available {
+    fn missing(&self) -> Option<SmartProblem> {
+        if !self.capable || !self.socket.exists() {
+            Some(SmartProblem::HelperMissing)
+        } else if !self.tool.exists() {
+            Some(SmartProblem::ToolMissing)
+        } else {
+            None
+        }
+    }
+
+    /// Why no health can be read; `None` when it can.
+    pub fn problem(&self) -> Option<SmartProblem> {
+        self.missing().or_else(|| {
+            let checks = self.checks.lock();
+            if checks.turned_off {
+                Some(SmartProblem::HelperMissing)
+            } else {
+                (checks.failures >= MAX_FAILURES).then_some(SmartProblem::HelperFailed)
+            }
+        })
+    }
+
+    /// Starts a check when one is due.
+    pub fn refresh(&mut self, now: Instant) {
+        {
+            let mut checks = self.checks.lock();
+            if checks.running || checks.due.is_some_and(|due| now < due) {
+                return;
+            }
+            self.volumes.clear();
+            if self.missing().is_some() || self.sys.readable_disks().is_empty() {
+                checks.due = Some(now + RETRY_AFTER);
+                return;
+            }
+            checks.running = true;
+        }
+        let (checks, ask) = (self.checks.clone(), self.ask);
+        let spawned = std::thread::Builder::new()
+            .name("resources.smart".into())
+            .spawn(move || {
+                let answer = ask();
+                checks.lock().finish(answer, now);
+            });
+        if let Err(err) = spawned {
+            self.checks.lock().finish(Err(err), now);
+        }
+    }
+
+    /// The health of the volume mounted from `device`: the worst of its
+    /// disks. `None` while no health can be read.
+    pub fn health(&mut self, device: &str) -> Option<(SmartHealth, SmartDetail)> {
+        if self.problem().is_some() {
             return None;
         }
-        let Ok(mut readings) = self.readings.lock() else {
-            return Some(SmartHealth::Unknown);
+        let disks = self.volumes.entry(device.to_owned()).or_insert_with(|| {
+            let disks = self.sys.disks_of(device).into_iter();
+            disks
+                .map(|disk| {
+                    let never = self.sys.device_type(&disk).err();
+                    (disk, never)
+                })
+                .collect()
+        });
+        let checks = self.checks.lock();
+        let (health, disk) = disks
+            .iter()
+            .map(|(disk, never)| {
+                let health = match never {
+                    Some(reason) => DiskHealth::Unknown(*reason),
+                    None => checks
+                        .disks
+                        .get(disk)
+                        .copied()
+                        .unwrap_or(DiskHealth::Unknown(SmartUnknownReason::NotChecked)),
+                };
+                (health, Some(disk.clone()))
+            })
+            .min_by_key(|(health, _)| match health {
+                DiskHealth::Failing => 0,
+                DiskHealth::Unknown(_) => 1,
+                DiskHealth::Passed => 2,
+            })
+            .unwrap_or((DiskHealth::Unknown(SmartUnknownReason::NoDisk), None));
+        let (health, unknown) = match health {
+            DiskHealth::Passed => (SmartHealth::Passed, None),
+            DiskHealth::Failing => (SmartHealth::Failing, None),
+            DiskHealth::Unknown(reason) => (SmartHealth::Unknown, Some(reason)),
         };
-        let previous = readings.get(device).copied();
-        let health = previous.map_or(SmartHealth::Unknown, |r| r.health);
-        if previous.is_none_or(|r| !r.running && now.duration_since(r.queried) >= CACHE_FOR) {
-            let mut reading = Reading {
-                health,
-                queried: now,
-                running: true,
-            };
-            readings.insert(device.to_string(), reading);
-            let (shared, query, name) = (self.readings.clone(), self.query, device.to_string());
-            let spawned = std::thread::Builder::new()
-                .name("resources.smart".into())
-                .spawn(move || {
-                    reading.health = query(Path::new(&name));
-                    reading.running = false;
-                    if let Ok(mut readings) = shared.lock() {
-                        readings.insert(name, reading);
-                    }
-                });
-            if spawned.is_err() {
-                reading.running = false;
-                readings.insert(device.to_string(), reading);
-            }
-        }
-        Some(health)
+        Some((health, SmartDetail { disk, unknown }))
     }
 }
 
@@ -198,61 +211,220 @@ impl SmartMonitor {
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    use super::sys_block::tests::FakeSys;
     use super::*;
 
-    #[test]
-    fn parses_passed_status() {
-        let fixture = include_str!("../../../tests/fixtures/resources/smartctl_passed.json");
-        assert_eq!(parse_smart_status(fixture), SmartHealth::Passed);
-    }
-
-    #[test]
-    fn parses_failing_status() {
-        let fixture = include_str!("../../../tests/fixtures/resources/smartctl_failing.json");
-        assert_eq!(parse_smart_status(fixture), SmartHealth::Failing);
-    }
-
-    #[test]
-    fn unknown_when_field_missing() {
-        assert_eq!(parse_smart_status("{}"), SmartHealth::Unknown);
-    }
-
-    #[test]
-    fn a_hanging_command_is_killed_at_the_timeout() {
-        let mut command = Command::new("sleep");
-        command.arg("30");
-        let started = Instant::now();
-        assert!(run_bounded(command, Duration::from_millis(100)).is_err());
-        assert!(started.elapsed() < Duration::from_secs(10));
-    }
-
-    #[test]
-    fn blocked_disks_read_as_unavailable() {
-        let now = Instant::now();
-        let mut monitor = SmartMonitor::new(true, PathBuf::from("/nonexistent"), now);
-        assert!(!monitor.is_available());
-        assert_eq!(monitor.health("/dev/sda", now), None);
-    }
-
-    #[test]
-    fn a_verdict_is_reused_for_minutes() {
-        static QUERIES: AtomicU32 = AtomicU32::new(0);
-        fn passed(_: &Path) -> SmartHealth {
-            QUERIES.fetch_add(1, Ordering::SeqCst);
-            SmartHealth::Passed
+    /// An installed service: socket and `smartctl` are there.
+    fn monitor(sys: &FakeSys, ask: Ask) -> SmartMonitor {
+        SmartMonitor {
+            socket: "/proc/self/exe".into(),
+            tool: "/proc/self/exe".into(),
+            ask,
+            ..SmartMonitor::new(true, sys.root())
         }
-        let now = Instant::now();
-        let mut monitor = SmartMonitor::new(false, PathBuf::from("/sys"), now);
-        (monitor.available, monitor.query) = (true, passed);
-        assert_eq!(monitor.health("/dev/sda", now), Some(SmartHealth::Unknown));
-        while monitor.health("/dev/sda", now) != Some(SmartHealth::Passed) {
+    }
+
+    fn no_ask() -> std::io::Result<DiskReport> {
+        panic!("the helper was asked");
+    }
+
+    fn report(disks: &[(&str, DiskHealth)]) -> std::io::Result<DiskReport> {
+        Ok(disks.iter().map(|(d, h)| ((*d).to_owned(), *h)).collect())
+    }
+
+    fn unknown(
+        disk: Option<&str>,
+        reason: SmartUnknownReason,
+    ) -> Option<(SmartHealth, SmartDetail)> {
+        let detail = SmartDetail {
+            disk: disk.map(str::to_owned),
+            unknown: Some(reason),
+        };
+        Some((SmartHealth::Unknown, detail))
+    }
+
+    fn known(disk: &str, health: SmartHealth) -> Option<(SmartHealth, SmartDetail)> {
+        let detail = SmartDetail {
+            disk: Some(disk.to_owned()),
+            unknown: None,
+        };
+        Some((health, detail))
+    }
+
+    fn wait(monitor: &SmartMonitor) {
+        while monitor.checks.lock().running {
             std::thread::sleep(Duration::from_millis(5));
         }
-        monitor.health("/dev/sda", now + CACHE_FOR - Duration::from_secs(1));
-        assert_eq!(QUERIES.load(Ordering::SeqCst), 1);
-        monitor.health("/dev/sda", now + CACHE_FOR);
-        while QUERIES.load(Ordering::SeqCst) < 2 {
-            std::thread::sleep(Duration::from_millis(5));
+    }
+
+    #[test]
+    fn a_volume_shows_the_worst_of_its_disks() {
+        let sys = FakeSys::new();
+        for disk in ["sda", "sdb"] {
+            sys.sata(disk);
+        }
+        sys.disk("pci0/usb2/host6", "sdc", "WD", "Elements");
+        sys.mapped("dm-0", "both", &["sda", "sdb"]);
+        sys.mapped("dm-1", "mixed", &["sda", "sdc"]);
+        sys.mapped("dm-2", "all", &["sda", "sdb", "sdc"]);
+        let mut monitor = monitor(&sys, no_ask);
+        assert_eq!(
+            monitor.health("/dev/sda"),
+            unknown(Some("sda"), SmartUnknownReason::NotChecked)
+        );
+        let answer = report(&[("sda", DiskHealth::Passed), ("sdb", DiskHealth::Failing)]);
+        monitor.checks.lock().finish(answer, Instant::now());
+        assert_eq!(
+            monitor.health("/dev/sda"),
+            known("sda", SmartHealth::Passed)
+        );
+        for volume in ["/dev/mapper/both", "/dev/mapper/all"] {
+            assert_eq!(monitor.health(volume), known("sdb", SmartHealth::Failing));
+        }
+        assert_eq!(
+            monitor.health("/dev/mapper/mixed"),
+            unknown(Some("sdc"), SmartUnknownReason::UsbBridge)
+        );
+        assert_eq!(
+            monitor.health("/dev/root"),
+            unknown(None, SmartUnknownReason::NoDisk)
+        );
+    }
+
+    #[test]
+    fn a_sleeping_disk_keeps_its_last_result() {
+        let sys = FakeSys::new();
+        for disk in ["sda", "sdb"] {
+            sys.sata(disk);
+        }
+        let mut monitor = monitor(&sys, no_ask);
+        let asleep = DiskHealth::Unknown(SmartUnknownReason::Asleep);
+        for first in [DiskHealth::Passed, DiskHealth::Failing] {
+            let now = Instant::now();
+            let mut checks = monitor.checks.lock();
+            checks.finish(report(&[("sda", first), ("sdb", asleep)]), now);
+            checks.finish(report(&[("sda", asleep), ("sdb", asleep)]), now);
+            assert_eq!(checks.disks["sda"], first);
+        }
+        assert_eq!(
+            monitor.health("/dev/sdb"),
+            unknown(Some("sdb"), SmartUnknownReason::Asleep)
+        );
+        let failed = DiskHealth::Unknown(SmartUnknownReason::NoAnswer);
+        for answer in [failed, asleep] {
+            let answer = report(&[("sda", answer)]);
+            monitor.checks.lock().finish(answer, Instant::now());
+        }
+        assert_eq!(
+            monitor.health("/dev/sda"),
+            unknown(Some("sda"), SmartUnknownReason::Asleep)
+        );
+    }
+
+    #[test]
+    fn a_check_runs_once_until_the_next_is_due() {
+        static ASKED: AtomicU32 = AtomicU32::new(0);
+        fn ask() -> std::io::Result<DiskReport> {
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            report(&[("sda", DiskHealth::Passed)])
+        }
+        let sys = FakeSys::new();
+        sys.sata("sda");
+        let mut monitor = monitor(&sys, ask);
+        let now = Instant::now();
+        monitor.refresh(now);
+        wait(&monitor);
+        monitor.refresh(now + CHECK_EVERY - Duration::from_secs(1));
+        wait(&monitor);
+        assert_eq!(ASKED.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            monitor.health("/dev/sda"),
+            known("sda", SmartHealth::Passed)
+        );
+        monitor.refresh(now + CHECK_EVERY);
+        wait(&monitor);
+        assert_eq!(ASKED.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn an_empty_answer_is_tried_again_before_it_counts_as_broken() {
+        fn busy() -> std::io::Result<DiskReport> {
+            Ok(serde_json::from_slice(b"")?)
+        }
+        let sys = FakeSys::new();
+        sys.sata("sda");
+        let mut monitor = monitor(&sys, busy);
+        let answer = report(&[("sda", DiskHealth::Passed)]);
+        let mut now = Instant::now();
+        monitor.checks.lock().finish(answer, now);
+        now += CHECK_EVERY;
+        for _ in 1..MAX_FAILURES {
+            monitor.refresh(now);
+            wait(&monitor);
+            assert_eq!(monitor.problem(), None);
+            assert_eq!(
+                monitor.health("/dev/sda"),
+                known("sda", SmartHealth::Passed)
+            );
+            assert_eq!(monitor.checks.lock().due, Some(now + RETRY_AFTER));
+            now += RETRY_AFTER;
+        }
+        monitor.refresh(now);
+        wait(&monitor);
+        assert_eq!(monitor.problem(), Some(SmartProblem::HelperFailed));
+        assert_eq!(monitor.health("/dev/sda"), None);
+        assert_eq!(monitor.checks.lock().due, Some(now + CHECK_EVERY));
+    }
+
+    #[test]
+    fn a_socket_file_without_a_listener_means_the_helper_is_off() {
+        fn refused() -> std::io::Result<DiskReport> {
+            Err(std::io::ErrorKind::ConnectionRefused.into())
+        }
+        let sys = FakeSys::new();
+        sys.sata("sda");
+        let mut monitor = monitor(&sys, refused);
+        monitor.refresh(Instant::now());
+        wait(&monitor);
+        assert_eq!(monitor.problem(), Some(SmartProblem::HelperMissing));
+        let answer = report(&[("sda", DiskHealth::Passed)]);
+        monitor.checks.lock().finish(answer, Instant::now());
+        assert_eq!(monitor.problem(), None);
+    }
+
+    #[test]
+    fn without_the_helper_or_the_tool_nothing_is_asked() {
+        let sys = FakeSys::new();
+        sys.sata("sda");
+        let gone = PathBuf::from("/nonexistent");
+        let cases = [
+            (
+                SmartMonitor {
+                    socket: gone.clone(),
+                    ..monitor(&sys, no_ask)
+                },
+                SmartProblem::HelperMissing,
+            ),
+            (
+                SmartMonitor {
+                    capable: false,
+                    ..monitor(&sys, no_ask)
+                },
+                SmartProblem::HelperMissing,
+            ),
+            (
+                SmartMonitor {
+                    tool: gone,
+                    ..monitor(&sys, no_ask)
+                },
+                SmartProblem::ToolMissing,
+            ),
+        ];
+        for (mut monitor, problem) in cases {
+            monitor.refresh(Instant::now());
+            assert!(!monitor.checks.lock().running);
+            assert_eq!(monitor.problem(), Some(problem));
+            assert_eq!(monitor.health("/dev/sda"), None);
         }
     }
 }

@@ -16,11 +16,11 @@ host (`ui/src-tauri` and a React frontend) no longer exists; the findings that m
 and M4) describe what was reviewed at the time. Where a boundary changed,
 the section carries a status line.
 
-Reading order: [Trust boundaries](#trust-boundaries) is the index (B1 to B21), [Findings](#findings)
+Reading order: [Trust boundaries](#trust-boundaries) is the index (B1 to B22), [Findings](#findings)
 holds the numbered findings with their status, [Known limitations](#known-limitations) lists what
 is open and why, and the per-feature sections after "Verified clean" cover boundaries added later
-(updates, GeoIP, PawnIO, journal access, entity actions, the Linux root helper, the two Windows
-elevated helpers and the Flatpak app). To report a vulnerability, see [README.md](README.md).
+(updates, GeoIP, PawnIO, journal access, entity actions, the two Linux root helpers, the two
+Windows elevated helpers and the Flatpak app). To report a vulnerability, see [README.md](README.md).
 
 ## Trust boundaries
 
@@ -47,6 +47,7 @@ elevated helpers and the Flatpak app). To report a vulnerability, see [README.md
 | B19 | Windows: unelevated app -> per-action UAC helper (`uplink-agent elevated-action`) | any process running as the interactive user can write a request and raise the prompt; only an approved prompt starts the helper | path shape before any filesystem call, sha256 of the approved bytes pinned on the command line, 120 s freshness, exhaustive command allow-list, limits and safety policy inside the elevated process, single use through the agent's watch-token binding, no listener, 30 s watchdog (`crates/uplink-agent/src/elevated/`, `crates/uplink-app/src/platform/elevated_request.rs`) | added 2026-12-13, see "Per-action UAC helper (Windows)" |
 | B20 | Windows: unelevated app -> elevated MFT scan helper (`uplink-agent elevated-scan`) | any process running as the interactive user can write a scan request and raise the prompt; only an approved prompt starts the helper, which then reads one internal NTFS volume raw | the B19 request checks with `kind` `volume_scan`, exact pipe name, volume GUID path and app pid shapes before any pipe or volume is opened, eligibility re-checked inside the elevated process, output-only pipe created first by the app (first instance, local clients only, DACL for the user and Administrators), both pid checks, identification-level SQOS on the helper side, untrusted-input frame reader in the app, 10 minute lifetime (`crates/uplink-agent/src/elevated/scan.rs`, `crates/uplink-osops/src/scan/ntfs/frame.rs`, `crates/uplink-app/src/features/resources/storage/fast_scan.rs`) | added 2026-12-13, see "Elevated MFT scan helper (Windows)" |
 | B21 | Linux: whatever serves the agent socket -> app in a Flatpak | any program that could stand in for the agent | the ordinary server check (root or the `arcane-uplink` account); in a Flatpak also the overflow uid, only on `/run/arcane-uplink/agent.sock` in a folder that shows the same uid, gives others no access and its group no write access, and with a server and folder group that can be the agent's (`crates/uplink-proto/src/transport/policy.rs` `check_unix_server`, `crates/uplink-core/src/flatpak.rs`) | added 2026-12-29, see "Flatpak desktop app (Linux, 2026-12-29)" |
+| B22 | Linux: agent account -> disk health helper (`uplink-agent smart-helper`) | the `arcane-uplink` service account only | socket `/run/arcane-uplink-smart.sock` mode 0600 owned by the account, `SO_PEERCRED` re-check, no input at all, disks found by the helper in `/sys`, only `/usr/sbin/smartctl` started, systemd sandbox with two capabilities and read-only opens of `sd` and `blkext` devices (`crates/uplink-agent/src/smart_helper/`, `crates/uplink-collectors/src/resources/linux/smart/`, `dist/linux/arcane-uplink-smart.socket`, `dist/linux/arcane-uplink-smart@.service`) | added 2026-12-29, see "Disk health helper (Linux)" |
 
 ## Findings
 
@@ -1275,7 +1276,7 @@ Tests: `actions::tests` (limits, protected paths never reach the executor, ackno
 
 ## Root action helper (Linux)
 
-The Linux agent runs as `arcane-uplink` without the rights to end other users' processes, delete their files or control services. Entity actions (B17) go to a root helper started by systemd per connection (decision D20): `arcane-uplink-act.socket` (`Accept=yes`, at most 4 connections) spawns one `arcane-uplink-act@.service` instance running `uplink-agent act-helper` with the connection as stdin and stdout; it serves one request and exits. Socket activation was chosen over a polkit `.rules` grant so it works on polkit 0.105 (Ubuntu 22.04) and adds no rule letting the agent account start root units. This adds boundary B18.
+The Linux agent runs as `arcane-uplink` without the rights to end other users' processes, delete their files or control services. Entity actions (B17) go to a root helper started by systemd per connection (decision D20): `arcane-uplink-act.socket` (`Accept=yes`, at most 4 connections) spawns one `arcane-uplink-act@.service` instance (systemd closes a connection beyond that at once) running `uplink-agent act-helper` with the connection as stdin and stdout; it serves one request and exits. Socket activation was chosen over a polkit `.rules` grant so it works on polkit 0.105 (Ubuntu 22.04) and adds no rule letting the agent account start root units. This adds boundary B18.
 
 **Who can connect.** The socket is `/run/arcane-uplink-act.sock`, mode 0600, owned by `arcane-uplink`, directly in root-owned `/run`, so no other account can connect or replace it. The helper reads `SO_PEERCRED` and exits without reading a byte unless the peer is that account. The agent refuses a socket not served by root.
 
@@ -1295,6 +1296,38 @@ The Linux agent runs as `arcane-uplink` without the rights to end other users' p
 - A folder is measured by path after it was opened without following links, so a link swapped in between could redirect a measurement (read-only; deletes are handle-relative and not affected)
 
 Tests: `act_helper::protocol::tests` (oversize, unknown fields, other versions, a second request, cancel-safe line reads), `act_helper::tests` (a peer that is not the agent account is refused before any read, a polkit refusal or error runs nothing, a changed subject is refused before polkit, protected paths never reach the operation, progress then exactly one result, `Cancel`, EOF and a second request cancel a long operation), `act_helper::auth::tests`, `act_helper::shipped` (socket owner and mode, sandbox and capability set, both units in the deb, rpm and tarball, the owner annotation), `act_helper::ops::*::tests`, `actions::linux::tests` (no socket means `Unavailable` and the reinstall message, progress relayed, cancel sent and the connection dropped after the grace), `packaging/linux/verify-units.sh` (`systemd-analyze verify` of both units, the socket's enabled state across install, upgrade and remove in `scriptlet-upgrade-test.sh`). Not verified live: no request reached a running helper, no polkit prompt was shown and the kept-authorisation matching was not observed on a real polkit while writing this section.
+
+## Disk health helper (Linux)
+
+SMART data of a SATA disk is read with an ATA command, which the kernel allows only with `CAP_SYS_RAWIO`; the health log of an NVMe disk needs `CAP_SYS_ADMIN` (`scsi_cmd_allowed` and `nvme_cmd_allowed` in Linux 6.12). With a disk device either capability also allows writing to the disk. The agent parses network data, so it gets neither: `arcane-uplink-agent.service` keeps `PrivateDevices=yes`, an empty `DeviceAllow=` and its four capabilities. A root helper reads the disks instead. This adds boundary B22.
+
+**Shape.** `arcane-uplink-smart.socket` (`Accept=yes`, `MaxConnections=1`) starts one `arcane-uplink-smart@.service` per connection, running `uplink-agent smart-helper`. The agent connects every 10 minutes, only while disk health is turned on (off by default), and only when the machine has a disk that can answer. systemd closes a second connection instead of queueing it; the agent takes an empty answer as busy, asks again after 30 s, and reports the helper as broken after the fifth in a row.
+
+**What the caller controls: nothing but the moment.** Only the agent account can open the socket, and the helper compares `SO_PEERCRED` with that account before it opens anything. It never reads from the connection and takes no arguments, so there is no request to validate. It lists the disks in `/sys` itself and answers with one JSON line: kernel disk name and passed, failing or the reason why it is unknown. No serial numbers, attributes or `smartctl` output cross the boundary.
+
+**What it starts.** Only `/usr/sbin/smartctl`, never by name, with an empty environment, and only while the file belongs to root and neither its group nor others can write it. The arguments are fixed except for the disk name from `/sys` and its type: `--json=c -H -n standby,3 -d <sat|scsi|nvme> /dev/<disk>`. `-H` only reads, and `-n standby` leaves a sleeping disk alone.
+
+**What it never asks.** Virtual disks, USB disks and disks behind a RAID driver, by `/sys` before any device is opened: some USB bridges misbehave on ATA commands, and a RAID controller answers for the array. SCSI disks that are neither SATA nor SAS are not asked either.
+
+**Hardening.** The protections of the action helper, plus `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `DevicePolicy=closed` and `RuntimeMaxSec=2min`. Each exception and its reason:
+
+| Exception | Needed for |
+|---|---|
+| `CAP_SYS_RAWIO` | ATA commands to SATA disks |
+| `CAP_SYS_ADMIN` | the health log of NVMe disks. `@system-service` leaves out `@mount`, so it cannot remount the read-only file system, and `RestrictNamespaces` stays on |
+| `DeviceAllow=block-sd r` | SATA and SAS disks |
+| `DeviceAllow=block-blkext r` | NVMe disks, which have a dynamic number of the shared major `blkext`; partitions of other disks can have one too |
+| no `PrivateDevices=` | it hides the disks and drops `CAP_SYS_RAWIO` |
+
+**Residual risk, accepted.**
+
+- `r` limits how a device is opened, not what the two capabilities allow on it. Code running inside the helper could write to every disk with SG_IO or an NVMe command. What keeps that away is that the helper takes no input and that `smartctl` parses only what the disks answer
+- A disk with hostile firmware feeds `smartctl` as root. The sandbox has no network and a read-only file system, but the previous point applies
+- A compromised agent account can start a check at any time, one after the other. It costs disk commands, not sleep: a disk in standby stays there
+
+To turn it off for a machine: `systemctl mask --now arcane-uplink-smart.socket`; the maintainer scripts leave a masked socket alone. Units of the agent tarball are files in `/etc/systemd/system`, which systemd cannot mask; there, leave the switch in the app off.
+
+Tests: `smart_helper::linux::tests` (another account, root included, gets nothing and no disk is read; what the peer sends changes nothing; a failed check sends nothing), `smart_helper::shipped` (socket owner and mode, two capabilities, devices, every protection of the action helper, no access for the agent's own unit), `act_helper::shipped` (all helper units in the deb, rpm and tarball), `resources::linux::smart` in `uplink-collectors` (device mapping, disks that are never asked, standby, failed open and unsupported, fixed path and arguments, a changed `smartctl` refused), `packaging/linux/verify-units.sh`. Checked live in an Ubuntu 24.04 container with the built agent (systemd 255, smartctl 7.4, virtual disks): another account cannot open the socket, root gets an empty answer, a second connection is closed at once; in the sandbox a disk opens for reading and not for writing, an ATA command is refused without `CAP_SYS_RAWIO`, and mounting fails. Not checked: a real SATA or NVMe disk, and SELinux on Fedora.
 
 ## Per-action UAC helper (Windows)
 

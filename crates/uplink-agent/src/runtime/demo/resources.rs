@@ -332,7 +332,7 @@ pub fn snapshot_at(ts: i64, include_processes: bool, variant: DemoVariant) -> Re
             cpu_temps_action_url: None,
             process_io: ProcessIoScope::AllIo,
             cpu_sensor: Some(status),
-            pressure_requires: None,
+            ..ResourceCapabilities::default()
         },
     }
 }

@@ -13,9 +13,14 @@ const TARBALL: &str = include_str!("../../../../packaging/linux/tarball/build-ag
 const TARBALL_INSTALL: &str = include_str!("../../../../packaging/linux/tarball/install.sh");
 const TARBALL_UNINSTALL: &str = include_str!("../../../../packaging/linux/tarball/uninstall.sh");
 
-const UNITS: [&str; 2] = ["arcane-uplink-act.socket", "arcane-uplink-act@.service"];
+const UNITS: [&str; 4] = [
+    "arcane-uplink-act.socket",
+    "arcane-uplink-act@.service",
+    "arcane-uplink-smart.socket",
+    "arcane-uplink-smart@.service",
+];
 
-fn values<'a>(unit: &'a str, key: &str) -> Vec<&'a str> {
+pub(crate) fn values<'a>(unit: &'a str, key: &str) -> Vec<&'a str> {
     unit.lines()
         .filter_map(|line| line.strip_prefix(key)?.strip_prefix('='))
         .map(str::trim_end)
@@ -60,7 +65,7 @@ fn the_helper_runs_sandboxed_with_a_minimal_capability_set() {
 }
 
 #[test]
-fn the_deb_the_rpm_and_the_tarball_ship_both_units() {
+fn the_deb_the_rpm_and_the_tarball_ship_every_helper_unit() {
     let manifest: toml::Table = toml::from_str(APP_MANIFEST).unwrap();
     let metadata = &manifest["package"]["metadata"];
     let deb = metadata["packager"]["deb"]["files"].as_table().unwrap();

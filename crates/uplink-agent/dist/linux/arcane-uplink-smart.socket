@@ -1,0 +1,33 @@
+# Socket of the Arcane Uplink disk health helper. Installed to
+# /usr/lib/systemd/system/arcane-uplink-smart.socket by the deb/rpm (see the
+# packager metadata in crates/uplink-app/Cargo.toml) and enabled by their
+# maintainer scripts; the agent tarball's install.sh installs it under
+# /etc/systemd/system.
+#
+# Only the agent's service account can connect: the socket is 0600 and owned
+# by `arcane-uplink`, and sits directly in root-owned /run so nothing else can
+# replace it. Every accepted connection starts one arcane-uplink-smart@.service
+# instance (Accept=yes), which reads nothing from the connection, answers with
+# the health of this machine's disks and exits. The agent connects only while
+# disk health is turned on in the app (off by default).
+#
+# To turn disk health off on this machine:
+#     systemctl mask --now arcane-uplink-smart.socket
+# (a mask survives package upgrades; the maintainer scripts leave it alone).
+[Unit]
+Description=Arcane Uplink disk health helper socket (agent only)
+Documentation=https://gitlab.wobig.tech/applications/arcane-uplink
+
+[Socket]
+ListenStream=/run/arcane-uplink-smart.sock
+SocketUser=arcane-uplink
+SocketGroup=arcane-uplink
+SocketMode=0600
+Accept=yes
+# One check at a time. systemd closes further connections at once instead of
+# queueing them; the agent takes the empty answer as busy and asks again.
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

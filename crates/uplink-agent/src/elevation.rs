@@ -42,7 +42,7 @@ pub fn is_process_elevated() -> anyhow::Result<bool> {
 /// process. Never falls back to `Degraded` - a silent fallback would
 /// recreate exactly the false confidence this guard exists to remove (the
 /// project's own docs already claim elevation works when today it does
-/// nothing, since `Degraded` never attempts ETW/raw-socket/SMART).
+/// nothing, since `Degraded` never attempts ETW/raw-socket).
 ///
 /// `is_elevated` is injected rather than hardcoded to
 /// [`is_process_elevated`] so tests can exercise both outcomes without the

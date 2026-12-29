@@ -213,12 +213,13 @@ One contract, implemented per format with that format's own idiom:
 | remove | stopped and disabled | `prerm remove` | `%preun` when `$1 = 0` |
 | `/run/arcane-uplink` | the same folder across restart, stop and upgrade (a running Flatpak app holds the folder it started with), deleted on remove | `RuntimeDirectoryPreserve=yes` in the unit; `postrm remove` (also the first half of a purge) deletes it | same directive; `%postun` when `$1 = 0` deletes it |
 
-The root action helper's socket (`arcane-uplink-act.socket`, see "Root
-action helper" below) follows a simpler rule: `postinst configure` and
-`%post` enable and start it on every install and upgrade unless it is
-masked, and `prerm remove` / `%preun` with `$1 = 0` stop it, stop helper
-instances still running and disable it. `start` is a no-op on an active
-socket, so an upgrade never drops a connection.
+The sockets of the root helpers (`arcane-uplink-act.socket` and
+`arcane-uplink-smart.socket`, see "Root action helper" and "Disk health
+helper" below) follow a simpler rule: `postinst configure` and `%post`
+enable and start each on every install and upgrade unless it is masked, and
+`prerm remove` / `%preun` with `$1 = 0` stop it, stop helper instances still
+running and disable it. `start` is a no-op on an active socket, so an upgrade
+never drops a connection.
 
 Two ordering facts drive the placement, and both were verified by running
 real dpkg/rpm (see `scriptlet-upgrade-test.sh`):
@@ -374,7 +375,8 @@ only *start*:
   schema, newer-than-installed, sha256 + minisign on its own root-owned copy
   in `/var/cache/arcane-uplink-update/`), runs
   `apt-get install -y --no-install-recommends <pkg.deb>` or
-  `dnf install -y <pkg.rpm>` (`rpm -U` without dnf), starts
+  `dnf install -y <pkg.rpm>` (`rpm -U` without dnf), neither with
+  recommended packages, starts
   `arcane-uplink-agent.service` again (belt and braces - the
   package's own `postinst`/`%postun` already `try-restart` it, and the agent
   is running by definition when it drives its own update, so this `start` is
@@ -403,9 +405,10 @@ files) run in a root helper the agent reaches through a socket:
   0600, owned by `arcane-uplink`, so only the agent's service account can
   connect. Enabled by the deb/rpm and the agent tarball's `install.sh`.
 - Each connection starts one `arcane-uplink-act@.service` instance
-  (`Accept=yes`, at most 4 at a time) running `uplink-agent act-helper` as
-  root with five capabilities, `ProtectSystem=full`, no network and a 1 h
-  limit. It serves one request and exits.
+  (`Accept=yes`, at most 4 at a time, further ones are closed) running
+  `uplink-agent act-helper` as root with five capabilities,
+  `ProtectSystem=full`, no network and a 1 h limit. It serves one request and
+  exits.
 - The helper checks the peer is the agent account, re-applies the safety
   policy and asks polkit (`dev.arcaneuplink.act` / `dev.arcaneuplink.inspect`)
   for the app process itself before acting. Details: B18 in
@@ -415,9 +418,33 @@ files) run in a root helper the agent reaches through a socket:
   (survives upgrades). The AppImage ships no units, so the app reports the
   actions as unavailable there.
 
+## Disk health helper
+
+Disk health (SMART) is off until it is turned on in the app. The agent has no
+access to disks and asks a root helper every 10 minutes:
+
+- `arcane-uplink-smart.socket` listens on `/run/arcane-uplink-smart.sock`,
+  mode 0600, owned by `arcane-uplink`. Enabled like the action helper's socket.
+- Each connection starts one `arcane-uplink-smart@.service` instance
+  (`Accept=yes`, one at a time, further ones are closed) running
+  `uplink-agent smart-helper` as root with two capabilities, read-only access
+  to `sd` and NVMe disks, no network and a 2 min limit.
+- The helper checks that the peer is the agent account, takes no input, finds
+  the disks in `/sys` and runs `/usr/sbin/smartctl` for each. Virtual disks,
+  USB disks and disks behind a RAID controller are not asked, and a sleeping
+  disk is not woken. Details: B22 in
+  `docs/security/privilege-boundary-review.md`.
+- `smartctl` comes from `smartmontools`, which the deb and rpm recommend.
+  In-app updates do not install recommended packages.
+- Logs, one line per check: `journalctl -u 'arcane-uplink-smart@*'`.
+- To turn it off for the machine:
+  `sudo systemctl mask --now arcane-uplink-smart.socket` (survives upgrades).
+  Deb and rpm only: systemd cannot mask the tarball's units in
+  `/etc/systemd/system`.
+
 `verify-units.sh` checks the shipped files: the polkit rules behaviour test
 (`tests/polkit-rules.test.mjs`, node) and `systemd-analyze verify` of the
-agent, update and action helper units in a throwaway Debian container, then
+agent, update and helper units in a throwaway Debian container, then
 `scriptlet-upgrade-test.sh`.
 `test-matrix.sh` does not run a real cross-version upgrade of the shipped
 package - that needs two releases signed with the production key (item

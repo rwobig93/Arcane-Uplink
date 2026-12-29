@@ -249,6 +249,7 @@ impl WindowsResourceSampler {
                 .pressure
                 .is_none()
                 .then(|| PRESSURE_UNAVAILABLE_REASON.to_owned()),
+            ..ResourceCapabilities::default()
         }
     }
 }

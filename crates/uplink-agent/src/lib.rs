@@ -9,6 +9,8 @@
 //!   only `Act`-tier surface), their jobs, policy and audit.
 //! - [`act_helper`] - `act-helper`, the Linux root helper the agent reaches
 //!   through `arcane-uplink-act.socket` to perform those actions.
+//! - [`smart_helper`] - `smart-helper`, the Linux root helper that reads
+//!   disk health for the agent through `arcane-uplink-smart.socket`.
 //! - [`authz`] - peer identity -> permission tier (Windows token groups,
 //!   Linux socket group + polkit).
 //! - [`session`] / [`server`] - handshake and envelope loop per connection.
@@ -54,6 +56,7 @@ pub mod server;
 pub mod service_windows;
 pub mod session;
 pub mod shutdown;
+pub mod smart_helper;
 #[cfg(target_os = "linux")]
 mod systemd;
 #[cfg(test)]

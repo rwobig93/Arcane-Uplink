@@ -10,7 +10,7 @@ Arcane Uplink is two cooperating programs that talk over a local IPC channel:
 |---|---|---|---|
 | Agent | `uplink-agent` | A Windows service (LocalSystem) or a systemd unit (account `arcane-uplink`); `console` mode in development | Runs the collectors, owns the SQLite store, evaluates alert rules, serves IPC |
 | App | `uplink-ui` (package `uplink-app`) | The signed-in user | The iced desktop UI, tray icon and widgets; connects to the agent |
-| Helpers | `uplink-agent` subcommands | Elevated or root, short lived | `elevated-action` and `elevated-scan` (Windows, one UAC prompt each), `act-helper` (Linux root, socket activated), `update-helper` (Linux root, started by polkit rule) |
+| Helpers | `uplink-agent` subcommands | Elevated or root, short lived | `elevated-action` and `elevated-scan` (Windows, one UAC prompt each), `act-helper` and `smart-helper` (Linux root, socket activated), `update-helper` (Linux root, started by polkit rule) |
 
 The agent is the only component that holds privilege and the only owner of stored data. The app never trusts itself for authorisation: the agent re-derives the caller's tier on every request. When no agent is reachable the app starts in a degraded mode that runs unprivileged collectors in-process and serves reads only.
 
@@ -24,7 +24,7 @@ One line per area, `path - what lives here / when to look here`:
 - `crates/uplink-store/` - SQLite store: migrations in `migrations/`, one batched writer, rollup and retention jobs, downsampled queries, per-domain repositories in `src/repos/`
 - `crates/uplink-enrich/` - GeoIP, ASN and reverse-DNS enrichment for remote endpoints
 - `crates/uplink-osops/` - OS operations shared by the app, the agent and the Linux helper: process termination, reparse-safe delete, lock holders, volumes, disk scanning including the NTFS MFT reader
-- `crates/uplink-agent/` - the agent binary: `runtime/` (wiring of store, pillars, settings, maintenance), `dispatch.rs` and `authz.rs` (tier checks), `alerts/`, `updates/`, `actions/`, `elevated/` and `act_helper/` (the helpers), `local_api/` (optional read-only REST API), `service_windows.rs` and `systemd.rs` (service hosts)
+- `crates/uplink-agent/` - the agent binary: `runtime/` (wiring of store, pillars, settings, maintenance), `dispatch.rs` and `authz.rs` (tier checks), `alerts/`, `updates/`, `actions/`, `elevated/`, `act_helper/` and `smart_helper/` (the helpers), `local_api/` (optional read-only REST API), `service_windows.rs` and `systemd.rs` (service hosts)
 - `crates/uplink-host/` - GUI-framework-independent host logic used by the app: IPC client and router, tray settings, widgets, shell actions, paths
 - `crates/uplink-app/` - the iced UI: `shell/` (window, navigation, popups), `features/` (one directory per page), `kit/` (shared components), `theme/`, `entity/` (entity actions facade), `platform/` (OS integration)
 - `crates/uplink-ebpf/` - Linux eBPF programs for per-app network attribution; built separately and excluded from the workspace

@@ -397,8 +397,11 @@ release_leg() {
     check "the running process is the candidate binary" test "$(running_sha "$name" "$pid_new")" = "$sha_new"
     check "unit stays enabled" test "$(docker exec "$name" systemctl is-enabled "$UNIT")" = enabled
     check "data directory marker preserved" test "$(docker exec "$name" cat "$DATA_MARKER")" = preserved
-    check "action helper socket enabled and active (absent from older releases)" \
-        test "$(docker exec "$name" systemctl is-enabled arcane-uplink-act.socket 2>/dev/null || true)/$(docker exec "$name" systemctl is-active arcane-uplink-act.socket 2>/dev/null || true)" = enabled/active
+    local socket
+    for socket in arcane-uplink-act.socket arcane-uplink-smart.socket; do
+        check "$socket enabled and active (absent from older releases)" \
+            test "$(docker exec "$name" systemctl is-enabled "$socket" 2>/dev/null || true)/$(docker exec "$name" systemctl is-active "$socket" 2>/dev/null || true)" = enabled/active
+    done
     check "store.db rows preserved (no table lost rows)" counts_not_below "$counts_old" "$(docker exec "$name" store-counts)"
 
     local f

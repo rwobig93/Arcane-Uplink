@@ -283,7 +283,7 @@ pub struct ResourceCapabilities {
     pub pressure_available: bool,
     pub load_average_available: bool,
     pub temperatures_available: bool,
-    /// Privileged-only SMART health.
+    /// Disk health (SMART) can be read. Linux only.
     pub smart_available: bool,
     /// Why `temperatures_available` is `false` on Windows (e.g. "No usable
     /// thermal zone reported by this PC's firmware"); `None` when temperatures
@@ -299,6 +299,14 @@ pub struct ResourceCapabilities {
     pub cpu_sensor: Option<CpuSensorStatus>,
     /// Why `pressure_available` is `false`; `None` when pressure is available.
     pub pressure_requires: Option<String>,
+    /// Why `smart_available` is `false`; `None` when it is available and on
+    /// systems without disk health.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smart_problem: Option<SmartProblem>,
+    /// What stands behind [`DiskStats::smart`], by [`DiskStats::name`]. Empty
+    /// while disk health is off or unavailable.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub smart_details: BTreeMap<String, SmartDetail>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -784,6 +792,54 @@ pub enum SmartHealth {
     Unknown,
 }
 
+/// Why no disk health can be read at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SmartProblem {
+    /// The disk health helper's socket is missing or closed to this agent: an
+    /// older package, no systemd, the socket turned off, or an agent that is
+    /// not the installed service.
+    HelperMissing,
+    /// `smartctl` (package `smartmontools`) is not installed.
+    ToolMissing,
+    /// The helper repeatedly ended without an answer. Also stands for causes
+    /// this build does not know.
+    #[serde(other)]
+    HelperFailed,
+}
+
+/// The disk that decided a volume's [`SmartHealth`]: a volume on several
+/// disks shows the worst one.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SmartDetail {
+    /// Kernel name, e.g. `sda`; `None` when no disk was found.
+    pub disk: Option<String>,
+    /// Set exactly when the health is [`SmartHealth::Unknown`].
+    pub unknown: Option<SmartUnknownReason>,
+}
+
+/// Why a disk's health is [`SmartHealth::Unknown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SmartUnknownReason {
+    /// The first check has not finished.
+    NotChecked,
+    /// In standby at every check so far; a check never wakes a disk.
+    Asleep,
+    /// The disk could not be opened or did not identify itself.
+    OpenFailed,
+    /// The check timed out or failed.
+    NoAnswer,
+    /// The disk behind the volume was not found.
+    NoDisk,
+    VirtualDisk,
+    UsbBridge,
+    RaidController,
+    /// The disk reports no health. Also stands for reasons this build does
+    /// not know.
+    #[serde(other)]
+    Unsupported,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InterfaceStats {
     /// Interface id: the Windows interface alias (e.g. `Ethernet`) or the
@@ -1015,7 +1071,8 @@ pub struct ResourceSettings {
     pub process_interval_ms: u32,
     pub top_n_processes: u32,
     pub gpu_enabled: bool,
-    /// Privileged-only; ignored in degraded mode.
+    /// Reads disk health (SMART) every 10 minutes. Linux only; ignored while
+    /// [`ResourceCapabilities::smart_problem`] is set.
     pub smart_enabled: bool,
     /// Per-interface link speed in bits/s, keyed by interface id
     /// ([`InterfaceStats::name`]). Wins over the reported speed; see
@@ -1543,6 +1600,30 @@ mod tests {
         }))
         .unwrap();
         assert!(!disk.is_system);
+    }
+
+    #[test]
+    fn disk_health_values_of_a_newer_agent_decode() {
+        #[derive(Serialize)]
+        enum Newer {
+            SomethingNew,
+        }
+        let bytes = rmp_serde::to_vec_named(&Newer::SomethingNew).unwrap();
+        assert_eq!(
+            rmp_serde::from_slice::<SmartUnknownReason>(&bytes).unwrap(),
+            SmartUnknownReason::Unsupported
+        );
+        assert_eq!(
+            rmp_serde::from_slice::<SmartProblem>(&bytes).unwrap(),
+            SmartProblem::HelperFailed
+        );
+        for reason in [SmartUnknownReason::Asleep, SmartUnknownReason::Unsupported] {
+            let bytes = rmp_serde::to_vec_named(&reason).unwrap();
+            assert_eq!(
+                rmp_serde::from_slice::<SmartUnknownReason>(&bytes).unwrap(),
+                reason
+            );
+        }
     }
 
     #[test]

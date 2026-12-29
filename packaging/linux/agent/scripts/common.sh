@@ -113,33 +113,37 @@ arcane_uplink_stop_service() {
     fi
 }
 
-ACT_SOCKET="arcane-uplink-act.socket"
+HELPERS="arcane-uplink-act arcane-uplink-smart"
 
-# Enables and starts the root action helper's socket. Runs on every
-# `postinst configure`, install and upgrade alike: the socket is part of the
+# Enables and starts the sockets of the root helpers. Runs on every
+# `postinst configure`, install and upgrade alike: a socket is part of the
 # agent rather than a service the administrator schedules, and an upgrade
 # from a release without it must turn it on. An administrator opts out with
 # `systemctl mask`, which this leaves alone (enable and start both fail on a
 # masked unit, so it is skipped quietly). `start` is a no-op on an active
 # socket, so an upgrade never drops a connection in flight.
-arcane_uplink_enable_act_socket() {
+arcane_uplink_enable_helper_sockets() {
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-        case "$(systemctl is-enabled "$ACT_SOCKET" 2>/dev/null || true)" in
-            masked*) return 0 ;;
-        esac
-        systemctl enable "$ACT_SOCKET" >/dev/null 2>&1 || true
-        systemctl start "$ACT_SOCKET" || echo "Arcane Uplink: the action helper socket did not start; see 'systemctl status $ACT_SOCKET'" >&2
+        for helper in $HELPERS; do
+            case "$(systemctl is-enabled "$helper.socket" 2>/dev/null || true)" in
+                masked*) continue ;;
+            esac
+            systemctl enable "$helper.socket" >/dev/null 2>&1 || true
+            systemctl start "$helper.socket" || echo "Arcane Uplink: a helper socket did not start; see 'systemctl status $helper.socket'" >&2
+        done
     fi
 }
 
-# Stops and disables the action helper socket and ends helper instances still
+# Stops and disables the helper sockets and ends helper instances still
 # running. Permanent removal only (prerm remove), like
 # arcane_uplink_stop_service.
-arcane_uplink_stop_act_socket() {
+arcane_uplink_stop_helper_sockets() {
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-        systemctl stop "$ACT_SOCKET" >/dev/null 2>&1 || true
-        systemctl stop 'arcane-uplink-act@*.service' >/dev/null 2>&1 || true
-        systemctl disable "$ACT_SOCKET" >/dev/null 2>&1 || true
+        for helper in $HELPERS; do
+            systemctl stop "$helper.socket" >/dev/null 2>&1 || true
+            systemctl stop "$helper@*.service" >/dev/null 2>&1 || true
+            systemctl disable "$helper.socket" >/dev/null 2>&1 || true
+        done
     fi
 }
 

@@ -42,6 +42,10 @@ install -Dm644 "$script_dir/arcane-uplink-act.socket" \
     /etc/systemd/system/arcane-uplink-act.socket
 install -Dm644 "$script_dir/arcane-uplink-act@.service" \
     "/etc/systemd/system/arcane-uplink-act@.service"
+install -Dm644 "$script_dir/arcane-uplink-smart.socket" \
+    /etc/systemd/system/arcane-uplink-smart.socket
+install -Dm644 "$script_dir/arcane-uplink-smart@.service" \
+    "/etc/systemd/system/arcane-uplink-smart@.service"
 install -Dm644 "$script_dir/sysusers.d/arcane-uplink.conf" \
     /usr/lib/sysusers.d/arcane-uplink.conf
 install -Dm644 "$script_dir/tmpfiles.d/arcane-uplink.conf" \
@@ -64,6 +68,8 @@ if [ "$prefix" != "/usr" ]; then
         /etc/systemd/system/arcane-uplink-agent.service
     sed -i "s#^ExecStart=.*#ExecStart=$prefix/bin/uplink-agent act-helper#" \
         "/etc/systemd/system/arcane-uplink-act@.service"
+    sed -i "s#^ExecStart=.*#ExecStart=$prefix/bin/uplink-agent smart-helper#" \
+        "/etc/systemd/system/arcane-uplink-smart@.service"
 fi
 
 if command -v systemd-sysusers >/dev/null 2>&1; then
@@ -87,13 +93,15 @@ systemctl daemon-reload
 if [ "$upgrade" -eq 0 ]; then
     systemctl enable "$unit"
 fi
-# The root action helper's socket (privileged entity actions); only the
-# agent account can connect to it. A masked socket is the administrator's
-# choice and must not end the script.
-case "$(systemctl is-enabled arcane-uplink-act.socket 2>/dev/null || true)" in
-    masked*) ;;
-    *) systemctl enable --now arcane-uplink-act.socket ;;
-esac
+# The sockets of the root helpers (privileged entity actions, disk health);
+# only the agent account can connect to them. A masked socket is the
+# administrator's choice and must not end the script.
+for socket in arcane-uplink-act.socket arcane-uplink-smart.socket; do
+    case "$(systemctl is-enabled "$socket" 2>/dev/null || true)" in
+        masked*) ;;
+        *) systemctl enable --now "$socket" ;;
+    esac
+done
 
 if [ "$upgrade" -eq 1 ]; then
     version="$("$prefix/bin/uplink-agent" version)"
@@ -126,4 +134,6 @@ echo ""
 echo "Then start the agent:"
 echo ""
 echo "    sudo systemctl start arcane-uplink-agent.service"
+echo ""
+echo "Disk health needs smartctl from the package smartmontools."
 echo ""

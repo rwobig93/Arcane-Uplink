@@ -40,6 +40,10 @@ install -m644 crates/uplink-agent/dist/linux/arcane-uplink-act.socket \
     "$stage_dir/arcane-uplink-act.socket"
 install -m644 "crates/uplink-agent/dist/linux/arcane-uplink-act@.service" \
     "$stage_dir/arcane-uplink-act@.service"
+install -m644 crates/uplink-agent/dist/linux/arcane-uplink-smart.socket \
+    "$stage_dir/arcane-uplink-smart.socket"
+install -m644 "crates/uplink-agent/dist/linux/arcane-uplink-smart@.service" \
+    "$stage_dir/arcane-uplink-smart@.service"
 install -m644 crates/uplink-agent/dist/linux/dev.arcaneuplink.policy \
     "$stage_dir/dev.arcaneuplink.policy"
 install -m644 crates/uplink-agent/dist/linux/50-arcane-uplink.rules \
