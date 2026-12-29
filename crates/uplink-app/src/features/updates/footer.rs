@@ -12,12 +12,14 @@ use crate::theme::ButtonKind;
 
 /// What the footer shows. Nothing is shown while the latest release is unknown, equal or older:
 /// the agent's own `update_available` is the only comparison, so "up to date" is never guessed.
+/// A running installer always shows; `Overdue` is one that takes longer than usual.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FooterState {
     Hidden,
     Available { version: String },
     Downloading { version: String },
     Installing { version: String },
+    Overdue { version: String },
     Failed { version: String, advice: String },
 }
 
@@ -26,20 +28,23 @@ impl FooterState {
         let Some(status) = status else {
             return Self::Hidden;
         };
-        let Some(latest) = status.latest.as_ref().filter(|l| l.update_available) else {
-            return Self::Hidden;
-        };
-        match &status.install {
-            InstallState::Idle => Self::Available {
+        let latest = status.latest.as_ref().filter(|l| l.update_available);
+        match (&status.install, latest) {
+            // Known without a check: the service may have restarted meanwhile.
+            (InstallState::Installing { version }, _) if status.install_overdue => Self::Overdue {
+                version: version.clone(),
+            },
+            (InstallState::Installing { version }, _) => Self::Installing {
+                version: version.clone(),
+            },
+            (_, None) => Self::Hidden,
+            (InstallState::Idle, Some(latest)) => Self::Available {
                 version: latest.version.clone(),
             },
-            InstallState::Downloading { version } => Self::Downloading {
+            (InstallState::Downloading { version }, Some(_)) => Self::Downloading {
                 version: version.clone(),
             },
-            InstallState::Installing { version } => Self::Installing {
-                version: version.clone(),
-            },
-            InstallState::Failed { version, reason } => Self::Failed {
+            (InstallState::Failed { version, reason }, Some(_)) => Self::Failed {
                 version: version.clone(),
                 advice: failure_advice(status.install_failure, reason),
             },
@@ -53,10 +58,25 @@ impl FooterState {
             Self::Available { version } => Some(format!("Update to v{version}")),
             Self::Downloading { version } => Some(format!("Downloading v{version}...")),
             Self::Installing { version } => Some(format!("Installing v{version}...")),
+            Self::Overdue { version } => Some(format!("Still installing v{version}...")),
             Self::Failed { version, .. } => Some(format!("Update to v{version} failed")),
         }
     }
 }
+
+const OVERDUE_SUMMARY: &str =
+    "This takes longer than usual. Open Settings > Updates to see what to do.";
+
+/// What an overdue install means and what to do; [`STATUS_COMMAND`] follows it.
+pub const OVERDUE_ADVICE: &str =
+    "The update is still being installed, which takes longer than usual. Another package manager \
+     may be at work, such as the system's automatic updates. Let it finish, then this update \
+     continues. The installation is not stopped, because that could damage the installed \
+     packages. To see what it is doing, run this command in a terminal:";
+
+/// Shows the state and the last output of the update helper (Linux, the only
+/// system whose service reports an overdue install).
+pub const STATUS_COMMAND: &str = "systemctl status arcane-uplink-update";
 
 /// What went wrong with an install and what to do next. The agent's `reason` is raw error text
 /// and is already in the service log, so it is never shown.
@@ -174,7 +194,9 @@ pub fn view<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
                 body = body.push(text(error.clone()).size(11).color(p.danger));
             }
         }
-        FooterState::Downloading { .. } | FooterState::Installing { .. } => {
+        FooterState::Downloading { .. }
+        | FooterState::Installing { .. }
+        | FooterState::Overdue { .. } => {
             body = body.push(text(if collapsed { "...".into() } else { label }).size(12));
             if matches!(footer, FooterState::Downloading { .. }) && !collapsed {
                 body = body.push(
@@ -182,6 +204,9 @@ pub fn view<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
                         .girth(4)
                         .style(p.progress(p.accent)),
                 );
+            }
+            if matches!(footer, FooterState::Overdue { .. }) && !collapsed {
+                body = body.push(text(OVERDUE_SUMMARY).size(11).color(p.text_secondary));
             }
         }
         FooterState::Failed { version, advice } => {
@@ -374,6 +399,30 @@ mod tests {
             plain_check_error("unexpected status 500"),
             "The update check did not finish."
         );
+    }
+
+    #[test]
+    fn an_overdue_install_is_still_installing_and_never_failed() {
+        let mut overdue = status(
+            true,
+            InstallState::Installing {
+                version: "1.1.0".into(),
+            },
+        );
+        overdue.install_overdue = true;
+        for latest in [overdue.latest.take(), None] {
+            overdue.latest = latest;
+            let footer = FooterState::from_status(Some(&overdue));
+            assert_eq!(
+                footer.label().as_deref(),
+                Some("Still installing v1.1.0..."),
+                "also before the first check of a restarted service"
+            );
+        }
+        for text in [OVERDUE_ADVICE, OVERDUE_SUMMARY] {
+            assert!(text.contains("longer than usual"), "{text}");
+            assert!(!text.contains("fail"), "{text}");
+        }
     }
 
     #[test]

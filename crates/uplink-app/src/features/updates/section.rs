@@ -81,6 +81,15 @@ pub fn section<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         body = body.push(failure_line(error, p));
     }
     body = body.push(release_block(state, ctx));
+    if matches!(state.footer_state(), FooterState::Overdue { .. }) {
+        body = body.push(
+            column![
+                text(super::footer::OVERDUE_ADVICE).size(12).color(p.text),
+                state.status_command.view(p).map(Message::StatusCommand),
+            ]
+            .spacing(8),
+        );
+    }
     body = body.push(form(state, ctx));
     if let Some(restart) = restart_setting(ctx) {
         body = body.push(restart);
@@ -158,7 +167,9 @@ fn release_block<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let footer = state.footer_state();
     let mut actions = row![].spacing(8);
     match footer {
-        FooterState::Downloading { .. } | FooterState::Installing { .. } => {
+        FooterState::Downloading { .. }
+        | FooterState::Installing { .. }
+        | FooterState::Overdue { .. } => {
             actions = actions.push(
                 text(footer.label().unwrap_or_default())
                     .size(12)

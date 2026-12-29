@@ -41,6 +41,7 @@ Every change inside a protocol version is additive, as the append-only rules in 
 
 - `Request.defaulted`, serde-defaulted and absent when empty. A `Configure` request names the settings fields it left out because they are at their default. An older service ignores the list. Golden frame `configure_request` pins the bytes.
 - `actions` `JobView.deleted_items`, serde-defaulted and absent when unknown. A cancelled delete carries the number of items it had already removed. An older app ignores it, and an app that gets no number from an older service says only that the action was cancelled. Golden frame `cancelled_delete_reply` pins the bytes.
+- `updates` `UpdateStatus.install_overdue`, serde-defaulted and absent when false. It marks an `Installing` state whose installer still runs past the usual time. An older app ignores it and goes on showing the install as running. Golden frame `overdue_install_push` pins the bytes.
 
 ## Settings an older app does not know
 

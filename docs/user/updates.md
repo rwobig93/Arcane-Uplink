@@ -56,6 +56,22 @@ The update to the first version that can do this does not restart the app, becau
 
 The app does not restart itself for an AppImage or the agent tarball, or after going back to an older version. On Windows the installer closes and reopens the app.
 
+### If an install takes long on Linux
+
+After 10 minutes the app shows "Still installing" instead of "Installing", and **Settings > Updates** shows a command to see what the installation is doing:
+
+```bash
+systemctl status arcane-uplink-update
+```
+
+| The output shows | What to do |
+|---|---|
+| A wait for a lock or for another process | Another package manager is at work, such as the system's automatic updates. Let it finish or close it. The update then continues by itself. `apt` waits at most 5 minutes for this and then the update fails, so you can choose **Retry install** |
+| A download that does not move on | Check the internet connection |
+| The same package script for a long time | Save your work and restart the computer. The shutdown gives the installation up to 15 minutes to finish. If `apt` then reports an interrupted installation, run `sudo dpkg --configure -a` |
+
+Arcane Uplink never stops the installation, because that could damage the installed packages. Until it ends you cannot start another install. The app shows the real result when it ends, also if the service restarts meanwhile.
+
 ### If an install fails
 
 The tab shows "Failed" with the reason and offers **Retry install**.

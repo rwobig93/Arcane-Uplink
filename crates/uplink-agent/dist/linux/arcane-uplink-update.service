@@ -52,6 +52,11 @@ UMask=0022
 CacheDirectory=arcane-uplink-update
 CacheDirectoryMode=0755
 Environment=DEBIAN_FRONTEND=noninteractive LC_ALL=C
-# oneshot has no start timeout by default; bound a hung package manager.
-# The agent waits up to 20 min (HELPER_WAIT) for this job.
-TimeoutStartSec=15min
+# No time limit: ending apt/dnf/rpm inside a transaction can leave the package
+# database broken. RuntimeMaxSec= has no effect on a oneshot.
+TimeoutStartSec=infinity
+# A stop, in practice a shutdown, waits for the transaction: SIGCONT does
+# nothing to a running process, where the default SIGTERM ends apt and dpkg at
+# once. The limit lets a computer with a hung package script still shut down.
+KillSignal=SIGCONT
+TimeoutStopSec=15min

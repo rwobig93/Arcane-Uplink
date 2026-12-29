@@ -22,6 +22,7 @@ use uplink_proto::updates::{Event, UpdateSettings, UpdateStatus};
 use self::client::{Failure, StreamMessage, UpdatesClient};
 pub use self::footer::FooterState;
 use crate::format::quiet_hours::{minutes_to_time_input, time_input_to_minutes};
+use crate::kit::command_block::{self, CommandBlock};
 use crate::kit::toast::ToastOptions;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
@@ -47,6 +48,7 @@ pub struct State {
     start_edit: Option<String>,
     end_edit: Option<String>,
     interval_edit: Option<String>,
+    status_command: CommandBlock,
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +71,7 @@ pub enum Message {
     SaveHours,
     Saved(Result<UpdateSettings, Failure>),
     OpenReleasePage(String),
+    StatusCommand(command_block::Message),
     /// The app's own setting, not one of the service's.
     SetRestartAfterUpdate(bool),
 }
@@ -90,6 +93,7 @@ impl State {
             start_edit: None,
             end_edit: None,
             interval_edit: None,
+            status_command: CommandBlock::new(footer::STATUS_COMMAND),
         }
     }
 
@@ -187,6 +191,13 @@ impl State {
                 }
                 Task::none()
             }
+            Message::StatusCommand(message) => match self.status_command.update(message) {
+                Some(copied) => {
+                    ctx.toast(copied.toast());
+                    copied.write()
+                }
+                None => Task::none(),
+            },
             Message::SetRestartAfterUpdate(enabled) => {
                 ctx.update_config(|c| c.restart_after_update = enabled);
                 Task::none()

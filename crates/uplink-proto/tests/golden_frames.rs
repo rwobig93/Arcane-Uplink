@@ -27,10 +27,11 @@ use uplink_proto::handshake::{
 };
 use uplink_proto::network::{self, LiveView};
 use uplink_proto::resources::{self, MemoryBreakdown, ResourceMetric, SeriesDescriptor, SeriesKey};
+use uplink_proto::updates::{self, InstallState, UpdateStatus};
 
 /// The frames the current version's fixtures hold: the six the previous
 /// version's fixtures hold, then frames appended since.
-const FRAMES: [&str; 12] = [
+const FRAMES: [&str; 13] = [
     "client_hello",
     "server_hello",
     "read_request",
@@ -43,6 +44,7 @@ const FRAMES: [&str; 12] = [
     "mail_channel_reply",
     "network_live_push",
     "cancelled_delete_reply",
+    "overdue_install_push",
 ];
 
 fn fixture_dir(version: u16) -> PathBuf {
@@ -187,6 +189,19 @@ fn cancelled_delete() -> JobView {
     }
 }
 
+/// An update whose installer still runs past the usual time.
+fn overdue_install() -> UpdateStatus {
+    UpdateStatus {
+        current: "1.5.0".into(),
+        install: InstallState::Installing {
+            version: "1.6.0".into(),
+        },
+        install_overdue: true,
+        install_supported: true,
+        ..UpdateStatus::default()
+    }
+}
+
 fn reply_body(envelope: &Envelope) -> &[u8] {
     match &envelope.message {
         Message::Response(Response::Ok { body }) => body,
@@ -278,6 +293,13 @@ fn current_frames() -> Vec<Vec<u8>> {
             6,
             Message::Response(Response::Ok {
                 body: encode(&actions::Response::Job(cancelled_delete())),
+            }),
+        )),
+        encode(&Envelope::new(
+            0,
+            Message::Event(EventPush {
+                subscription: SubscriptionId(3),
+                body: encode(&updates::Event::Status(overdue_install())),
             }),
         )),
     ]
@@ -551,6 +573,55 @@ fn cancelled_deletes_cross_to_and_from_a_peer_without_the_count() {
     let resent = encode(&old);
     assert_eq!(FrameCodec::decode::<JobView>(&resent).unwrap(), job);
     assert_eq!(encode(&job), resent, "an absent count stays off the wire");
+}
+
+/// The status as it was before `install_overdue`, standing in for an older app
+/// or service.
+mod before_overdue_field {
+    use serde::{Deserialize, Serialize};
+    use uplink_proto::updates::{InstallFailure, InstallOutcome, InstallState, ReleaseInfo};
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    pub enum Event {
+        Status(UpdateStatus),
+    }
+
+    #[derive(Debug, PartialEq, Default, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct UpdateStatus {
+        pub current: String,
+        pub latest: Option<ReleaseInfo>,
+        pub checked_at_unix_ms: Option<i64>,
+        pub error: Option<String>,
+        pub install: InstallState,
+        pub install_failure: InstallFailure,
+        pub last_install: Option<InstallOutcome>,
+        pub install_supported: bool,
+    }
+}
+
+/// An older app reads an overdue install as one that is running, and a status
+/// from an older service reads as not overdue.
+#[test]
+fn overdue_installs_cross_to_and_from_a_peer_without_the_field() {
+    let push: Envelope =
+        FrameCodec::decode(&fixture(PROTOCOL_VERSION, "overdue_install_push")).unwrap();
+    let Message::Event(push) = push.message else {
+        panic!("expected an event push");
+    };
+    let before_overdue_field::Event::Status(old) = FrameCodec::decode(&push.body).unwrap();
+    let mut status = overdue_install();
+    assert_eq!(old.install, status.install);
+    assert!(old.install_supported);
+
+    status.install_overdue = false;
+    let resent = encode(&old);
+    assert_eq!(FrameCodec::decode::<UpdateStatus>(&resent).unwrap(), status);
+    assert_eq!(
+        encode(&status),
+        resent,
+        "the field stays off the wire at its default"
+    );
 }
 
 /// A breakdown with only some figures (a Linux service before it reads

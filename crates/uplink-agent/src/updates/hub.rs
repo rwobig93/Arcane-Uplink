@@ -1,6 +1,8 @@
 //! [`UpdatesHub`]: owns update settings, the last check result and the
 //! install state machine; publishes [`UpdateStatus`] on a watch channel.
 
+use std::future::Future;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -134,7 +136,8 @@ impl UpdatesHub {
         let settings = settings_repo.load().await;
         let platform_key = deps.installer.manifest_key();
         let now = deps.clock.now_unix_ms();
-        let launches = LaunchLog::load(settings_store.clone(), &deps.current, now).await;
+        let ended = deps.installer.ended().await;
+        let launches = LaunchLog::load(settings_store.clone(), &deps.current, now, ended).await;
         let (install, install_failure) = launches.initial_state();
         let initial = UpdateStatus {
             current: deps.current.to_string(),
@@ -144,7 +147,7 @@ impl UpdatesHub {
             install_supported: platform_key.is_some(),
             ..UpdateStatus::default()
         };
-        Arc::new(Self {
+        let hub = Arc::new(Self {
             settings_repo,
             settings_store,
             settings: RwLock::new(settings),
@@ -158,7 +161,11 @@ impl UpdatesHub {
             last_attempt: Mutex::new(None),
             check_lock: tokio::sync::Mutex::new(()),
             launches,
-        })
+        });
+        if let Some((version, started)) = hub.launches.unfinished() {
+            tokio::spawn(Arc::clone(&hub).resume_install(version, started));
+        }
+        hub
     }
 
     pub fn status(&self) -> UpdateStatus {
@@ -323,6 +330,11 @@ impl UpdatesHub {
             .package
             .clone()
             .ok_or_else(|| bad_request("This release has no installer for this computer. Download it from the release page."))?;
+        // Also covers an installer this process did not start: its package and
+        // request must not be replaced.
+        if self.installer.ended().await.is_none() {
+            return Err(bad_request("An update is already being installed."));
+        }
         let claimed = self.status.send_if_modified(|status| {
             if status.install.in_progress() {
                 false
@@ -380,10 +392,22 @@ impl UpdatesHub {
             },
             Err(failed) => failed,
         };
+        self.report_failure(version.to_string(), failed);
+    }
+
+    /// Follows an installer that an earlier agent process started.
+    async fn resume_install(self: Arc<Self>, version: String, started: UnixMs) {
+        tracing::info!(%version, "the update installer is still running");
+        if let Err(failed) = self.follow(started, self.installer.wait_end()).await {
+            self.report_failure(version, failed);
+        }
+    }
+
+    fn report_failure(&self, version: String, failed: FailedInstall) {
         tracing::warn!(%version, reason = %failed.reason, "update install failed");
         self.status.send_modify(|status| {
             status.install = InstallState::Failed {
-                version: version.to_string(),
+                version,
                 reason: failed.reason,
             };
             status.install_failure = failed.failure;
@@ -434,7 +458,36 @@ impl UpdatesHub {
                 version: version.to_string(),
             }
         });
-        let result = self.installer.install(package).await;
+        let started = self.clock.now_unix_ms();
+        self.follow(started, self.installer.install(package)).await
+    }
+
+    /// Waits for the installer started at `started` to end. Once it is overdue
+    /// the status says so, and the wait goes on: only the end settles it.
+    async fn follow(
+        &self,
+        started: UnixMs,
+        end: impl Future<Output = Result<(), InstallError>> + Send,
+    ) -> Result<(), FailedInstall> {
+        let mut end = pin!(end);
+        let mut result = None;
+        if let Some(limit) = self.installer.overdue_after() {
+            let ran = self.clock.now_unix_ms().saturating_sub(started);
+            let ran = Duration::from_millis(u64::try_from(ran).unwrap_or(0));
+            let left = limit.saturating_sub(ran);
+            result = tokio::time::timeout(left, &mut end).await.ok();
+            if result.is_none() {
+                tracing::warn!("the update installer takes longer than usual; still waiting");
+                self.status
+                    .send_modify(|status| status.install_overdue = true);
+            }
+        }
+        let result = match result {
+            Some(result) => result,
+            None => end.await,
+        };
+        self.status
+            .send_if_modified(|status| std::mem::take(&mut status.install_overdue));
         let failed = match result.map_err(FailedInstall::at(InstallFailure::Installer)) {
             Ok(()) => return Ok(()),
             Err(failed) => failed,
@@ -518,7 +571,7 @@ mod tests {
     use crate::updates::verify::fixtures;
     use serde_json::json;
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicI64;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
     use uplink_collectors::service::MemorySettingsStore;
     use uplink_core::collector::{CollectorHealth, PrivilegeMode};
     use wiremock::matchers::{method, path};
@@ -1125,11 +1178,153 @@ mod tests {
         drop(dir);
     }
 
+    /// An installer that outlives the agent and ends when the test says so.
+    struct OutlivingInstaller {
+        dir: tempfile::TempDir,
+        end: Mutex<Option<Result<(), InstallError>>>,
+        overdue_after: Duration,
+        launches: AtomicUsize,
+    }
+
+    impl OutlivingInstaller {
+        fn running(overdue_after: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                dir: tempfile::tempdir().unwrap(),
+                end: Mutex::new(None),
+                overdue_after,
+                launches: AtomicUsize::new(0),
+            })
+        }
+
+        fn end(&self, result: Result<(), InstallError>) {
+            *self.end.lock() = Some(result);
+        }
+    }
+
+    #[async_trait]
+    impl PlatformInstaller for OutlivingInstaller {
+        fn manifest_key(&self) -> Option<&'static str> {
+            Some(KEY)
+        }
+
+        fn staging_dir(&self) -> Result<PathBuf, InstallError> {
+            Ok(self.dir.path().to_path_buf())
+        }
+
+        async fn install(&self, _package: VerifiedPackage) -> Result<(), InstallError> {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            *self.end.lock() = None;
+            self.wait_end().await
+        }
+
+        async fn ended(&self) -> Option<Result<(), InstallError>> {
+            self.end.lock().clone()
+        }
+
+        fn overdue_after(&self) -> Option<Duration> {
+            Some(self.overdue_after)
+        }
+    }
+
+    async fn reached(hub: &UpdatesHub, reached: impl FnMut(&UpdateStatus) -> bool) -> UpdateStatus {
+        let mut rx = hub.subscribe();
+        let status = tokio::time::timeout(Duration::from_secs(10), rx.wait_for(reached))
+            .await
+            .unwrap()
+            .unwrap()
+            .clone();
+        status
+    }
+
+    fn installing() -> InstallState {
+        InstallState::Installing {
+            version: "9.9.9".into(),
+        }
+    }
+
+    async fn assert_refused_while_running(hub: &Arc<UpdatesHub>) {
+        let err = hub.install("9.9.9").await.unwrap_err();
+        assert!(err.message.contains("already"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn an_installer_past_the_limit_is_still_running_not_failed() {
+        let (server, ..) = installing_hub(fixtures::PACKAGE.to_vec()).await;
+        let installer = OutlivingInstaller::running(Duration::from_millis(50));
+        installer.end(Ok(()));
+        let store: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::default());
+        let hub = hub_running(&server, installer.clone(), store, "9.9.8").await;
+        hub.install("9.9.9").await.unwrap();
+
+        let status = reached(&hub, |s| s.install_overdue).await;
+        assert_eq!(status.install, installing());
+        assert_eq!(status.last_install, None, "the end is not known");
+        assert_refused_while_running(&hub).await;
+        hub.check_now().await;
+        assert_eq!(hub.status().install, installing());
+
+        installer.end(Err(InstallError::Failed("exit-code".into())));
+        let status = failed(&hub).await;
+        assert!(!status.install_overdue);
+        assert_eq!(status.install_failure, InstallFailure::Installer);
+        assert!(!status.last_install.unwrap().succeeded);
+        hub.install("9.9.9").await.unwrap();
+        reached(&hub, |s| s.install_overdue).await;
+        assert_eq!(installer.launches.load(Ordering::SeqCst), 2, "retried");
+    }
+
+    #[tokio::test]
+    async fn a_restarted_agent_follows_the_running_installer_to_its_real_end() {
+        let (server, ..) = installing_hub(fixtures::PACKAGE.to_vec()).await;
+        let old = semver::Version::new(9, 9, 8);
+        for end in [Ok(()), Err(InstallError::Failed("exit-code".into()))] {
+            let store: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::default());
+            let log = LaunchLog::load(store.clone(), &old, 1, Some(Ok(()))).await;
+            log.start(&semver::Version::new(9, 9, 9), &old, 2)
+                .await
+                .unwrap();
+            // The clock of the hub is far past this limit already.
+            let installer = OutlivingInstaller::running(Duration::from_millis(100));
+            let hub = hub_running(&server, installer.clone(), store.clone(), "9.9.8").await;
+            let status = reached(&hub, |s| s.install_overdue).await;
+            assert_eq!(status.install, installing());
+            assert_eq!(status.last_install, None);
+            assert_refused_while_running(&hub).await;
+            assert_eq!(installer.launches.load(Ordering::SeqCst), 0);
+
+            installer.end(end.clone());
+            let status = reached(&hub, |s| !s.install_overdue).await;
+            if end.is_ok() {
+                assert_eq!(status.install, installing(), "until the restart");
+                let updated = hub_running(&server, installer, store, "9.9.9").await;
+                assert!(updated.status().last_install.unwrap().succeeded);
+            } else {
+                let status = failed(&hub).await;
+                assert_eq!(status.install_failure, InstallFailure::Installer);
+                assert!(!status.last_install.unwrap().succeeded);
+            }
+        }
+    }
+
+    /// The new version starts while the installer that brought it still works.
+    #[tokio::test]
+    async fn nothing_is_installed_while_an_unknown_installer_runs() {
+        let (server, ..) = installing_hub(fixtures::PACKAGE.to_vec()).await;
+        let installer = OutlivingInstaller::running(Duration::from_secs(60));
+        let store: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::default());
+        let hub = hub_running(&server, installer.clone(), store, "9.9.8").await;
+        assert_eq!(hub.status().install, InstallState::Idle);
+        assert_refused_while_running(&hub).await;
+        assert_eq!(std::fs::read_dir(installer.dir.path()).unwrap().count(), 0);
+        installer.end(Ok(()));
+        hub.install("9.9.9").await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_newer_release_clears_the_failure_of_the_one_before() {
         let store: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::default());
         let old = semver::Version::new(9, 9, 8);
-        let log = LaunchLog::load(store.clone(), &old, 1).await;
+        let log = LaunchLog::load(store.clone(), &old, 1, Some(Ok(()))).await;
         let target = semver::Version::new(9, 9, 9);
         log.start(&target, &old, 2).await.unwrap();
         for (latest, cleared) in [("9.9.9", false), ("9.9.10", true)] {

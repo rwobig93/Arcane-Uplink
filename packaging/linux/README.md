@@ -356,6 +356,14 @@ only *start*:
   is running by definition when it drives its own update, so this `start` is
   normally an idempotent no-op) and deletes the request, the staged
   package and the copy. Logs: `journalctl -u arcane-uplink-update.service`.
+- No time limit ends a running package transaction
+  (`TimeoutStartSec=infinity`). A stop or a shutdown lets it finish: it sends
+  `SIGCONT`, which does nothing, and kills only after 15 minutes
+  (`TimeoutStopSec=`), so a hung package script cannot block a shutdown forever.
+  To end a hung helper by hand: `sudo systemctl kill arcane-uplink-update`.
+  The agent follows the unit without a deadline, reports it as overdue after
+  10 minutes, refuses another install while it is active and goes on following
+  it after its own restart.
 - Unit hardening trade-offs are documented in
   `arcane-uplink-update.service` itself (no `NoNewPrivileges=` /
   `ProtectSystem=`: a package transaction runs arbitrary maintainer

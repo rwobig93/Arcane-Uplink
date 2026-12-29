@@ -112,6 +112,10 @@ pub struct UpdateStatus {
     /// Why the last check attempt failed; `None` when it succeeded.
     pub error: Option<String>,
     pub install: InstallState,
+    /// `install` is [`InstallState::Installing`] for longer than usual. The
+    /// installer still runs and nothing ends it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub install_overdue: bool,
     /// Why `install` is [`InstallState::Failed`]; [`InstallFailure::Unknown`]
     /// in every other state and from an agent that does not report it.
     pub install_failure: InstallFailure,
@@ -339,6 +343,7 @@ mod tests {
                 version: "0.2.0".into(),
                 reason: "r".into(),
             },
+            install_overdue: false,
             install_failure: InstallFailure::NotAllowed,
             last_install: Some(InstallOutcome {
                 version: "0.2.0".into(),

@@ -159,6 +159,8 @@ The system's glibc is older than Arcane Uplink needs. Use Ubuntu 24.04, Debian 1
 
 If the app says "This system does not let the service install updates", polkit refused to let the service start the update helper. Choose **Open release page** in the sidebar, download the new package and install it yourself. AppImage and tarball installs only notify you about new versions.
 
+If the app shows "Still installing", the installation is running and waits for something. See [If an install takes long on Linux](updates.md#if-an-install-takes-long-on-linux).
+
 ## CPU temperature is missing or constant on Windows
 
 Arcane Uplink reads CPU temperature from the thermal zones your PC firmware reports. Many desktop boards report no zone or a fixed value, so the Resources > Temperatures tab shows no temperature. The firmware or board vendor decides whether a zone is exposed ([Screens](screens.md#resources)).

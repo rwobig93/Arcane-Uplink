@@ -4,12 +4,16 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
 use uplink_proto::updates::InstallFailure;
 
 use super::download::VerifiedPackage;
+
+/// How often [`PlatformInstaller::wait_end`] asks.
+const END_POLL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum InstallError {
@@ -56,6 +60,29 @@ pub trait PlatformInstaller: Send + Sync + 'static {
     /// Installs a package that already passed sha256 + signature checks. May
     /// not return on success (the installer restarts the agent).
     async fn install(&self, package: VerifiedPackage) -> Result<(), InstallError>;
+
+    /// How the installer that was started last ended, also when an earlier
+    /// agent process started it. `None` while it runs or when that cannot be
+    /// told. Default: nothing outlives the agent.
+    async fn ended(&self) -> Option<Result<(), InstallError>> {
+        Some(Ok(()))
+    }
+
+    /// Waits, without a limit, until the started installer has ended.
+    async fn wait_end(&self) -> Result<(), InstallError> {
+        loop {
+            if let Some(end) = self.ended().await {
+                return end;
+            }
+            tokio::time::sleep(END_POLL).await;
+        }
+    }
+
+    /// How long an install may take before it is reported as overdue.
+    /// Default: never.
+    fn overdue_after(&self) -> Option<Duration> {
+        None
+    }
 }
 
 /// Reports updates but never installs.

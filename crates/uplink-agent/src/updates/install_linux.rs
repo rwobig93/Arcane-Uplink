@@ -4,6 +4,9 @@
 //!
 //! Agent side ([`LinuxPackageInstaller`], runs as `arcane-uplink` under
 //! `ProtectSystem=strict`):
+//! - a running unit is never ended and has no deadline: past
+//!   [`OVERDUE_AFTER`] the status only says that it still runs, and an agent
+//!   that restarts meanwhile goes on following it;
 //! - the package format comes from the package DB ([`detect_format`]:
 //!   `dpkg -S` / `rpm -qf` on the agent binary, owner must be exactly the
 //!   `arcane-uplink` package); AppImage / tarball installs and any agent not
@@ -39,7 +42,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -77,8 +80,9 @@ pub const WORK_DIR: &str = "/var/cache/arcane-uplink-update";
 pub const MAX_REQUEST_BYTES: u64 = 16 * 1024;
 /// Longest accepted signature (a minisign `.sig` is ~430 base64 characters).
 pub const MAX_SIGNATURE_CHARS: usize = 4096;
-/// Longest the agent waits for the helper before reporting a failure.
-pub const HELPER_WAIT: Duration = Duration::from_secs(20 * 60);
+/// When a helper that still runs is reported as overdue. Beyond the 5 minutes
+/// apt waits for the package manager lock ([`install_command`]).
+pub const OVERDUE_AFTER: Duration = Duration::from_secs(10 * 60);
 
 const REQUEST_TMP: &str = ".install-request.json.tmp";
 const TOOL_DIRS: &[&str] = &["/usr/bin", "/usr/sbin", "/bin", "/sbin"];
@@ -334,18 +338,44 @@ impl InstallRequest {
 // Agent side
 // ---------------------------------------------------------------------------
 
-/// Starts a unit and waits for its start job to finish.
+/// Where a oneshot unit stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnitState {
+    /// Waiting to start, running or being stopped.
+    Active,
+    /// Not running; the systemd `Result` of its last run (`success` when there
+    /// was none since boot).
+    Ended { result: String },
+}
+
+impl UnitState {
+    /// A unit that waits for its dependencies is `inactive` with a job.
+    fn new(active_state: &str, has_job: bool, result: String) -> Self {
+        if has_job || !matches!(active_state, "inactive" | "failed") {
+            Self::Active
+        } else {
+            Self::Ended { result }
+        }
+    }
+}
+
+/// Starts a unit and tells where it stands.
 #[async_trait]
 pub trait UnitStarter: Send + Sync + 'static {
-    /// `Ok` when the (oneshot) unit ran successfully;
-    /// [`InstallError::NotAllowed`] when the system refused to start it.
-    async fn run_unit(&self, unit: &str) -> Result<(), InstallError>;
+    /// Queues the start and returns; [`InstallError::NotAllowed`] when the
+    /// system refused it.
+    async fn start_unit(&self, unit: &str) -> Result<(), InstallError>;
+
+    async fn unit_state(&self, unit: &str) -> Result<UnitState, InstallError>;
 }
 
 const SYSTEMD_BUS_NAME: &str = "org.freedesktop.systemd1";
 const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
 const SYSTEMD_MANAGER: &str = "org.freedesktop.systemd1.Manager";
-const UNKNOWN_OBJECT: &str = "org.freedesktop.DBus.Error.UnknownObject";
+const SYSTEMD_UNIT: &str = "org.freedesktop.systemd1.Unit";
+const SYSTEMD_SERVICE: &str = "org.freedesktop.systemd1.Service";
+/// Longest wait for one answer about a unit; systemd is silent while it reloads.
+const STATE_TIMEOUT: Duration = Duration::from_secs(10);
 /// What systemd answers when polkit does not allow a call. The second one
 /// means an administrator could allow it interactively, which a service
 /// cannot do.
@@ -370,29 +400,27 @@ fn start_error(unit: &str, name: Option<&str>, detail: &str) -> InstallError {
     }
 }
 
-/// systemd over the system bus (`zbus`, as `polkit.rs`): `StartUnit`, then
-/// polls the job object until it is gone and reads the unit's `Result`.
-pub struct SystemdUnitStarter {
-    pub poll: Duration,
-    pub timeout: Duration,
+/// systemd over the system bus (`zbus`, as `polkit.rs`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemdUnitStarter;
+
+async fn system_bus() -> Result<zbus::Connection, InstallError> {
+    zbus::Connection::system()
+        .await
+        .map_err(|err| failed(format!("system bus unavailable: {err}")))
 }
 
-impl Default for SystemdUnitStarter {
-    fn default() -> Self {
-        Self {
-            poll: Duration::from_secs(2),
-            timeout: HELPER_WAIT,
-        }
-    }
-}
-
-async fn get_property(
+async fn get_property<T>(
     connection: &zbus::Connection,
     path: &str,
     interface: &str,
     name: &str,
-) -> zbus::Result<OwnedVariant> {
-    connection
+) -> zbus::Result<T>
+where
+    T: TryFrom<OwnedVariant>,
+    T::Error: Into<zbus::Error>,
+{
+    let value: OwnedVariant = connection
         .call_method(
             Some(SYSTEMD_BUS_NAME),
             path,
@@ -402,16 +430,47 @@ async fn get_property(
         )
         .await?
         .body()
-        .deserialize::<OwnedVariant>()
+        .deserialize()?;
+    T::try_from(value).map_err(Into::into)
+}
+
+impl SystemdUnitStarter {
+    async fn read_state(unit: &str) -> Result<UnitState, InstallError> {
+        let connection = system_bus().await?;
+        let read = async {
+            // LoadUnit, not GetUnit: an inactive, successful oneshot may already
+            // be garbage-collected (failed units are kept), and a freshly loaded
+            // unit reports `success`.
+            let path: OwnedObjectPath = connection
+                .call_method(
+                    Some(SYSTEMD_BUS_NAME),
+                    SYSTEMD_PATH,
+                    Some(SYSTEMD_MANAGER),
+                    "LoadUnit",
+                    &(unit,),
+                )
+                .await?
+                .body()
+                .deserialize()?;
+            let path = path.as_str();
+            // ActiveState first: a start in between then shows as a job.
+            let active: String =
+                get_property(&connection, path, SYSTEMD_UNIT, "ActiveState").await?;
+            let (job, _): (u32, OwnedObjectPath) =
+                get_property(&connection, path, SYSTEMD_UNIT, "Job").await?;
+            let result: String = get_property(&connection, path, SYSTEMD_SERVICE, "Result").await?;
+            Ok::<_, zbus::Error>(UnitState::new(&active, job != 0, result))
+        };
+        read.await
+            .map_err(|err| failed(format!("reading {unit} failed: {err}")))
+    }
 }
 
 #[async_trait]
 impl UnitStarter for SystemdUnitStarter {
-    async fn run_unit(&self, unit: &str) -> Result<(), InstallError> {
-        let connection = zbus::Connection::system()
-            .await
-            .map_err(|err| failed(format!("system bus unavailable: {err}")))?;
-        let job: OwnedObjectPath = connection
+    async fn start_unit(&self, unit: &str) -> Result<(), InstallError> {
+        system_bus()
+            .await?
             .call_method(
                 Some(SYSTEMD_BUS_NAME),
                 SYSTEMD_PATH,
@@ -420,73 +479,20 @@ impl UnitStarter for SystemdUnitStarter {
                 &(unit, "replace"),
             )
             .await
+            .map(drop)
             .map_err(|err| {
                 let name = match &err {
                     zbus::Error::MethodError(name, _, _) => Some(name.as_str()),
                     _ => None,
                 };
                 start_error(unit, name, &err.to_string())
-            })?
-            .body()
-            .deserialize()
-            .map_err(|err| failed(format!("unexpected StartUnit reply: {err}")))?;
+            })
+    }
 
-        // A oneshot's start job lasts until ExecStart exits.
-        let deadline = Instant::now() + self.timeout;
-        loop {
-            tokio::time::sleep(self.poll).await;
-            match get_property(
-                &connection,
-                job.as_str(),
-                "org.freedesktop.systemd1.Job",
-                "State",
-            )
+    async fn unit_state(&self, unit: &str) -> Result<UnitState, InstallError> {
+        tokio::time::timeout(STATE_TIMEOUT, Self::read_state(unit))
             .await
-            {
-                Ok(_) if Instant::now() < deadline => {}
-                Ok(_) => {
-                    return Err(failed(format!(
-                        "{unit} did not finish within {:?}",
-                        self.timeout
-                    )))
-                }
-                Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == UNKNOWN_OBJECT => {
-                    break
-                }
-                Err(err) => return Err(failed(format!("watching {unit} failed: {err}"))),
-            }
-        }
-        // LoadUnit, not GetUnit: an inactive, successful oneshot may already
-        // be garbage-collected (failed units are kept), and a freshly loaded
-        // unit reports `success`.
-        let unit_path: OwnedObjectPath = connection
-            .call_method(
-                Some(SYSTEMD_BUS_NAME),
-                SYSTEMD_PATH,
-                Some(SYSTEMD_MANAGER),
-                "LoadUnit",
-                &(unit,),
-            )
-            .await
-            .and_then(|reply| reply.body().deserialize())
-            .map_err(|err| failed(format!("reading {unit} failed: {err}")))?;
-        let result = get_property(
-            &connection,
-            unit_path.as_str(),
-            "org.freedesktop.systemd1.Service",
-            "Result",
-        )
-        .await
-        .ok()
-        .and_then(|value| String::try_from(value).ok())
-        .unwrap_or_else(|| "unknown".into());
-        if result == "success" {
-            Ok(())
-        } else {
-            Err(failed(format!(
-                "the update helper failed ({result}); see `journalctl -u {unit}`"
-            )))
-        }
+            .map_err(|_| failed(format!("reading {unit} timed out")))?
     }
 }
 
@@ -520,7 +526,7 @@ pub fn platform_installer() -> Option<Arc<dyn PlatformInstaller>> {
     Some(Arc::new(LinuxPackageInstaller::new(
         format,
         PathBuf::from(STAGING_DIR),
-        Arc::new(SystemdUnitStarter::default()),
+        Arc::new(SystemdUnitStarter),
     )))
 }
 
@@ -609,15 +615,40 @@ impl PlatformInstaller for LinuxPackageInstaller {
             .map_err(failed)?
             .map_err(|err| failed(format!("writing the install request failed: {err}")))?;
         tracing::info!(version = %package.version(), "starting {UPDATE_UNIT}");
-        // On success the package upgrade stops this agent before (or while)
-        // this returns; the helper starts the new version.
-        match self.starter.run_unit(UPDATE_UNIT).await {
-            Ok(()) => Ok(()),
+        let mut end = self.starter.start_unit(UPDATE_UNIT).await;
+        // A start without an answer can still have started the unit.
+        if end.is_ok()
+            || matches!(
+                self.starter.unit_state(UPDATE_UNIT).await,
+                Ok(UnitState::Active)
+            )
+        {
+            // On success the package upgrade stops this agent before (or while)
+            // this returns; the helper starts the new version.
+            end = self.wait_end().await;
+        }
+        if end.is_err() {
+            let _ = std::fs::remove_file(self.staging.join(REQUEST_FILE));
+        }
+        end
+    }
+
+    async fn ended(&self) -> Option<Result<(), InstallError>> {
+        match self.starter.unit_state(UPDATE_UNIT).await {
+            Ok(UnitState::Active) => None,
+            Ok(UnitState::Ended { result }) if result == "success" => Some(Ok(())),
+            Ok(UnitState::Ended { result }) => Some(Err(failed(format!(
+                "the update helper failed ({result}); see `journalctl -u {UPDATE_UNIT}`"
+            )))),
             Err(err) => {
-                let _ = std::fs::remove_file(self.staging.join(REQUEST_FILE));
-                Err(err)
+                tracing::debug!(%err, "the state of {UPDATE_UNIT} is unknown; asking again");
+                None
             }
         }
+    }
+
+    fn overdue_after(&self) -> Option<Duration> {
+        Some(OVERDUE_AFTER)
     }
 }
 
@@ -1912,19 +1943,41 @@ mod tests {
     // --- agent side --------------------------------------------------------
 
     struct FakeStarter {
-        result: Result<(), InstallError>,
+        start: Result<(), InstallError>,
+        /// Answers in order; the last one stays.
+        states: Mutex<Vec<Result<UnitState, InstallError>>>,
+        /// Whether the request was there each time the state was asked for.
+        request_kept: Mutex<Vec<bool>>,
         started: Mutex<Vec<(String, Option<InstallRequest>)>>,
         staging: PathBuf,
     }
 
+    fn unit_ended(result: &str) -> Result<UnitState, InstallError> {
+        Ok(UnitState::Ended {
+            result: result.into(),
+        })
+    }
+
     #[async_trait]
     impl UnitStarter for FakeStarter {
-        async fn run_unit(&self, unit: &str) -> Result<(), InstallError> {
+        async fn start_unit(&self, unit: &str) -> Result<(), InstallError> {
             let request = std::fs::read(self.staging.join(REQUEST_FILE))
                 .ok()
                 .map(|bytes| InstallRequest::parse(&bytes).unwrap());
             self.started.lock().push((unit.to_string(), request));
-            self.result.clone()
+            self.start.clone()
+        }
+
+        async fn unit_state(&self, unit: &str) -> Result<UnitState, InstallError> {
+            assert_eq!(unit, UPDATE_UNIT);
+            let kept = self.staging.join(REQUEST_FILE).exists();
+            self.request_kept.lock().push(kept);
+            let mut states = self.states.lock();
+            if states.len() > 1 {
+                states.remove(0)
+            } else {
+                states[0].clone()
+            }
         }
     }
 
@@ -1956,10 +2009,13 @@ mod tests {
 
     fn installer(
         staging: &Path,
-        result: Result<(), InstallError>,
+        start: Result<(), InstallError>,
+        states: Vec<Result<UnitState, InstallError>>,
     ) -> (LinuxPackageInstaller, Arc<FakeStarter>) {
         let starter = Arc::new(FakeStarter {
-            result,
+            start,
+            states: Mutex::new(states),
+            request_kept: Mutex::new(Vec::new()),
             started: Mutex::new(Vec::new()),
             staging: staging.to_path_buf(),
         });
@@ -1973,7 +2029,7 @@ mod tests {
     async fn the_agent_stages_a_request_the_helper_accepts_and_starts_the_unit() {
         let tmp = tempfile::tempdir().unwrap();
         let staging = tmp.path().join("updates");
-        let (installer, starter) = installer(&staging, Ok(()));
+        let (installer, starter) = installer(&staging, Ok(()), vec![unit_ended("success")]);
         assert_eq!(installer.manifest_key(), Some("linux-x86_64-deb"));
         assert_eq!(installer.staging_dir().unwrap(), staging);
         let mode = std::fs::metadata(&staging).unwrap().mode() & 0o777;
@@ -1998,15 +2054,59 @@ mod tests {
     async fn a_failed_helper_run_is_reported_and_the_request_removed() {
         let tmp = tempfile::tempdir().unwrap();
         let staging = tmp.path().join("updates");
-        for error in [
-            InstallError::Failed("helper failed (exit-code)".into()),
-            InstallError::NotAllowed("starting the helper was refused".into()),
+        let refused = InstallError::NotAllowed("starting the helper was refused".into());
+        for (start, state) in [
+            (Ok(()), unit_ended("exit-code")),
+            (Err(refused.clone()), unit_ended("success")),
+            (Err(refused.clone()), Err(failed("no system bus"))),
         ] {
-            let (installer, _starter) = installer(&staging, Err(error.clone()));
+            let (installer, _starter) = installer(&staging, start.clone(), vec![state]);
             installer.staging_dir().unwrap();
             let (_server, package) = downloaded(&staging).await;
-            assert_eq!(installer.install(package).await, Err(error));
+            let error = installer.install(package).await.unwrap_err();
+            match start {
+                Ok(()) => assert!(error.to_string().contains("(exit-code)"), "{error}"),
+                Err(refused) => assert_eq!(error, refused),
+            }
             assert!(!staging.join(REQUEST_FILE).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_active_helper_is_followed_to_its_end_and_keeps_its_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staging = tmp.path().join("updates");
+        // A start without an answer counts as long as the unit runs.
+        for start in [Ok(()), Err(failed("no reply"))] {
+            let states = vec![
+                Ok(UnitState::Active),
+                Err(failed("systemd is reloading")),
+                Ok(UnitState::Active),
+                unit_ended("exit-code"),
+            ];
+            let (installer, starter) = installer(&staging, start, states);
+            installer.staging_dir().unwrap();
+            let (_server, package) = downloaded(&staging).await;
+            assert_eq!(installer.overdue_after(), Some(OVERDUE_AFTER));
+            tokio::time::pause();
+            let error = installer.install(package).await.unwrap_err();
+            tokio::time::resume();
+            assert!(error.to_string().contains("(exit-code)"), "{error}");
+            assert!(staging.join(DEB).exists(), "only the helper deletes it");
+            assert_eq!(*starter.request_kept.lock(), vec![true; 4]);
+            assert!(!staging.join(REQUEST_FILE).exists());
+        }
+    }
+
+    #[test]
+    fn a_unit_with_a_job_or_a_running_process_is_active() {
+        let state = |active, job| UnitState::new(active, job, "success".into());
+        assert_eq!(state("inactive", true), UnitState::Active, "queued");
+        for active in ["activating", "deactivating", "active", "reloading"] {
+            assert_eq!(state(active, false), UnitState::Active, "{active}");
+        }
+        for ended in ["inactive", "failed"] {
+            assert!(matches!(state(ended, false), UnitState::Ended { .. }));
         }
     }
 
@@ -2026,11 +2126,7 @@ mod tests {
     async fn a_package_for_another_format_is_not_handed_to_the_helper() {
         let tmp = tempfile::tempdir().unwrap();
         let staging = tmp.path().join("updates");
-        let starter = Arc::new(FakeStarter {
-            result: Ok(()),
-            started: Mutex::new(Vec::new()),
-            staging: staging.clone(),
-        });
+        let (_, starter) = installer(&staging, Ok(()), vec![unit_ended("success")]);
         let installer =
             LinuxPackageInstaller::new(PackageFormat::Rpm, staging.clone(), starter.clone());
         installer.staging_dir().unwrap();
@@ -2049,17 +2145,17 @@ mod tests {
         std::fs::create_dir(&real).unwrap();
         let link = tmp.path().join("updates");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        let (shared, _) = installer(&link, Ok(()));
+        let (shared, _) = installer(&link, Ok(()), Vec::new());
         assert!(shared.staging_dir().is_err());
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o750)).unwrap();
-        let (shared, _) = installer(&real, Ok(()));
+        let (shared, _) = installer(&real, Ok(()), Vec::new());
         assert!(shared.staging_dir().is_err());
 
         // A private regular file where the directory should be.
         let file = tmp.path().join("file");
         std::fs::write(&file, b"").unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let (not_dir, _) = installer(&file, Ok(()));
+        let (not_dir, _) = installer(&file, Ok(()), Vec::new());
         assert!(
             matches!(not_dir.staging_dir(), Err(InstallError::Failed(m)) if m.contains("not a directory"))
         );
@@ -2073,7 +2169,7 @@ mod tests {
                 .create(&foreign)
                 .unwrap();
             nix::unistd::chown(&foreign, Some(Uid::from_raw(1)), None).unwrap();
-            let (foreign, _) = installer(&foreign, Ok(()));
+            let (foreign, _) = installer(&foreign, Ok(()), Vec::new());
             assert!(
                 matches!(foreign.staging_dir(), Err(InstallError::Failed(m)) if m.contains("owned by uid 1"))
             );
@@ -2177,6 +2273,32 @@ mod tests {
             !UPDATE_UNIT_FILE.contains("[Install]"),
             "never enabled, only started"
         );
+    }
+
+    /// No limit ends a running package transaction, a stop does not signal it
+    /// and the agent's own restart does not reach it.
+    #[test]
+    fn the_update_unit_never_ends_a_running_transaction() {
+        let values = |key| unit_values(UPDATE_UNIT_FILE, key);
+        assert_eq!(values("TimeoutStartSec"), vec!["infinity"]);
+        assert_eq!(values("KillSignal"), vec!["SIGCONT"]);
+        assert_eq!(values("TimeoutStopSec"), vec!["15min"]);
+        for limit in [
+            "TimeoutSec",
+            "RuntimeMaxSec",
+            "JobTimeoutSec",
+            "JobRunningTimeoutSec",
+            "WatchdogSec",
+            "KillMode",
+            "FinalKillSignal",
+            "Requires",
+            "Requisite",
+            "BindsTo",
+            "PartOf",
+            "Conflicts",
+        ] {
+            assert!(values(limit).is_empty(), "{limit}");
+        }
     }
 
     #[test]
