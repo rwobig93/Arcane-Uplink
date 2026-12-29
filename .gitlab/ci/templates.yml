@@ -23,8 +23,8 @@ variables:
   # docker/ui-build/>. No pipeline builds the image: a human pushes it with
   # scripts/publish-ui-build-image, which rewrites these two values.
   # `python scripts/ci/check-gitlab-ci.py` fails when the tag is stale.
-  UI_BUILD_TAG: "1.97.1-ad2dee3232a7"
-  UI_BUILD_DIGEST: "sha256:d2119834a5aaf0bfd2cc34272959d86d1f6148ac20a1a4f6d00de15bc65260e7"
+  UI_BUILD_TAG: "1.97.1-f97197a65eb7"
+  UI_BUILD_DIGEST: "sha256:2ca21ac0e52e20e9dd6a9f3334e3300645bdb89218100d0c96a22ddd851f203a"
   UI_BUILD_IMAGE: "$CI_REGISTRY_IMAGE/ui-build:$UI_BUILD_TAG@$UI_BUILD_DIGEST"
   # gitleaks v8.30.1 (multi-arch index digest, resolved 2026-12-13; re-pin with
   # `docker buildx imagetools inspect ghcr.io/gitleaks/gitleaks:<tag>`).
