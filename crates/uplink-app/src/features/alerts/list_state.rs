@@ -129,7 +129,9 @@ impl State {
     pub(super) fn detail_model(&self, now: i64) -> Option<DetailModel> {
         let (_, origin) = self.detail?;
         Some(match self.detail_record() {
-            Some(record) => DetailModel::from_record(record, origin, &self.rules, now),
+            Some(record) => {
+                DetailModel::from_record(record, origin, &self.rules, &self.lookups, now)
+            }
             None => DetailModel::unavailable(),
         })
     }

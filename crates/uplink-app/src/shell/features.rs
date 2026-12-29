@@ -251,6 +251,14 @@ impl Features {
                 .installs
                 .dialog(ctx)?
                 .map(|m| wrap(FeatureMessage::Installs(m))),
+            Route::Network => self
+                .network
+                .dialog(ctx)?
+                .map(|m| wrap(FeatureMessage::Network(m))),
+            Route::Alerts => self
+                .alerts
+                .dialog(ctx)?
+                .map(|m| wrap(FeatureMessage::Alerts(m))),
             Route::Reachability => self
                 .reachability
                 .dialog(ctx)?
@@ -267,7 +275,7 @@ impl Features {
                 .settings
                 .dialog(ctx)?
                 .map(|m| wrap(FeatureMessage::Settings(m))),
-            Route::Overview | Route::Network | Route::Alerts | Route::About => return None,
+            Route::Overview | Route::About => return None,
         })
     }
 
@@ -373,9 +381,9 @@ impl Features {
     /// that closes it.
     pub fn open_test_dialog(&mut self, route: Route, ctx: &mut AppCtx) -> FeatureMessage {
         match route {
-            Route::Resources => FeatureMessage::Resources(resources::Message::Storage(
-                self.resources.storage_mut().open_test_dialog(),
-            )),
+            Route::Resources => FeatureMessage::Resources(self.resources.open_test_dialog()),
+            Route::Network => FeatureMessage::Network(self.network.open_test_dialog()),
+            Route::Alerts => FeatureMessage::Alerts(self.alerts.open_test_dialog()),
             Route::Installs => FeatureMessage::Installs(self.installs.open_test_dialog()),
             Route::Reachability => {
                 FeatureMessage::Reachability(self.reachability.open_test_dialog(ctx))
@@ -383,7 +391,7 @@ impl Features {
             Route::Events => FeatureMessage::Events(self.events.open_test_dialog(ctx)),
             Route::Widgets => FeatureMessage::Widgets(self.widgets.open_test_dialog(ctx)),
             Route::Settings => FeatureMessage::Settings(self.settings.open_test_dialog()),
-            Route::Overview | Route::Network | Route::Alerts | Route::About => {
+            Route::Overview | Route::About => {
                 unreachable!("no dialog on this screen")
             }
         }

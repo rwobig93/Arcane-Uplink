@@ -12,6 +12,7 @@ use crate::config::{HomeLocation, UiConfig};
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::coordinate_field::{help_modal, CoordinateInput};
 use crate::kit::focus_button::focus_button;
+use crate::kit::modal;
 use crate::kit::panel::Panel;
 use crate::shell::ctx::AppCtx;
 use crate::theme::{ButtonKind, Palette};
@@ -68,13 +69,11 @@ impl HomeLocationPrompt {
         self.coordinates.close_help();
     }
 
-    /// Layers the coordinate help dialog over the whole page while it is open.
-    pub fn with_help<'a>(&self, page: Element<'a, Message>, p: Palette) -> Element<'a, Message> {
-        if self.coordinates.help_open {
-            help_modal(page, p, Message::HomeCloseHelp)
-        } else {
-            page
-        }
+    /// The coordinate help dialog while it is open.
+    pub fn help_dialog<'a>(&self, p: Palette) -> Option<Element<'a, Message>> {
+        self.coordinates
+            .help_open
+            .then(|| help_modal(modal::blank(), p, Message::HomeCloseHelp))
     }
 
     pub fn submit(&mut self, ctx: &mut AppCtx) {

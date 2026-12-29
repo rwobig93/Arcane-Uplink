@@ -1,11 +1,14 @@
 //! Display helpers for alert rows.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use uplink_proto::alerts::{AlertRecord, AlertState, Rule, Severity};
+use uplink_proto::events::EventKind;
 
 use super::client::BulkOp;
+use super::options::Lookups;
 use super::rule_preview::spoken_duration;
 use crate::kit::badge::Tone;
 use crate::kit::last_updated::{format_absolute, now_ms};
@@ -110,23 +113,6 @@ impl AlertStatus {
 const BUILTIN_RULE_PREFIX: &str = "builtin:";
 const BUILTIN_EVENT_PREFIX: &str = "builtin:events:";
 
-const BUILTIN_TITLES: [(&str, &str); 14] = [
-    ("network_first_seen", "New network connection"),
-    ("network_service_first_seen", "New service connection"),
-    ("network_throughput", "High network throughput"),
-    ("install_added", "Install added"),
-    ("install_updated", "Install updated"),
-    ("install_removed", "Install removed"),
-    ("install_failed", "Install failed"),
-    ("agent_update_available", "Agent update available"),
-    ("agent_version_changed", "Agent version changed"),
-    ("system_file_changed", "System file changed"),
-    ("device_added", "Device added"),
-    ("device_removed", "Device removed"),
-    ("hardware_changed", "Hardware changed"),
-    ("reachability_incident", "Reachability incident"),
-];
-
 /// How an alert's rule is named: a user rule, an agent-defined built-in, or one since deleted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleLabel<'a> {
@@ -160,16 +146,43 @@ fn builtin_title(rule_id: &str) -> String {
     let kind = rule_id
         .strip_prefix(BUILTIN_EVENT_PREFIX)
         .unwrap_or_else(|| rule_id.trim_start_matches(BUILTIN_RULE_PREFIX));
-    let family = kind.split('.').next().unwrap_or(kind);
-    if let Some((_, title)) = BUILTIN_TITLES.iter().find(|(id, _)| *id == family) {
-        return (*title).to_owned();
+    match EventKind::from_id(kind) {
+        EventKind::Other(id) => humanise(&id).unwrap_or_else(|| "Built-in alert".to_owned()),
+        known => crate::copy::event_kind_label(&known),
     }
-    let spaced = kind.replace(['_', '.', ':'], " ");
+}
+
+/// `some_new_key` as "Some new key".
+fn humanise(id: &str) -> Option<String> {
+    let spaced = id.replace(['_', '.', ':'], " ");
     let mut chars = spaced.chars();
     chars
         .next()
         .map(|first| first.to_uppercase().chain(chars).collect())
-        .unwrap_or_else(|| "Built-in alert".to_owned())
+}
+
+/// Stands in for a target whose name is not known; the service words its summaries the same way.
+pub const UNKNOWN_TARGET: &str = "A monitored target";
+
+/// The name of the target an alert concerns, when the loaded targets know it.
+pub fn target_name<'a>(record: &AlertRecord, lookups: &'a Lookups) -> Option<&'a str> {
+    lookups.target_name(record.context.details.get("target")?)
+}
+
+/// The stored summary. One the service wrote without knowing the target's name starts with the
+/// target's id, which is replaced here.
+pub fn alert_summary<'a>(record: &'a AlertRecord, target_name: Option<&str>) -> Cow<'a, str> {
+    let summary = record.context.summary.as_str();
+    let after_id = record
+        .context
+        .details
+        .get("target")
+        .and_then(|id| summary.strip_prefix(id.as_str()))
+        .filter(|rest| rest.starts_with(' '));
+    match after_id {
+        Some(rest) => Cow::Owned(format!("{}{rest}", target_name.unwrap_or(UNKNOWN_TARGET))),
+        None => Cow::Borrowed(summary),
+    }
 }
 
 /// Who acknowledged a record: the account name, else the raw peer id, else a placeholder.
@@ -181,7 +194,7 @@ pub fn acknowledger(record: &AlertRecord) -> &str {
         .unwrap_or("Unknown user")
 }
 
-/// The label for a context detail key; unknown keys are shown as they are.
+/// The label for a context detail key; unknown keys are humanised.
 pub fn detail_label(key: &str) -> String {
     let label = match key {
         "value" => "Value",
@@ -193,12 +206,14 @@ pub fn detail_label(key: &str) -> String {
         "loss_pct" => "Packet loss (%)",
         "threshold_pct" => "Threshold (%)",
         "hop_ttl" => "Hop",
-        "app" => "Application",
+        "app" => "App",
+        "consecutive_failures" => "Failed checks in a row",
+        "details" => "Details",
         "observed_bps" => "Observed rate (bytes/s)",
         "package" => "Package",
         "version" => "Version",
         "source" => "Source",
-        _ => return key.to_owned(),
+        _ => return humanise(key).unwrap_or_default(),
     };
     label.to_owned()
 }
@@ -321,7 +336,11 @@ mod tests {
         );
         assert_eq!(
             label("builtin:events:hardware_changed.gpu").text(),
-            "Hardware changed"
+            "Hardware changed: GPU"
+        );
+        assert_eq!(
+            label("builtin:events:agent_version_changed").text(),
+            "Arcane Uplink updated"
         );
         assert_eq!(
             label("builtin:events:some_new_kind").text(),

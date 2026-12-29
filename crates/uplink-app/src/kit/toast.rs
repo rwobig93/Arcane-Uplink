@@ -8,10 +8,16 @@
 
 use std::time::{Duration, Instant};
 
+use iced::advanced::widget::operation::Focusable;
+use iced::advanced::widget::{tree, Id, Operation, Tree, Widget};
+use iced::advanced::{layout, mouse, renderer, Clipboard, Layout, Shell};
 use iced::futures::stream::{self, Stream};
 use iced::futures::StreamExt;
 use iced::widget::{button, column, container, row, space, text};
-use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Subscription, Theme};
+use iced::{
+    Alignment, Background, Border, Color, Element, Event, Length, Padding, Rectangle, Size,
+    Subscription, Theme,
+};
 
 use super::badge::Tone;
 use super::focus_button::focus_button;
@@ -135,6 +141,8 @@ impl ToastOptions {
 pub enum ToastMessage {
     Dismiss(u64),
     Action(u64),
+    /// The pointer or keyboard focus reached a toast (`true`) or left it.
+    Hold(u64, bool),
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +151,8 @@ struct Entry {
     options: ToastOptions,
     /// Set when the toast leaves the queue and becomes visible; the timer starts here.
     shown_at: Option<Instant>,
+    /// Set while the timer is paused.
+    held_at: Option<Instant>,
     /// 0 hidden, 1 fully shown; drives slide and fade.
     presence: Animated,
     leaving: bool,
@@ -168,6 +178,7 @@ impl ToastHost {
             id,
             options,
             shown_at: None,
+            held_at: None,
             presence: Animated::new(0.0, MotionDuration::Base, Easing::Standard),
             leaving: false,
         });
@@ -204,6 +215,20 @@ impl ToastHost {
                 }
                 self.dismiss(id, clock);
             }
+            ToastMessage::Hold(id, held) => self.hold(id, held, clock.now()),
+        }
+    }
+
+    /// Pauses the timer of a toast, or lets it run on for the time it had left.
+    fn hold(&mut self, id: u64, held: bool, now: Instant) {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else {
+            return;
+        };
+        if held {
+            entry.held_at.get_or_insert(now);
+        } else if let Some(since) = entry.held_at.take() {
+            let paused = now.saturating_duration_since(since);
+            entry.shown_at = entry.shown_at.map(|at| at + paused);
         }
     }
 
@@ -220,7 +245,7 @@ impl ToastHost {
                 (Some(at), Some(duration)) => now.saturating_duration_since(at) >= duration,
                 _ => false,
             };
-            if expired && !entry.leaving {
+            if expired && !entry.leaving && entry.held_at.is_none() {
                 entry.leaving = true;
                 entry.presence.set(0.0, clock);
             }
@@ -270,7 +295,7 @@ impl ToastHost {
     fn next_deadline(&self) -> Option<Instant> {
         self.entries
             .iter()
-            .filter(|e| !e.leaving)
+            .filter(|e| !e.leaving && e.held_at.is_none())
             .filter_map(|e| Some(e.shown_at? + e.options.duration?))
             .min()
     }
@@ -442,17 +467,162 @@ fn toast_view(entry: &Entry, p: Palette, t: f32) -> Element<'_, ToastMessage> {
         snap: false,
     });
 
-    container(card)
+    let card = container(card)
         .width(Length::Fill)
         .max_width(CARD_MAX_WIDTH)
         .height(Length::Shrink)
-        .padding(Padding::default().left((1.0 - t) * SLIDE))
-        .into()
+        .padding(Padding::default().left((1.0 - t) * SLIDE));
+    match &entry.options.action {
+        // An offered action must not run out while somebody is on the way to it.
+        Some(_) => Element::new(Reach {
+            id: entry.id,
+            content: card.into(),
+        }),
+        None => card.into(),
+    }
+}
+
+/// Publishes [`ToastMessage::Hold`] when the pointer or keyboard focus reaches or leaves
+/// `content`.
+struct Reach<'a> {
+    id: u64,
+    content: Element<'a, ToastMessage>,
+}
+
+#[derive(Default)]
+struct AnyFocused(bool);
+
+impl Operation for AnyFocused {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    fn focusable(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+        self.0 |= state.is_focused();
+    }
+}
+
+impl Widget<ToastMessage, Theme, iced::Renderer> for Reach<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<(u64, bool)>()
+    }
+
+    fn state(&self) -> tree::State {
+        // The toast that was last reported; a slot passes to the next toast when one leaves.
+        tree::State::new((self.id, false))
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, ToastMessage>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        let mut focused = AnyFocused::default();
+        self.operate(tree, layout, renderer, &mut focused);
+        let now = (self.id, cursor.is_over(layout.bounds()) || focused.0);
+        let reported = tree.state.downcast_mut::<(u64, bool)>();
+        if *reported != now {
+            if now.1 || reported.0 == now.0 {
+                shell.publish(ToastMessage::Hold(now.0, now.1));
+            }
+            *reported = now;
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kit::test_screen::Screen;
 
     fn clock(t0: Instant, ms: u64, reduced: bool) -> MotionClock {
         MotionClock::new(t0 + Duration::from_millis(ms), reduced)
@@ -763,6 +933,47 @@ mod tests {
         host.tick(&clock(t0, 2_001, true));
         assert!(host.is_empty());
         assert_eq!(host.take_action(), None);
+    }
+
+    #[test]
+    fn a_held_toast_keeps_the_time_it_had_left() {
+        let t0 = Instant::now();
+        let mut host = ToastHost::new();
+        let id = host.push(action_options(), &clock(t0, 0, true));
+        host.update(ToastMessage::Hold(id, true), &clock(t0, 8_000, true));
+        assert_eq!(host.next_deadline(), None);
+        host.tick(&clock(t0, 60_000, true));
+        assert_eq!(host.visible_ids(), vec![0]);
+        host.update(ToastMessage::Hold(id, false), &clock(t0, 60_000, true));
+        assert_eq!(host.next_deadline(), Some(t0 + Duration::from_secs(62)));
+    }
+
+    #[test]
+    fn hovering_or_focusing_an_action_toast_holds_it() {
+        let mut host = ToastHost::new();
+        let id = host.push(action_options(), &clock(Instant::now(), 0, true));
+        let p = Palette::default();
+        let shown = clock(Instant::now(), 1, true);
+        let view = || host.view(p, &shown, 0.0);
+        let redraw = || Event::Window(iced::window::Event::RedrawRequested(Instant::now()));
+        let mut screen = Screen::new(800.0, 600.0);
+
+        assert!(screen.send(view(), redraw()).1.is_empty());
+        screen.cursor = mouse::Cursor::Available(iced::Point::new(400.0, 30.0));
+        assert_eq!(
+            screen.send(view(), redraw()).1,
+            [ToastMessage::Hold(id, true)]
+        );
+        screen.cursor = mouse::Cursor::Unavailable;
+        assert_eq!(
+            screen.send(view(), redraw()).1,
+            [ToastMessage::Hold(id, false)]
+        );
+        screen.tab(view(), false);
+        assert_eq!(
+            screen.send(view(), redraw()).1,
+            [ToastMessage::Hold(id, true)]
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use iced::border::Radius;
 use iced::widget::{
     button, container, pick_list, progress_bar, scrollable, slider, text_input, toggler,
 };
@@ -357,6 +358,12 @@ impl Palette {
     pub fn scrim(self) -> impl Fn(&Theme) -> container::Style {
         move |_| container::Style {
             background: Some(Background::Color(with_alpha(self.base, 0.78))),
+            border: Border {
+                radius: Radius::default()
+                    .bottom_left(self.scrim_radius)
+                    .bottom_right(self.scrim_radius),
+                ..Border::default()
+            },
             ..Default::default()
         }
     }

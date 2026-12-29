@@ -396,6 +396,16 @@ impl State {
         .into()
     }
 
+    /// The "How to enable" dialog of the Temperatures tab.
+    pub fn dialog<'a>(&'a self, p: Palette) -> Option<Element<'a, Message>> {
+        self.how_to_enable.dialog(Message::HowTo, p)
+    }
+
+    #[cfg(test)]
+    pub fn open_test_dialog(&mut self) -> Message {
+        Message::HowTo(self.how_to_enable.open_test_dialog())
+    }
+
     pub fn temperatures<'a>(&'a self, p: Palette) -> Element<'a, Message> {
         match self.snapshot() {
             Some(snapshot) => {
@@ -414,7 +424,7 @@ impl State {
                     }),
                     p,
                 );
-                self.how_to_enable.view(panels, Message::HowTo, p)
+                panels
             }
             None => self.feed_empty_state("Loading sensor data...", "Sensor data unavailable", p),
         }

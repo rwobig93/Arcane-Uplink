@@ -1,10 +1,13 @@
 //! Rendering of the main window, widget windows and popups.
 
 use iced::widget::{column, container, row, space, stack};
+use iced::Size;
 
 use super::*;
 use crate::kit::focus_button::inert_when;
+use crate::kit::modal;
 use crate::kit::visibility_gate::VisibilityGate;
+use crate::theme::Palette;
 
 impl App {
     pub(super) fn view(&self, id: window::Id) -> Element<'_, Message> {
@@ -92,17 +95,27 @@ impl App {
                 ctx.degraded.guidance_kind(),
                 Message::GuidanceBlock,
                 Message::Guidance(false),
-                p,
+                Palette {
+                    scrim_radius: radius,
+                    ..p
+                },
             )
         } else {
             layered.into()
         };
         let framed = chrome::wrap_main_view(layered, &ctx, radius);
+        // Dialogs start under the themed title bar, so the window can still be moved, minimised
+        // and closed with the mouse, and end in its rounded bottom corners.
+        let inset = chrome::title_bar_inset(ctx.config);
+        ctx.palette.scrim_radius = radius;
+        ctx.window_size = ctx
+            .window_size
+            .map(|size| Size::new(size.width, size.height - inset));
         // Outermost layer so toasts stay readable over modal backdrops.
         let toasts = self
             .ctx
             .toasts
-            .view(p, &self.ctx.clock, chrome::title_bar_inset(ctx.config))
+            .view(p, &self.ctx.clock, inset)
             .map(Message::Toast);
         let dialog = match self.entity_flow.view(&ctx) {
             Some(dialog) => Some(dialog.map(Message::EntityFlow)),
@@ -112,8 +125,10 @@ impl App {
         // scroll offsets, only while its place in the tree does not change. A void layer would be
         // dropped by `stack!`, so the empty one fills the window.
         let framed = inert_when(dialog.is_some(), framed);
-        let dialog =
-            dialog.unwrap_or_else(|| space().width(Length::Fill).height(Length::Fill).into());
+        let dialog = container(dialog.unwrap_or_else(modal::blank))
+            .padding(Padding::ZERO.top(inset))
+            .width(Length::Fill)
+            .height(Length::Fill);
         stack![framed, dialog, toasts].into()
     }
 }

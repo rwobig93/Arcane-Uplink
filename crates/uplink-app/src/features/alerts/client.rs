@@ -21,7 +21,6 @@ pub use crate::client::Failure;
 use crate::client::PillarClient;
 use uplink_core::time::now_unix_ms;
 
-const HISTORY_LOOKBACK_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 const HISTORY_LIMIT: u32 = 200;
 /// Alerts shown per page.
 pub const PAGE_SIZE: u32 = 25;
@@ -168,10 +167,7 @@ where
 pub type StreamMessage = crate::client::StreamMessage<Event>;
 
 fn history_query(now_ms: i64) -> EventQuery {
-    EventQuery::new(
-        TimeRange::new(now_ms - HISTORY_LOOKBACK_MS, now_ms),
-        HISTORY_LIMIT,
-    )
+    EventQuery::new(lookback_range(now_ms), HISTORY_LIMIT)
 }
 
 fn page_request(now_ms: i64, filter: AlertFilter, offset: u32, limit: u32) -> AlertPageRequest {
@@ -183,9 +179,10 @@ fn page_request(now_ms: i64, filter: AlertFilter, offset: u32, limit: u32) -> Al
     }
 }
 
-/// The range paged reads and filter-based bulk runs cover.
+/// The range reads and filter-based bulk runs cover: everything the service holds. Its retention
+/// setting decides how far back that goes, and it keeps active alerts beyond it.
 fn lookback_range(now_ms: i64) -> TimeRange {
-    TimeRange::new(now_ms - HISTORY_LOOKBACK_MS, now_ms)
+    TimeRange::new(0, now_ms)
 }
 
 #[derive(Debug, Clone)]
@@ -377,6 +374,7 @@ mod tests {
     }
 
     const RANGE: TimeRange = TimeRange::new(10, 20);
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
     /// Runs `target` against a fake agent that refuses the ids in `refuse` the way the real one
     /// does, and fails any request that carries `unreachable`.
@@ -563,24 +561,26 @@ mod tests {
     }
 
     #[test]
-    fn a_page_request_carries_filter_offset_limit_and_the_lookback_range() {
+    fn a_page_request_carries_filter_offset_limit_and_everything_the_service_keeps() {
         let filter = AlertFilter {
             state: Some(AlertState::Firing),
             unacknowledged_only: true,
             text: Some("cpu".into()),
         };
-        let request = page_request(HISTORY_LOOKBACK_MS * 2, filter.clone(), 50, PAGE_SIZE);
+        let now = 400 * DAY_MS;
+        let request = page_request(now, filter.clone(), 50, PAGE_SIZE);
         assert_eq!(request.filter, filter);
         assert_eq!((request.offset, request.limit), (50, 25));
-        assert_eq!(request.range.start_unix_ms, HISTORY_LOOKBACK_MS);
-        assert_eq!(request.range.end_unix_ms, HISTORY_LOOKBACK_MS * 2);
+        // The longest retention setting is a year; no window of the app's own cuts it short.
+        assert_eq!(request.range.start_unix_ms, 0);
+        assert_eq!(request.range.end_unix_ms, now);
     }
 
     #[test]
-    fn history_reads_cover_ninety_days_up_to_now() {
-        let query = history_query(HISTORY_LOOKBACK_MS * 2);
-        assert_eq!(query.range.start_unix_ms, HISTORY_LOOKBACK_MS);
-        assert_eq!(query.range.end_unix_ms, HISTORY_LOOKBACK_MS * 2);
+    fn history_reads_cover_everything_up_to_now() {
+        let query = history_query(400 * DAY_MS);
+        assert_eq!(query.range.start_unix_ms, 0);
+        assert_eq!(query.range.end_unix_ms, 400 * DAY_MS);
         assert_eq!(query.limit, 200);
     }
 }

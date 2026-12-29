@@ -9,7 +9,7 @@ use uplink_proto::reachability::ReachabilityEventKind;
 
 use super::client::Failure;
 use super::format::new_id;
-use super::options::{Lookups, PickOption};
+use super::options::{series_label, Lookups, PickOption};
 use super::rule_kinds::{
     default_exclusion_pattern, default_rule_kind, ms_from_seconds_text, seconds_from_ms, toggle,
     RuleKindTag, INSTALL_EXCLUSION_FIELDS, NETWORK_EXCLUSION_FIELDS,
@@ -70,9 +70,10 @@ impl fmt::Debug for RuleEditor {
 }
 
 /// Options for a scope picker: "any", every known entry, and the current value when the agent
-/// does not list it, so a stored selection still displays.
+/// does not list it, shown as `unlisted_label` since the value is an id.
 fn scope_picker(
     any_label: &str,
+    unlisted_label: &str,
     known: Option<&Vec<PickOption>>,
     current: Option<&str>,
 ) -> ComboboxState<PickOption> {
@@ -84,7 +85,7 @@ fn scope_picker(
         Some(id) => match options.iter().find(|option| option.value == id) {
             Some(found) => found.clone(),
             None => {
-                let unknown = PickOption::new(id, id);
+                let unknown = PickOption::new(id, unlisted_label);
                 options.push(unknown.clone());
                 unknown
             }
@@ -202,7 +203,8 @@ impl RuleEditor {
                 .find(|option| option.value == current)
                 .cloned()
                 .unwrap_or_else(|| {
-                    let unknown = PickOption::new(current, current);
+                    let label = series_label(current).unwrap_or_else(|| current.to_owned());
+                    let unknown = PickOption::new(current, label);
                     options.push(unknown.clone());
                     unknown
                 })
@@ -242,9 +244,18 @@ impl RuleEditor {
             } => app_identity_id.clone(),
             _ => None,
         };
-        self.target_picker =
-            scope_picker("Any target", lookups.targets.as_ref(), target.as_deref());
-        self.app_picker = scope_picker("Any app", lookups.apps.as_ref(), app.as_deref());
+        self.target_picker = scope_picker(
+            "Any target",
+            "The selected target",
+            lookups.targets.as_ref(),
+            target.as_deref(),
+        );
+        self.app_picker = scope_picker(
+            "Any app",
+            "The selected app",
+            lookups.apps.as_ref(),
+            app.as_deref(),
+        );
     }
 
     /// Validation of the draft, including the typed numbers that did not parse.

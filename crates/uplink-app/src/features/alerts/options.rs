@@ -206,9 +206,10 @@ pub fn series_descriptors_to_options(descriptors: &[SeriesDescriptor]) -> Vec<Pi
     let mut options: Vec<PickOption> = descriptors
         .iter()
         .map(|descriptor| {
-            let name = descriptor.key.series_name();
-            PickOption::new(name.clone(), series_option_label(&descriptor.key))
-                .described(Some(name))
+            PickOption::new(
+                descriptor.key.series_name(),
+                series_option_label(&descriptor.key),
+            )
         })
         .collect();
     sort_by_label(&mut options);
@@ -274,14 +275,13 @@ mod tests {
         assert_eq!(
             options,
             vec![
-                PickOption::new("resources.cpu.total_pct", "CPU total")
-                    .described(Some("resources.cpu.total_pct".into())),
-                PickOption::new("resources.disk.read_bps[sda]", "Disk read (sda)")
-                    .described(Some("resources.disk.read_bps[sda]".into())),
-                PickOption::new("resources.memory.used_bytes", "Memory used")
-                    .described(Some("resources.memory.used_bytes".into())),
+                PickOption::new("resources.cpu.total_pct", "CPU total"),
+                PickOption::new("resources.disk.read_bps[sda]", "Disk read (sda)"),
+                PickOption::new("resources.memory.used_bytes", "Memory used"),
             ]
         );
+        let shown: Vec<String> = options.iter().map(ToString::to_string).collect();
+        assert_eq!(shown, ["CPU total", "Disk read (sda)", "Memory used"]);
     }
 
     #[test]

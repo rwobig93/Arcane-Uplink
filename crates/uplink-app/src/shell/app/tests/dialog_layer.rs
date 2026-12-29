@@ -207,12 +207,16 @@ fn screens() -> Vec<(Route, Option<FeatureMessage>)> {
         let message = FeatureMessage::Settings(settings::Message::Tab(index));
         (Route::Settings, Some(message))
     };
-    let storage = Tab::ALL.iter().position(|t| *t == Tab::Storage).unwrap();
+    let resources = |tab| {
+        let index = Tab::ALL.iter().position(|t| *t == tab).unwrap();
+        let message = FeatureMessage::Resources(resources::Message::Tab(index));
+        (Route::Resources, Some(message))
+    };
     vec![
-        (
-            Route::Resources,
-            Some(FeatureMessage::Resources(resources::Message::Tab(storage))),
-        ),
+        resources(Tab::Storage),
+        resources(Tab::Temperatures),
+        (Route::Network, None),
+        (Route::Alerts, None),
         (Route::Installs, None),
         (Route::Reachability, None),
         (Route::Events, None),
@@ -290,6 +294,70 @@ fn a_screen_dialog_blocks_the_sidebar_and_leaves_the_page_as_it_was() {
         );
     }
     assert!(scrolled_pages >= 5, "{scrolled_pages}");
+}
+
+/// A click on the themed title bar, at `x` in the 1000 wide test window.
+fn click_title_bar(window: &mut Window, x: f32) -> Vec<String> {
+    let at = iced::Point::new(x, 18.0);
+    let (_, mut messages) = window.screen.click(window.app.view(window.app.main), at);
+    let release = iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+        iced::mouse::Button::Left,
+    ));
+    messages.extend(
+        window
+            .screen
+            .send(window.app.view(window.app.main), release)
+            .1,
+    );
+    messages.iter().map(|m| format!("{m:?}")).collect()
+}
+
+#[test]
+fn an_open_dialog_leaves_the_title_bar_usable_by_mouse() {
+    let shell_dialog = [(Route::Events, None)];
+    let cases = screens().into_iter().chain(shell_dialog).enumerate();
+    let shell_case = screens().len();
+    for (index, (route, tab)) in cases {
+        let case = format!("case {index} {route:?}");
+        let mut window = Window::open(route);
+        if let Some(message) = tab {
+            window.update(Message::Feature(Box::new(message)));
+        }
+        if index == shell_case {
+            window.open_shell_dialog();
+        } else {
+            let _ = window.open_screen_dialog();
+        }
+        for (x, expected) in [
+            (300.0, "Chrome(Drag)"),
+            (885.0, "Chrome(Minimize)"),
+            (931.0, "Chrome(ToggleMaximize)"),
+            (977.0, "Chrome(Close)"),
+        ] {
+            assert_eq!(click_title_bar(&mut window, x), [expected], "{case}");
+        }
+        for _ in 0..3 {
+            window.tab(false);
+            let survey = window.survey();
+            let [at] = survey.focused[..] else {
+                panic!("{case}: focus left the dialog: {survey:?}");
+            };
+            assert!(
+                survey.stops[at].y > 36.0,
+                "{case}: the title bar took focus"
+            );
+        }
+    }
+}
+
+#[test]
+fn with_the_system_title_bar_the_dialog_covers_the_whole_window() {
+    let mut window = Window::open(Route::Events);
+    window.app.ctx.ui.title_bar = crate::config::TitleBar::System;
+    window.open_shell_dialog();
+    // The top edge of the window is the backdrop, which cancels.
+    let messages = click_title_bar(&mut window, 40.0);
+    assert!(messages[0].starts_with("EntityFlow(Cancel"), "{messages:?}");
 }
 
 #[test]

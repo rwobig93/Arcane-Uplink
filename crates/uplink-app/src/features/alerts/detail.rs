@@ -5,9 +5,11 @@ use iced::{Alignment, Element};
 use uplink_proto::alerts::{AlertRecord, AlertState, Rule, Severity};
 
 use super::format::{
-    acknowledger, detail_label, detail_value, format_date_time, is_alert_snoozed, severity_label,
-    severity_tone, AlertStatus, RuleLabel, UNKNOWN_VALUE,
+    acknowledger, alert_summary, detail_label, detail_value, format_date_time, is_alert_snoozed,
+    severity_label, severity_tone, target_name, AlertStatus, RuleLabel, UNKNOWN_TARGET,
+    UNKNOWN_VALUE,
 };
+use super::options::Lookups;
 use super::rule_preview::spoken_duration;
 use super::Message;
 use crate::kit::badge::Badge;
@@ -87,8 +89,10 @@ impl DetailModel {
         record: &AlertRecord,
         origin: DetailOrigin,
         rules: &[Rule],
+        lookups: &Lookups,
         now_unix_ms: i64,
     ) -> Self {
+        let target = target_name(record, lookups);
         let rule = rules.iter().find(|rule| rule.id == record.rule_id);
         let firing = record.state == AlertState::Firing;
 
@@ -112,17 +116,9 @@ impl DetailModel {
             fields: timing,
         }];
 
-        let mut rule_fields = vec![
-            Field::new("Rule", RuleLabel::of(record, rules).text()),
-            Field::new("Rule id", record.rule_id.as_str()),
-            Field::new("Alert id", record.id.to_string()),
-        ];
-        if !record.context.dedup_key.is_empty() {
-            rule_fields.push(Field::new("Dedup key", record.context.dedup_key.as_str()));
-        }
         sections.push(Section {
             title: "Rule",
-            fields: rule_fields,
+            fields: vec![Field::new("Rule", RuleLabel::of(record, rules).text())],
         });
 
         if let Some(at) = record.acknowledged_at_unix_ms {
@@ -149,15 +145,24 @@ impl DetailModel {
                 )],
             });
         }
-        if !record.context.details.is_empty() {
+        let details: Vec<Field> = record
+            .context
+            .details
+            .iter()
+            // The service's own references to the event behind a built-in alert.
+            .filter(|(key, _)| !matches!(key.as_str(), "event_id" | "event_kind"))
+            .map(|(key, value)| {
+                let value = match key.as_str() {
+                    "target" => target.unwrap_or(UNKNOWN_TARGET).to_owned(),
+                    _ => detail_value(key, value),
+                };
+                Field::new(detail_label(key), value)
+            })
+            .collect();
+        if !details.is_empty() {
             sections.push(Section {
                 title: "Details",
-                fields: record
-                    .context
-                    .details
-                    .iter()
-                    .map(|(key, value)| Field::new(detail_label(key), detail_value(key, value)))
-                    .collect(),
+                fields: details,
             });
         }
 
@@ -167,7 +172,7 @@ impl DetailModel {
         });
         Self {
             available: true,
-            summary: record.context.summary.clone(),
+            summary: alert_summary(record, target).into_owned(),
             badges: Some((record.severity, AlertStatus::of(record, now_unix_ms))),
             suppressed: record.notifications_suppressed,
             sections,
@@ -348,7 +353,8 @@ mod tests {
     }
 
     fn model(record: &AlertRecord, origin: DetailOrigin, now: i64) -> DetailModel {
-        DetailModel::from_record(record, origin, &[rule("r1", "Gateway")], now)
+        let rules = [rule("r1", "Gateway")];
+        DetailModel::from_record(record, origin, &rules, &Lookups::default(), now)
     }
 
     fn value<'a>(model: &'a DetailModel, label: &str) -> Option<&'a str> {
@@ -371,14 +377,15 @@ mod tests {
         assert_eq!(value(&known, "Rule"), Some("Gateway"));
         assert_eq!(known.edit_rule.as_deref(), Some("r1"));
 
-        let gone = DetailModel::from_record(&alert, DetailOrigin::Active, &[], 5_000);
+        let lookups = Lookups::default();
+        let gone = DetailModel::from_record(&alert, DetailOrigin::Active, &[], &lookups, 5_000);
         assert_eq!(value(&gone, "Rule"), Some("Deleted rule"));
-        assert_eq!(value(&gone, "Rule id"), Some("r1"));
         assert_eq!(gone.edit_rule, None);
 
         let mut builtin = alert.clone();
         builtin.rule_id = "builtin:events:install_failed".into();
-        let builtin = DetailModel::from_record(&builtin, DetailOrigin::Active, &[], 5_000);
+        let builtin =
+            DetailModel::from_record(&builtin, DetailOrigin::Active, &[], &lookups, 5_000);
         assert_eq!(value(&builtin, "Rule"), Some("Install failed"));
     }
 
@@ -400,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn details_are_humanised_with_unknown_keys_shown_raw() {
+    fn details_are_humanised_with_readable_labels_for_unknown_keys() {
         let mut alert = record();
         let details = &mut alert.context.details;
         details.insert("down_for_ms".into(), "125000".into());
@@ -408,9 +415,58 @@ mod tests {
         details.insert("mystery_key".into(), "42".into());
         let m = model(&alert, DetailOrigin::Active, 5_000);
         assert_eq!(value(&m, "Down for"), Some("2 minutes 5 seconds"));
-        assert_eq!(value(&m, "Target"), Some("router"));
-        assert_eq!(value(&m, "mystery_key"), Some("42"));
+        assert_eq!(value(&m, "Target"), Some("A monitored target"));
+        assert_eq!(value(&m, "Mystery key"), Some("42"));
         assert_eq!(value(&m, "down_for_ms"), None);
+    }
+
+    #[test]
+    fn no_internal_id_reaches_the_visible_text_of_an_alert() {
+        let mut alert = record();
+        alert.id = 4242;
+        alert.rule_id = "builtin:events:agent_version_changed".into();
+        alert.context.summary = "target-9f3 did not respond for 3 checks in a row".into();
+        alert.context.dedup_key = "builtin:events:agent_version_changed:777".into();
+        for (key, value) in [
+            ("target", "target-9f3"),
+            ("event_id", "777"),
+            ("event_kind", "agent_version_changed"),
+            ("consecutive_failures", "3"),
+        ] {
+            alert.context.details.insert(key.into(), value.into());
+        }
+        let ids = [
+            "target-9f3",
+            "builtin:",
+            "_",
+            "4242",
+            "777",
+            "agent",
+            "Agent",
+            " id",
+        ];
+        for (lookups, name) in [
+            (Lookups::default(), "A monitored target"),
+            (
+                Lookups {
+                    targets: Some(vec![super::super::options::PickOption::new(
+                        "target-9f3",
+                        "Home router",
+                    )]),
+                    ..Lookups::default()
+                },
+                "Home router",
+            ),
+        ] {
+            let m = DetailModel::from_record(&alert, DetailOrigin::Active, &[], &lookups, 5_000);
+            assert!(m.summary.starts_with(&format!("{name} did not")), "{m:?}");
+            assert_eq!(value(&m, "Target"), Some(name));
+            // The copy text carries every string the dialog shows.
+            let text = m.copy_text();
+            for id in ids {
+                assert!(!text.contains(id), "{id}: {text}");
+            }
+        }
     }
 
     #[test]

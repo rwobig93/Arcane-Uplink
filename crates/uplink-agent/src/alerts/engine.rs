@@ -437,8 +437,8 @@ impl AlertEngine {
     }
 
     /// [`Self::evaluate`] with the display name of the reachability target
-    /// `input` concerns, used in incident summaries; the target id stands in
-    /// when it is `None`.
+    /// `input` concerns, used in incident summaries; "A monitored target"
+    /// stands in when it is `None`.
     pub fn evaluate_named(&self, input: &AlertInput, target_name: Option<&str>) -> Vec<Transition> {
         let rules = Arc::clone(&self.rules.read());
         if let AlertInput::Metric {
@@ -659,7 +659,7 @@ impl AlertEngine {
                 (TransitionKind::Fired, false, "silent")
             }
         };
-        let summary = incident_summary_named(event, target_name.unwrap_or(target_id));
+        let summary = incident_summary_named(event, target_name.unwrap_or(UNKNOWN_TARGET));
 
         Some(Transition {
             rule_id: rule.id.clone(),
@@ -880,6 +880,9 @@ impl AlertEngine {
         })
     }
 }
+
+/// Stands in for a reachability target without a stored name, so no summary shows its id.
+const UNKNOWN_TARGET: &str = "A monitored target";
 
 fn comparison_verb(comparison: Comparison) -> &'static str {
     match comparison {
@@ -1298,7 +1301,11 @@ mod tests {
         let engine = AlertEngine::new(vec![rule]);
         let input = AlertInput::Reachability(event.clone());
         let fired = engine.evaluate(&input);
-        assert_eq!(fired[0].summary, incident_summary_named(&event, "t1"));
+        assert_eq!(
+            fired[0].summary,
+            incident_summary_named(&event, "A monitored target")
+        );
+        assert!(!fired[0].summary.contains("t1"));
         assert!(fired[0].summary.contains("the problem starts at hop 4"));
 
         let named = engine.evaluate_named(&input, Some("Home router"));

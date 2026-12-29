@@ -529,7 +529,17 @@ impl State {
     }
 
     pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
-        self.home.with_help(view::screen(self, ctx), ctx.palette)
+        view::screen(self, ctx)
+    }
+
+    pub fn dialog<'a>(&'a self, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
+        self.home.help_dialog(ctx.palette)
+    }
+
+    #[cfg(test)]
+    pub fn open_test_dialog(&mut self) -> Message {
+        self.home.open_help();
+        Message::HomeCloseHelp
     }
 
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {

@@ -14,6 +14,8 @@ impl State {
             self.reload_rules(),
             Task::perform(self.client.clone().channels(), Message::ChannelsLoaded),
             Task::perform(self.client.clone().quiet_hours(), Message::QuietHoursLoaded),
+            // Names the targets of alerts stored without one.
+            Task::perform(self.client.clone().target_options(), Message::TargetsLoaded),
         ])
     }
 

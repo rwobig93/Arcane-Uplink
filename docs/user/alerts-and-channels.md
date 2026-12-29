@@ -16,7 +16,7 @@ A rule needs at least one channel, so add a channel first.
 
 ## Active and History tabs
 
-The **Active** tab (with the number of active alerts) lists alerts that are firing now and that nobody has acknowledged, snoozed ones included. The **History** tab holds alerts that have been acknowledged or have cleared in the last 90 days. Both show the same columns and share one filter.
+The **Active** tab (with the number of active alerts) lists alerts that are firing now and that nobody has acknowledged, snoozed ones included. The **History** tab holds alerts that have been acknowledged or have cleared, for as long as **Event log kept for** in [Settings](settings.md#data-storage) keeps them (90 days unless you change it). Both show the same columns and share one filter.
 
 Each alert shows its Severity (Info, Warning or Critical), a summary, its Status, when it Started, who acknowledged it and when it is snoozed until. Status is one of:
 
@@ -67,7 +67,7 @@ While a large action runs, a progress line such as "Acknowledging all 2000 match
 Click a row on the Active or History tab to open the **Alert details** dialog. It has these sections:
 
 - **Timing**: when it started and, once cleared, when it cleared. Duration shows how long it lasted, or how long it has been going so far
-- **Rule**: the rule name, the rule id and the alert id. Alerts the app raises itself show a built-in title such as "Install failed" or "Hardware changed". If the rule has since been deleted, the name reads "Deleted rule"
+- **Rule**: the rule name. Alerts the app raises itself show a built-in title such as "Install failed" or "Hardware changed". If the rule has since been deleted, the name reads "Deleted rule"
 - **Acknowledgement**: who acknowledged it and when. It shows the person's name, or "Unknown user" when the name is not known
 - **Snooze**: when the snooze ends, while one is active
 - **Details**: the values recorded with the alert

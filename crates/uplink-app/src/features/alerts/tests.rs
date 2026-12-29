@@ -1006,3 +1006,36 @@ fn a_lagged_subscription_reloads_the_alerts() {
     };
     assert_eq!(state.on_pillar(unrelated).units(), 0);
 }
+
+/// The quoted text of the files that word the alerts screen; comments and tests are left out.
+#[test]
+fn no_wording_in_the_source_names_an_internal_thing() {
+    let sources = [
+        include_str!("detail.rs"),
+        include_str!("field_help.rs"),
+        include_str!("format.rs"),
+        include_str!("view.rs"),
+        include_str!("rule_editor/view.rs"),
+        include_str!("channel_form/view.rs"),
+    ];
+    let banned = [
+        "agent",
+        "Agent ",
+        "pillar",
+        "Rule id",
+        "Alert id",
+        "Dedup",
+        "resources.",
+    ];
+    let quoted = sources.iter().flat_map(|source| {
+        source
+            .lines()
+            .take_while(|line| !line.contains("#[cfg(test)]"))
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(|line| line.split('"').skip(1).step_by(2))
+    });
+    let found: Vec<&str> = quoted
+        .filter(|text| banned.iter().any(|word| text.contains(word)))
+        .collect();
+    assert!(found.is_empty(), "{found:?}");
+}

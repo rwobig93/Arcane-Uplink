@@ -22,7 +22,7 @@ use crate::kit::command_block::{self, CommandBlock};
 use crate::kit::empty_state::EmptyState;
 use crate::kit::focus_button::focus_button;
 use crate::kit::form::action_button;
-use crate::kit::modal::Modal;
+use crate::kit::modal::{self, Modal};
 use crate::kit::panel::Panel;
 use crate::kit::toast::ToastOptions;
 use crate::shell::ctx::AppCtx;
@@ -309,16 +309,13 @@ impl HowToEnable {
         Task::none()
     }
 
-    /// `base` with the dialog over it while it is open.
-    pub fn view<'a, M: Clone + 'a>(
+    /// The dialog while it is open.
+    pub fn dialog<'a, M: Clone + 'a>(
         &'a self,
-        base: Element<'a, M>,
         wrap: fn(HowToMessage) -> M,
         p: Palette,
-    ) -> Element<'a, M> {
-        let Some(steps) = self.steps.as_ref().filter(|_| self.open) else {
-            return base;
-        };
+    ) -> Option<Element<'a, M>> {
+        let steps = self.steps.as_ref().filter(|_| self.open)?;
         let mut body = column![text(steps.prose).size(13).color(p.text_secondary)].spacing(8);
         for (index, block) in self.blocks.iter().enumerate() {
             body = body.push(
@@ -339,10 +336,22 @@ impl HowToEnable {
                 .style(p.button(ButtonKind::Ghost))
                 .on_press(close.clone()),
         ];
-        Modal::new(base, body, close)
-            .title(HOW_TO_TITLE)
-            .footer(footer)
-            .view(p)
+        Some(
+            Modal::new(modal::blank(), body, close)
+                .title(HOW_TO_TITLE)
+                .footer(footer)
+                .view(p),
+        )
+    }
+
+    #[cfg(test)]
+    pub fn open_test_dialog(&mut self) -> HowToMessage {
+        self.steps = Some(ManualSteps {
+            prose: "",
+            commands: Vec::new(),
+        });
+        self.open = true;
+        HowToMessage::Close
     }
 }
 

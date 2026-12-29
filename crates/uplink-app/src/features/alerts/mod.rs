@@ -680,6 +680,16 @@ impl State {
         view::screen(self, ctx)
     }
 
+    pub fn dialog<'a>(&'a self, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
+        view::dialog(self, ctx)
+    }
+
+    #[cfg(test)]
+    pub fn open_test_dialog(&mut self) -> Message {
+        self.channel_form = Some(ChannelForm::blank());
+        Message::CloseChannelForm
+    }
+
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
         let connected = matches!(
             ctx.connection,

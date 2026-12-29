@@ -104,7 +104,7 @@ The licences and source links for the bundled PawnIO files are in `NOTICE.txt` i
 
 ### Running the app as administrator (Windows)
 
-When a change is refused because it needs administrator rights, the error message has a **Run as administrator** button while the message is showing:
+When a change is refused because it needs administrator rights, the error message has a **Run as administrator** button while the message is showing. The message does not time out while you point at it or one of its buttons has the keyboard focus:
 
 1. Choose **Run as administrator**. Windows shows a UAC prompt
 2. Approve it. Arcane Uplink starts again with administrator rights on the same page, and the old window closes

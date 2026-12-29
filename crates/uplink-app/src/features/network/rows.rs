@@ -241,7 +241,8 @@ fn service_label(app: &AppTraffic) -> String {
         .systemd_unit
         .clone()
         .filter(|unit| !unit.is_empty())
-        .unwrap_or_else(|| UNKNOWN.to_owned())
+        // An app that is no service has nothing unknown about it.
+        .unwrap_or_else(|| "-".to_owned())
 }
 
 /// One remote host in the by-host table.
@@ -479,7 +480,7 @@ mod tests {
         );
         assert_eq!(rows[0].up, "2.0 KiB/s");
         assert_eq!(rows[0].total, "2.0 KiB");
-        assert_eq!(rows[0].service, "unknown");
+        assert_eq!(rows[0].service, "-");
     }
 
     #[test]

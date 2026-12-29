@@ -6,7 +6,8 @@ use uplink_proto::alerts::{AlertRecord, ChannelView, Rule};
 
 use super::detail;
 use super::format::{
-    acknowledger, format_date_time, severity_label, severity_tone, AlertStatus, UNKNOWN_VALUE,
+    acknowledger, alert_summary, format_date_time, severity_label, severity_tone, target_name,
+    AlertStatus, UNKNOWN_VALUE,
 };
 use super::options::Lookups;
 use super::rule_kinds::RuleKindTag;
@@ -22,7 +23,7 @@ use crate::kit::checkbox;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::form::{action_button, caption, cell, small_button, warning_text};
 use crate::kit::list::ListRow;
-use crate::kit::modal::{Modal, ModalSize};
+use crate::kit::modal::{self, Modal, ModalSize};
 use crate::kit::pager::{self, group_thousands};
 use crate::kit::scroll::{gutter_padding, ScrollPage};
 use crate::kit::search_field::SearchField;
@@ -63,7 +64,7 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         Availability::Loading => EmptyState::new("Loading alerts...").view(p),
         Availability::Ready => tab_body(state, p, ctx),
     };
-    let page = column![
+    column![
         text("Alerts").size(22).color(p.text),
         Tabs::new(&state.tab_items, &state.tabs, Message::Tab).view(p, ctx.clock),
         body,
@@ -72,68 +73,25 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     .padding(16)
     .width(Length::Fill)
     .height(Length::Fill)
-    .into();
-    modals(state, p, page, ctx.window_size)
+    .into()
 }
 
-fn modals<'a>(
-    state: &'a State,
-    p: Palette,
-    page: Element<'a, Message>,
-    window_size: Option<iced::Size>,
-) -> Element<'a, Message> {
-    let page = match state.detail_model(now_unix_ms()) {
-        Some(model) => detail::view(page, &model, state.busy(), p),
-        None => page,
-    };
-    if let Some(dialog) = state.delete_dialog() {
-        return dialog.over(
-            page,
-            p,
-            window_size,
-            Message::CancelDelete,
-            Message::ConfirmDelete,
-        );
-    }
-    if let Some(draft) = &state.snooze_dialog {
-        return SnoozeDialog::new(
-            page,
-            draft,
-            &state.snooze_presets,
-            state.snooze_count(),
-            SNOOZE_MAX_DAYS,
-            Message::SnoozeDraft,
-            Message::ConfirmSnooze,
-            Message::CancelSnooze,
-        )
-        .view(p);
-    }
-    if let Some(editor) = &state.rule_editor {
-        let title = if editor.is_new() {
-            "Add rule"
-        } else {
-            "Edit rule"
-        };
-        return Modal::new(
-            page,
-            editor.view(p, &state.lookups, &state.channels),
-            Message::CloseRuleEditor,
-        )
-        .title(title)
-        .footer(editor.footer(p))
-        .dismissible(!editor.is_saving())
-        .size(ModalSize::Standard)
-        .window_size(window_size)
-        .view(p);
-    }
-    if let Some(form) = &state.channel_form {
+/// The dialogs the shell draws over the window: the detail dialog, and above it the editors and
+/// confirmations that can be opened from it or from the page.
+pub fn dialog<'a>(state: &'a State, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
+    let p = ctx.palette;
+    let window_size = ctx.window_size;
+    let detail = state
+        .detail_model(now_unix_ms())
+        .map(|model| detail::view(modal::blank(), &model, state.busy(), p));
+    let channel = state.channel_form.as_ref().map(|form| {
         let title = if form.is_new() {
             "Add channel"
         } else {
             "Edit channel"
         };
-        return Modal::new(
-            page,
+        Modal::new(
+            modal::blank(),
             form.view(p, Message::Channel),
             Message::CloseChannelForm,
         )
@@ -142,9 +100,49 @@ fn modals<'a>(
         .dismissible(!form.is_saving())
         .size(ModalSize::Standard)
         .window_size(window_size)
-        .view(p);
-    }
-    page
+        .view(p)
+    });
+    let editor = state.rule_editor.as_ref().map(|editor| {
+        let title = if editor.is_new() {
+            "Add rule"
+        } else {
+            "Edit rule"
+        };
+        Modal::new(
+            modal::blank(),
+            editor.view(p, &state.lookups, &state.channels),
+            Message::CloseRuleEditor,
+        )
+        .title(title)
+        .footer(editor.footer(p))
+        .dismissible(!editor.is_saving())
+        .size(ModalSize::Standard)
+        .window_size(window_size)
+        .view(p)
+    });
+    let snooze = state.snooze_dialog.as_ref().map(|draft| {
+        SnoozeDialog::new(
+            modal::blank(),
+            draft,
+            &state.snooze_presets,
+            state.snooze_count(),
+            SNOOZE_MAX_DAYS,
+            Message::SnoozeDraft,
+            Message::ConfirmSnooze,
+            Message::CancelSnooze,
+        )
+        .view(p)
+    });
+    let delete = state.delete_dialog().map(|dialog| {
+        dialog.over(
+            modal::blank(),
+            p,
+            window_size,
+            Message::CancelDelete,
+            Message::ConfirmDelete,
+        )
+    });
+    modal::layers([detail, channel, editor, snooze, delete])
 }
 
 fn tab_body<'a>(state: &'a State, p: Palette, ctx: &ViewCtx) -> Element<'a, Message> {
@@ -201,7 +199,7 @@ impl AlertList {
     fn empty_title(self) -> &'static str {
         match self {
             Self::Active => "No active alerts",
-            Self::History => "No alerts in the last 90 days",
+            Self::History => "No past alerts",
         }
     }
 
@@ -439,7 +437,9 @@ fn alert_row<'a>(
         ),
         cell(
             Length::FillPortion(3),
-            text(&record.context.summary).size(13).color(p.text),
+            text(alert_summary(record, target_name(record, &state.lookups)))
+                .size(13)
+                .color(p.text),
         ),
         cell(
             Length::Fixed(STATE_WIDTH),
@@ -721,10 +721,7 @@ mod tests {
 
     #[test]
     fn the_empty_texts_differ_per_list() {
-        assert_eq!(
-            AlertList::History.empty_title(),
-            "No alerts in the last 90 days"
-        );
+        assert_eq!(AlertList::History.empty_title(), "No past alerts");
         assert_eq!(AlertList::Active.empty_title(), "No active alerts");
     }
 }

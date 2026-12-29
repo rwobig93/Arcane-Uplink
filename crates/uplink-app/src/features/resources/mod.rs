@@ -220,14 +220,19 @@ impl State {
     pub fn dialog<'a>(&'a self, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
         Some(match self.selected() {
             Tab::Processes => self.processes.dialog(ctx)?.map(Message::Processes),
+            Tab::Temperatures => self.live.dialog(ctx.palette)?.map(Message::Live),
             Tab::Storage => self.storage.dialog(ctx)?.map(Message::Storage),
             _ => return None,
         })
     }
 
+    /// Opens a dialog of the shown tab and returns the message that closes it.
     #[cfg(test)]
-    pub fn storage_mut(&mut self) -> &mut storage::State {
-        &mut self.storage
+    pub fn open_test_dialog(&mut self) -> Message {
+        match self.selected() {
+            Tab::Temperatures => Message::Live(self.live.open_test_dialog()),
+            _ => Message::Storage(self.storage.open_test_dialog()),
+        }
     }
 
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {

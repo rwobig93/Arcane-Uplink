@@ -12,7 +12,9 @@ use super::recent::{
 use super::tiles::Feed;
 use super::{Message, State};
 use crate::copy::{event_kind_label, CriticalityLabels};
-use crate::features::alerts::format::{format_date_time, severity_label, severity_tone};
+use crate::features::alerts::format::{
+    alert_summary, format_date_time, severity_label, severity_tone,
+};
 use crate::features::Route;
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::empty_state::EmptyState;
@@ -153,7 +155,7 @@ fn alert_entry<'a>(
     entry(
         Badge::new(severity_label(alert.severity)).tone(severity_tone(alert.severity)),
         alert.fired_unix_ms,
-        alert.context.summary.clone(),
+        alert_summary(alert, None).into_owned(),
         p,
     )
 }

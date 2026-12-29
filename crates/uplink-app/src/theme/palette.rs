@@ -52,6 +52,10 @@ pub struct Palette {
     /// so controls stay see-through over a scene and opaque where nothing shows through.
     #[serde(skip)]
     pub control_alpha: f32,
+    /// Radius of the window's bottom corners, so a dialog backdrop that reaches them follows the
+    /// shape. Not part of a theme file.
+    #[serde(skip)]
+    pub scrim_radius: f32,
 }
 
 impl Default for Palette {
@@ -76,6 +80,7 @@ impl Default for Palette {
             glow2: c("#ff4fd8"),
             focus_ring: c("#ff4fd8"),
             control_alpha: 1.0,
+            scrim_radius: 0.0,
         }
     }
 }
@@ -113,6 +118,7 @@ impl Palette {
             glow2: m(self.glow2, other.glow2),
             focus_ring: m(self.focus_ring, other.focus_ring),
             control_alpha: self.control_alpha + (other.control_alpha - self.control_alpha) * t,
+            scrim_radius: other.scrim_radius,
         }
     }
 
