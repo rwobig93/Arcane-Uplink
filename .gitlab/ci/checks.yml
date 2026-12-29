@@ -80,3 +80,4 @@ test:windows:
   needs: []
   script:
     - Invoke-CiStep cargo xtask test
+    - Invoke-CiStep powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Pester scripts/ci/tests -EnableExit"

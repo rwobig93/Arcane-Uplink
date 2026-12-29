@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::sync::Notify;
 use uplink_core::entity_policy::{OsFlavor, PathEnv};
 use uplink_proto::actions::{
     ActCommand, ActionCapabilities, ActionErrorCode, ActionFailure, Availability, DeletePaths,
@@ -62,6 +63,8 @@ struct SlowOperation {
     step: Duration,
     calls: AtomicUsize,
     seen_cancel: AtomicBool,
+    /// When set, the operation does not finish before this is notified.
+    release: Option<Arc<Notify>>,
 }
 
 impl SlowOperation {
@@ -71,6 +74,7 @@ impl SlowOperation {
             step,
             calls: AtomicUsize::new(0),
             seen_cancel: AtomicBool::new(false),
+            release: None,
         }
     }
 }
@@ -101,6 +105,9 @@ impl EntityExecutor for SlowOperation {
                 items_done: done + 1,
                 ..JobProgress::default()
             });
+        }
+        if let Some(release) = &self.release {
+            release.notified().await;
         }
         Ok(JobResult::Done)
     }
@@ -328,17 +335,33 @@ async fn a_protected_path_never_reaches_the_operation() {
 
 #[tokio::test]
 async fn an_allowed_request_streams_progress_then_one_result() {
-    let harness = Harness::with_operation(
-        Ok(true),
-        same_subject(),
-        SlowOperation::new(5, Duration::from_millis(5)),
-    );
-    let (end, replies) = exchange(
-        &harness,
-        Harness::agent(),
-        send(request(delete("/home/alice/a"))),
+    // A result that is ready wins over pending progress, so the operation is
+    // held until the agent side has read a progress line.
+    let release = Arc::new(Notify::new());
+    let mut operation = SlowOperation::new(5, Duration::from_millis(5));
+    operation.release = Some(release.clone());
+    let harness = Harness::with_operation(Ok(true), same_subject(), operation);
+    let (helper_in, mut agent_out) = tokio::io::duplex(1 << 20);
+    let (agent_in, helper_out) = tokio::io::duplex(1 << 20);
+    write_line(&mut agent_out, &request(delete("/home/alice/a")))
+        .await
+        .unwrap();
+    let session = harness.session.clone();
+    let served =
+        tokio::spawn(async move { session.serve(Harness::agent(), helper_in, helper_out).await });
+
+    let mut lines = LineReader::new(BufReader::new(agent_in));
+    let first = tokio::time::timeout(
+        Duration::from_secs(10),
+        lines.read_json::<HelperReply>(MAX_REPLY_BYTES),
     )
-    .await;
+    .await
+    .expect("no progress line arrived")
+    .unwrap();
+    assert!(matches!(first, HelperReply::Progress(_)), "{first:?}");
+    release.notify_one();
+
+    let end = served.await.unwrap();
     assert!(matches!(
         end,
         SessionEnd::Answered {
@@ -346,12 +369,11 @@ async fn an_allowed_request_streams_progress_then_one_result() {
             ..
         }
     ));
+    let mut replies = vec![first];
+    while let Ok(reply) = lines.read_json::<HelperReply>(MAX_REPLY_BYTES).await {
+        replies.push(reply);
+    }
     assert_eq!(done(&replies), &Ok(JobResult::Done));
-    let progress = replies
-        .iter()
-        .filter(|reply| matches!(reply, HelperReply::Progress(_)))
-        .count();
-    assert!(progress >= 1, "{replies:?}");
     assert_eq!(
         replies
             .iter()

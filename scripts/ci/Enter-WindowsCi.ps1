@@ -13,8 +13,9 @@
 	     skipping eol=crlf attributes (*.ps1, *.cmd). Fails if any remain -
 	     cargo fmt --check (newline_style Unix) would otherwise
 	     fail on every file.
-	  2. cargo-deny CARGO_DENY_VERSION: downloaded once into
-	     .ci-cache\tools (checksum-verified), prepended to PATH.
+	  2. cargo-deny: the release archive is downloaded once into
+	     .ci-cache\tools, checked against the SHA-256 pinned here and
+	     extracted again in every job, then prepended to PATH.
 	Any failure exits the job with code 1.
 
 .EXAMPLE
@@ -39,7 +40,8 @@ try {
 	New-Item -ItemType Directory -Path $ciCacheDir -Force | Out-Null
 
 	[LineEndings]::Repair()
-	[WindowsJob]::EnsureCargoDeny($ciCacheDir, $(if ($env:CARGO_DENY_VERSION) { $env:CARGO_DENY_VERSION } else { "0.20.2" }))
+	# Version and SHA-256 of its x86_64-pc-windows-msvc.tar.gz change together.
+	[WindowsJob]::EnsureCargoDeny($ciCacheDir, "0.20.2", "975a22143262fd27476d19ee00c7af67978426e40e1dee94eed6bbade1cf87dc")
 	Write-CiLog "windows job session ready" -Level Success
 	$global:LASTEXITCODE = 0
 }
@@ -114,33 +116,28 @@ class LineEndings {
 }
 
 class WindowsJob {
-	static [void] EnsureCargoDeny([string]$CacheDir, [string]$Version) {
+	static [void] EnsureCargoDeny([string]$CacheDir, [string]$Version, [string]$Sha256) {
 		$name = "cargo-deny-$Version-x86_64-pc-windows-msvc"
 		$tools = Join-Path $CacheDir "tools"
 		$dir = Join-Path $tools $name
 		$exe = Join-Path $dir "cargo-deny.exe"
-		if (-not (Test-Path $exe)) {
+		$archive = Join-Path $tools "$name.tar.gz"
+		if (-not (Test-Path $archive)) {
 			New-Item -ItemType Directory -Path $tools -Force | Out-Null
 			[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-			$base = "https://github.com/EmbarkStudios/cargo-deny/releases/download/$Version"
-			$archive = Join-Path $tools "$name.tar.gz"
 			Write-CiLog "downloading cargo-deny $Version"
-			Invoke-WebRequest -Uri "$base/$name.tar.gz" -OutFile $archive -UseBasicParsing
-			$checksumFile = "$archive.sha256"
-			Invoke-WebRequest -Uri "$base/$name.tar.gz.sha256" -OutFile $checksumFile -UseBasicParsing
-			$expected = ((Get-Content -Path $checksumFile -Raw).Trim() -split "\s+")[0]
-			Remove-Item $checksumFile -Force
-			$actual = (Get-FileHash -Path $archive -Algorithm SHA256).Hash
-			if ($actual -ne $expected.ToUpperInvariant()) {
-				Remove-Item $archive -Force
-				throw "cargo-deny archive checksum mismatch: expected $expected, got $actual"
-			}
-			# System32 bsdtar: a GNU tar earlier on PATH (Git usr\bin) reads "C:" as a remote host.
-			Invoke-CiNative (Join-Path $env:SystemRoot "System32\tar.exe") -xzf $archive -C $tools
+			Invoke-WebRequest -Uri "https://github.com/EmbarkStudios/cargo-deny/releases/download/$Version/$name.tar.gz" -OutFile $archive -UseBasicParsing
+		}
+		# The cache outlives the job, so what it holds is checked every time.
+		$actual = (Get-FileHash -Path $archive -Algorithm SHA256).Hash
+		if ($actual -ne $Sha256) {
 			Remove-Item $archive -Force
-			if (-not (Test-Path $exe)) {
-				throw "cargo-deny.exe missing after extracting $name.tar.gz"
-			}
+			throw "cargo-deny archive checksum mismatch: expected $Sha256, got $actual"
+		}
+		# System32 bsdtar: a GNU tar earlier on PATH (Git usr\bin) reads "C:" as a remote host.
+		Invoke-CiNative (Join-Path $env:SystemRoot "System32\tar.exe") -xzf $archive -C $tools
+		if (-not (Test-Path $exe)) {
+			throw "cargo-deny.exe missing after extracting $name.tar.gz"
 		}
 		if (($env:Path -split ";") -notcontains $dir) {
 			$env:Path = "$dir;$env:Path"
