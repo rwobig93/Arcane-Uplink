@@ -83,6 +83,8 @@ pub struct State {
     detail: Option<Detail>,
     /// The pattern dialog of an exclusion, opened from the detail or a row menu.
     exclude: Option<ExcludeDialog>,
+    /// Exports whose save dialog or write has not ended.
+    exports: u32,
     highlights: HashMap<i64, Animated>,
 }
 
@@ -192,6 +194,7 @@ impl State {
             timeline_generation: 0,
             detail: None,
             exclude: None,
+            exports: 0,
             highlights: HashMap::new(),
         }
     }
@@ -424,15 +427,19 @@ impl State {
                 self.on_timeline_loaded(generation, result, ctx);
                 Task::none()
             }
-            Message::Export(format) => Task::perform(
-                save_export(
-                    self.timeline.export_table(),
-                    "events-timeline".to_owned(),
-                    format,
-                ),
-                Message::Exported,
-            ),
+            Message::Export(format) => {
+                self.exports += 1;
+                Task::perform(
+                    save_export(
+                        self.timeline.export_table(),
+                        "events-timeline".to_owned(),
+                        format,
+                    ),
+                    Message::Exported,
+                )
+            }
             Message::Exported(outcome) => {
+                self.exports = self.exports.saturating_sub(1);
                 if let Some(toast) = outcome.toast() {
                     ctx.toast(toast);
                 }
@@ -445,6 +452,14 @@ impl State {
             self.detail.as_ref().map(|open| open.id),
         );
         task
+    }
+
+    /// Whether a restart of the app would lose an open dialog, an export or an unsaved edit.
+    pub fn blocks_restart(&self) -> bool {
+        self.detail.is_some()
+            || self.exclude.is_some()
+            || self.exports > 0
+            || self.types.blocks_restart()
     }
 
     /// Applies a deep link's selection to the tab that is showing: on the Log `search=<text>`

@@ -43,6 +43,11 @@ pub struct State {
 }
 
 impl State {
+    /// A value is being saved or is typed and not saved.
+    pub fn blocks_restart(&self) -> bool {
+        self.save.is_pending() || self.input.is_some()
+    }
+
     pub fn load(&mut self, client: &SettingsClient) -> Task<Message> {
         self.loading = true;
         Task::perform(client.clone().network_settings(), Message::Loaded)

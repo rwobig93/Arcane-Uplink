@@ -356,6 +356,11 @@ pub fn health_label(health: &CollectorHealth) -> String {
 }
 
 impl State {
+    /// The restart confirmation, a service restart or a save in progress.
+    pub fn blocks_restart(&self) -> bool {
+        self.confirm_dialog() || self.restart.is_restarting() || self.save.is_pending()
+    }
+
     /// Tells the shell whether a restart is running so its banner can say so.
     fn sync_restart(&self, ctx: &mut AppCtx) {
         ctx.service_restart_since = self.restart.restarting_since();

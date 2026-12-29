@@ -247,6 +247,18 @@ pub enum Message {
 }
 
 impl State {
+    /// An open dialog or editor, a delete or bulk run, or unsaved quiet hours.
+    pub fn blocks_restart(&self) -> bool {
+        self.rule_editor.is_some()
+            || self.channel_form.is_some()
+            || self.pending_delete.is_some()
+            || self.snooze_dialog.is_some()
+            || self.confirming
+            || self.bulk.is_some()
+            || self.detail.is_some()
+            || self.quiet_form.has_draft()
+    }
+
     pub fn new(ctx: &AppCtx) -> Self {
         Self {
             client: AlertsClient::new(ctx.host.clone()),

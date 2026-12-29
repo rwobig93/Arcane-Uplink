@@ -207,6 +207,16 @@ impl Default for State {
 }
 
 impl State {
+    /// A confirmation, a running save or values not saved.
+    pub fn blocks_restart(&self) -> bool {
+        self.confirming
+            || self.save.is_pending()
+            || self
+                .loaded
+                .as_ref()
+                .is_some_and(|loaded| self.inputs != Inputs::from_settings(&loaded.0, &loaded.1))
+    }
+
     pub fn load(&mut self, client: &SettingsClient) -> Task<Message> {
         self.loading = true;
         let compaction = self.compact.load(client).map(Message::Compact);

@@ -48,7 +48,7 @@ use self::rows::{EndpointRow, HostRow, LiveRow};
 pub(crate) use self::shared_feed::tests::live_view as live_view_fixture;
 pub use self::shared_feed::{LiveSnapshot, SharedLiveFeed};
 pub use self::view::AppChoice;
-use crate::config::{HomeLocation, NetworkRateUnit};
+use crate::config::{HomeLocation, NetworkRateUnit, UiConfig};
 use crate::features::Route;
 use crate::kit::combobox::ComboboxMessage;
 use crate::kit::context_area::ContextTrigger;
@@ -184,6 +184,11 @@ pub enum Message {
 }
 
 impl State {
+    /// The home location prompt holds typed text or its help dialog.
+    pub fn blocks_restart(&self, config: &UiConfig) -> bool {
+        self.home.blocks_restart(config)
+    }
+
     pub fn new(ctx: &AppCtx) -> Self {
         let client = NetworkClient::new(ctx.host.clone());
         Self {

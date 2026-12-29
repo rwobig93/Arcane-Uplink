@@ -119,6 +119,8 @@ pub struct State {
     detail_paths: std::collections::HashMap<String, bool>,
     /// The uninstall dialog chosen from a package menu.
     uninstall: Option<UninstallDialog>,
+    /// Exports whose save dialog or write has not ended.
+    exports: u32,
     /// An install event arrived while the page was off-route; the data is re-read on show.
     data_stale: bool,
     /// An inventory read is in flight.
@@ -215,6 +217,11 @@ pub enum Message {
 }
 
 impl State {
+    /// An open dialog or a running export.
+    pub fn blocks_restart(&self) -> bool {
+        self.detail.is_some() || self.uninstall.is_some() || self.exports > 0
+    }
+
     pub fn new(ctx: &AppCtx) -> Self {
         Self {
             client: InstallsClient::new(ctx.host.clone()),
@@ -239,6 +246,7 @@ impl State {
             detail: None,
             detail_paths: std::collections::HashMap::new(),
             uninstall: None,
+            exports: 0,
             data_stale: false,
             reload_in_flight: false,
             reload_pending: false,
@@ -445,12 +453,14 @@ impl State {
                     ExportTarget::Timeline => self.timeline.export_table(),
                     ExportTarget::Reliability => self.reliability.export_table(),
                 };
+                self.exports += 1;
                 Task::perform(
                     save_export(table, target.base_name().to_owned(), format),
                     Message::Exported,
                 )
             }
             Message::Exported(outcome) => {
+                self.exports = self.exports.saturating_sub(1);
                 if let Some(toast) = outcome.toast() {
                     ctx.toast(toast);
                 }

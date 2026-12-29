@@ -197,6 +197,14 @@ impl fmt::Debug for State {
 }
 
 impl State {
+    /// A question, an action such as a delete, or an uninstall dialog is open.
+    pub fn blocks_restart(&self) -> bool {
+        self.flow.is_open()
+            || self.pending.is_some()
+            || !self.queue.is_empty()
+            || self.uninstall.is_some()
+    }
+
     pub fn new(ctx: &AppCtx) -> Self {
         let env = ScanEnv::current();
         let size_mode = ctx

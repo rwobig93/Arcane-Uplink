@@ -73,6 +73,11 @@ pub struct State {
 }
 
 impl State {
+    /// A save is running.
+    pub fn blocks_restart(&self) -> bool {
+        self.saving
+    }
+
     pub fn new(ctx: &AppCtx) -> Self {
         Self {
             client: EventsClient::new(ctx.host.clone()),

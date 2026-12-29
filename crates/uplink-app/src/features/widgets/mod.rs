@@ -146,6 +146,17 @@ pub struct State {
 }
 
 impl State {
+    /// A removal confirmation or a widget name that is not saved.
+    pub fn blocks_restart(&self) -> bool {
+        self.pending_remove.is_some()
+            || self.name_drafts.iter().any(|(id, draft)| {
+                self.overview
+                    .widgets
+                    .iter()
+                    .any(|w| &w.id == id && w.name.as_deref().unwrap_or_default() != draft)
+            })
+    }
+
     pub fn new(ctx: &AppCtx) -> Self {
         let (replay, frames) = ctx.feed_hub.subscribe();
         let mut feed = FeedState::default();

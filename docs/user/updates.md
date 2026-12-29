@@ -44,6 +44,20 @@ On Linux the helper is started through polkit, which grants the `arcane-uplink` 
 
 When the service starts again after an update, it compares its version with the one it tried to install. **Settings > Updates** then shows "Last update" with the result, and an update that did not install is also recorded in Events. This works for updates started by a version newer than 1.4.0.
 
+### The app after an update on Linux
+
+A deb or rpm upgrade replaces the app while it is still running. When the service that answers is newer than the app, the app restarts itself on the same page, and a window that was closed to the tray stays closed. This also applies to automatic installs and to an upgrade you run yourself, for example with `apt upgrade`.
+
+The restart waits while a dialog, an export, a delete or an unsaved change is open, and follows when that ends. Until then the app shows "Arcane Uplink was updated" with a **Restart now** button. **Restart now** does not wait, so save your changes first.
+
+To restart the app yourself instead, turn off **Restart the app after an update** in **Settings > Updates**. It is on by default. The app tries to restart by itself only once: if that fails, use **Restart now**.
+
+On a system with systemd 249 or older, such as Ubuntu 22.04, an app that was started at sign-in cannot restart itself. It shows the notice without the button: quit the app from the tray and open it again.
+
+The update to the first version that can do this does not restart the app, because the older app is still the one running. Quit it and open it again once.
+
+The app does not restart itself for an AppImage or the agent tarball, or after going back to an older version. On Windows the installer closes and reopens the app.
+
 ### If an install fails
 
 The tab shows "Failed" with the reason and offers **Retry install**.

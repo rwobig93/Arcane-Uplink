@@ -119,6 +119,8 @@ pub struct TypesState {
     sent: Option<EventSettings>,
     revision: u64,
     pub(super) inputs: [String; 2],
+    /// Open folder or file dialogs.
+    browsing: u32,
     pub(super) input_errors: [Option<String>; 2],
     pub(super) thresholds: [ThresholdInput; 3],
     /// The event type filter; the view narrows the rows, the draft is untouched.
@@ -179,6 +181,7 @@ impl TypesState {
             sent: None,
             revision: 0,
             inputs: Default::default(),
+            browsing: 0,
             input_errors: Default::default(),
             thresholds: Default::default(),
             search: String::new(),
@@ -208,6 +211,11 @@ impl TypesState {
                 Task::perform(client.clone().settings(), Message::Loaded)
             }
         }
+    }
+
+    /// Whether edits are unsaved or a folder or file dialog is open.
+    pub(super) fn blocks_restart(&self) -> bool {
+        self.browsing > 0 || self.has_unsaved() || self.inputs.iter().any(|i| !i.is_empty())
     }
 
     fn has_unsaved(&self) -> bool {
@@ -311,13 +319,16 @@ impl TypesState {
             }
             Message::Browse(list, mode) => {
                 if self.editable() {
+                    self.browsing += 1;
                     Task::perform(pick_path(mode), move |path| Message::Picked(list, path))
                 } else {
                     Task::none()
                 }
             }
-            Message::Picked(list, Some(path)) => self.add_path(list, &path),
-            Message::Picked(_, None) => Task::none(),
+            Message::Picked(list, path) => {
+                self.browsing = self.browsing.saturating_sub(1);
+                path.map_or_else(Task::none, |path| self.add_path(list, &path))
+            }
             Message::Threshold(direction, text) => self.edit_threshold(direction, text),
             Message::ThresholdEnabled(direction, enabled) => {
                 self.set_direction_enabled(direction, enabled)

@@ -229,6 +229,21 @@ impl State {
         }
     }
 
+    /// Whether a restart of the app would lose an open dialog, a running save or an unsaved
+    /// edit on any tab.
+    pub fn blocks_restart(&self, ctx: &AppCtx) -> bool {
+        self.appearance.blocks_restart()
+            || self.data.blocks_restart()
+            || self.excluded.blocks_restart()
+            || self.location.blocks_restart(&ctx.ui)
+            || self.lookups.blocks_restart()
+            || self.hardware.blocks_restart()
+            || self.network.blocks_restart()
+            || self.agent.blocks_restart()
+            || self.local_api.blocks_restart()
+            || self.startup.blocks_restart()
+    }
+
     pub fn view<'a>(&'a self, ctx: &ViewCtx, updates: &'a updates::State) -> Element<'a, Message> {
         let p = ctx.palette;
         let tabs = Tabs::new(&self.items, &self.tabs, Message::Tab)

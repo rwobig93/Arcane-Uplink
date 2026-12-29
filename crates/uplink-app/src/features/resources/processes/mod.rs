@@ -120,6 +120,11 @@ impl fmt::Debug for State {
 }
 
 impl State {
+    /// An action on a process is open.
+    pub fn blocks_restart(&self) -> bool {
+        self.flow.is_open()
+    }
+
     pub fn new(ctx: &AppCtx) -> Self {
         let basis = ColumnBasis::default();
         let mut table = TableState::default();

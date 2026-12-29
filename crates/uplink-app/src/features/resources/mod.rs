@@ -106,6 +106,13 @@ pub enum Message {
 }
 
 impl State {
+    /// An open dialog, an action on a process or file, or a sensor repair.
+    pub fn blocks_restart(&self) -> bool {
+        self.processes.blocks_restart()
+            || self.storage.blocks_restart()
+            || self.live.blocks_restart()
+    }
+
     pub fn new(ctx: &AppCtx) -> Self {
         let offered = Tab::offered();
         Self {

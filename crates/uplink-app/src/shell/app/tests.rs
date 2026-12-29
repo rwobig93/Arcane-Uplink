@@ -1044,3 +1044,222 @@ fn a_hidden_main_window_does_not_build_its_page() {
     drop(app.view(main));
     assert_eq!(app.main_page_builds.get(), 2);
 }
+
+mod update_restart {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use uplink_host::tray_settings::TraySettingsStore;
+    use uplink_proto::client::ConnectionStatus;
+    use uplink_proto::updates::UpdateSettings;
+
+    use super::super::update_restart::UpdateRestart;
+    use super::*;
+    use crate::entity::job::tests::delete_target;
+    use crate::entity::{EntityVerb, FlowMessage};
+    use crate::features::{events, reachability, updates};
+    use crate::format::ExportFormat;
+    use crate::kit::export::ExportOutcome;
+
+    thread_local! {
+        static SPAWNED: RefCell<Vec<Vec<String>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn spawned() -> usize {
+        SPAWNED.with(|calls| calls.borrow().len())
+    }
+
+    fn spawn_ok(args: &[String]) -> std::io::Result<RelaunchedChild> {
+        SPAWNED.with(|calls| calls.borrow_mut().push(args.to_vec()));
+        Ok(RelaunchedChild::untracked())
+    }
+
+    fn spawn_failed(args: &[String]) -> std::io::Result<RelaunchedChild> {
+        SPAWNED.with(|calls| calls.borrow_mut().push(args.to_vec()));
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+
+    fn scratch() -> PathBuf {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        std::env::temp_dir().join(format!(
+            "uplink-app-update-restart-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    /// A shell whose file was replaced, with its own tray settings.
+    fn replaced(runtime: &tokio::runtime::Runtime) -> (App, PathBuf) {
+        let mut app = app(runtime);
+        let dir = scratch();
+        app.ctx.tray_settings = Some(Arc::new(TraySettingsStore::in_dir(&dir)));
+        app.ctx.main_visible = true;
+        app.restart = spawn_ok;
+        app.update_restart = UpdateRestart {
+            replaced: || true,
+            exit_ends_copy: || false,
+            development: false,
+            ..UpdateRestart::new()
+        };
+        (app, dir)
+    }
+
+    fn upgrade(app: &mut App) {
+        let status = ConnectionStatus::Connected {
+            protocol_version: 2,
+            agent_version: "999.0.0".into(),
+        };
+        let _ = app.update(Message::Host(vec![HostEvent::Connection(status)]));
+    }
+
+    fn feature(app: &mut App, message: FeatureMessage) {
+        let _ = app.update(Message::Feature(Box::new(message)));
+    }
+
+    /// Reads the saved flag without consuming it.
+    fn hidden_flag(dir: &std::path::Path) -> bool {
+        std::fs::read_to_string(dir.join("tray.json")).is_ok_and(|json| {
+            json.replace(' ', "")
+                .contains("\"hiddenAtUpdateExit\":true")
+        })
+    }
+
+    fn banner_shown(app: &App) -> bool {
+        app.update_restart
+            .banner(app.relaunching, app.ctx.palette())
+            .is_some()
+    }
+
+    #[test]
+    fn an_update_restarts_once_on_the_current_page() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut app, dir) = replaced(&runtime);
+        let _ = app.update(Message::Navigate(Route::Settings));
+        upgrade(&mut app);
+        upgrade(&mut app);
+        assert_eq!(spawned(), 1);
+        SPAWNED.with(|calls| assert_eq!(calls.borrow()[0][..2], ["--route", "settings"]));
+        assert_eq!(
+            app.relaunching,
+            Relaunching::HandingOver(RelaunchKind::Restart)
+        );
+        assert!(!hidden_flag(&dir));
+    }
+
+    #[test]
+    fn a_hidden_window_stays_hidden_and_an_abandoned_handover_is_not_retried() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut app, dir) = replaced(&runtime);
+        app.ctx.main_visible = false;
+        upgrade(&mut app);
+        assert!(hidden_flag(&dir));
+        let _ = app.update(Message::Handover(single_instance::Handover::Abandoned));
+        upgrade(&mut app);
+        assert_eq!(spawned(), 1, "one automatic attempt");
+        assert!(!hidden_flag(&dir), "the flag is cleared");
+        assert!(banner_shown(&app));
+    }
+
+    #[test]
+    fn a_failed_start_clears_the_flag_and_leaves_the_banner() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut app, dir) = replaced(&runtime);
+        app.restart = spawn_failed;
+        app.ctx.main_visible = false;
+        upgrade(&mut app);
+        upgrade(&mut app);
+        assert_eq!(spawned(), 1);
+        assert_eq!(app.relaunching, Relaunching::Idle);
+        assert!(!hidden_flag(&dir));
+        assert!(banner_shown(&app));
+    }
+
+    #[test]
+    fn the_setting_off_shows_the_banner_only() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut app, _) = replaced(&runtime);
+        app.ctx.update_config(|c| c.restart_after_update = false);
+        upgrade(&mut app);
+        assert_eq!(spawned(), 0);
+        assert!(banner_shown(&app));
+        let _ = app.update(Message::RestartNow);
+        assert_eq!(spawned(), 1);
+    }
+
+    #[test]
+    fn nothing_restarts_where_the_copy_would_be_ended_with_this_process() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut app, _) = replaced(&runtime);
+        app.update_restart.exit_ends_copy = || true;
+        upgrade(&mut app);
+        assert_eq!(spawned(), 0);
+        assert!(banner_shown(&app));
+    }
+
+    #[test]
+    fn a_restart_waits_for_a_dialog_to_close() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut app, _) = replaced(&runtime);
+        feature(
+            &mut app,
+            FeatureMessage::Reachability(reachability::Message::AddTarget),
+        );
+        upgrade(&mut app);
+        assert_eq!(spawned(), 0);
+        assert!(banner_shown(&app));
+        feature(
+            &mut app,
+            FeatureMessage::Reachability(reachability::Message::CloseEditor),
+        );
+        assert_eq!(spawned(), 1);
+    }
+
+    #[test]
+    fn a_restart_waits_for_an_export_to_end() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut app, _) = replaced(&runtime);
+        feature(
+            &mut app,
+            FeatureMessage::Events(events::Message::Export(ExportFormat::Csv)),
+        );
+        upgrade(&mut app);
+        assert_eq!(spawned(), 0);
+        feature(
+            &mut app,
+            FeatureMessage::Events(events::Message::Exported(ExportOutcome::Cancelled)),
+        );
+        assert_eq!(spawned(), 1);
+    }
+
+    #[test]
+    fn a_restart_waits_for_a_delete_to_end() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut app, _) = replaced(&runtime);
+        let opened =
+            app.entity_flow
+                .open(&mut app.ctx, delete_target(), EntityVerb::DeletePermanently);
+        assert!(opened.is_ok());
+        upgrade(&mut app);
+        assert_eq!(spawned(), 0);
+        let _ = app.update(Message::EntityFlow(FlowMessage::Cancel));
+        assert_eq!(spawned(), 1);
+    }
+
+    #[test]
+    fn a_restart_waits_for_an_unsaved_change() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (mut app, _) = replaced(&runtime);
+        feature(
+            &mut app,
+            FeatureMessage::Updates(updates::Message::IntervalEdited("24".into())),
+        );
+        upgrade(&mut app);
+        assert_eq!(spawned(), 0);
+        feature(
+            &mut app,
+            FeatureMessage::Updates(updates::Message::Saved(Ok(UpdateSettings::default()))),
+        );
+        assert_eq!(spawned(), 1);
+    }
+}

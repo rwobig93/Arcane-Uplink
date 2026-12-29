@@ -29,6 +29,12 @@ impl HomeLocationPrompt {
         config.home_location.is_none() && !config.home_banner_ignored
     }
 
+    /// The help dialog, or coordinates typed into a prompt that still shows.
+    pub fn blocks_restart(&self, config: &UiConfig) -> bool {
+        self.coordinates.help_open
+            || (Self::is_visible(config) && !self.coordinates.text.trim().is_empty())
+    }
+
     pub fn locate(&mut self) -> Task<Message> {
         if self.resolving {
             return Task::none();

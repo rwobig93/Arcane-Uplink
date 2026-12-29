@@ -42,6 +42,7 @@ pub struct QuietHoursForm {
     end_text: String,
     pub saving: bool,
     pub saved: bool,
+    edited: bool,
     pub error: Option<Failure>,
 }
 
@@ -53,6 +54,7 @@ impl QuietHoursForm {
             value,
             saving: false,
             saved: false,
+            edited: false,
             error: None,
         }
     }
@@ -66,6 +68,7 @@ impl QuietHoursForm {
 
     pub fn apply(&mut self, edit: QuietHoursEdit) {
         self.saved = false;
+        self.edited = true;
         match edit {
             QuietHoursEdit::Enabled(enabled) => self.value.enabled = enabled,
             QuietHoursEdit::Start(text) => {
@@ -81,6 +84,11 @@ impl QuietHoursForm {
                 self.end_text = text;
             }
         }
+    }
+
+    /// Whether an edit is not saved yet, or its save is still running.
+    pub fn has_draft(&self) -> bool {
+        self.saving || (self.edited && !self.saved)
     }
 
     pub fn start_is_valid(&self) -> bool {

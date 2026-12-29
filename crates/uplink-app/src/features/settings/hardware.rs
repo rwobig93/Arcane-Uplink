@@ -133,6 +133,11 @@ fn source_label(source: LinkSpeedSource) -> &'static str {
 }
 
 impl State {
+    /// A link speed is being saved or is typed and not saved.
+    pub fn blocks_restart(&self) -> bool {
+        self.saving.is_some() || !self.edits.is_empty()
+    }
+
     #[cfg(test)]
     pub(super) fn is_loading(&self) -> bool {
         self.loading

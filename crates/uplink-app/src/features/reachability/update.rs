@@ -31,6 +31,11 @@ use uplink_core::time::now_unix_ms;
 use uplink_host::shell_actions::ShellActions;
 
 impl State {
+    fn export(&mut self, table: ExportTable, base: String, format: ExportFormat) -> Task<Message> {
+        self.exports += 1;
+        Task::perform(save_export(table, base, format), Message::Exported)
+    }
+
     pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
         match message {
             Message::Activity { connected, visible } => self.on_activity(connected, visible, ctx),
@@ -157,7 +162,7 @@ impl State {
                     return Task::none();
                 };
                 let table = self.history_table();
-                export(table, format!("reachability-history-{id}"), format)
+                self.export(table, format!("reachability-history-{id}"), format)
             }
 
             Message::IncidentsRange(range) => {
@@ -176,14 +181,13 @@ impl State {
                 }
                 Task::none()
             }
-            Message::ExportIncidents(format) => export(
-                incidents_table(&visible_incidents(
+            Message::ExportIncidents(format) => {
+                let table = incidents_table(&visible_incidents(
                     self.incidents.records(),
                     &self.incident_filter,
-                )),
-                "reachability-incidents".into(),
-                format,
-            ),
+                ));
+                self.export(table, "reachability-incidents".into(), format)
+            }
             Message::IncidentTarget(target) => {
                 self.incident_target = target;
                 self.load_incidents()
@@ -306,13 +310,11 @@ impl State {
 
             Message::ExportTargets(format) => {
                 let targets = self.targets.ready().map(Vec::as_slice).unwrap_or_default();
-                export(
-                    targets_table(targets),
-                    "reachability-targets".into(),
-                    format,
-                )
+                let table = targets_table(targets);
+                self.export(table, "reachability-targets".into(), format)
             }
             Message::Exported(outcome) => {
+                self.exports = self.exports.saturating_sub(1);
                 if let Some(toast) = outcome.toast() {
                     ctx.toast(toast);
                 }
@@ -741,8 +743,4 @@ fn set_series(
         clock,
     );
     chart.set_window(Some(window), clock);
-}
-
-fn export(table: ExportTable, base: String, format: ExportFormat) -> Task<Message> {
-    Task::perform(save_export(table, base, format), Message::Exported)
 }

@@ -112,6 +112,7 @@ impl App {
                     .map(Message::Handover)
             }
             Err(error) => {
+                self.forget_hidden_window();
                 HostLog::record(format_args!(
                     "restart: could not start a new instance: {error}"
                 ));

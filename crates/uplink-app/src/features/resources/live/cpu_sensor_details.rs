@@ -106,6 +106,10 @@ impl Default for CpuSensorDetails {
 }
 
 impl CpuSensorDetails {
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
     /// Follows the latest status; the copy block is only rebuilt when the facts changed.
     pub fn sync(&mut self, status: Option<&CpuSensorStatus>) {
         let text = status.map(text_of).unwrap_or_default();

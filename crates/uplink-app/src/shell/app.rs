@@ -48,7 +48,10 @@ use crate::theme::glass::{GlassEvent, GlassPlatform, GlassState, SurfaceAlphaPro
 use crate::theme::Palette;
 use crate::widgets;
 
+use self::update_restart::UpdateRestart;
+
 mod elevation;
+mod update_restart;
 mod view;
 mod windows;
 
@@ -270,6 +273,7 @@ pub struct App {
     guidance: GuidanceBlocks,
     relaunch: Relaunch,
     restart: Restart,
+    update_restart: UpdateRestart,
     restart_prompt: Option<RestartPrompt>,
     relaunching: Relaunching,
     held_start: HeldStart,
@@ -513,6 +517,7 @@ impl App {
             guidance: GuidanceBlocks::for_platform(Platform::current()),
             relaunch: Elevation::relaunch_elevated,
             restart: relaunch::Relaunch::spawn,
+            update_restart: UpdateRestart::new(),
             restart_prompt: None,
             relaunching: Relaunching::Idle,
             held_start: HeldStart::default(),
@@ -728,6 +733,8 @@ impl App {
         crate::motion::set_smooth_chart_scroll(self.ctx.ui.smooth_chart_scroll);
         self.ctx.toasts.tick(&self.ctx.clock);
         task = Task::batch([task, self.drain_requests()]);
+        // After every message, since whatever held the restart back ends through one.
+        task = Task::batch([task, self.restart_after_update()]);
         let widget_windows = self
             .widgets
             .sync(&mut self.ctx, &mut self.windows)
@@ -987,6 +994,9 @@ impl App {
                     }
                 };
                 self.relaunching = Relaunching::Idle;
+                if kind == RelaunchKind::Restart {
+                    self.forget_hidden_window();
+                }
                 match kind {
                     RelaunchKind::Elevate => {
                         self.ctx.toast(
@@ -1112,6 +1122,7 @@ impl App {
                     self.ctx.agent = None;
                 }
                 self.ctx.connection = status;
+                self.update_restart.observe(&self.ctx.connection);
                 if connected {
                     return self
                         .entity_flow

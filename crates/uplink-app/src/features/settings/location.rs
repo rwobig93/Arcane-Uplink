@@ -7,7 +7,7 @@ use iced::widget::{column, row};
 use iced::{Alignment, Element, Task};
 
 use super::form::{action, error_line, hint, panel};
-use crate::config::HomeLocation;
+use crate::config::{HomeLocation, UiConfig};
 use crate::features::network::lib::geolocation::{parse_pair, resolve_current_location};
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::coordinate_field::{help_modal, CoordinateInput};
@@ -33,6 +33,15 @@ pub struct State {
 }
 
 impl State {
+    /// The help dialog, or typed coordinates that are not the stored location.
+    pub fn blocks_restart(&self, config: &UiConfig) -> bool {
+        let text = self.coordinates.text.trim();
+        let stored = config
+            .home_location
+            .map(|home| format!("{:.6}, {:.6}", home.lat, home.lon));
+        self.coordinates.help_open || (!text.is_empty() && stored.as_deref() != Some(text))
+    }
+
     pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
         match message {
             Message::Locate => {

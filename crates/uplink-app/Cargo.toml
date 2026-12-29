@@ -42,6 +42,7 @@ auto-launch = "0.6.0"
 tray-icon = { version = "0.28", default-features = false }
 png = "0.18"
 sha2 = "0.11"
+semver = "1.0.28"
 
 [features]
 # Development names for an optimised build; see `crates/uplink-core/Cargo.toml`.

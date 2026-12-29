@@ -208,6 +208,8 @@ pub struct State {
     running: HashSet<String>,
     pending_delete: Option<TargetChoice>,
     deleting: bool,
+    /// Table exports whose save dialog or write has not ended.
+    exports: u32,
     /// Filter query of the Status and Targets tabs; cleared when the tab changes.
     filter: String,
 }
@@ -312,6 +314,18 @@ impl fmt::Debug for State {
 }
 
 impl State {
+    /// An open dialog, a delete, a report or export, or a target being edited.
+    pub fn blocks_restart(&self) -> bool {
+        self.editor.is_some()
+            || self.pending_delete.is_some()
+            || self.deleting
+            || self.incident_detail.is_some()
+            || self.hop_detail.is_some()
+            || self.path_history.is_open()
+            || self.report_busy.is_some()
+            || self.exports > 0
+    }
+
     pub fn new(ctx: &AppCtx) -> Self {
         let latency_chart = ChartState::new(ChartKind::Area)
             .with_y_axis(YAxis::AutoFromZero)
@@ -391,6 +405,7 @@ impl State {
             running: HashSet::new(),
             pending_delete: None,
             deleting: false,
+            exports: 0,
             filter: String::new(),
         }
     }

@@ -57,6 +57,11 @@ pub struct State {
 }
 
 impl State {
+    /// A provider address is typed and not saved.
+    pub fn blocks_restart(&self) -> bool {
+        self.ip.is_some() || self.host.is_some() || self.search.is_some()
+    }
+
     pub fn update(&mut self, message: Message, ctx: &mut AppCtx) {
         match message {
             Message::UseCustom(kind) => {

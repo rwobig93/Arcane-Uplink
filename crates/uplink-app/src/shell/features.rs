@@ -268,6 +268,20 @@ impl Features {
             || self.widgets.wants_frames(ctx)
     }
 
+    /// Whether a restart of the app would lose what any screen has open or has not saved. All
+    /// screens count, not only the shown one: they keep their state across navigation.
+    pub fn blocks_restart(&self, ctx: &AppCtx) -> bool {
+        self.resources.blocks_restart()
+            || self.installs.blocks_restart()
+            || self.network.blocks_restart(&ctx.ui)
+            || self.reachability.blocks_restart()
+            || self.alerts.blocks_restart()
+            || self.events.blocks_restart()
+            || self.settings.blocks_restart(ctx)
+            || self.updates.blocks_restart()
+            || self.widgets.blocks_restart()
+    }
+
     /// Per-frame bookkeeping after a frame of the shell's stream.
     pub fn on_frame(&mut self, ctx: &AppCtx) -> Task<Message> {
         self.events.on_frame(ctx);

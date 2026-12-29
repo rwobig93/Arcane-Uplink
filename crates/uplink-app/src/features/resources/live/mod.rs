@@ -89,6 +89,11 @@ pub struct State {
 }
 
 impl State {
+    /// A sensor dialog is open or a repair is running.
+    pub fn blocks_restart(&self) -> bool {
+        self.repair.busy() || self.details.is_open() || self.how_to_enable.is_open()
+    }
+
     pub fn new(ctx: &AppCtx) -> Self {
         Self {
             client: ResourcesClient::new(ctx.host.clone()),

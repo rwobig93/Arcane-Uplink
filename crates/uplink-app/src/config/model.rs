@@ -173,6 +173,8 @@ pub struct UiConfig {
     pub smooth_chart_scroll: bool,
     /// Windows: relaunch elevated through a UAC prompt at start when not already elevated.
     pub run_elevated: bool,
+    /// Linux: reopen the app by itself once an upgrade has replaced it.
+    pub restart_after_update: bool,
     /// Show the main window on a sign-in start instead of keeping it in the tray.
     pub show_window_at_sign_in: bool,
     /// IANA zone id (`Europe/Berlin`) every timestamp is shown in; `None` follows the system zone.
@@ -213,6 +215,7 @@ impl Default for UiConfig {
             use_xwayland: false,
             smooth_chart_scroll: true,
             run_elevated: false,
+            restart_after_update: true,
             show_window_at_sign_in: false,
             time_zone: None,
             time_format: ClockStyle::default(),

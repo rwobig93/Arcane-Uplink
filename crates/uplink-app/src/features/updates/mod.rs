@@ -69,6 +69,8 @@ pub enum Message {
     SaveHours,
     Saved(Result<UpdateSettings, Failure>),
     OpenReleasePage(String),
+    /// The app's own setting, not one of the service's.
+    SetRestartAfterUpdate(bool),
 }
 
 impl State {
@@ -185,6 +187,10 @@ impl State {
                 }
                 Task::none()
             }
+            Message::SetRestartAfterUpdate(enabled) => {
+                ctx.update_config(|c| c.restart_after_update = enabled);
+                Task::none()
+            }
         };
         ctx.sidebar.update_label = self.footer_state().label();
         task
@@ -213,6 +219,14 @@ impl State {
     /// Whether the sidebar footer's download sweep moves; the footer shows on every route.
     pub fn wants_frames(&self, ctx: &AppCtx) -> bool {
         matches!(self.footer_state(), FooterState::Downloading { .. }) && !ctx.clock.reduced()
+    }
+
+    /// Whether a restart of the app would lose an edit or a save of the update settings.
+    pub fn blocks_restart(&self) -> bool {
+        self.save_pending
+            || self.start_edit.is_some()
+            || self.end_edit.is_some()
+            || self.interval_edit.is_some()
     }
 
     /// What the footer shows for the latest agent status.

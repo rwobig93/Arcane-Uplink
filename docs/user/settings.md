@@ -127,6 +127,8 @@ Turning the local API on or off, changing its port and creating a token need adm
 
 Update checks and installs. See [Updates](updates.md).
 
+On Linux this tab also has **Restart the app after an update**, on by default. It belongs to the app, so you can change it when the service is not connected. See [The app after an update on Linux](updates.md#the-app-after-an-update-on-linux).
+
 ![Settings, Updates tab](images/settings-updates.png)
 
 ## Next steps

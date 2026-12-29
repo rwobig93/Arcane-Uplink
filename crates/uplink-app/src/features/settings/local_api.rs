@@ -57,6 +57,15 @@ pub fn example_request(port: u16) -> String {
 }
 
 impl State {
+    /// A save, unsaved values, or a new token that is only shown once.
+    pub fn blocks_restart(&self) -> bool {
+        self.save.is_pending()
+            || self.rotate.is_pending()
+            || self.enabled.is_some()
+            || self.port.is_some()
+            || self.minted.is_some()
+    }
+
     pub fn load(&mut self, client: &SettingsClient) -> Task<Message> {
         self.loading = true;
         Task::perform(client.clone().local_api(), Message::Loaded)

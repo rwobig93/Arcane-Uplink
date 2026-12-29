@@ -78,6 +78,8 @@ pub struct State {
     confirm_delete: Option<String>,
     /// Set while the dialog asks whether to drop unsaved edits.
     confirm_discard: bool,
+    /// Import and export file dialogs that have not ended.
+    file_dialogs: u32,
     /// The Graphics mode choice the running process started with; it only changes on restart.
     launch_renderer: Renderer,
 }
@@ -135,6 +137,14 @@ fn notify(ctx: &mut AppCtx, kind: ToastKind, message: impl Into<String>) {
 }
 
 impl State {
+    /// A file dialog, a confirmation or unsaved theme edits.
+    pub fn blocks_restart(&self) -> bool {
+        self.file_dialogs > 0
+            || self.confirm_delete.is_some()
+            || self.confirm_discard
+            || self.editor.as_ref().is_some_and(Editor::dirty)
+    }
+
     pub fn new(ctx: &AppCtx) -> Self {
         Self::with_store(ctx, ThemeStore::for_app())
     }
@@ -147,6 +157,7 @@ impl State {
             editor: None,
             confirm_delete: None,
             confirm_discard: false,
+            file_dialogs: 0,
             launch_renderer: ctx.ui.renderer,
         };
         state.sync_lists(ctx);
@@ -185,31 +196,40 @@ impl State {
             Message::Edit(id) => self.edit(&id, ctx),
             Message::ExportResolved(id) => {
                 let spec = ctx.theme.registry().get(&id).clone();
+                self.file_dialogs += 1;
                 return export_task(ParentIndex::flatten(&spec), spec.id);
             }
             Message::ExportDraft => {
                 if let Some(editor) = &self.editor {
+                    self.file_dialogs += 1;
                     return export_task(editor.draft.raw(), editor.draft.id().to_owned());
                 }
             }
-            Message::Exported(result) => match result {
-                Ok(Some(path)) => notify(
-                    ctx,
-                    ToastKind::Success,
-                    format!("Theme exported to {}", path.display()),
-                ),
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!(error = %err, "theme export failed");
-                    notify(
+            Message::Exported(result) => {
+                self.file_dialogs = self.file_dialogs.saturating_sub(1);
+                match result {
+                    Ok(Some(path)) => notify(
                         ctx,
-                        ToastKind::Error,
-                        "Could not export the theme. Check the destination and try again.",
-                    );
+                        ToastKind::Success,
+                        format!("Theme exported to {}", path.display()),
+                    ),
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!(error = %err, "theme export failed");
+                        notify(
+                            ctx,
+                            ToastKind::Error,
+                            "Could not export the theme. Check the destination and try again.",
+                        );
+                    }
                 }
-            },
-            Message::Import => return Task::perform(pick_theme_file(), Message::ImportPicked),
+            }
+            Message::Import => {
+                self.file_dialogs += 1;
+                return Task::perform(pick_theme_file(), Message::ImportPicked);
+            }
             Message::ImportPicked(path) => {
+                self.file_dialogs = self.file_dialogs.saturating_sub(1);
                 if let Some(path) = path {
                     self.import(&path, ctx);
                 }

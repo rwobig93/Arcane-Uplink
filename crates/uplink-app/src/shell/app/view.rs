@@ -51,6 +51,9 @@ impl App {
         if let Some(banner) = degraded::banner(&ctx.degraded, ctx.service_restarting, p) {
             page = page.push(banner);
         }
+        if let Some(banner) = self.update_restart.banner(self.relaunching, p) {
+            page = page.push(banner);
+        }
         page = page.push(
             container(self.features.view(self.ctx.route, &ctx))
                 .width(Length::Fill)

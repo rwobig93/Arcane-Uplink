@@ -304,6 +304,21 @@ mod tests {
     }
 
     #[test]
+    fn restart_after_update_defaults_on_for_an_older_file_and_round_trips_off() {
+        let dir = scratch("restart-after-update");
+        let path = dir.join(FILE_NAME);
+        fs::write(&path, br#"{"version":1,"theme_id":"x","renderer":"gpu"}"#).unwrap();
+        let store = ConfigStore::new(path);
+        assert!(store.load().restart_after_update);
+        let off = UiConfig {
+            restart_after_update: false,
+            ..UiConfig::default()
+        };
+        store.save(&off).unwrap();
+        assert!(!store.load().restart_after_update);
+    }
+
+    #[test]
     fn show_window_at_sign_in_defaults_off_for_an_older_file_and_round_trips_on() {
         let dir = scratch("show-window-at-sign-in");
         let path = dir.join(FILE_NAME);

@@ -148,6 +148,11 @@ impl std::fmt::Debug for State {
 }
 
 impl State {
+    /// A confirmation or an extension install.
+    pub fn blocks_restart(&self) -> bool {
+        self.confirm_clear || self.installing
+    }
+
     pub fn new(ctx: &AppCtx) -> Self {
         let admin = AdminAccess::current();
         if cfg!(test) {

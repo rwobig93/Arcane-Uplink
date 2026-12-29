@@ -21,13 +21,14 @@ pub fn section<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         .as_ref()
         .filter(|_| state.status.is_none())
     {
-        return Panel::new(
-            text(unavailable_text(reason))
-                .size(13)
-                .color(p.text_secondary),
-        )
-        .title("Updates")
-        .view(p);
+        let mut body = column![text(unavailable_text(reason))
+            .size(13)
+            .color(p.text_secondary)]
+        .spacing(12);
+        if let Some(restart) = restart_setting(ctx) {
+            body = body.push(restart);
+        }
+        return Panel::new(body).title("Updates").view(p);
     }
 
     let current = state.status.as_ref().map_or("-", |s| s.current.as_str());
@@ -81,6 +82,9 @@ pub fn section<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     }
     body = body.push(release_block(state, ctx));
     body = body.push(form(state, ctx));
+    if let Some(restart) = restart_setting(ctx) {
+        body = body.push(restart);
+    }
     Panel::new(body).title("Updates").view(p)
 }
 
@@ -100,6 +104,29 @@ fn last_install_text(last: &InstallOutcome) -> String {
 
 fn unavailable_text(reason: &str) -> String {
     format!("Update settings are unavailable. {reason}")
+}
+
+/// The app's own restart switch, which works without the service. Linux only: elsewhere the
+/// installer closes and reopens the app.
+fn restart_setting<'a>(ctx: &ViewCtx) -> Option<Element<'a, Message>> {
+    let p = ctx.palette;
+    cfg!(target_os = "linux").then(|| {
+        column![
+            toggle(p, ctx.config.restart_after_update)
+                .label("Restart the app after an update")
+                .size(18)
+                .text_size(13)
+                .on_toggle(Message::SetRestartAfterUpdate),
+            text(
+                "Opens the new version once it is installed, after any open dialog or unsaved \
+                 change is finished. On by default."
+            )
+            .size(12)
+            .color(p.text_secondary),
+        ]
+        .spacing(4)
+        .into()
+    })
 }
 
 /// The newer release, with its notes and the install or release-page action.

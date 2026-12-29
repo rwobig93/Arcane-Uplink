@@ -261,6 +261,10 @@ pub struct HowToEnable {
 }
 
 impl HowToEnable {
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
     /// `remedy` is the one the panel offers when the dialog opens.
     pub fn update(
         &mut self,
