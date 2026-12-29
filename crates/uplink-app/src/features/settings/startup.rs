@@ -16,7 +16,7 @@ use uplink_host::tray_extension::{InstallOutcome, TrayHost, TrayHostState};
 use super::form::{action, choices, error_line, hint, panel, scroll_page, setting_row, switch};
 use crate::config::{keys, ClickTarget, ConfigStore, UiConfig};
 use crate::kit::badge::{Badge, Tone};
-use crate::kit::modal::Modal;
+use crate::kit::modal::{self, Modal};
 use crate::kit::toast::{ToastActionKind, ToastOptions};
 use crate::platform::autostart::{
     LaunchAtLogin, LoginEntries, LoginMechanism, LoginPlan, PendingTask,
@@ -713,7 +713,7 @@ impl State {
         if self.offers_run_elevated() {
             panels = panels.push(panel("Administrator rights", self.admin_body(ctx, p), p));
         }
-        let page = scroll_page(
+        scroll_page(
             panels
                 .push(panel("Tray icon", self.tray_body(ctx, p), p))
                 .push(panel(
@@ -723,11 +723,15 @@ impl State {
                 ))
                 .push(panel("Reset preferences", clear, p)),
             p,
-        );
+        )
+    }
 
+    /// The confirmation of a preferences reset.
+    pub fn dialog<'a>(&'a self, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
         if !self.confirm_clear {
-            return page;
+            return None;
         }
+        let p = ctx.palette;
         let footer = row![
             action("Cancel", Some(Message::CancelClear), ButtonKind::Ghost, p),
             action(
@@ -738,8 +742,8 @@ impl State {
             ),
         ]
         .spacing(8);
-        Modal::new(
-            page,
+        let dialog = Modal::new(
+            modal::blank(),
             column![
                 text(
                     "This resets your theme, window and display options, home location and tray \
@@ -757,7 +761,8 @@ impl State {
         )
         .title("Reset saved preferences?")
         .footer(footer)
-        .view(p)
+        .view(p);
+        Some(dialog)
     }
 
     fn admin_body<'a>(&'a self, ctx: &ViewCtx, p: crate::theme::Palette) -> Element<'a, Message> {
@@ -939,6 +944,15 @@ pub fn backup_file(path: &Path, stamp: u64) -> std::io::Result<Option<PathBuf>> 
     let target = PathBuf::from(name);
     std::fs::copy(path, &target)?;
     Ok(Some(target))
+}
+
+#[cfg(test)]
+impl State {
+    /// Opens a dialog and returns the message that closes it.
+    pub fn open_test_dialog(&mut self) -> Message {
+        self.confirm_clear = true;
+        Message::CancelClear
+    }
 }
 
 #[cfg(test)]

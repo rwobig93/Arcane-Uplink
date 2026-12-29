@@ -19,6 +19,7 @@ use crate::kit::focus_button::focus_button;
 use crate::kit::form::small_button;
 use crate::kit::last_updated::{format_relative_age, now_ms};
 use crate::kit::list::ListRow;
+use crate::kit::modal;
 use crate::kit::panel::Panel;
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
 use crate::kit::scroll::ScrollPage;
@@ -38,7 +39,7 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         TIMELINE_TAB => timeline_tab(state, p, ctx.clock),
         _ => state.types.view(p, ctx.config).map(Message::Types),
     };
-    let page = column![
+    column![
         header(state, p),
         Tabs::new(&state.tab_items, &state.tabs, Message::Tab).view(p, ctx.clock),
         body,
@@ -46,20 +47,23 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     .spacing(12)
     .padding(16)
     .width(Length::Fill)
-    .height(Length::Fill);
+    .height(Length::Fill)
+    .into()
+}
 
-    let screen: Element<'_, Message> = match state.detail.as_ref() {
-        Some(open) => {
-            let record = state.log.get(open.id).unwrap_or(&open.record);
-            let links = uplink_host::shell_actions::UrlBuilder::new(&ctx.config.lookup_providers);
-            detail::view(page.into(), record, open, &links, p)
-        }
-        None => page.into(),
-    };
-    match state.exclude.as_ref() {
-        Some(dialog) => dialog.view(screen, p),
-        None => screen,
-    }
+/// The record detail and, over it, the exclusion dialog.
+pub fn dialog<'a>(state: &'a State, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
+    let p = ctx.palette;
+    let detail = state.detail.as_ref().map(|open| {
+        let record = state.log.get(open.id).unwrap_or(&open.record);
+        let links = uplink_host::shell_actions::UrlBuilder::new(&ctx.config.lookup_providers);
+        detail::view(modal::blank(), record, open, &links, p)
+    });
+    let exclude = state
+        .exclude
+        .as_ref()
+        .map(|dialog| dialog.view(modal::blank(), p));
+    modal::layers([detail, exclude])
 }
 
 fn header(state: &State, p: Palette) -> Element<'_, Message> {

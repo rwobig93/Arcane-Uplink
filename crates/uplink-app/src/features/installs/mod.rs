@@ -803,6 +803,11 @@ impl State {
         view::screen(self, ctx)
     }
 
+    /// The open dialogs, which the shell draws over the whole window.
+    pub fn dialog<'a>(&'a self, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
+        view::dialog(self, ctx)
+    }
+
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
         let connected = matches!(ctx.connection, ConnectionStatus::Connected { .. });
         let keys = if self.availability == Availability::Ready
@@ -1099,6 +1104,16 @@ fn escape_pressed(
 /// Emits the connection state once when the subscription starts and again whenever it flips.
 fn connection_changes(connected: &bool) -> impl Stream<Item = Message> + use<> {
     stream::once(std::future::ready(Message::Connection(*connected))).chain(stream::pending())
+}
+
+#[cfg(test)]
+impl State {
+    /// Opens a dialog and returns the message that closes it.
+    pub fn open_test_dialog(&mut self) -> Message {
+        self.availability = Availability::Ready;
+        self.detail = Some(Detail::Package(lib::fixtures::package("App")));
+        Message::CloseDetail
+    }
 }
 
 #[cfg(test)]

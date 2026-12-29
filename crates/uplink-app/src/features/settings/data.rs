@@ -19,7 +19,7 @@ use super::compact;
 use super::form::{action, error_line, field, hint, panel, scroll_page, text_field, Save};
 use super::validation::{parse_number, seconds_text, validate_sampling_seconds, validate_whole_in};
 use crate::kit::checkbox;
-use crate::kit::modal::Modal;
+use crate::kit::modal::{self, Modal};
 use crate::kit::toast::ToastOptions;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::{ButtonKind, Palette};
@@ -601,10 +601,15 @@ impl State {
         if let Some(database) = self.compact.view(ctx) {
             panels = panels.push(database.map(Message::Compact));
         }
-        let page = scroll_page(panels, p);
+        scroll_page(panels, p)
+    }
+
+    /// The confirmation that a shorter history deletes readings.
+    pub fn dialog<'a>(&'a self, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
         if !self.confirming {
-            return page;
+            return None;
         }
+        let p = ctx.palette;
         let footer = row![
             action("Cancel", Some(Message::CancelSave), ButtonKind::Ghost, p),
             action(
@@ -615,8 +620,8 @@ impl State {
             ),
         ]
         .spacing(8);
-        Modal::new(
-            page,
+        let dialog = Modal::new(
+            modal::blank(),
             text("Shorter history deletes older readings at the next cleanup. This cannot be undone.")
                 .size(13)
                 .color(p.text),
@@ -624,7 +629,8 @@ impl State {
         )
         .title("Delete older history?")
         .footer(footer)
-        .view(p)
+        .view(p);
+        Some(dialog)
     }
 }
 
@@ -656,6 +662,15 @@ fn storage_field<'a>(
         column = column.push(error_line(error.clone(), p));
     }
     column.into()
+}
+
+#[cfg(test)]
+impl State {
+    /// Opens a dialog and returns the message that closes it.
+    pub fn open_test_dialog(&mut self) -> Message {
+        self.confirming = true;
+        Message::CancelSave
+    }
 }
 
 #[cfg(test)]

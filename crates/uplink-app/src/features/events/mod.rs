@@ -551,6 +551,11 @@ impl State {
         view::screen(self, ctx)
     }
 
+    /// The open dialogs, which the shell draws over the whole window.
+    pub fn dialog<'a>(&'a self, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
+        view::dialog(self, ctx)
+    }
+
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
         let connected = matches!(
             ctx.connection,
@@ -1052,6 +1057,31 @@ fn escape_pressed(
 /// change that was not confirmed.
 fn connection_changes(key: &(bool, u64)) -> impl Stream<Item = Message> + use<> {
     stream::once(std::future::ready(Message::Connection(key.0))).chain(stream::pending())
+}
+
+#[cfg(test)]
+impl State {
+    /// Opens a dialog and returns the message that closes it.
+    pub fn open_test_dialog(&mut self, ctx: &mut AppCtx) -> Message {
+        if self.log.get(1).is_none() {
+            self.log.replace(vec![uplink_proto::events::EventRecord {
+                id: 1,
+                ts_unix_ms: 1_700_000_000_000,
+                kind: uplink_proto::events::EventKind::InstallAdded,
+                criticality: uplink_proto::events::Criticality::Log,
+                title: "Title".into(),
+                summary: "Summary".into(),
+                details: None,
+                source_ref: None,
+                dedup_key: None,
+                read: true,
+                fields: Vec::new(),
+                path: None,
+            }]);
+        }
+        let _ = self.update(Message::Open(1), ctx);
+        Message::CloseDetail
+    }
 }
 
 #[cfg(test)]

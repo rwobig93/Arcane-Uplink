@@ -54,7 +54,7 @@ use crate::kit::bar::BarState;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::form::{action_button, chip, small_button};
 use crate::kit::last_updated::now_ms;
-use crate::kit::modal::{Modal, ModalSize};
+use crate::kit::modal::{self, Modal, ModalSize};
 use crate::kit::panel::Panel;
 use crate::kit::table::TableKey;
 use crate::kit::toast::ToastOptions;
@@ -446,36 +446,36 @@ impl State {
         if let Some(view) = self.model.selected_view() {
             page = page.push(self.detail(view, p));
         }
-        let page: Element<'a, Message> = crate::kit::scroll::ScrollPage::new(page).view(p);
-        let page = match &self.cleanup {
-            Some(hint) => Modal::new(
-                page,
+        crate::kit::scroll::ScrollPage::new(page).view(p)
+    }
+
+    /// The open dialogs, which the shell draws over the whole window.
+    pub fn dialog<'a>(&'a self, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
+        let p = ctx.palette;
+        let cleanup = self.cleanup.as_ref().map(|hint| {
+            Modal::new(
+                modal::blank(),
                 hint.body(p).map(Message::Cleanup),
                 Message::Cleanup(cleanup_hint::Message::Close),
             )
             .title(hint.title().to_owned())
             .footer(hint.footer(p).map(Message::Cleanup))
             .size(ModalSize::Standard)
-            .view(p),
-            None => page,
-        };
-        match &self.uninstall {
-            Some(dialog) => Modal::new(
-                page,
+            .view(p)
+        });
+        let uninstall = self.uninstall.as_ref().map(|dialog| {
+            Modal::new(
+                modal::blank(),
                 dialog.body(p).map(Message::Uninstall),
                 Message::Uninstall(UninstallMessage::Close),
             )
             .title(dialog.title())
             .footer(dialog.footer(p).map(Message::Uninstall))
             .size(ModalSize::Standard)
-            .view(p),
-            None => page,
-        }
-    }
-
-    /// The open action dialog, which the shell draws over the whole window.
-    pub fn dialog<'a>(&'a self, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
-        Some(self.flow.view(ctx)?.map(Message::Flow))
+            .view(p)
+        });
+        let action = self.flow.view(ctx).map(|flow| flow.map(Message::Flow));
+        modal::layers([cleanup, uninstall, action])
     }
 
     fn update_uninstall(&mut self, message: UninstallMessage, ctx: &mut AppCtx) -> Task<Message> {
@@ -1131,6 +1131,22 @@ fn join(tree: &ScanTree, inventory: Vec<PackageRecord>) -> (Attribution, Lookups
             services: services.services,
         },
     )
+}
+
+#[cfg(test)]
+impl State {
+    /// Opens a dialog and returns the message that closes it.
+    pub fn open_test_dialog(&mut self) -> Message {
+        let known = uplink_osops::attribution::KnownLocation {
+            pattern: "/x".into(),
+            category: uplink_osops::attribution::Category::Cache,
+            safety: uplink_osops::attribution::Safety::UseTool { command: None },
+            label: "Cache",
+            hint: "Clean it with its own tool.",
+        };
+        self.cleanup = Some(CleanupHint::new("Cache", &known, false));
+        Message::Cleanup(cleanup_hint::Message::Close)
+    }
 }
 
 #[cfg(test)]

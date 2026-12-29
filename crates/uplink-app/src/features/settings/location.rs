@@ -11,6 +11,7 @@ use crate::config::{HomeLocation, UiConfig};
 use crate::features::network::lib::geolocation::{parse_pair, resolve_current_location};
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::coordinate_field::{help_modal, CoordinateInput};
+use crate::kit::modal;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::ButtonKind;
 
@@ -139,18 +140,24 @@ impl State {
         panel("Home location", body, p)
     }
 
-    /// Layers the coordinate help dialog over the whole page that hosts the panel.
-    pub fn wrap_help<'a, M: Clone + 'a>(
+    /// The coordinate help dialog while it is open.
+    pub fn help_dialog<'a, M: Clone + 'a>(
         &self,
-        page: Element<'a, M>,
         ctx: &ViewCtx,
         on_close: M,
-    ) -> Element<'a, M> {
-        if self.coordinates.help_open {
-            help_modal(page, ctx.palette, on_close)
-        } else {
-            page
-        }
+    ) -> Option<Element<'a, M>> {
+        self.coordinates
+            .help_open
+            .then(|| help_modal(modal::blank(), ctx.palette, on_close))
+    }
+}
+
+#[cfg(test)]
+impl State {
+    /// Opens a dialog and returns the message that closes it.
+    pub fn open_test_dialog(&mut self) -> Message {
+        self.coordinates.open_help();
+        Message::CloseHelp
     }
 }
 

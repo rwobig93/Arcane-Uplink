@@ -23,6 +23,7 @@ use crate::features::Route;
 use crate::kit::action_dialog::ConfirmDialog;
 use crate::kit::collapsible::UiStateToggle;
 use crate::kit::color_picker::{ColorPickerEvent, ColorPickerOutput, ColorPickerState};
+use crate::kit::modal;
 use crate::motion::Animate;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::widgets::bodies::memory_grid::MemorySettings;
@@ -432,17 +433,18 @@ impl State {
     }
 
     pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
-        let page = view::page(self, ctx);
-        match self.remove_dialog() {
-            Some(dialog) => dialog.over(
-                page,
-                ctx.palette,
-                ctx.window_size,
-                Message::CancelRemove,
-                Message::ConfirmRemove,
-            ),
-            None => page,
-        }
+        view::page(self, ctx)
+    }
+
+    /// The removal confirmation, which the shell draws over the whole window.
+    pub fn dialog<'a>(&'a self, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
+        Some(self.remove_dialog()?.over(
+            modal::blank(),
+            ctx.palette,
+            ctx.window_size,
+            Message::CancelRemove,
+            Message::ConfirmRemove,
+        ))
     }
 
     /// Whether a tile preview on the shown page moves.
@@ -630,6 +632,18 @@ fn escape_closes_picker(
             ..
         }) => Some(Message::CloseColorPicker),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+impl State {
+    /// Opens a dialog and returns the message that closes it.
+    pub fn open_test_dialog(&mut self, ctx: &mut AppCtx) -> Message {
+        if self.overview.widgets.is_empty() {
+            let _ = self.update(Message::Add, ctx);
+        }
+        self.pending_remove = Some(self.overview.widgets[0].id.clone());
+        Message::CancelRemove
     }
 }
 

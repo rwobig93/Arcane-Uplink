@@ -809,16 +809,12 @@ impl EntityActionFlow {
                 )
             }
         };
-        let dialog = Modal::new(
-            space().width(Length::Fill).height(Length::Fill),
-            modal::body(p, body),
-            FlowMessage::Cancel,
-        )
-        .title(title)
-        .footer(footer)
-        .dismissible(dismissible)
-        .size(size)
-        .window_size(ctx.window_size);
+        let dialog = Modal::new(modal::blank(), modal::body(p, body), FlowMessage::Cancel)
+            .title(title)
+            .footer(footer)
+            .dismissible(dismissible)
+            .size(size)
+            .window_size(ctx.window_size);
         Some(dialog.view(p))
     }
 

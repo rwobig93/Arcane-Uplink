@@ -265,21 +265,17 @@ impl State {
                 .view(ctx, &self.hardware)
                 .map(Message::Appearance),
             Tab::Data => self.data.view(ctx).map(Message::Data),
-            Tab::Network => {
-                let page = scroll_page(
-                    column![
-                        self.location.view_panel(ctx).map(Message::Location),
-                        self.network.view_idle(ctx).map(Message::Network),
-                        self.network.view_unit(ctx).map(Message::Network),
-                        self.lookups.view(ctx).map(Message::Lookups),
-                        self.hardware.view_link_speed(ctx).map(Message::Hardware),
-                    ]
-                    .spacing(16),
-                    p,
-                );
-                self.location
-                    .wrap_help(page, ctx, Message::Location(location::Message::CloseHelp))
-            }
+            Tab::Network => scroll_page(
+                column![
+                    self.location.view_panel(ctx).map(Message::Location),
+                    self.network.view_idle(ctx).map(Message::Network),
+                    self.network.view_unit(ctx).map(Message::Network),
+                    self.lookups.view(ctx).map(Message::Lookups),
+                    self.hardware.view_link_speed(ctx).map(Message::Hardware),
+                ]
+                .spacing(16),
+                p,
+            ),
             Tab::Notifications => scroll_page(notifications_view(self, ctx), p),
             Tab::Service => scroll_page(
                 column![
@@ -297,11 +293,24 @@ impl State {
                 p,
             ),
         };
-        let page: Element<'a, Message> = column![header, body].height(Length::Fill).into();
+        column![header, body].height(Length::Fill).into()
+    }
+
+    /// The open dialog, which the shell draws over the whole window.
+    pub fn dialog<'a>(&'a self, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
         if self.agent.confirm_dialog() {
-            return self.agent.confirm_modal(page, p, Message::Agent);
+            let blank = modal::blank();
+            return Some(self.agent.confirm_modal(blank, ctx.palette, Message::Agent));
         }
-        page
+        match self.tab {
+            Tab::Appearance => Some(self.appearance.dialog(ctx)?.map(Message::Appearance)),
+            Tab::Data => Some(self.data.dialog(ctx)?.map(Message::Data)),
+            Tab::Network => self
+                .location
+                .help_dialog(ctx, Message::Location(location::Message::CloseHelp)),
+            Tab::Os => Some(self.startup.dialog(ctx)?.map(Message::Startup)),
+            Tab::Service | Tab::Notifications | Tab::Updates => None,
+        }
     }
 
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
@@ -392,6 +401,21 @@ fn notifications_view<'a>(state: &State, ctx: &ViewCtx) -> Element<'a, Message> 
     );
     let excluded = state.excluded.view(ctx).map(Message::Excluded);
     column![system, excluded, channels].spacing(16).into()
+}
+
+#[cfg(test)]
+impl State {
+    /// Opens the shown tab's dialog and returns the message that closes it.
+    pub fn open_test_dialog(&mut self) -> Message {
+        match self.tab {
+            Tab::Appearance => Message::Appearance(self.appearance.open_test_dialog()),
+            Tab::Data => Message::Data(self.data.open_test_dialog()),
+            Tab::Network => Message::Location(self.location.open_test_dialog()),
+            Tab::Service => Message::Agent(self.agent.open_test_dialog()),
+            Tab::Os => Message::Startup(self.startup.open_test_dialog()),
+            Tab::Notifications | Tab::Updates => unreachable!("no dialog on this tab"),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -13,6 +13,7 @@ use super::*;
 use crate::entity::{EntityTarget, EntityVerb, FlowMessage};
 use crate::features::resources::storage::menu::StorageAction;
 use crate::features::resources::{self, processes, storage, Tab};
+use crate::features::settings;
 use crate::kit::test_screen::{key_press, Screen, Survey};
 use uplink_osops::path::LocalPath;
 
@@ -69,6 +70,15 @@ impl Window {
     fn update(&mut self, message: Message) {
         let _guard = self.runtime.enter();
         let _ = self.app.update(message);
+    }
+
+    /// Opens the dialog of the shown screen and returns the message that closes it.
+    fn open_screen_dialog(&mut self) -> Message {
+        let close = self
+            .app
+            .features
+            .open_test_dialog(self.app.ctx.route, &mut self.app.ctx);
+        Message::Feature(Box::new(close))
     }
 
     fn resources(&mut self, message: resources::Message) {
@@ -188,6 +198,129 @@ fn dialogs_opened_by_the_processes_and_storage_tabs_block_the_sidebar_too() {
         assert!(!window.app.ctx.entity_flow_open, "{tab:?}");
         assert_eq!(window.app.ctx.route, Route::Resources);
     }
+}
+
+/// Every screen that hands the shell a dialog of its own, on the tab that opens it.
+fn screens() -> Vec<(Route, Option<FeatureMessage>)> {
+    let settings = |tab| {
+        let index = settings::Tab::ALL.iter().position(|t| *t == tab).unwrap();
+        let message = FeatureMessage::Settings(settings::Message::Tab(index));
+        (Route::Settings, Some(message))
+    };
+    let storage = Tab::ALL.iter().position(|t| *t == Tab::Storage).unwrap();
+    vec![
+        (
+            Route::Resources,
+            Some(FeatureMessage::Resources(resources::Message::Tab(storage))),
+        ),
+        (Route::Installs, None),
+        (Route::Reachability, None),
+        (Route::Events, None),
+        (Route::Widgets, None),
+        settings(settings::Tab::Appearance),
+        settings(settings::Tab::Data),
+        settings(settings::Tab::Network),
+        settings(settings::Tab::Service),
+        settings(settings::Tab::Os),
+    ]
+}
+
+#[test]
+fn a_screen_dialog_blocks_the_sidebar_and_leaves_the_page_as_it_was() {
+    let mut scrolled_pages = 0;
+    for (index, (route, tab)) in screens().into_iter().enumerate() {
+        let case = format!("case {index} {route:?}");
+        let mut window = Window::open(route);
+        window.screen = Screen::new(1000.0, 450.0);
+        if let Some(message) = tab {
+            window.update(Message::Feature(Box::new(message)));
+        }
+        // Once beforehand, so the data the dialog needs is on the page from the start.
+        let close = window.open_screen_dialog();
+        window.update(close);
+
+        let closed = window.survey();
+        window
+            .screen
+            .operate(window.app.view(window.app.main), ScrollAll(40.0));
+        let scrolled = window.survey().scrolled;
+        // The sidebar entries are the narrow stops at the left edge.
+        let sidebar: Vec<Rectangle> = closed
+            .stops
+            .iter()
+            .copied()
+            .filter(|s| s.x < 24.0 && s.y > 40.0 && s.width < 260.0)
+            .collect();
+        assert!(!sidebar.is_empty(), "{case}");
+        let opener = (0..closed.stops.len())
+            .find_map(|_| {
+                window.tab(false);
+                let survey = window.survey();
+                let at = *survey.focused.first()?;
+                (survey.stops[at].x > 260.0 && survey.stops[at].y > 40.0).then_some(at)
+            })
+            .unwrap_or_else(|| panic!("{case}: no control on the page"));
+
+        let close = window.open_screen_dialog();
+        let open = window.survey();
+        // A scrollable of the dialog follows those of the window.
+        assert!(open.scrolled.starts_with(&scrolled), "{case}: {open:?}");
+        assert!(!open.stops.is_empty(), "{case}");
+        assert!(
+            !open.stops.iter().any(|stop| sidebar.contains(stop)),
+            "{case}: the sidebar takes focus"
+        );
+        for _ in 0..=open.stops.len() {
+            window.tab(false);
+            assert_eq!(window.survey().focused.len(), 1, "{case}");
+        }
+        window.update(close);
+        let after = window.survey();
+        assert_eq!(after.focused, [opener], "{case}: focus returns");
+        assert_eq!(after.scrolled, scrolled, "{case}");
+        scrolled_pages += usize::from(scrolled.iter().filter(|y| **y > 0.0).count() > 0);
+
+        let _ = window.open_screen_dialog();
+        let entry = sidebar[sidebar.len() - 1];
+        let at = iced::Point::new(entry.x + 2.0, entry.center_y());
+        let (_, messages) = window.screen.click(window.app.view(window.app.main), at);
+        assert!(
+            messages.iter().all(|m| matches!(m, Message::Feature(_))),
+            "{case}: a press on the sidebar reached it: {messages:?}"
+        );
+    }
+    assert!(scrolled_pages >= 5, "{scrolled_pages}");
+}
+
+#[test]
+fn the_title_bar_buttons_and_overview_tiles_work_from_the_keyboard() {
+    let mut window = Window::open(Route::Overview);
+    let stops = window.survey().stops;
+    let mut pressed = Vec::new();
+    // Once round and one more: the last stop leads back to the first.
+    for i in 0..=stops.len() {
+        window.tab(false);
+        assert_eq!(window.survey().focused, [i % stops.len()]);
+        let view = window.app.view(window.app.main);
+        let (_, messages) = window.screen.send(view, key_press(Named::Enter, false));
+        pressed.extend(messages.iter().map(|m| format!("{m:?}")));
+    }
+    for caption in [
+        "Chrome(Minimize)",
+        "Chrome(ToggleMaximize)",
+        "Chrome(Close)",
+    ] {
+        assert!(
+            pressed.iter().any(|m| m == caption),
+            "{caption}: {pressed:?}"
+        );
+    }
+    let opened = pressed
+        .iter()
+        .filter(|m| m.contains("Overview(Open("))
+        .count();
+    // Six tiles and the three "View all" links.
+    assert!(opened >= 9, "{pressed:?}");
 }
 
 #[test]

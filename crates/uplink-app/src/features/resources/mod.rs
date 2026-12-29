@@ -225,6 +225,11 @@ impl State {
         })
     }
 
+    #[cfg(test)]
+    pub fn storage_mut(&mut self) -> &mut storage::State {
+        &mut self.storage
+    }
+
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
         let active = Self::feed_wanted(ctx);
         Subscription::batch([

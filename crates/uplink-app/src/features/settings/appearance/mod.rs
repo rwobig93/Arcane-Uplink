@@ -336,6 +336,11 @@ impl State {
         view::page(self, ctx, hardware)
     }
 
+    /// The open dialogs, which the shell draws over the whole window.
+    pub fn dialog<'a>(&'a self, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
+        view::dialog(self, ctx)
+    }
+
     pub fn subscription(&self, _ctx: &AppCtx) -> Subscription<Message> {
         let mut subscriptions = Vec::new();
         if self.editor.is_some() || self.confirm_delete.is_some() {
@@ -586,6 +591,15 @@ async fn save_theme_file(value: Value, id: String) -> Result<Option<PathBuf>, St
         .await
         .map_err(|e| e.to_string())?;
     Ok(Some(handle.path().to_path_buf()))
+}
+
+#[cfg(test)]
+impl State {
+    /// Opens a dialog and returns the message that closes it.
+    pub fn open_test_dialog(&mut self) -> Message {
+        self.confirm_delete = Some("glass".into());
+        Message::CancelDelete
+    }
 }
 
 #[cfg(test)]

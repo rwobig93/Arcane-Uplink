@@ -3,14 +3,15 @@
 use std::time::Duration;
 
 use iced::widget::text::Wrapping;
-use iced::widget::{column, container, mouse_area, row, space, text};
-use iced::{mouse, Alignment, Element, Length};
+use iced::widget::{button, column, container, row, space, text};
+use iced::{Alignment, Element, Length};
 
 use super::tiles::TileView;
 use crate::features::Route;
 use crate::kit::badge::Tone;
 use crate::kit::bar::BarState;
 use crate::kit::chart::Tone as ChartTone;
+use crate::kit::focus_button::focus_button;
 use crate::kit::gauge::GaugeState;
 use crate::kit::panel::Panel;
 use crate::kit::skeleton::Skeleton;
@@ -219,14 +220,20 @@ impl Tile {
             .height(Length::Fill)
             .align_y(Alignment::Center)
             .clip(true);
-        let card: Element<'a, Route> = mouse_area(
+        // The panel draws the card, so the button adds only the press and the focus ring.
+        let card: Element<'a, Route> = focus_button(
+            p,
             Panel::new(centred)
                 .padding(padding)
                 .height(Length::Fixed(height))
                 .view(p),
         )
+        .padding(0)
         .on_press(self.route)
-        .interaction(mouse::Interaction::Pointer)
+        .style(move |_, _| button::Style {
+            text_color: p.text,
+            ..button::Style::default()
+        })
         .into();
         match (&content.value, &content.reason) {
             (None, Some(reason)) if !content.loading => Tooltip::new(card, reason.clone()).view(p),

@@ -4,6 +4,7 @@ use iced::border::Radius;
 use iced::widget::{button, container, mouse_area, row, text};
 use iced::{Alignment, Background, Border, Element, Length, Padding};
 
+use crate::kit::focus_button::focus_button;
 use crate::kit::icon::Icon;
 use crate::theme::color::with_alpha;
 use crate::theme::Palette;
@@ -114,7 +115,8 @@ fn caption<'a, M: Clone + 'a>(
     danger: bool,
     radius: f32,
 ) -> Element<'a, M> {
-    button(
+    focus_button(
+        p,
         container(icon.view(14.0, p.text))
             .center_x(Length::Fill)
             .center_y(Length::Fill),
@@ -123,6 +125,7 @@ fn caption<'a, M: Clone + 'a>(
     .width(Length::Fixed(BUTTON_WIDTH))
     .height(Length::Fill)
     .padding(0)
+    .ring_radius(radius)
     .style(move |_, status| caption_style(p, status, danger, radius))
     .into()
 }

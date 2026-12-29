@@ -10,7 +10,7 @@ Right-click a row, or select it and press Shift+F10 or the Menu key, to open a m
 
 ## Overview
 
-A summary of the machine: tiles for CPU, Memory, Disk activity, Disk space, Network and Reachability, plus the Recent alerts, Recent events and Recent software changes lists. Recent events shows the newest events from the last 7 days, without the Log level. Selecting a tile opens the page behind it. "View all alerts", "View all events" and "View all software" open the full lists. Choose which disk the tiles measure in [Settings](settings.md#appearance).
+A summary of the machine: tiles for CPU, Memory, Disk activity, Disk space, Network and Reachability, plus the Recent alerts, Recent events and Recent software changes lists. Recent events shows the newest events from the last 7 days, without the Log level. Selecting a tile, with the mouse or with Tab and Enter, opens the page behind it. "View all alerts", "View all events" and "View all software" open the full lists. Choose which disk the tiles measure in [Settings](settings.md#appearance).
 
 The **Zen** switch at the right of the title row shows each tile on one line, without gauges or sparklines, and lists only the newest alert, the newest event and the newest software change. The app remembers your choice.
 

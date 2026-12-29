@@ -19,7 +19,7 @@ use crate::kit::empty_state::EmptyState;
 use crate::kit::export::ExportButtons;
 use crate::kit::form::{chip, small_button};
 use crate::kit::list::ListRow;
-use crate::kit::modal::{Modal, ModalSize};
+use crate::kit::modal::{self, Modal, ModalSize};
 use crate::kit::panel::Panel;
 use crate::kit::range_picker::{RangePicker, TimeRangePreset};
 use crate::kit::scroll::ScrollPage;
@@ -63,33 +63,31 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
             .into()
         }
     };
-    let page: Element<'a, Message> = column![text("Software").size(22).color(p.text), body]
+    column![text("Software").size(22).color(p.text), body]
         .spacing(12)
         .padding(16)
         .width(Length::Fill)
         .height(Length::Fill)
-        .into();
-    let page = match &state.detail {
-        Some(open) => {
-            let urls = UrlBuilder::new(&ctx.config.lookup_providers);
-            detail::view(page, open, &state.detail_paths, &urls, p)
-        }
-        None => page,
-    };
-    match &state.uninstall {
-        Some(dialog) => uninstall_modal(page, dialog, p),
-        None => page,
-    }
+        .into()
 }
 
-/// The uninstall dialog over the page.
-fn uninstall_modal<'a>(
-    base: Element<'a, Message>,
-    dialog: &'a UninstallDialog,
-    p: Palette,
-) -> Element<'a, Message> {
+/// The record detail and, over it, the uninstall dialog.
+pub fn dialog<'a>(state: &'a State, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
+    let p = ctx.palette;
+    let detail = state.detail.as_ref().map(|open| {
+        let urls = UrlBuilder::new(&ctx.config.lookup_providers);
+        detail::view(modal::blank(), open, &state.detail_paths, &urls, p)
+    });
+    let uninstall = state
+        .uninstall
+        .as_ref()
+        .map(|dialog| uninstall_modal(dialog, p));
+    modal::layers([detail, uninstall])
+}
+
+fn uninstall_modal<'a>(dialog: &'a UninstallDialog, p: Palette) -> Element<'a, Message> {
     Modal::new(
-        base,
+        modal::blank(),
         dialog.body(p).map(Message::Uninstall),
         Message::Uninstall(UninstallMessage::Close),
     )

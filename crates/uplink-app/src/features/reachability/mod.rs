@@ -414,6 +414,11 @@ impl State {
         view::screen(self, ctx)
     }
 
+    /// The open dialog, which the shell draws over the whole window.
+    pub fn dialog<'a>(&'a self, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
+        view::dialog(self, ctx)
+    }
+
     fn target(&self, id: &str) -> Option<&TargetStatus> {
         self.targets
             .ready()
@@ -483,5 +488,14 @@ impl State {
 
     fn history_is_empty(&self) -> bool {
         self.latency.ready().is_none_or(Vec::is_empty) && self.loss_points.is_empty()
+    }
+}
+
+#[cfg(test)]
+impl State {
+    /// Opens a dialog and returns the message that closes it.
+    pub fn open_test_dialog(&mut self, ctx: &mut AppCtx) -> Message {
+        let _ = self.update(Message::AddTarget, ctx);
+        Message::CloseEditor
     }
 }

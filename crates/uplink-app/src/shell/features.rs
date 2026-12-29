@@ -239,17 +239,36 @@ impl Features {
         }
     }
 
-    /// The action dialog the screen of `route` has open. It blocks the whole window, so the shell
-    /// layers it over the sidebar as well as the page.
+    /// The dialog the screen of `route` has open. It blocks the whole window, so the shell layers
+    /// it over the sidebar as well as the page, which keeps its scroll offsets and focus.
     pub fn dialog<'a>(&'a self, route: Route, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
-        match route {
-            Route::Resources => Some(
-                self.resources
-                    .dialog(ctx)?
-                    .map(|m| wrap(FeatureMessage::Resources(m))),
-            ),
-            _ => None,
-        }
+        Some(match route {
+            Route::Resources => self
+                .resources
+                .dialog(ctx)?
+                .map(|m| wrap(FeatureMessage::Resources(m))),
+            Route::Installs => self
+                .installs
+                .dialog(ctx)?
+                .map(|m| wrap(FeatureMessage::Installs(m))),
+            Route::Reachability => self
+                .reachability
+                .dialog(ctx)?
+                .map(|m| wrap(FeatureMessage::Reachability(m))),
+            Route::Events => self
+                .events
+                .dialog(ctx)?
+                .map(|m| wrap(FeatureMessage::Events(m))),
+            Route::Widgets => self
+                .widgets
+                .dialog(ctx)?
+                .map(|m| wrap(FeatureMessage::Widgets(m))),
+            Route::Settings => self
+                .settings
+                .dialog(ctx)?
+                .map(|m| wrap(FeatureMessage::Settings(m))),
+            Route::Overview | Route::Network | Route::Alerts | Route::About => return None,
+        })
     }
 
     /// The updates feature's compact view for the sidebar footer.
@@ -345,6 +364,29 @@ impl Features {
                 .subscription(ctx)
                 .map(|m| wrap(FeatureMessage::Widgets(m))),
         ])
+    }
+}
+
+#[cfg(test)]
+impl Features {
+    /// Opens a dialog of the screen of `route`, on the tab it shows, and returns the message
+    /// that closes it.
+    pub fn open_test_dialog(&mut self, route: Route, ctx: &mut AppCtx) -> FeatureMessage {
+        match route {
+            Route::Resources => FeatureMessage::Resources(resources::Message::Storage(
+                self.resources.storage_mut().open_test_dialog(),
+            )),
+            Route::Installs => FeatureMessage::Installs(self.installs.open_test_dialog()),
+            Route::Reachability => {
+                FeatureMessage::Reachability(self.reachability.open_test_dialog(ctx))
+            }
+            Route::Events => FeatureMessage::Events(self.events.open_test_dialog(ctx)),
+            Route::Widgets => FeatureMessage::Widgets(self.widgets.open_test_dialog(ctx)),
+            Route::Settings => FeatureMessage::Settings(self.settings.open_test_dialog()),
+            Route::Overview | Route::Network | Route::Alerts | Route::About => {
+                unreachable!("no dialog on this screen")
+            }
+        }
     }
 }
 

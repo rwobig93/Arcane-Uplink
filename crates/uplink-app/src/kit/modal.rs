@@ -20,7 +20,7 @@ use iced::{
 };
 
 use crate::format::text::truncate_chars;
-use crate::kit::focus_button::{focus_button, inert, modal_panel};
+use crate::kit::focus_button::{focus_button, inert, inert_when, modal_panel};
 use crate::kit::focus_reveal::MODAL_BODY;
 use crate::kit::scroll::GUTTER;
 use crate::kit::tooltip::{Position, Tooltip};
@@ -53,6 +53,25 @@ pub fn escape_pressed(event: &Event, status: Status) -> bool {
             event,
             Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) if is_escape(key)
         )
+}
+
+/// The base of a dialog the shell draws: it only spans the window the shell layers it over.
+pub fn blank<'a, M: 'a>() -> Element<'a, M> {
+    space().width(Length::Fill).height(Length::Fill).into()
+}
+
+/// The dialogs a screen hands to the shell, bottom to top; each blocks the ones under it. Every
+/// layer keeps its place whether it is open or not, so opening one over another leaves the
+/// scroll offsets and keyboard focus of the lower one alone.
+pub fn layers<'a, M: 'a, const N: usize>(
+    dialogs: [Option<Element<'a, M>>; N],
+) -> Option<Element<'a, M>> {
+    let top = dialogs.iter().rposition(Option::is_some)?;
+    let layers = dialogs
+        .into_iter()
+        .enumerate()
+        .map(|(index, dialog)| inert_when(index < top, dialog.unwrap_or_else(blank)));
+    Some(stack(layers).into())
 }
 
 /// Space kept between the dialog and each window edge.
@@ -825,6 +844,18 @@ mod tests {
         for focused in walk(&mut screen, empty, &[FORWARD, BACK]) {
             assert!(focused.is_empty());
         }
+    }
+
+    #[test]
+    fn a_dialog_layered_over_another_returns_focus_to_it() {
+        let lower = || Some(dialog(blank(), column![stop(), stop()].into()));
+        let closed = || layers([lower(), None]).unwrap();
+        let open = || layers([lower(), Some(dialog(blank(), stop()))]).unwrap();
+        let mut screen = Screen::new(800.0, 600.0);
+        assert_eq!(walk(&mut screen, closed, &[FORWARD, FORWARD]), [[0], [1]]);
+        assert_eq!(walk(&mut screen, open, &[FORWARD, FORWARD]), [[0], [0]]);
+        assert_eq!(screen.survey(closed()).focused, [1]);
+        assert!(layers::<Close, 2>([None, None]).is_none());
     }
 
     #[test]

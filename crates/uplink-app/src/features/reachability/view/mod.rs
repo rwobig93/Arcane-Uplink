@@ -21,7 +21,7 @@ use crate::kit::badge::{Badge, Tone};
 use crate::kit::dropdown::dropdown;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::form::{action_button, muted_text};
-use crate::kit::modal::{Modal, ModalSize};
+use crate::kit::modal::{self, Modal, ModalSize};
 use crate::kit::tabs::Tabs;
 use crate::kit::tooltip::Tooltip;
 use crate::shell::ctx::ViewCtx;
@@ -51,7 +51,7 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         INCIDENTS_TAB => incidents::tab(state, p),
         _ => space().into(),
     };
-    let page = column![
+    column![
         title,
         Tabs::new(&state.tab_items, &state.tabs, Message::Tab).view(p, ctx.clock),
         body,
@@ -60,11 +60,13 @@ pub fn screen<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     .padding(16)
     .width(Length::Fill)
     .height(Length::Fill)
-    .into();
-    modals(state, p, page)
+    .into()
 }
 
-fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Element<'a, Message> {
+/// The open dialog; only one is shown at a time.
+pub fn dialog<'a>(state: &'a State, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
+    let p = ctx.palette;
+    let page = modal::blank();
     if let Some(editor) = &state.editor {
         let title = if editor.is_new() {
             "Add target"
@@ -75,7 +77,7 @@ fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Eleme
             .capabilities
             .as_ref()
             .and_then(|c| c.degraded_reason.as_deref());
-        return Modal::new(
+        let dialog = Modal::new(
             page,
             editor
                 .view(p, state.probe_modes(), reason)
@@ -94,6 +96,7 @@ fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Eleme
         .size(ModalSize::Wide)
         .anchored(true)
         .view(p);
+        return Some(dialog);
     }
     if let Some(choice) = &state.pending_delete {
         let body = column![
@@ -126,22 +129,23 @@ fn modals<'a>(state: &'a State, p: Palette, page: Element<'a, Message>) -> Eleme
             ),
         ]
         .spacing(8);
-        return Modal::new(page, body, Message::CancelDelete)
+        let dialog = Modal::new(page, body, Message::CancelDelete)
             .title("Delete target")
             .footer(footer)
             .dismissible(!state.deleting)
             .view(p);
+        return Some(dialog);
     }
     if let Some(detail) = &state.hop_detail {
-        return hop_detail::dialog(state, detail, p, page);
+        return Some(hop_detail::dialog(state, detail, p, page));
     }
     if let Some(detail) = &state.incident_detail {
-        return incident_detail::dialog(state, detail, p, page);
+        return Some(incident_detail::dialog(state, detail, p, page));
     }
     if state.path_history.is_open() {
-        return path_history::dialog(state, p, page);
+        return Some(path_history::dialog(state, p, page));
     }
-    page
+    None
 }
 
 /// Empty state shared by every tab when no target exists yet; `on_targets_tab` words the

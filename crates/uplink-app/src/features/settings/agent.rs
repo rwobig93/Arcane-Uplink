@@ -682,6 +682,15 @@ fn status_line(status: &AgentStatus) -> String {
 }
 
 #[cfg(test)]
+impl State {
+    /// Opens a dialog and returns the message that closes it.
+    pub fn open_test_dialog(&mut self) -> Message {
+        self.restart = RestartPhase::Confirming;
+        Message::RestartCancel
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -501,8 +501,9 @@ where
 }
 
 /// Wraps `content` so it takes no keyboard input and no keyboard focus: key and input-method
-/// events are not delivered to it, and focus operations unfocus its widgets instead of visiting
-/// them. Every other event and operation passes through.
+/// events are not delivered to it, and focus operations pass over its widgets. Those keep the
+/// focus they had, so closing a dialog returns to the control that opened it. Every other event
+/// and operation passes through.
 pub fn inert<'a, M, Th, Renderer>(
     content: impl Into<Element<'a, M, Th, Renderer>>,
 ) -> Element<'a, M, Th, Renderer>
@@ -840,8 +841,8 @@ impl<T> Operation<T> for FocusAt {
     }
 }
 
-/// Forwards an operation, except that focusable widgets are unfocused rather than offered to it
-/// and a dialog inside does not limit [`move_focus`].
+/// Forwards an operation, except that focusable widgets are not offered to it and a dialog
+/// inside does not limit [`move_focus`].
 struct WithoutFocus<'o>(&'o mut dyn Operation);
 
 impl Operation for WithoutFocus<'_> {
@@ -866,9 +867,7 @@ impl Operation for WithoutFocus<'_> {
             .scrollable(id, bounds, content_bounds, translation, state);
     }
 
-    fn focusable(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn Focusable) {
-        state.unfocus();
-    }
+    fn focusable(&mut self, _id: Option<&Id>, _bounds: Rectangle, _state: &mut dyn Focusable) {}
 
     fn text_input(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn TextInput) {
         self.0.text_input(id, bounds, state);
@@ -1184,7 +1183,7 @@ mod tests {
     }
 
     #[test]
-    fn inert_unfocuses_content_that_was_focused_before() {
+    fn inert_content_keeps_its_focus_without_reacting_to_it() {
         let mut under = Harness::new(column![named("under", Some("under"))].into());
         under.tab();
         let tree = std::mem::replace(&mut under.tree, Tree::empty());
@@ -1195,5 +1194,7 @@ mod tests {
         assert!(ui.send(enter()).is_empty());
         ui.tab();
         assert!(ui.focused().is_empty());
+        under.tree = std::mem::replace(&mut ui.tree.children[0], Tree::empty());
+        assert_eq!(under.focused(), vec![id_text("under")]);
     }
 }

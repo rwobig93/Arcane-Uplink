@@ -55,56 +55,54 @@ pub(super) fn page<'a>(
     if !state.issues.is_empty() {
         sections = sections.push(issues_panel(state, p));
     }
-    let base: Element<'a, Message> = scrollable(container(sections).padding(16))
+    scrollable(container(sections).padding(16))
         .style(p.scrollable())
         .width(Length::Fill)
         .height(Length::Fill)
-        .into();
+        .into()
+}
 
-    if state.confirm_delete.is_none() {
-        if let Some(editor) = &state.editor {
-            return if state.confirm_discard {
-                discard_dialog(base, ctx.window_size, p)
-            } else {
-                editor_dialog(base, editor, ctx.window_size, p)
-            };
-        }
-    }
-
-    match &state.confirm_delete {
-        Some(id) => {
-            let name = state
-                .cards
-                .iter()
-                .find(|c| &c.id == id)
-                .map_or(id.as_str(), |c| c.name.as_str());
-            let footer = row![
-                space().width(Length::Fill),
-                action("Cancel", Message::CancelDelete, ButtonKind::Ghost, p),
-                action("Delete", Message::ConfirmDelete, ButtonKind::Danger, p),
+/// The theme editor with its confirmations over it.
+pub(super) fn dialog<'a>(state: &'a State, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
+    let p = ctx.palette;
+    let editor = state
+        .editor
+        .as_ref()
+        .map(|editor| editor_dialog(modal::blank(), editor, ctx.window_size, p));
+    let discard = (state.editor.is_some() && state.confirm_discard)
+        .then(|| discard_dialog(modal::blank(), ctx.window_size, p));
+    let delete = state.confirm_delete.as_ref().map(|id| {
+        let name = state
+            .cards
+            .iter()
+            .find(|c| &c.id == id)
+            .map_or(id.as_str(), |c| c.name.as_str());
+        let footer = row![
+            space().width(Length::Fill),
+            action("Cancel", Message::CancelDelete, ButtonKind::Ghost, p),
+            action("Delete", Message::ConfirmDelete, ButtonKind::Danger, p),
+        ]
+        .spacing(8);
+        let note = if &ctx.config.theme_id == id {
+            "You are using this theme. Arcane Uplink will switch to Glass."
+        } else {
+            "The theme file will be deleted. This cannot be undone."
+        };
+        Modal::new(
+            modal::blank(),
+            column![
+                text(format!("Delete \"{name}\"?")).size(14).color(p.text),
+                text(note).size(13).color(p.text_secondary),
             ]
-            .spacing(8);
-            let note = if &ctx.config.theme_id == id {
-                "You are using this theme. Arcane Uplink will switch to Glass."
-            } else {
-                "The theme file will be deleted. This cannot be undone."
-            };
-            Modal::new(
-                base,
-                column![
-                    text(format!("Delete \"{name}\"?")).size(14).color(p.text),
-                    text(note).size(13).color(p.text_secondary),
-                ]
-                .spacing(6),
-                Message::CancelDelete,
-            )
-            .title("Delete theme")
-            .footer(footer)
-            .window_size(ctx.window_size)
-            .view(p)
-        }
-        None => base,
-    }
+            .spacing(6),
+            Message::CancelDelete,
+        )
+        .title("Delete theme")
+        .footer(footer)
+        .window_size(ctx.window_size)
+        .view(p)
+    });
+    modal::layers([editor, discard, delete])
 }
 
 fn action<'a>(label: &str, message: Message, kind: ButtonKind, p: Palette) -> Element<'a, Message> {
