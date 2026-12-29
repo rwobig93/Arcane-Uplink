@@ -61,6 +61,7 @@ mod dbus {
     use std::time::Duration;
 
     use zbus::export::futures_core::Stream;
+    use zbus::fdo;
     use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy, Variant};
 
     use super::{autostart_answer, MotionSettings, Portal, PortalError};
@@ -106,14 +107,15 @@ mod dbus {
     }
 
     fn error(error: zbus::Error) -> PortalError {
+        // zbus reports the standard D-Bus error names as `FDO`, never as `MethodError`.
         match &error {
-            zbus::Error::MethodError(name, _, _)
-                if [
-                    "org.freedesktop.DBus.Error.ServiceUnknown",
-                    "org.freedesktop.DBus.Error.UnknownInterface",
-                    "org.freedesktop.DBus.Error.UnknownMethod",
-                ]
-                .contains(&name.as_str()) =>
+            zbus::Error::FDO(standard)
+                if matches!(
+                    **standard,
+                    fdo::Error::ServiceUnknown(_)
+                        | fdo::Error::UnknownInterface(_)
+                        | fdo::Error::UnknownMethod(_)
+                ) =>
             {
                 PortalError::NoPortal
             }
@@ -213,6 +215,19 @@ mod dbus {
         match value {
             Variant::Variant(inner) => unwrapped(inner),
             other => other,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_desktop_without_the_interface_has_no_portal() {
+            let missing = zbus::Error::from(fdo::Error::UnknownMethod("No such interface".into()));
+            assert_eq!(error(missing), PortalError::NoPortal);
+            let other = zbus::Error::from(fdo::Error::AccessDenied("no".into()));
+            assert!(matches!(error(other), PortalError::Failed(_)));
         }
     }
 }

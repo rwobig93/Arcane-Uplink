@@ -44,8 +44,8 @@ const PORTAL_COMMAND: &str = "uplink-ui";
 const PORTAL_DENIED: &str = "The system did not allow Arcane Uplink to start at sign-in. Allow it \
                              in your system settings, then try again.";
 const PORTAL_MISSING: &str =
-    "This system cannot set up start at sign-in for a Flatpak. Add Arcane \
-                              Uplink in your system's startup settings.";
+    "This desktop does not support start at sign-in for Flatpak apps. Add Arcane Uplink in your \
+     system's startup settings if it has them.";
 const PORTAL_SILENT: &str = "The system did not answer. Try again.";
 const PORTAL_NOTE: &str = "A change made to this in your system settings is not shown here.";
 const MANUAL_EXTENSION: &str =
