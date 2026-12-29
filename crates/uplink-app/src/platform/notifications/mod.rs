@@ -26,6 +26,7 @@ pub use self::toast::{parse_notification, Toast, ToastKind};
 use self::bridge::Bridge;
 use crate::config::ClickTarget;
 use crate::features::Route;
+use crate::platform::wayland_activation::ActivationToken;
 use crate::shell::ctx::AppCtx;
 use crate::shell::pillar::PillarEvent;
 use crate::shell::routing;
@@ -110,6 +111,8 @@ where
 pub enum Message {
     Pillar(PillarEvent),
     Activated(Option<Route>),
+    /// [`Message::Activated`] by a click the desktop sent an activation token with.
+    ActivatedWithToken(Option<Route>, ActivationToken),
     Tick(Instant),
 }
 
@@ -143,8 +146,12 @@ fn subscribe(ctx: &mut AppCtx) {
 
 pub fn subscription(ctx: &AppCtx) -> Subscription<Message> {
     let state = &ctx.notifications;
-    let mut subscriptions =
-        vec![Bridge::subscription().map(|activation| Message::Activated(activation.target))];
+    let mut subscriptions = vec![
+        Bridge::subscription().map(|activation| match activation.token {
+            Some(token) => Message::ActivatedWithToken(activation.target, token),
+            None => Message::Activated(activation.target),
+        }),
+    ];
     if state.subscription.is_none() || state.limiter.has_pending() {
         subscriptions.push(iced::time::every(TICK).map(Message::Tick));
     }
@@ -159,10 +166,8 @@ pub fn update(message: Message, ctx: &mut AppCtx) -> Task<crate::shell::Message>
             }
             Task::none()
         }
-        Message::Activated(target) => {
-            let navigate = activation_navigation(target, ctx.ui.click_target, ctx.route);
-            Task::done(crate::shell::Message::ShowMain).chain(Task::done(navigate))
-        }
+        Message::Activated(target) => open(target, None, ctx),
+        Message::ActivatedWithToken(target, token) => open(target, Some(token), ctx),
         Message::Tick(now) => {
             subscribe(ctx);
             let enabled = ctx.ui.system_notifications;
@@ -178,6 +183,16 @@ fn on_pillar_data(data: &Value, ctx: &mut AppCtx) -> Task<crate::shell::Message>
     let enabled = ctx.ui.system_notifications;
     ctx.notifications
         .notify(&Toast::alert(&notification), Instant::now(), enabled)
+}
+
+/// Shows the main window for a clicked notification and goes to its target.
+fn open(
+    target: Option<Route>,
+    token: Option<ActivationToken>,
+    ctx: &AppCtx,
+) -> Task<crate::shell::Message> {
+    let navigate = activation_navigation(target, ctx.ui.click_target, ctx.route);
+    Task::done(crate::shell::Message::show_main(token)).chain(Task::done(navigate))
 }
 
 /// An explicit target wins; otherwise the configured click target decides.

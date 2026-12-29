@@ -12,8 +12,9 @@ a desktop environment. Needs `python3-dbus` and `python3-gi`.
        "notifications": [{id, app, summary, body, actions, hints, timeout}],
        "actions": [{id, action}], "closed": [{id, reason}]}
   fake_desktop.py invoke [--id N] [--action default]
-      Emits ActionInvoked for notification N (default: the latest) through the
-      running server, as a click on the notification would.
+      Clicks notification N (default: the latest) through the running server:
+      ActivationToken, ActionInvoked and NotificationClosed, sent like GNOME
+      sends them, only to the connection that sent the notification.
   fake_desktop.py refresh
       Asks the running server to re-read every registered tray item now.
 """
@@ -26,6 +27,7 @@ import sys
 import tempfile
 
 import dbus
+import dbus.lowlevel
 import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
@@ -127,6 +129,7 @@ class Notifications(dbus.service.Object):
         super().__init__(bus, NOTIFICATIONS_PATH)
         self.state = state
         self.next_id = 1
+        self.senders = {}
 
     @dbus.service.method(NOTIFICATIONS, out_signature="as")
     def GetCapabilities(self):
@@ -136,8 +139,9 @@ class Notifications(dbus.service.Object):
     def GetServerInformation(self):
         return "fake-desktop", "arcane-uplink-tests", "1.0", "1.2"
 
-    @dbus.service.method(NOTIFICATIONS, in_signature="susssasa{sv}i", out_signature="u")
-    def Notify(self, app, replaces, icon, summary, body, actions, hints, timeout):
+    @dbus.service.method(NOTIFICATIONS, in_signature="susssasa{sv}i", out_signature="u",
+                         sender_keyword="sender")
+    def Notify(self, app, replaces, icon, summary, body, actions, hints, timeout, sender=None):
         replaces = int(replaces)
         nid = replaces or self.next_id
         if not replaces:
@@ -151,8 +155,20 @@ class Notifications(dbus.service.Object):
             "hints": {k: v for k, v in plain(hints).items() if isinstance(v, (str, int, float, bool))},
             "timeout": int(timeout),
         })
+        self.senders[nid] = sender
         self.state.flush()
         return dbus.UInt32(nid)
+
+    def click(self, nid, action):
+        self._tell(nid, "ActivationToken", "us", f"fake-activation-{nid}")
+        self._tell(nid, "ActionInvoked", "us", action)
+        self._tell(nid, "NotificationClosed", "uu", dbus.UInt32(2))
+
+    def _tell(self, nid, member, signature, value):
+        message = dbus.lowlevel.SignalMessage(NOTIFICATIONS_PATH, NOTIFICATIONS, member)
+        message.set_destination(self.senders[nid])
+        message.append(dbus.UInt32(nid), value, signature=signature)
+        self.connection.send_message(message)
 
     @dbus.service.method(NOTIFICATIONS, in_signature="u")
     def CloseNotification(self, nid):
@@ -164,9 +180,6 @@ class Notifications(dbus.service.Object):
     def NotificationClosed(self, nid, reason):
         pass
 
-    @dbus.service.signal(NOTIFICATIONS, signature="us")
-    def ActionInvoked(self, nid, action):
-        pass
 
 
 class Control(dbus.service.Object):
@@ -184,7 +197,7 @@ class Control(dbus.service.Object):
         nid = int(nid) or known[-1]
         self.state.data["actions"].append({"id": nid, "action": str(action)})
         self.state.flush()
-        self.notifications.ActionInvoked(dbus.UInt32(nid), str(action))
+        self.notifications.click(nid, str(action))
         return True
 
     @dbus.service.method(CONTROL)

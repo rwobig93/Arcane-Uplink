@@ -8,11 +8,14 @@ use iced::futures::{Stream, StreamExt};
 use iced::Subscription;
 
 use crate::features::Route;
+use crate::platform::wayland_activation::ActivationToken;
 
 /// A notification was clicked; `target` is the route it asked for, if any.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Activation {
     pub target: Option<Route>,
+    /// What the desktop sent with the click to raise a window with.
+    pub token: Option<ActivationToken>,
 }
 
 struct Channel {

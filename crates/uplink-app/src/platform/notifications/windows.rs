@@ -38,7 +38,10 @@ pub fn show(toast: &Toast) -> Result<(), String> {
         .title(&toast.title)
         .text1(&toast.body)
         .on_activated(move |_| {
-            Bridge::send(Activation { target });
+            Bridge::send(Activation {
+                target,
+                token: None,
+            });
             Ok(())
         })
         .show()

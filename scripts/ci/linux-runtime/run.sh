@@ -291,6 +291,12 @@ check_notification() {
 	else
 		fail notification-click "main window stayed $(main_window_state) after ActionInvoked"
 	fi
+	# Under X11 the window is raised without the token, so the app's log is the proof.
+	if wait_for grep -q 'click came with an activation token' "$(ui_log)"; then
+		pass notification-token "the app received the token sent before ActionInvoked"
+	else
+		fail notification-token "the app logged no activation token for the click"
+	fi
 }
 
 window_viewable() { [[ "$(main_window_state)" == IsViewable ]]; }
