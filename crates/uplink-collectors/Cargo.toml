@@ -69,6 +69,7 @@ rusqlite = ["dep:rusqlite"]
 # The agent's build enables it; TCP and DNS checks need no extra feature.
 https-checks = [
   "dep:reqwest",
+  "uplink-core/http-client",
   "dep:tokio-rustls",
   "dep:rustls",
   "dep:webpki-roots",

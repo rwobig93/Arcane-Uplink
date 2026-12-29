@@ -41,6 +41,7 @@ use super::target_watch::TargetWatch;
 use super::AlertsPillar;
 use crate::authz::{AuthzDecision, ConsentClass, ConsentClassified, ConsentGate, ConsentPolicy};
 use crate::dispatch::{PillarService, RequestContext};
+use crate::http_clients::HttpClients;
 
 const RULES: &str = "rules";
 const CHANNELS: &str = "channels";
@@ -85,6 +86,7 @@ pub struct AlertsHubDeps {
     pub settings: Arc<dyn SettingsStore>,
     pub secrets: Arc<dyn SecretStore>,
     pub clock: Arc<LocalClock>,
+    pub clients: HttpClients,
 }
 
 pub struct AlertsHub {
@@ -126,7 +128,7 @@ impl AlertsHub {
     /// Loads rules, channels and quiet hours from the settings store.
     pub async fn load(deps: AlertsHubDeps) -> Result<Arc<Self>, PersistError> {
         // Strict destination policy, bounded timeouts, no redirects (F2).
-        let sender = HttpSender::production()
+        let sender = HttpSender::production(deps.clients.clone())
             .map_err(|err| PersistError(format!("building the notifier http client: {err}")))?;
         Self::load_with_sender(deps, sender).await
     }

@@ -14,6 +14,7 @@ mod with_https_checks {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use uplink_collectors::reachability::checks::CheckPlan;
+    use uplink_core::net_guard::{ProxyRouter, ProxySetting};
     use uplink_proto::reachability::{CheckKind, HttpMethod, ServiceCheck, Target};
 
     /// Serves one canned `200 OK` response, loopback only.
@@ -50,7 +51,7 @@ mod with_https_checks {
         let plan = CheckPlan::compile(&target)
             .expect("a loopback http check compiles")
             .expect("a plan");
-        let run = plan.execute().await;
+        let run = plan.execute(&ProxyRouter::new(&ProxySetting::Off)).await;
         assert!(
             run.error.is_none(),
             "the https-checks feature is on, so the real HTTP executor must run instead of \
@@ -80,7 +81,7 @@ mod with_https_checks {
         let plan = CheckPlan::compile(&target)
             .expect("a loopback tls check compiles")
             .expect("a plan");
-        let run = plan.execute().await;
+        let run = plan.execute(&ProxyRouter::new(&ProxySetting::Off)).await;
         let error = run.error.expect("a closed port refuses the connection");
         let message = format!("{error}");
         assert!(
@@ -94,6 +95,7 @@ mod with_https_checks {
 #[cfg(not(feature = "https-checks"))]
 mod without_https_checks {
     use uplink_collectors::reachability::checks::CheckPlan;
+    use uplink_core::net_guard::{ProxyRouter, ProxySetting};
     use uplink_proto::reachability::{CheckKind, HttpMethod, ServiceCheck, Target};
 
     #[tokio::test]
@@ -116,7 +118,7 @@ mod without_https_checks {
             let plan = CheckPlan::compile(&target)
                 .expect("a check configuration compiles regardless of the feature")
                 .expect("a plan");
-            let run = plan.execute().await;
+            let run = plan.execute(&ProxyRouter::new(&ProxySetting::Off)).await;
             let error = run.error.expect("no HTTP/TLS executor is compiled in");
             assert!(
                 format!("{error}").contains("not compiled into this build"),

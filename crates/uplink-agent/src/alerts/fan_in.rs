@@ -298,6 +298,7 @@ mod tests {
             settings: Arc::new(MemorySettingsStore::default()),
             secrets: Arc::new(FileSecretStore::new(temp.path("secrets.json"))),
             clock: Arc::new(LocalClock::utc()),
+            clients: crate::http_clients::HttpClients::system(),
         })
         .await
         .unwrap();
@@ -347,6 +348,7 @@ mod tests {
             settings: Arc::new(MemorySettingsStore::default()),
             secrets: Arc::new(FileSecretStore::new(temp.path("secrets.json"))),
             clock: Arc::new(LocalClock::utc()),
+            clients: crate::http_clients::HttpClients::system(),
         })
         .await
         .unwrap();

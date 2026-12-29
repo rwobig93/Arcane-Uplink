@@ -6,13 +6,14 @@
 //! (finding F1).
 //!
 //! The client is built per send rather than shared, because the connection is
-//! pinned to the address the guard just approved: re-resolving the name inside
-//! the client would reopen the DNS-rebinding window the check exists to close.
+//! pinned to the address the guard just approved, or to the proxy: re-resolving
+//! the name inside the client would reopen the DNS-rebinding window the check
+//! exists to close.
 
 use std::sync::Arc;
 
 use serde::Serialize;
-use uplink_core::net_guard::{CheckedDestination, NetGuard};
+use uplink_core::net_guard::{NetGuard, Route};
 
 use crate::alerts::notify::NotifierError;
 use crate::http_clients::HttpClients;
@@ -29,9 +30,9 @@ pub struct HttpSender {
 
 impl HttpSender {
     /// The agent's sender: strict destination policy, no redirects, bounded
-    /// connect and total timeouts.
-    pub fn production() -> Result<Self, NotifierError> {
-        Self::with_guard(NetGuard::strict())
+    /// connect and total timeouts, over the agent's shared `clients`.
+    pub fn production(clients: HttpClients) -> Result<Self, NotifierError> {
+        Self::with_guard_and_clients(NetGuard::strict(), clients)
     }
 
     /// Builds a sender around `guard`, so a test sender differs from the
@@ -66,6 +67,17 @@ impl HttpSender {
         &self.guard
     }
 
+    /// Whether `url` may be sent to now, by the same decision a send makes.
+    /// Behind a proxy a name this computer cannot resolve is accepted.
+    pub async fn check(&self, url: &str) -> Result<(), NotifierError> {
+        self.route(url).await.map(drop)
+    }
+
+    async fn route(&self, url: &str) -> Result<Route, NotifierError> {
+        let route = self.clients.proxy().route_url(&self.guard, url).await?;
+        Ok(route)
+    }
+
     /// POSTs `body` as JSON to `url` after re-validating the destination.
     pub async fn post_json<B: Serialize + ?Sized + Sync>(
         &self,
@@ -95,16 +107,23 @@ impl HttpSender {
         // Checked here, not just when the channel was saved, so a DNS answer
         // that changed in between is caught (F2, rebinding); the client below
         // then connects to this exact address.
-        let destination = self.guard.check_url(url).await?;
-        let client = self.client(&destination)?;
-        let checked = destination
-            .into_url()
-            .ok_or_else(|| NotifierError::Config("the destination has no URL".to_string()))?;
-        let mut request = client.post(checked);
+        let route = self.route(url).await?;
+        let client = self.client(&route)?;
+        let mut request = client.post(route.url().as_request_url().clone());
         for (name, value) in headers {
             request = request.header(*name, value);
         }
-        let response = apply(request).send().await.map_err(NotifierError::http)?;
+        let response =
+            apply(request)
+                .send()
+                .await
+                .map_err(|err| match route.proxy_failure(&err) {
+                    Some(failure) => NotifierError::Proxy(failure),
+                    None => NotifierError::http(err),
+                })?;
+        if let Some(refusal) = route.proxy_refusal(&response) {
+            return Err(refusal.into());
+        }
         let status = response.status();
         if !status.is_success() {
             // The body is deliberately never read: echoing it back would turn
@@ -116,14 +135,11 @@ impl HttpSender {
         Ok(())
     }
 
-    /// A client pinned to the address the guard approved, with the policy's
-    /// redirect and timeout caps.
-    fn client(&self, destination: &CheckedDestination) -> Result<reqwest::Client, NotifierError> {
+    /// A client for `route` alone, with the policy's timeout caps and no
+    /// redirects.
+    fn client(&self, route: &Route) -> Result<reqwest::Client, NotifierError> {
         let policy = self.guard.policy();
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(policy.timeout())
-            .resolve(destination.host(), destination.pinned());
+        let mut builder = route.configure(reqwest::Client::builder().timeout(policy.timeout()))?;
         if let Some(connect_timeout) = policy.connect_timeout() {
             builder = builder.connect_timeout(connect_timeout);
         }
@@ -152,7 +168,11 @@ impl HttpSender {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uplink_core::net_guard::{classify, AddressClass, GuardError, GuardPolicy};
+    use crate::test_proxy::{Names, RecordingProxy};
+    use uplink_core::net_guard::{
+        classify, AddressClass, GuardError, GuardPolicy, ProxyError, ProxyRouter, ProxyServer,
+        ProxySetting,
+    };
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -165,7 +185,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let sender = HttpSender::production().expect("build production sender");
+        let sender =
+            HttpSender::production(HttpClients::system()).expect("build production sender");
         let err = sender
             .post_json(&format!("{}/hook", server.uri()), &"{}", &[])
             .await
@@ -248,5 +269,79 @@ mod tests {
             HttpSender::with_guard(NetGuard::new(GuardPolicy::strict().with_max_redirects(3)))
                 .expect_err("a redirect-following guard is refused");
         assert!(matches!(err, NotifierError::Config(_)), "{err}");
+    }
+
+    fn proxied(proxy: &RecordingProxy, setting: &ProxySetting, policy: GuardPolicy) -> HttpSender {
+        assert!(proxy.requests().is_empty());
+        HttpSender::with_guard_and_clients(
+            NetGuard::new(policy).with_resolver(Names::unknown()),
+            HttpClients::system().with_proxy(ProxyRouter::new(setting)),
+        )
+        .expect("build sender")
+    }
+
+    #[tokio::test]
+    async fn the_sign_in_goes_to_the_proxy_and_into_no_message() {
+        let proxy = RecordingProxy::start(|_| {
+            RecordingProxy::response("407 Proxy Authentication Required", "", b"")
+        });
+        let setting = proxy.setting_with_login("svc-user", "hunter2");
+        let sender = proxied(
+            &proxy,
+            &setting,
+            GuardPolicy::strict().with_plaintext_http(),
+        );
+
+        for scheme in ["https", "http"] {
+            let err = sender
+                .post_json(&format!("{scheme}://hooks.example.com/token"), &"{}", &[])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, NotifierError::Proxy(ProxyError::SignIn)),
+                "{scheme}: {err}"
+            );
+            for hidden in ["hunter2", "svc-user", "token", "127.0.0.1"] {
+                assert!(
+                    !format!("{err} {err:?} {sender:?}").contains(hidden),
+                    "{err}"
+                );
+            }
+        }
+        let heads = proxy.heads();
+        assert_eq!(heads.len(), 2);
+        for head in &heads {
+            // `svc-user:hunter2`
+            let expected = "proxy-authorization: basic c3zjlxvzzxi6ahvudgvymg==";
+            assert!(head.to_lowercase().contains(expected), "{head}");
+        }
+        assert!(!heads[0].contains("/token"), "a tunnel hides the path");
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_proxy_is_not_blamed_on_the_destination() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address").to_string();
+        drop(listener);
+        let setting = ProxySetting::Manual {
+            server: ProxyServer::parse(&address).expect("proxy"),
+            bypass: Default::default(),
+        };
+        let sender = HttpSender::with_guard_and_clients(
+            NetGuard::new(GuardPolicy::strict().with_plaintext_http())
+                .with_resolver(Names::unknown()),
+            HttpClients::system().with_proxy(ProxyRouter::new(&setting)),
+        )
+        .expect("build sender");
+        for scheme in ["https", "http"] {
+            let err = sender
+                .post_json(&format!("{scheme}://hooks.example.com/"), &"{}", &[])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, NotifierError::Proxy(ProxyError::Unreachable)),
+                "{scheme}: {err:?}"
+            );
+        }
     }
 }

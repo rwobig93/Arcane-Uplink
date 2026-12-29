@@ -38,7 +38,7 @@ use uplink_core::checks::dsl::{Condition, ParseError, PlaceholderKind};
 use uplink_core::checks::CheckContext;
 use uplink_core::net_guard::{
     validate_condition_count, validate_interval_secs, CheckedDestination, GuardError, GuardPolicy,
-    NetGuard, SafeUrl,
+    NetGuard, ProxyRouter, SafeUrl,
 };
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::reachability::{CheckKind, ProbeFailure, ProbeFailureKind, ServiceCheck, Target};
@@ -145,7 +145,11 @@ impl CheckPlan {
         }
     }
 
-    pub async fn execute(&self) -> CheckRun {
+    /// Runs the check. Only HTTP checks may go through `proxy`; the others
+    /// always connect directly.
+    pub async fn execute(&self, proxy: &ProxyRouter) -> CheckRun {
+        #[cfg(not(feature = "https-checks"))]
+        let _ = proxy;
         let observed = match &self.kind {
             CheckKind::TcpPort { port } => {
                 tcp::TcpPortCheck::new(&self.host, *port)
@@ -159,7 +163,11 @@ impl CheckPlan {
             }
             #[cfg(feature = "https-checks")]
             CheckKind::Http { method, .. } => match &self.url {
-                Some(url) => http::HttpCheck::new(url, *method).run(&self.guard).await,
+                Some(url) => {
+                    http::HttpCheck::new(url, *method)
+                        .run(&self.guard, proxy)
+                        .await
+                }
                 None => Err(ProbeError::Io("HTTP check has no validated URL".into())),
             },
             #[cfg(feature = "https-checks")]

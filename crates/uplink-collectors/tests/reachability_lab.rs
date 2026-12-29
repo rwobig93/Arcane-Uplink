@@ -97,6 +97,7 @@ async fn lab_scenario() {
             enricher: Arc::new(NoEnrichment),
             alerts: AlertSink::new(tx),
             settings: Arc::new(MemorySettingsStore::default()),
+            proxy: uplink_core::net_guard::ProxyRouter::default(),
         },
         EngineConfig::default(),
     );

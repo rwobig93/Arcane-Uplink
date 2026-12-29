@@ -24,9 +24,9 @@ use tokio::sync::{watch, Notify};
 use tokio_util::sync::CancellationToken;
 use uplink_collectors::service::{settings_key, SettingsStore};
 use uplink_core::collector::CollectorHealth;
+use uplink_core::net_guard::GuardPolicy;
 use uplink_enrich::updater::{
-    dbip_release_months, needs_refresh, DbIpEdition, Download, DownloadRequest, HttpsDownload,
-    UpdaterError,
+    dbip_release_months, needs_refresh, DbIpEdition, Download, DownloadRequest, UpdaterError,
 };
 use uplink_enrich::Updater;
 use uplink_proto::agent::{GeoIpView, PILLAR};
@@ -36,7 +36,9 @@ use uplink_proto::network::GeoIpStatus;
 use super::enrich::{EnrichmentAdapter, GeoIpState};
 use crate::agent_pillar::GeoIpControl;
 use crate::events::service_health::HealthSource;
-use crate::http_clients::{HttpClients, LazyClient, TLS_FIX};
+use crate::http_clients::{
+    save_body, FetchError, HttpClients, RedirectingClient, SaveError, TLS_FIX,
+};
 
 /// Age after which a database is downloaded again. DB-IP publishes monthly.
 pub const STALE_AFTER: Duration = Duration::from_secs(35 * 24 * 60 * 60);
@@ -61,21 +63,24 @@ const FAILING_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_REDIRECTS: u8 = 5;
 
-/// [`Download`] over the agent's lazily built HTTPS client, so a missing
+/// [`Download`] over the agent's shared HTTPS clients, built per download, so a missing
 /// certificate store fails the download instead of agent startup.
 struct AgentDownload {
-    client: LazyClient,
+    client: RedirectingClient,
 }
 
 impl AgentDownload {
     fn new(clients: &HttpClients) -> Self {
-        let client = clients.lazy(|builder| {
+        let policy = GuardPolicy::strict()
+            .with_max_redirects(MAX_REDIRECTS)
+            .with_timeout(CONNECT_TIMEOUT);
+        let client = clients.redirecting(policy, |builder| {
             builder
                 .connect_timeout(CONNECT_TIMEOUT)
                 .read_timeout(READ_TIMEOUT)
                 .https_only(true)
-                .redirect(reqwest::redirect::Policy::limited(5))
                 .user_agent(concat!("arcane-uplink-agent/", env!("CARGO_PKG_VERSION")))
         });
         Self { client }
@@ -90,11 +95,41 @@ impl Download for AgentDownload {
         dest: &Path,
         max_bytes: u64,
     ) -> Result<(), UpdaterError> {
-        let client = self
+        if request.basic_auth.is_some() {
+            return Err(UpdaterError::Unavailable(
+                "downloads with a sign-in are not supported".into(),
+            ));
+        }
+        let http = |source| UpdaterError::Http {
+            url: request.url.to_string(),
+            source,
+        };
+        let response = self
             .client
-            .get()
-            .map_err(|err| UpdaterError::Unavailable(format!("{err}. {TLS_FIX}")))?;
-        HttpsDownload::fetch(client, request, dest, max_bytes).await
+            .get(request.url)
+            .await
+            .map_err(|err| match err {
+                FetchError::Tls(err) => UpdaterError::Unavailable(format!("{err}. {TLS_FIX}")),
+                FetchError::Transport(source) => http(source),
+                other => UpdaterError::Unavailable(other.to_string()),
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(UpdaterError::HttpStatus {
+                url: request.url.to_string(),
+                status: status.as_u16(),
+            });
+        }
+        save_body(response, dest, max_bytes)
+            .await
+            .map_err(|err| match err {
+                SaveError::Transport(source) => http(source),
+                SaveError::TooLarge => UpdaterError::TooLarge { limit: max_bytes },
+                SaveError::Io(source) => UpdaterError::Io {
+                    path: dest.to_path_buf(),
+                    source,
+                },
+            })
     }
 }
 
@@ -475,6 +510,8 @@ mod tests {
 
     use super::*;
     use crate::runtime::enrich::{ASN_DB, CITY_DB};
+    use crate::test_proxy::{Names, RecordingProxy};
+    use uplink_core::net_guard::ProxyRouter;
 
     #[derive(Clone, Copy)]
     enum Serve {
@@ -959,5 +996,28 @@ mod tests {
             panic!("expected a failure, got {status:?}");
         };
         assert!(reason.contains("ca-certificates"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn a_download_uses_the_proxy_for_the_database_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = Arc::new(EnrichmentAdapter::open_with_rdns(dir.path(), None));
+        let proxy = RecordingProxy::refusing();
+        let clients = HttpClients::system()
+            .with_proxy(ProxyRouter::new(&proxy.setting(&[])))
+            .with_resolver(Names::unknown());
+        let provisioner =
+            GeoIpProvisioner::production(dir.path().to_path_buf(), adapter, &clients, true);
+
+        let GeoIpStatus::UpdateFailed(reason) = provisioner.refresh().await else {
+            panic!("this proxy refuses everything");
+        };
+
+        assert!(reason.contains("proxy"), "{reason}");
+        let requests = proxy.requests();
+        assert!(!requests.is_empty());
+        for request in requests {
+            assert_eq!(request, "CONNECT download.db-ip.com:443");
+        }
     }
 }

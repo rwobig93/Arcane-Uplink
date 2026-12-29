@@ -312,6 +312,7 @@ fn lost_reachability_factories() -> PillarFactories {
                     enricher: Arc::clone(&ctx.enricher),
                     alerts: ctx.alerts.clone(),
                     settings: Arc::clone(&ctx.settings),
+                    proxy: uplink_core::net_guard::ProxyRouter::default(),
                 },
                 EngineConfig::default(),
             );

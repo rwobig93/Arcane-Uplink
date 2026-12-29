@@ -37,6 +37,7 @@ use serde::Serialize;
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 use uplink_core::collector::{Collector, PrivilegeMode};
+use uplink_core::net_guard::ProxyRouter;
 use uplink_proto::alerts::AlertInput;
 use uplink_proto::codec::FrameCodec;
 use uplink_proto::error::{ErrorCode, RemoteError};
@@ -124,6 +125,8 @@ pub struct PillarBuildContext {
     pub enricher: Arc<dyn Enricher>,
     /// Runtime-only throughput threshold for the network collectors.
     pub throughput_watch: WatchThresholdFeed,
+    /// The agent's proxy setting, for the HTTP checks.
+    pub proxy: ProxyRouter,
 }
 
 impl PillarBuildContext {
@@ -135,6 +138,7 @@ impl PillarBuildContext {
             settings: Arc::new(MemorySettingsStore::default()),
             enricher: Arc::new(NoEnrichment),
             throughput_watch: WatchThresholdFeed::default(),
+            proxy: ProxyRouter::default(),
         }
     }
 }

@@ -14,14 +14,29 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
+use uplink_core::net_guard::GuardPolicy;
 use uplink_proto::query::UnixMs;
 use uplink_proto::updates::{ReleaseAsset, ReleaseInfo};
 
 use super::verify::ExpectedPackage;
-use crate::http_clients::{HttpClients, LazyClient, TLS_FIX};
+use crate::http_clients::{FetchError, HttpClients, RedirectingClient, TLS_FIX};
 
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+/// Redirect hops a manifest or package request may take.
+const MAX_REDIRECTS: u8 = 5;
+
+/// Where a release request may go: HTTPS and public addresses only. Tests
+/// without a certificate pass `require_https` as `false`.
+pub(super) fn release_policy(require_https: bool, lookup: Duration) -> GuardPolicy {
+    let policy = GuardPolicy::strict()
+        .with_max_redirects(MAX_REDIRECTS)
+        .with_timeout(lookup);
+    match require_https {
+        true => policy,
+        false => policy.with_plaintext_http(),
+    }
+}
 
 /// Manifest platform keys and the release asset each one names.
 pub const PLATFORM_ASSETS: &[(&str, &str, &str)] = &[
@@ -183,7 +198,7 @@ pub trait ManifestFetcher: Send + Sync + 'static {
 
 /// rustls `reqwest` fetch with a total timeout and a body cap.
 pub struct HttpManifestFetcher {
-    client: LazyClient,
+    client: RedirectingClient,
     url: String,
     max_bytes: usize,
 }
@@ -197,7 +212,7 @@ impl HttpManifestFetcher {
         Self::with_limits(endpoints, clients, FETCH_TIMEOUT, MAX_MANIFEST_BYTES)
     }
 
-    /// The client is built on the first fetch, so a missing certificate store
+    /// The client is built per fetch, so a missing certificate store
     /// surfaces as [`CheckError::TlsUnavailable`] instead of failing startup.
     pub fn with_limits(
         endpoints: &ReleaseEndpoints,
@@ -206,13 +221,16 @@ impl HttpManifestFetcher {
         max_bytes: usize,
     ) -> Self {
         let require_https = endpoints.require_https;
-        let client = clients.lazy(move |builder| {
-            builder
-                .timeout(timeout)
-                .https_only(require_https)
-                .redirect(reqwest::redirect::Policy::limited(5))
-                .user_agent(concat!("arcane-uplink-agent/", env!("CARGO_PKG_VERSION")))
-        });
+        let client = clients
+            .redirecting(
+                release_policy(require_https, FETCH_TIMEOUT),
+                move |builder| {
+                    builder
+                        .https_only(require_https)
+                        .user_agent(concat!("arcane-uplink-agent/", env!("CARGO_PKG_VERSION")))
+                },
+            )
+            .with_total_timeout(timeout);
         Self {
             client,
             url: endpoints.manifest_url.clone(),
@@ -220,11 +238,12 @@ impl HttpManifestFetcher {
         }
     }
 
-    fn transport(err: reqwest::Error) -> CheckError {
-        if err.is_timeout() {
-            CheckError::TimedOut
-        } else {
-            CheckError::Unreachable(err.without_url().to_string())
+    fn fetch_error(err: FetchError) -> CheckError {
+        match err {
+            FetchError::Tls(_) => CheckError::TlsUnavailable,
+            FetchError::TimedOut => CheckError::TimedOut,
+            FetchError::Transport(err) if err.is_timeout() => CheckError::TimedOut,
+            other => CheckError::Unreachable(other.to_string()),
         }
     }
 }
@@ -234,12 +253,9 @@ impl ManifestFetcher for HttpManifestFetcher {
     async fn fetch(&self) -> Result<Vec<u8>, CheckError> {
         let mut response = self
             .client
-            .get()
-            .map_err(|_| CheckError::TlsUnavailable)?
             .get(&self.url)
-            .send()
             .await
-            .map_err(Self::transport)?;
+            .map_err(Self::fetch_error)?;
         let status = response.status();
         if !status.is_success() {
             return Err(CheckError::HttpStatus(status.as_u16()));
@@ -251,7 +267,11 @@ impl ManifestFetcher for HttpManifestFetcher {
             return Err(CheckError::TooLarge);
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(Self::transport)? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| Self::fetch_error(err.into()))?
+        {
             if body.len() + chunk.len() > self.max_bytes {
                 return Err(CheckError::TooLarge);
             }

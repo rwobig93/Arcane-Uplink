@@ -60,6 +60,7 @@ pub struct GuardPolicy {
     schemes: SchemeAllowList,
     allow_private_networks: bool,
     allow_this_computer: bool,
+    allow_split_dns: bool,
     max_redirects: u8,
     timeout: Duration,
     connect_timeout: Option<Duration>,
@@ -84,6 +85,7 @@ impl GuardPolicy {
             schemes: SchemeAllowList::HttpsOnly,
             allow_private_networks: false,
             allow_this_computer: false,
+            allow_split_dns: false,
             max_redirects: 0,
             timeout: Duration::from_secs(15),
             connect_timeout: Some(Duration::from_secs(5)),
@@ -124,6 +126,15 @@ impl GuardPolicy {
         self
     }
 
+    /// For a host fixed at build time, which a network may serve from an
+    /// address of its own. Unlike [`Self::with_private_networks`] this does not
+    /// mark the destination as local: a public answer may still use a proxy.
+    /// Never for a host a caller or a redirect chose.
+    pub const fn with_split_dns(mut self) -> Self {
+        self.allow_split_dns = true;
+        self
+    }
+
     pub const fn with_max_redirects(mut self, hops: u8) -> Self {
         self.max_redirects = hops;
         self
@@ -156,6 +167,10 @@ impl GuardPolicy {
 
     pub fn allows_this_computer(&self) -> bool {
         self.allow_this_computer
+    }
+
+    pub fn allows_split_dns(&self) -> bool {
+        self.allow_split_dns
     }
 
     pub fn max_redirects(&self) -> u8 {

@@ -313,6 +313,7 @@ fn harness_with(prober: Arc<ScriptedProber>, alerts: AlertSink, limits: ProbeLim
             enricher: Arc::new(TransitEnricher),
             alerts,
             settings: settings.clone(),
+            proxy: uplink_core::net_guard::ProxyRouter::default(),
         },
         EngineConfig {
             scheduler: SchedulerConfig {
@@ -511,6 +512,7 @@ async fn an_outage_continues_over_a_restart_and_still_reports_its_end() {
                 enricher: Arc::new(TransitEnricher),
                 alerts: AlertSink::disconnected(),
                 settings: before.settings.clone(),
+                proxy: uplink_core::net_guard::ProxyRouter::default(),
             },
             EngineConfig::default(),
         )
@@ -1547,6 +1549,7 @@ async fn probe_errors_open_incidents_but_permission_problems_do_not() {
                 enricher: Arc::new(TransitEnricher),
                 alerts: AlertSink::disconnected(),
                 settings: Arc::new(MemorySettingsStore::default()),
+                proxy: uplink_core::net_guard::ProxyRouter::default(),
             },
             EngineConfig::default(),
         );
@@ -1625,6 +1628,7 @@ async fn a_target_beyond_the_hop_limit_says_so_and_keeps_the_route() {
             enricher: Arc::new(TransitEnricher),
             alerts: AlertSink::disconnected(),
             settings: Arc::new(MemorySettingsStore::default()),
+            proxy: uplink_core::net_guard::ProxyRouter::default(),
         },
         EngineConfig::default(),
     );

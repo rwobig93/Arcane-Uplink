@@ -18,7 +18,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-uplink-core = { path = "../uplink-core" }
+uplink-core = { path = "../uplink-core", features = ["http-client"] }
 uplink-proto = { path = "../uplink-proto" }
 uplink-store = { path = "../uplink-store" }
 uplink-collectors = { path = "../uplink-collectors" }

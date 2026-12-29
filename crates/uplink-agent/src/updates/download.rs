@@ -8,13 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
-
 use uplink_proto::updates::InstallFailure;
 
-use super::checker::PackageSource;
+use super::checker::{release_policy, PackageSource};
 use super::verify::{UpdateVerifier, VerifyError};
-use crate::http_clients::{HttpClients, LazyClient, TLS_FIX};
+use crate::http_clients::{
+    save_body, FetchError, HttpClients, RedirectingClient, SaveError, TLS_FIX,
+};
 
 /// Largest package accepted (installers are well below this).
 pub const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
@@ -119,7 +119,7 @@ impl Drop for Cleanup {
 }
 
 pub struct PackageDownloader {
-    client: LazyClient,
+    client: RedirectingClient,
     verifier: Arc<UpdateVerifier>,
     max_bytes: u64,
 }
@@ -129,7 +129,7 @@ impl PackageDownloader {
         Self::with_clients(verifier, require_https, &HttpClients::system())
     }
 
-    /// The client is built on the first download, so a missing certificate
+    /// The client is built per download, so a missing certificate
     /// store surfaces as [`DownloadError::TlsUnavailable`] instead of failing
     /// startup.
     pub fn with_clients(
@@ -137,14 +137,16 @@ impl PackageDownloader {
         require_https: bool,
         clients: &HttpClients,
     ) -> Self {
-        let client = clients.lazy(move |builder| {
-            builder
-                .connect_timeout(CONNECT_TIMEOUT)
-                .read_timeout(READ_TIMEOUT)
-                .https_only(require_https)
-                .redirect(reqwest::redirect::Policy::limited(5))
-                .user_agent(concat!("arcane-uplink-agent/", env!("CARGO_PKG_VERSION")))
-        });
+        let client = clients.redirecting(
+            release_policy(require_https, CONNECT_TIMEOUT),
+            move |builder| {
+                builder
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .read_timeout(READ_TIMEOUT)
+                    .https_only(require_https)
+                    .user_agent(concat!("arcane-uplink-agent/", env!("CARGO_PKG_VERSION")))
+            },
+        );
         Self {
             client,
             verifier,
@@ -197,41 +199,21 @@ impl PackageDownloader {
     }
 
     async fn fetch_to(&self, url: &str, path: &Path) -> Result<(), DownloadError> {
-        let transport =
-            |err: reqwest::Error| DownloadError::Transport(err.without_url().to_string());
-        let io = |err: std::io::Error| DownloadError::Io(err.to_string());
-        let client = self
-            .client
-            .get()
-            .map_err(|_| DownloadError::TlsUnavailable)?;
-        let mut response = client.get(url).send().await.map_err(transport)?;
+        let response = self.client.get(url).await.map_err(|err| match err {
+            FetchError::Tls(_) => DownloadError::TlsUnavailable,
+            other => DownloadError::Transport(other.to_string()),
+        })?;
         let status = response.status();
         if !status.is_success() {
             return Err(DownloadError::HttpStatus(status.as_u16()));
         }
-        if response
-            .content_length()
-            .is_some_and(|len| len > self.max_bytes)
-        {
-            return Err(DownloadError::TooLarge(self.max_bytes));
-        }
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
+        save_body(response, path, self.max_bytes)
             .await
-            .map_err(io)?;
-        let mut written: u64 = 0;
-        while let Some(chunk) = response.chunk().await.map_err(transport)? {
-            written += chunk.len() as u64;
-            if written > self.max_bytes {
-                return Err(DownloadError::TooLarge(self.max_bytes));
-            }
-            file.write_all(&chunk).await.map_err(io)?;
-        }
-        file.flush().await.map_err(io)?;
-        file.sync_all().await.map_err(io)?;
-        Ok(())
+            .map_err(|err| match err {
+                SaveError::Transport(err) => DownloadError::Transport(err.to_string()),
+                SaveError::TooLarge => DownloadError::TooLarge(self.max_bytes),
+                SaveError::Io(err) => DownloadError::Io(err.to_string()),
+            })
     }
 }
 
@@ -250,6 +232,8 @@ mod tests {
     use super::super::verify::fixtures;
     use super::super::verify::ExpectedPackage;
     use super::*;
+    use crate::test_proxy::{Names, RecordingProxy};
+    use uplink_core::net_guard::ProxyRouter;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -378,5 +362,58 @@ mod tests {
         for bad in ["", ".", "..", "../x.exe", "a/b", "a\\b", ".hidden", "c:x"] {
             assert!(!is_plain_file_name(bad), "{bad}");
         }
+    }
+
+    /// A downloader whose names never resolve here, so only the proxy can
+    /// serve them.
+    fn behind(proxy: &RecordingProxy) -> PackageDownloader {
+        let verifier = UpdateVerifier::from_public_key_file(fixtures::PUBLIC_KEY).unwrap();
+        let clients = HttpClients::system()
+            .with_proxy(ProxyRouter::new(&proxy.setting(&[])))
+            .with_resolver(Names::unknown());
+        PackageDownloader::with_clients(Arc::new(verifier), false, &clients)
+    }
+
+    fn remote_source() -> PackageSource {
+        PackageSource {
+            platform_key: "windows-x86_64-nsis",
+            url: format!("http://releases.example.com/{}", fixtures::NAME),
+            expected: fixtures::expected(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_through_a_proxy_is_verified_like_any_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = RecordingProxy::start(|request| match request.contains("cdn.example.net") {
+            true => RecordingProxy::response("200 OK", "", fixtures::PACKAGE),
+            false => RecordingProxy::response(
+                "302 Found",
+                "Location: http://cdn.example.net/package\r\n",
+                b"",
+            ),
+        });
+        let package = behind(&proxy)
+            .download(&remote_source(), &version(), dir.path())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(package.path()).unwrap(), fixtures::PACKAGE);
+        assert_eq!(
+            proxy.requests(),
+            [
+                format!("GET http://releases.example.com/{}", fixtures::NAME),
+                "GET http://cdn.example.net/package".to_string(),
+            ]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let tampering =
+            RecordingProxy::start(|_| RecordingProxy::response("200 OK", "", b"something else"));
+        let err = behind(&tampering)
+            .download(&remote_source(), &version(), dir.path())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DownloadError::Verify(_)), "{err}");
+        assert!(entries(dir.path()).is_empty());
     }
 }

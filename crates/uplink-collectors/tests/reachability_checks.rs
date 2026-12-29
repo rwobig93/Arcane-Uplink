@@ -104,6 +104,7 @@ fn harness() -> Harness {
             enricher: Arc::new(NoEnrichment) as Arc<dyn Enricher>,
             alerts: AlertSink::new(tx),
             settings: Arc::new(MemorySettingsStore::default()),
+            proxy: uplink_core::net_guard::ProxyRouter::default(),
         },
         EngineConfig::default(),
     );

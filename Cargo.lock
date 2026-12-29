@@ -6781,6 +6781,7 @@ dependencies = [
  "base64 0.22.1",
  "parking_lot 0.12.5",
  "pdf-writer",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

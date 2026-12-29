@@ -20,6 +20,7 @@ serde_json = { workspace = true }
 url = "2.5.8"
 base64 = "0.22"
 pdf-writer = "0.15.0"
+reqwest = { version = "0.13.5", default-features = false, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_System_LibraryLoader"] }
@@ -29,6 +30,9 @@ windows = { version = "0.62", features = ["Win32_System_LibraryLoader"] }
 # debug builds always use them. Never enabled by release builds:
 # `scripts/ci/release-markers.txt` makes the release guard fail on one.
 dev-identity = []
+# Builds HTTP clients from a `net_guard` route. Off by default, so crates that
+# send nothing, such as the app, do not compile an HTTP client.
+http-client = ["dep:reqwest"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros", "test-util"] }

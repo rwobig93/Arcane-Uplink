@@ -17,6 +17,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 mod continuity;
 mod mail;
 mod mail_password;
+mod proxy;
 mod reserved_ids;
 
 /// An interactive Windows caller; `elevated` is the token's elevation.
@@ -50,6 +51,7 @@ fn deps(temp: &TempStore, settings: Arc<dyn SettingsStore>) -> AlertsHubDeps {
         settings,
         secrets: Arc::new(FileSecretStore::new(temp.path("secrets.json"))),
         clock: Arc::new(LocalClock::utc()),
+        clients: HttpClients::system(),
     }
 }
 
@@ -631,6 +633,7 @@ async fn production_batch_hub(
         settings: Arc::new(MemorySettingsStore::default()),
         secrets: Arc::new(FileSecretStore::new(dir.path().join("secrets.json"))),
         clock: Arc::new(LocalClock::utc()),
+        clients: HttpClients::system(),
     })
     .await
     .unwrap();

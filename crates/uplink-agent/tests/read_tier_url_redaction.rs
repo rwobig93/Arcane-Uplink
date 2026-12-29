@@ -139,6 +139,7 @@ fn engine(
             enricher: Arc::new(NoEnrichment),
             alerts: AlertSink::disconnected(),
             settings,
+            proxy: uplink_core::net_guard::ProxyRouter::default(),
         },
         EngineConfig::default(),
     )

@@ -180,6 +180,9 @@ drives an unelevated interactive caller through `AlertsService::handle` and asse
 webhook destination is still refused with `BadRequest` and not stored. Write-only secrets (F1, F6)
 and at-rest channel encryption are unchanged.
 
+**With a proxy (2026-12-29).** Every HTTP client asks `ProxyRouter::route` instead of the second gate
+alone. See "Requests through a proxy" for what the guard still promises there.
+
 ### F3 (high, unelevated on Windows / polkit-gated on Linux) Unbounded probe volume: the agent as a flood tool
 
 `ReachabilityEngine::upsert_target` validates only that `id` and `host` are non-empty
@@ -793,7 +796,10 @@ changed).
 `MANIFEST_URL` and `RELEASE_BASE_URL` are compile-time constants (`updates/checker.rs`); no IPC
 command carries a URL, so there is no caller-steered egress or SSRF. Clients are HTTPS-only with at
 most 5 redirects; redirect targets are chosen by the release server (GitLab release links may
-redirect to its object storage), not by a caller, and are not trusted for integrity. Size caps:
+redirect to its object storage), not by a caller, and are not trusted for integrity. Since 2026-12-29
+the agent follows the redirects itself: every hop is resolved, checked and pinned. The built-in host
+may resolve to the local network (split DNS, an internal mirror); a host only a redirect names must be
+public. Size caps:
 manifest 64 KiB, package 512 MiB; timeouts 10 s (manifest), 10 s connect / 60 s read (package).
 The manifest itself is not signed: a hostile server or network path can withhold updates (freeze)
 or advertise a version, but cannot get anything installed without a valid signature, and cannot
@@ -1074,6 +1080,50 @@ The agent downloads the DB-IP Lite City and ASN databases itself, as LocalSystem
 - **What is installed.** A download over 256 MiB, or one that does not decompress, open as an mmdb or answer a test lookup, is discarded and the installed file kept (`UpdateFailed`). The file is parsed by the `maxminddb` reader inside the agent; there is no publisher signature or checksum (M3)
 
 Residual risk, accepted on 2026-12-03 with the classes: on a shared or multi-user host one unelevated interactive user can turn unattended downloads off for everyone, leaving country, city and ASN data to age or stay missing, or turn them back on; another user can reverse either. Any interactive user can make the agent contact the DB-IP host now rather than at its next check. Tests: `authz::tests::geoip_downloads_are_a_local_setting_on_both_platforms`, `every_configure_command_is_classified`, `privileged_rows_are_exactly_the_standing_machine_wide_changes` (unchanged), `runtime::geoip_provisioner::tests::a_manual_refresh_keeps_databases_installed_minutes_ago` and `the_download_setting_is_persisted_and_survives_a_restart`
+
+## Requests through a proxy
+
+Added 2026-12-29. `ProxyRouter` (`crates/uplink-core/src/net_guard/proxy.rs`) decides for each request
+and each redirect hop; `Route::configure` (`net_guard/client.rs`) builds the client for that decision.
+`HttpSender`, `RedirectingClient` (updates, GeoIP) and `HttpCheck` all use both. `reqwest` never reads the
+proxy variables itself, because every client is built with `no_proxy()` first. TCP, TLS, DNS, ping and
+trace checks and mail always connect directly.
+
+**What still holds.**
+
+| Destination | Goes |
+|---|---|
+| Refused scheme, embedded credentials, literal address the policy refuses | nowhere, before any lookup |
+| Name with at least one address the policy refuses | nowhere, bypassed or not |
+| Name whose addresses the policy allows but which are not all public | direct, pinned |
+| Bypassed name or address | direct, pinned, same address rules |
+| Any destination of a check that allows private networks | direct, pinned |
+| Single-label, `.local`, `.internal`, `.localhost` or `.home.arpa` name | direct, pinned; "could not be resolved" when unknown |
+| Public name, public literal address, or a name this computer cannot resolve within 3 seconds | to the proxy, by name |
+
+The proxy's own address is resolved, checked and pinned. It may be on this computer or the local network.
+Link-local (which includes the cloud metadata address), multicast, broadcast, unspecified and reserved
+addresses are refused.
+
+**What does not hold.** The proxy resolves the name again and connects itself, so the checked address cannot
+be pinned. For a name this computer cannot resolve, the agent does not know where it leads. A caller of the
+`Egress` class can therefore make the proxy try any dotted name and port the proxy can reach, and learns
+the HTTP status or that the proxy refused. Limiting that is the proxy's job. Accepted, because networks
+without external DNS work in no other way.
+
+**Failing closed.** An environment variable that is set but holds no usable `http://` or `https://` proxy
+fails the requests that would need it, instead of connecting directly. Redirects are not followed with
+`reqwest::Proxy::custom`: its callback is synchronous, so it cannot resolve a name, and `reqwest` connects
+directly and unpinned when it returns an error.
+
+**Sign-in data.** User name and password are kept apart from the address, are never part of `Display` or
+`Debug`, and are sent only to the proxy as `Proxy-Authorization` (inside `CONNECT` for HTTPS). Over an
+`http://` proxy they cross the network in clear text. HTTP 407 is reported as a proxy error, and an HTTP
+check shows no address when it went through a proxy.
+
+Tests: `crates/uplink-core/tests/proxy_routing.rs`, `crates/uplink-agent/tests/proxy_environment.rs`,
+`alerts::service::tests::proxy`, `http_clients::tests`, `updates::download::tests` and
+`reachability::checks::http::tests`.
 
 ## Removed: elevated consent helper
 

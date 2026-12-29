@@ -56,4 +56,6 @@ pub mod session;
 pub mod shutdown;
 #[cfg(target_os = "linux")]
 mod systemd;
+#[cfg(test)]
+mod test_proxy;
 pub mod updates;

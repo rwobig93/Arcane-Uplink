@@ -29,7 +29,7 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 use thiserror::Error;
 use uplink_core::action::{Action, ActionHandler, ActionOutcome};
-use uplink_core::net_guard::GuardError;
+use uplink_core::net_guard::{GuardError, ProxyError, RouteError};
 use uplink_proto::alerts::{ChannelConfig, ChannelKind};
 
 use crate::alerts::lifecycle::AlertEvent;
@@ -60,6 +60,8 @@ pub enum NotifierError {
     TlsUnavailable,
     #[error("refused to send: {0}")]
     Destination(#[from] GuardError),
+    #[error("not sent: {0}")]
+    Proxy(#[from] ProxyError),
     #[error("Email passwords are only sent over an encrypted connection. Set Encryption to STARTTLS or SSL/TLS, or clear the username if the mail server needs no sign-in.")]
     PasswordWithoutEncryption,
     #[error("The password for this mail channel is not saved. Enter it, or clear the username if the mail server needs no sign-in.")]
@@ -70,6 +72,15 @@ pub enum NotifierError {
     /// answered, and whether one is there, is never passed on.
     #[error("The mail server on this computer or the local network did not take the message. Check the server, port, encryption and password.")]
     LocalMailServerFailed,
+}
+
+impl From<RouteError> for NotifierError {
+    fn from(err: RouteError) -> Self {
+        match err {
+            RouteError::Destination(err) => Self::Destination(err),
+            RouteError::Proxy(err) => Self::Proxy(err),
+        }
+    }
 }
 
 impl NotifierError {
@@ -83,6 +94,16 @@ impl NotifierError {
     /// user-supplied content.
     pub fn http(err: reqwest::Error) -> Self {
         Self::Http(err.without_url().to_string())
+    }
+
+    /// Nothing was found out about the destination, so a later send may still
+    /// be allowed.
+    fn is_undecided(&self) -> bool {
+        matches!(
+            self,
+            Self::Proxy(_)
+                | Self::Destination(GuardError::ResolutionFailed | GuardError::Unresolvable)
+        )
     }
 }
 
@@ -200,7 +221,7 @@ impl ChannelRegistry {
 ///
 /// This is also the save-time destination check (finding F2): every channel
 /// kind that names a remote endpoint is validated against the sender's
-/// `uplink_core::net_guard::NetGuard` here, so an unacceptable destination is
+/// `uplink_core::net_guard::NetGuard` and proxy setting here, so an unacceptable destination is
 /// refused when the channel is configured rather than only when it first
 /// fires. The send path re-checks (`HttpSender::post_json`,
 /// `SmtpNotifier::notify`).
@@ -210,44 +231,70 @@ pub async fn build_notifier(
     sender: HttpSender,
     toast_sink: Arc<dyn desktop::ToastSink>,
 ) -> Result<Arc<dyn Notifier>, NotifierError> {
-    let missing_secret =
-        || NotifierError::Config(format!("channel '{}' has no secret set", config.id));
+    if matches!(config.kind, ChannelKind::Smtp { .. }) {
+        let notifier = smtp_notifier(config, secret, &sender)?;
+        notifier.check().await?;
+        return Ok(Arc::new(notifier));
+    }
+    if let Some(url) = http_endpoint(config, secret.as_deref())? {
+        sender.check(&url).await?;
+    }
+    unchecked_notifier(config, secret, sender, toast_sink)
+}
+
+fn missing_secret(config: &ChannelConfig) -> NotifierError {
+    NotifierError::Config(format!("channel '{}' has no secret set", config.id))
+}
+
+/// Where an HTTP channel sends to; `None` for the other kinds.
+fn http_endpoint(
+    config: &ChannelConfig,
+    secret: Option<&str>,
+) -> Result<Option<String>, NotifierError> {
+    Ok(match &config.kind {
+        ChannelKind::DesktopToast | ChannelKind::Smtp { .. } => None,
+        ChannelKind::Webhook | ChannelKind::Discord | ChannelKind::Slack => {
+            Some(secret.ok_or_else(|| missing_secret(config))?.to_string())
+        }
+        ChannelKind::Ntfy {
+            server_url, topic, ..
+        } => Some(ntfy::NtfyNotifier::endpoint(server_url, topic)),
+        ChannelKind::Gotify { server_url, .. } => {
+            Some(gotify::GotifyNotifier::endpoint(server_url))
+        }
+    })
+}
+
+fn unchecked_notifier(
+    config: &ChannelConfig,
+    secret: Option<String>,
+    sender: HttpSender,
+    toast_sink: Arc<dyn desktop::ToastSink>,
+) -> Result<Arc<dyn Notifier>, NotifierError> {
+    let missing_secret = || missing_secret(config);
     match &config.kind {
         ChannelKind::DesktopToast => Ok(Arc::new(desktop::DesktopToastNotifier::new(toast_sink))),
         ChannelKind::Webhook => {
             let url = secret.ok_or_else(missing_secret)?;
-            sender.guard().check_url(&url).await?;
             Ok(Arc::new(webhook::WebhookNotifier::new(sender, url)))
         }
         ChannelKind::Discord => {
             let url = secret.ok_or_else(missing_secret)?;
-            sender.guard().check_url(&url).await?;
             Ok(Arc::new(discord::DiscordNotifier::new(sender, url)))
         }
         ChannelKind::Slack => {
             let url = secret.ok_or_else(missing_secret)?;
-            sender.guard().check_url(&url).await?;
             Ok(Arc::new(slack::SlackNotifier::new(sender, url)))
         }
         ChannelKind::Ntfy {
             server_url, topic, ..
-        } => {
-            sender
-                .guard()
-                .check_url(&ntfy::NtfyNotifier::endpoint(server_url, topic))
-                .await?;
-            Ok(Arc::new(ntfy::NtfyNotifier::new(
-                sender,
-                server_url.clone(),
-                topic.clone(),
-                secret,
-            )))
-        }
+        } => Ok(Arc::new(ntfy::NtfyNotifier::new(
+            sender,
+            server_url.clone(),
+            topic.clone(),
+            secret,
+        ))),
         ChannelKind::Gotify { server_url, .. } => {
-            sender
-                .guard()
-                .check_url(&gotify::GotifyNotifier::endpoint(server_url))
-                .await?;
             let token = secret.ok_or_else(missing_secret)?;
             Ok(Arc::new(gotify::GotifyNotifier::new(
                 sender,
@@ -255,17 +302,16 @@ pub async fn build_notifier(
                 token,
             )))
         }
-        ChannelKind::Smtp { .. } => {
-            let notifier = smtp_notifier(config, secret, &sender)?;
-            notifier.check().await?;
-            Ok(Arc::new(notifier))
-        }
+        ChannelKind::Smtp { .. } => Ok(Arc::new(smtp_notifier(config, secret, &sender)?)),
     }
 }
 
 /// The notifier of a channel that is already stored. A mail channel that may
 /// not send is built all the same: each of its sends then fails with the
-/// reason, and [`Notifier::problem`] tells it before the first one.
+/// reason, and [`Notifier::problem`] tells it before the first one. So is an
+/// HTTP channel whose destination cannot be judged right now, for example
+/// because the proxy that makes it reachable is not set yet: every send decides
+/// again.
 pub async fn stored_notifier(
     config: &ChannelConfig,
     secret: Option<String>,
@@ -273,7 +319,15 @@ pub async fn stored_notifier(
     toast_sink: Arc<dyn desktop::ToastSink>,
 ) -> Result<Arc<dyn Notifier>, NotifierError> {
     if !matches!(config.kind, ChannelKind::Smtp { .. }) {
-        return build_notifier(config, secret, sender, toast_sink).await;
+        if let Some(url) = http_endpoint(config, secret.as_deref())? {
+            match sender.check(&url).await {
+                Err(err) if err.is_undecided() => {
+                    tracing::warn!(channel_id = %config.id, %err, "alert channel cannot send yet");
+                }
+                checked => checked?,
+            }
+        }
+        return unchecked_notifier(config, secret, sender, toast_sink);
     }
     let notifier = smtp_notifier(config, secret, &sender)?;
     if let Err(err) = notifier.check().await {
@@ -590,7 +644,8 @@ mod tests {
         let Err(err) = build_notifier(
             &config,
             Some("password".into()),
-            HttpSender::production().expect("build production sender"),
+            HttpSender::production(crate::http_clients::HttpClients::system())
+                .expect("build production sender"),
             Arc::new(NoopSink),
         )
         .await
@@ -625,7 +680,8 @@ mod tests {
         let Err(err) = build_notifier(
             &config,
             None,
-            HttpSender::production().expect("build production sender"),
+            HttpSender::production(crate::http_clients::HttpClients::system())
+                .expect("build production sender"),
             Arc::new(NoopSink),
         )
         .await

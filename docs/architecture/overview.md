@@ -19,7 +19,7 @@ The agent is the only component that holds privilege and the only owner of store
 One line per area, `path - what lives here / when to look here`:
 
 - `crates/uplink-proto/` - IPC envelope, MessagePack framing, handshake, per-pillar command and event types, transport (named pipe, Unix socket). Look here when changing anything that crosses the wire
-- `crates/uplink-core/` - domain types shared by every crate: permission tiers, collector trait, entity safety policy, URL guard (`net_guard/`), service-check condition language, CSV/JSON export and HTML/PDF incident reports
+- `crates/uplink-core/` - domain types shared by every crate: permission tiers, collector trait, entity safety policy, URL guard and proxy decision (`net_guard/`), service-check condition language, CSV/JSON export and HTML/PDF incident reports
 - `crates/uplink-collectors/` - one directory per pillar (`resources`, `installs`, `network`, `reachability`, `host_changes`) with `common/` (OS-agnostic), `windows/` and `linux/`; `service.rs` is the seam the agent builds pillars through
 - `crates/uplink-store/` - SQLite store: migrations in `migrations/`, one batched writer, rollup and retention jobs, downsampled queries, per-domain repositories in `src/repos/`
 - `crates/uplink-enrich/` - GeoIP, ASN and reverse-DNS enrichment for remote endpoints

@@ -34,17 +34,25 @@
 //! [`GuardPolicy::with_this_computer`] unlocks loopback alone; mail channels
 //! use it.
 //!
+//! A caller that sends HTTP asks [`ProxyRouter::route`] instead of calling the
+//! second gate itself: it runs both gates and decides between a pinned direct
+//! connection and a proxy.
+//!
 //! No rejection message carries the host or URL: for a webhook channel the
 //! URL *is* the secret, and these strings reach `actions_log` and `Read`-tier
 //! IPC callers (finding F1).
 
 pub mod address;
+#[cfg(feature = "http-client")]
+mod client;
 pub mod policy;
+pub mod proxy;
 pub mod url;
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use ::url::Url;
 use async_trait::async_trait;
@@ -55,6 +63,10 @@ pub use policy::{
     validate_condition_count, validate_interval_secs, validate_timeout_ms, GuardPolicy,
     SchemeAllowList, MAX_BODY_BYTES, MAX_CHECK_REDIRECTS, MAX_CONDITIONS, MAX_INTERVAL_SECS,
     MAX_TIMEOUT_MS, MIN_INTERVAL_SECS, MIN_TIMEOUT_MS,
+};
+pub use proxy::{
+    BypassList, ProxyConfigError, ProxyError, ProxyLogin, ProxyRouter, ProxyServer, ProxySetting,
+    Route, RouteError, Via,
 };
 pub use url::SafeUrl;
 
@@ -285,6 +297,7 @@ impl NetGuard {
             false
         } else {
             self.policy.allows_private_networks()
+                || (self.policy.allows_split_dns() && class != AddressClass::LinkLocal)
                 || (self.policy.allows_this_computer() && is_this_computer(address))
         };
         if allowed {
@@ -314,6 +327,26 @@ impl NetGuard {
         Ok(destination)
     }
 
+    /// The addresses of `host`, not yet checked; a literal is its own answer.
+    async fn lookup(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, GuardError> {
+        match host.parse::<IpAddr>() {
+            Ok(address) => Ok(vec![address]),
+            Err(_) => self.resolver.lookup(host, port).await,
+        }
+    }
+
+    /// [`Self::lookup`] that gives up after `limit`.
+    async fn lookup_within(
+        &self,
+        host: &str,
+        port: u16,
+        limit: Duration,
+    ) -> Result<Vec<IpAddr>, GuardError> {
+        tokio::time::timeout(limit, self.lookup(host, port))
+            .await
+            .unwrap_or(Err(GuardError::ResolutionFailed))
+    }
+
     /// Both gates for a bare `host:port` destination.
     pub async fn check_host(
         &self,
@@ -322,10 +355,7 @@ impl NetGuard {
     ) -> Result<CheckedDestination, GuardError> {
         let host = host.trim().trim_matches(['[', ']']);
         self.validate_host(host)?;
-        let addresses = match host.parse::<IpAddr>() {
-            Ok(address) => vec![address],
-            Err(_) => self.resolver.lookup(host, port).await?,
-        };
+        let addresses = self.lookup(host, port).await?;
         if addresses.is_empty() {
             return Err(GuardError::Unresolvable);
         }

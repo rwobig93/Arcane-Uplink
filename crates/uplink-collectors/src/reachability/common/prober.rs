@@ -104,6 +104,10 @@ pub enum ProbeError {
     Timeout,
     #[error("i/o error: {0}")]
     Io(String),
+    /// The proxy failed, not the target. Io on the wire: a kind of its own
+    /// would not decode in an older app.
+    #[error("proxy error: {0}")]
+    Proxy(String),
     /// Routers still answered at the last hop the target allows. Nothing was
     /// learned about the target, so this is not packet loss.
     #[error("the target was not reached within {0} hops; raise its maximum hops, or look for a routing loop")]
@@ -119,7 +123,9 @@ impl ProbeError {
             ProbeError::PermissionDenied(_) => ProbeFailureKind::PermissionDenied,
             ProbeError::Timeout => ProbeFailureKind::Timeout,
             // A kind of its own would not decode in an older app.
-            ProbeError::Io(_) | ProbeError::HopLimit(_) => ProbeFailureKind::Io,
+            ProbeError::Io(_) | ProbeError::Proxy(_) | ProbeError::HopLimit(_) => {
+                ProbeFailureKind::Io
+            }
         };
         ProbeFailure {
             kind,

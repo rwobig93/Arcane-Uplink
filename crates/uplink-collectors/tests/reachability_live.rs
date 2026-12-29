@@ -213,6 +213,7 @@ async fn incident_opens_and_closes(mode: PrivilegeMode) {
             enricher: Arc::new(NoEnrichment),
             alerts: AlertSink::disconnected(),
             settings: Arc::new(MemorySettingsStore::default()),
+            proxy: uplink_core::net_guard::ProxyRouter::default(),
         },
         EngineConfig::default(),
     );

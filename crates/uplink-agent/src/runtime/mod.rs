@@ -175,11 +175,13 @@ impl Runtime {
             .await
             .context("seeding demo data")?;
         }
+        let https = HttpClients::system();
         let hub = AlertsHub::load(AlertsHubDeps {
             persistence: StoreAlertsPersistence::new(self.store.alerts()),
             settings: self.settings.clone(),
             secrets: self.secrets.clone(),
             clock: self.clock.clone(),
+            clients: https.clone(),
         })
         .await
         .context("loading alert configuration")?;
@@ -198,7 +200,6 @@ impl Runtime {
         let (fan_in, alerts) = AlertFanIn::new(hub.clone(), mode, self.config.alert_queue_capacity);
         let fan_in = fan_in.with_events(events.clone());
         let watched_settings = hub.watch_targets(self.settings.clone());
-        let https = HttpClients::system();
         let geoip = GeoIpProvisioner::production(
             self.config.geoip_dir.clone(),
             Arc::clone(&self.enrichment),
@@ -244,6 +245,7 @@ impl Runtime {
             settings: watched_settings,
             enricher: Arc::clone(&self.enrichment) as Arc<dyn Enricher>,
             throughput_watch: events_hub.throughput_watch().handle(),
+            proxy: https.proxy().clone(),
         };
         let rollup_hold = RollupHold::new();
         let metric_sink = StoreMetricSink::new(self.store.metrics())

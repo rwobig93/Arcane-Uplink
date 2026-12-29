@@ -25,6 +25,7 @@ use async_trait::async_trait;
 use tokio::sync::{broadcast, mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
+use uplink_core::net_guard::ProxyRouter;
 use uplink_core::time::now_unix_ms;
 use uplink_proto::alerts::AlertInput;
 use uplink_proto::error::{ErrorCode, RemoteError};
@@ -65,6 +66,7 @@ pub fn build(
             enricher: Arc::clone(&ctx.enricher),
             alerts: ctx.alerts.for_source(),
             settings: Arc::clone(&ctx.settings),
+            proxy: ctx.proxy.clone(),
         },
         EngineConfig::default(),
     );
@@ -140,6 +142,7 @@ pub struct EngineDeps {
     pub enricher: Arc<dyn Enricher>,
     pub alerts: AlertSink,
     pub settings: Arc<dyn SettingsStore>,
+    pub proxy: ProxyRouter,
 }
 
 struct EngineState {
@@ -155,6 +158,7 @@ pub struct ReachabilityEngine {
     enricher: Arc<dyn Enricher>,
     alerts: AlertSink,
     settings: Arc<dyn SettingsStore>,
+    proxy: ProxyRouter,
     config: EngineConfig,
     state: Mutex<EngineState>,
     runs: broadcast::Sender<ProbeRun>,
@@ -225,6 +229,7 @@ impl ReachabilityEngine {
             enricher: deps.enricher,
             alerts: deps.alerts,
             settings: deps.settings,
+            proxy: deps.proxy,
             config,
             state: Mutex::new(EngineState {
                 targets: BTreeMap::new(),
@@ -588,7 +593,7 @@ impl ReachabilityEngine {
         let plan = CheckPlan::compile(target)
             .map_err(|err| ProbeError::Io(err.to_string()))?
             .ok_or_else(|| ProbeError::Io("target has no service check".into()))?;
-        let outcome = plan.execute().await;
+        let outcome = plan.execute(&self.proxy).await;
         run.resolved_address = outcome.context.ip;
         if let Some(error) = &outcome.error {
             return Err(error.clone());
