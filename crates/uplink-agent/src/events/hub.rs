@@ -204,10 +204,12 @@ impl PendingQueue {
     /// Mirrors the store: a queued row with `key` at or after
     /// `ts_unix_ms - window` makes this a repeat.
     fn repeats(&self, key: &str, ts_unix_ms: i64) -> bool {
-        let since = ts_unix_ms.saturating_sub(self.dedup_window_ms.max(0));
-        self.keys
-            .get(key)
-            .is_some_and(|stamps| stamps.iter().any(|&stamp| stamp >= since))
+        let window_ms = self.dedup_window_ms.max(0).unsigned_abs();
+        self.keys.get(key).is_some_and(|stamps| {
+            stamps
+                .iter()
+                .any(|&stamp| stamp.abs_diff(ts_unix_ms) <= window_ms)
+        })
     }
 
     fn remove_oldest(&mut self, count: usize) {
@@ -2459,6 +2461,7 @@ mod tests {
         );
         assert_eq!(dropped, 0);
         assert!(queue.repeats("k", 2_500));
+        assert!(!queue.repeats("k", 100), "both queued rows are later");
         queue.remove_oldest(1);
         assert_eq!(queue.keys["k"], [2_000]);
         assert!(!queue.repeats("k", 2_601));

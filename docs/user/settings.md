@@ -60,6 +60,16 @@ Resource readings are saved to disk in groups every 5 seconds. Live charts and h
 
 Route changes list the hop host names, networks (ASN) and countries as they were known when the route changed. They are not looked up again later, so a hop whose details could not be found at the time shows only its address, and an address reassigned afterwards is not corrected. Route changes recorded before this was added show addresses only.
 
+### When the computer's clock is wrong
+
+A clock that is far ahead would make all history look old enough to delete. Arcane Uplink therefore stops deleting history by age when the clock jumps by more than an hour, or when it is more than 7 days past the last recorded data at start, for example after a long time switched off. Deleting by age starts again once:
+
+- the clock is back at the expected time
+- on Linux, the system reports its clock as synchronised
+- or the service has run for 24 hours without another jump, which is the only sign on Windows
+
+Until then history can be kept longer than the periods above. The maximum database size still applies
+
 ### Sizing the database
 
 At the default periods each recorded series (one measurement of one disk, network adapter or app group, for example) uses up to about 5.5 MB. A typical computer records 60 to 120 series, so history takes roughly 330 to 660 MB, plus connection, reachability and event data.

@@ -84,22 +84,26 @@ impl PendingRemovals {
     }
 
     /// Releases every removal held for at least the hold, oldest first,
-    /// with its original timestamp and precision.
+    /// with its original timestamp and precision. One first seen further ahead
+    /// than the hold was held while the clock was ahead and goes out too.
     pub fn expire(&mut self, now_ms: UnixMs) -> Vec<InstallEvent> {
-        let hold_ms = self.hold_ms;
+        let hold_ms = self.hold_ms.unsigned_abs();
         let (mut due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.items)
             .into_iter()
-            .partition(|held| now_ms.saturating_sub(held.first_seen_ms) >= hold_ms);
+            .partition(|held| now_ms.abs_diff(held.first_seen_ms) >= hold_ms);
         self.items = kept;
         due.sort_by_key(|held| held.first_seen_ms);
         due.into_iter().map(|held| held.event).collect()
     }
 
-    /// When the oldest held removal is due.
-    pub fn next_due(&self) -> Option<UnixMs> {
+    /// Milliseconds until the oldest held removal is due, at most the hold.
+    pub fn next_due_in(&self, now_ms: UnixMs) -> Option<UnixMs> {
         self.items
             .iter()
-            .map(|held| held.first_seen_ms.saturating_add(self.hold_ms))
+            .map(|held| {
+                let due_ms = held.first_seen_ms.saturating_add(self.hold_ms);
+                due_ms.saturating_sub(now_ms).clamp(0, self.hold_ms)
+            })
             .min()
     }
 
@@ -203,9 +207,10 @@ impl RemovalHold {
         self.apply(store, Vec::new(), now_ms).await
     }
 
-    /// When the next held removal is due, once the held set is loaded.
-    pub async fn next_due(&self) -> Option<UnixMs> {
-        self.state.lock().await.as_ref()?.next_due()
+    /// Milliseconds until the next held removal is due, once the held set is
+    /// loaded.
+    pub async fn next_due_in(&self, now_ms: UnixMs) -> Option<UnixMs> {
+        self.state.lock().await.as_ref()?.next_due_in(now_ms)
     }
 
     async fn loaded<'a>(
@@ -259,6 +264,17 @@ mod tests {
 
     fn any(_: &InstallEvent) -> bool {
         true
+    }
+
+    #[test]
+    fn a_removal_held_before_the_clock_went_back_is_still_released() {
+        let mut pending = PendingRemovals::default();
+        let ahead = T0 + 86_400_000;
+        let package = record("np:app 1|", "App", "1.0");
+        let removed = event(package, InstallEventKind::Uninstalled, ahead);
+        pending.hold(removed.clone(), ahead);
+        assert_eq!(pending.next_due_in(T0), Some(pending.hold_ms));
+        assert_eq!(pending.expire(T0), vec![removed]);
     }
 
     #[test]
@@ -316,10 +332,10 @@ mod tests {
             T0 - 500,
         );
         pending.process(vec![removed.clone()], T0, any);
-        assert_eq!(pending.next_due(), Some(T0 + 90_000));
+        assert_eq!(pending.next_due_in(T0), Some(90_000));
         assert!(pending.expire(T0 + 89_999).is_empty());
         assert_eq!(pending.expire(T0 + 90_000), vec![removed]);
-        assert!(pending.next_due().is_none());
+        assert!(pending.next_due_in(T0).is_none());
     }
 
     #[test]
@@ -373,7 +389,7 @@ mod tests {
 
         let before = RemovalHold::new(cursor.clone(), REMOVAL_HOLD, any);
         assert!(before.apply(&store, vec![removed], T0).await.is_empty());
-        assert_eq!(before.next_due().await, Some(T0 + 90_000));
+        assert_eq!(before.next_due_in(T0).await, Some(90_000));
 
         let after = RemovalHold::new(cursor, REMOVAL_HOLD, any);
         let installed = event(

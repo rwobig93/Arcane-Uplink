@@ -339,14 +339,17 @@ impl StoreAlertsPersistence {
             .collect())
     }
 
-    /// Whether any of the newest `checks` recorded checks of a reachability
-    /// target got an answer; `None` without any recorded check.
+    /// Whether any of the newest `checks` checks of a reachability target
+    /// recorded up to `until_unix_ms` got an answer; `None` without any.
     pub fn answered_recently(
         &self,
         target_id: &str,
         checks: u32,
+        until_unix_ms: UnixMs,
     ) -> Result<Option<bool>, PersistenceError> {
-        Ok(self.repo.answered_recently(target_id, checks)?)
+        Ok(self
+            .repo
+            .answered_recently(target_id, checks, until_unix_ms)?)
     }
 
     fn readable_context(alert: &Alert) -> Option<AlertContext> {

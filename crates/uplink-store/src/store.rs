@@ -20,6 +20,33 @@ use crate::schema::open_writer_connection;
 use crate::upgrade_copy::UpgradeCopy;
 use crate::writer::StoreWriter;
 
+const NEWEST_ROW_SQL: &str = "
+    SELECT MAX(ts) FROM (
+        SELECT MAX(ts_unix_ms) AS ts FROM events WHERE ts_unix_ms <= ?1
+        UNION ALL
+        SELECT MAX(fired_at_unix_ms) FROM alerts WHERE fired_at_unix_ms <= ?1
+        UNION ALL
+        SELECT MAX(fired_at_unix_ms) FROM actions_log WHERE fired_at_unix_ms <= ?1
+        UNION ALL
+        SELECT MAX(ts_unix_ms) FROM installs_events WHERE ts_unix_ms <= ?1
+        UNION ALL
+        SELECT MAX(ts_unix_ms) FROM reliability_events WHERE ts_unix_ms <= ?1
+        UNION ALL
+        SELECT MAX(ts_unix_ms) FROM reachability_events WHERE ts_unix_ms <= ?1
+        UNION ALL
+        SELECT MAX(started_unix_ms) FROM probe_runs WHERE started_unix_ms <= ?1
+        UNION ALL
+        SELECT MAX(bucket_start_unix_ms) FROM network_flows_1m WHERE bucket_start_unix_ms <= ?1
+        UNION ALL
+        SELECT (SELECT MAX(ts_unix_ms) FROM samples_raw
+                WHERE series_id = m.id AND ts_unix_ms <= ?1)
+        FROM series_metadata m
+        UNION ALL
+        SELECT (SELECT MAX(bucket_start_unix_ms) FROM rollup_1h
+                WHERE series_id = m.id AND bucket_start_unix_ms <= ?1)
+        FROM series_metadata m
+    )";
+
 /// SQLite-backed (WAL mode) storage for every pillar's collector data.
 ///
 /// ## Migration tool choice: `rusqlite_migration` over `refinery`
@@ -213,6 +240,14 @@ impl Store {
         }
     }
 
+    /// Time of the newest stored row at or before `until_unix_ms`, `None`
+    /// without one. Covers the tables that receive rows while the agent runs,
+    /// each through its time index.
+    pub fn newest_row_until(&self, until_unix_ms: i64) -> Result<Option<i64>, StoreError> {
+        let conn = self.pool.get()?;
+        Ok(conn.query_row(NEWEST_ROW_SQL, [until_unix_ms], |row| row.get(0))?)
+    }
+
     pub fn settings(&self) -> SettingsRepo {
         SettingsRepo {
             writer: self.writer.clone(),
@@ -249,5 +284,75 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn reader_for_test(&self) -> crate::pool::PooledConn {
         self.pool.get().expect("reader pool checkout")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::open_test_store;
+
+    #[tokio::test]
+    async fn the_newest_row_is_found_in_every_table_and_never_after_the_limit() {
+        const LATER: i64 = 1_000_000;
+        let inserts = [
+            "INSERT INTO events (ts_unix_ms, kind, criticality, title, summary) VALUES (?1, 'k', 0, 't', 's')",
+            "INSERT INTO alerts (rule_id, fired_at_unix_ms, severity) VALUES ('r', ?1, 'warning')",
+            "INSERT INTO actions_log (action_kind, fired_at_unix_ms) VALUES ('k', ?1)",
+            "INSERT INTO installs_events (ts_unix_ms, change_kind, precision, detected_by, source, package_key, name)
+             VALUES (?1, 'installed', 'exact', 'd', 's', 'p', 'n')",
+            "INSERT INTO reliability_events (ts_unix_ms, kind, provider, source_record_id, app_name, details_json)
+             VALUES (?1, 'crash', 'p', ?1, 'a', '{}')",
+            "INSERT INTO reachability_events (target_id, ts_unix_ms, kind, summary, event_json)
+             VALUES ('t', ?1, 'k', 's', '{}')",
+            "INSERT INTO probe_runs (target_id, started_unix_ms, success) VALUES ('t', ?1, 1)",
+            "INSERT INTO network_flows_1m (app_identity_id, bucket_start_unix_ms, proto) VALUES ('a', ?1, 'tcp')",
+            "INSERT INTO samples_raw VALUES (1, ?1, 1)",
+            "INSERT INTO rollup_1h VALUES (1, ?1, 1, 1, 1, 1)",
+        ];
+        let store = open_test_store().await;
+        store
+            .writer()
+            .submit(|tx| {
+                tx.execute_batch(
+                    "INSERT INTO app_identity (id, exe_path, first_seen_unix_ms, last_seen_unix_ms)
+                         VALUES ('a', '/a', 0, 0);
+                     INSERT INTO series_metadata (id, pillar, series_name, series_kind, created_at_unix_ms)
+                         VALUES (1, 'test', 's', 'gauge', 0);",
+                )
+            })
+            .await
+            .expect("seed");
+        assert_eq!(store.newest_row_until(LATER).expect("read"), None);
+        for (index, insert) in inserts.into_iter().enumerate() {
+            let ts = 1_000 + i64::try_from(index).expect("small");
+            store
+                .writer()
+                .submit(move |tx| {
+                    tx.execute(insert, [ts])?;
+                    tx.execute(insert, [LATER + ts]).map(drop)
+                })
+                .await
+                .expect("insert");
+            let newest = store.newest_row_until(LATER).expect("read");
+            assert_eq!(newest, Some(ts), "{insert}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_newest_row_is_found_through_indexes() {
+        let store = open_test_store().await;
+        let conn = store.reader_for_test();
+        let mut plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {NEWEST_ROW_SQL}"))
+            .expect("prepare");
+        let scans: Vec<String> = plan
+            .query_map([0], |row| row.get::<_, String>(3))
+            .expect("plan")
+            .map(|detail| detail.expect("row"))
+            .filter(|detail| detail.starts_with("SCAN") && !detail.contains("SCAN m"))
+            .filter(|detail| !detail.contains("SCAN (") && !detail.contains("SCAN CONSTANT"))
+            .collect();
+        assert!(scans.is_empty(), "{scans:?}");
     }
 }

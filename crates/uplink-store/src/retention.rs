@@ -1708,6 +1708,39 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn without_a_time_to_prune_by_only_the_size_cap_deletes() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("store.db");
+        let store = open_test_store_at(&db_path).await;
+        let now = uplink_core::time::now();
+        let series = register_series(&store, 8, now).await;
+        let start = to_unix_ms(now - time::Duration::days(3650));
+        let seconds = 3000;
+        let empty = live(&store);
+        seed_raw(&store, &series, start, seconds).await;
+
+        let mut job = RetentionJob::new(&StoreConfig::at_path(&db_path));
+        let stats = job
+            .run_once(store.writer(), &db_path, Timestamp::UNIX_EPOCH)
+            .await
+            .expect("run");
+        assert_eq!(stats.size_cap_samples_raw_trimmed, 0);
+        let count = |spans: Vec<(i64, i64, i64)>| spans.iter().map(|span| span.2).sum::<i64>();
+        assert_eq!(count(raw_spans(&store)), 8 * seconds);
+
+        job.max_db_size_bytes = empty + (live(&store) - empty) / 2;
+        job.chunk_rows = 400;
+        job.run_once(store.writer(), &db_path, Timestamp::UNIX_EPOCH)
+            .await
+            .expect("run");
+        assert!(live(&store) <= job.max_db_size_bytes);
+        for (oldest, newest, _) in raw_spans(&store) {
+            assert!(oldest > start, "the oldest rows went");
+            assert_eq!(newest, start + (seconds - 1) * 1000);
+        }
+    }
+
     #[test]
     fn every_retention_and_size_cap_statement_searches_a_key() {
         let conn = crate::schema::open_writer_connection(Path::new(":memory:")).expect("migrate");

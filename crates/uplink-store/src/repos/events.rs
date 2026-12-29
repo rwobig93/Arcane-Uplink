@@ -213,10 +213,15 @@ impl EventsRepo {
                 let mut out = Vec::with_capacity(events.len());
                 for event in &events {
                     if let Some(key) = &event.dedup_key {
-                        let since = event.ts_unix_ms.saturating_sub(window_ms.max(0));
+                        // Bounded on both sides: a row stored while the clock
+                        // was ahead must not hide the ones after it.
+                        let window_ms = window_ms.max(0);
+                        let since = event.ts_unix_ms.saturating_sub(window_ms);
+                        let until = event.ts_unix_ms.saturating_add(window_ms);
                         let recent: bool = tx.query_row(
-                            "SELECT EXISTS (SELECT 1 FROM events WHERE dedup_key = ?1 AND ts_unix_ms >= ?2)",
-                            params![key, since],
+                            "SELECT EXISTS (SELECT 1 FROM events
+                                            WHERE dedup_key = ?1 AND ts_unix_ms BETWEEN ?2 AND ?3)",
+                            params![key, since, until],
                             |row| row.get(0),
                         )?;
                         if recent {
@@ -742,6 +747,32 @@ mod tests {
             ids.push(repo.insert(event).await.expect("insert"));
         }
         ids
+    }
+
+    #[tokio::test]
+    async fn a_row_from_the_future_does_not_hide_later_events() {
+        const WINDOW_MS: i64 = 600_000;
+        let store = open_test_store().await;
+        let repo = store.events();
+        let keyed = |ts_unix_ms: i64| NewEvent {
+            dedup_key: Some("k".into()),
+            ..event(ts_unix_ms, EventCriticality::Event)
+        };
+        let now = 1_800_000_000_000;
+        let mut recorded = Vec::new();
+        for ts in [
+            now + 10 * 365 * 86_400_000,
+            now,
+            now + 1,
+            // Slightly out of order is still a repeat.
+            now - WINDOW_MS,
+            now - WINDOW_MS - 1,
+        ] {
+            let id = repo.insert_deduped(keyed(ts), WINDOW_MS).await;
+            recorded.push(id.expect("insert").is_some());
+        }
+        assert_eq!(recorded, [true, true, false, false, true]);
+        assert_eq!(repo.list(ALICE, &all()).expect("list").len(), 3);
     }
 
     #[tokio::test]

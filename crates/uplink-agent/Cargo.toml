@@ -67,13 +67,16 @@ windows = { version = "0.62", features = [
   "Win32_System_Services",
   # Elevated scan helper: the app's single-use output pipe.
   "Win32_System_Pipes",
+  # Time since boot, to notice a system clock that jumped.
+  "Win32_System_SystemInformation",
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 sd-notify = "0.5"
 zbus = { version = "6", default-features = false, features = ["tokio"] }
 # `fs`: openat/unlinkat for the update helper's no-follow file handling.
-nix = { version = "0.31", features = ["user", "fs"] }
+# `time`: time since boot, to notice a system clock that jumped.
+nix = { version = "0.31", features = ["user", "fs", "time"] }
 
 [dev-dependencies]
 rusqlite = { version = "0.41", features = ["bundled"] }

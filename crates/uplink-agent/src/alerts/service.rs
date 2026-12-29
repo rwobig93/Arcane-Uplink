@@ -30,7 +30,7 @@ use crate::events::names::EventNames;
 use super::channel_cipher::{ChannelFieldCipher, UnreadableChannel};
 use super::channel_contract::WriteOnlyChannelFields;
 use super::engine::Transition;
-use super::lifecycle::{AlertEvent, HeldSchedule, OpenAlert};
+use super::lifecycle::{AlertEvent, HeldSchedule, OpenAlert, CLOCK_SLACK_MS};
 use super::local_clock::LocalClock;
 use super::notify::desktop::ToastSink;
 use super::notify::sender::HttpSender;
@@ -54,6 +54,9 @@ const EVENT_BUFFER: usize = 64;
 /// a target that was down gets to answer before an alert held over the
 /// restart is raised.
 const CONFIRM_GRACE: Duration = Duration::from_secs(120);
+
+/// How often a held alert is looked at before it is due.
+const HELD_RECHECK: Duration = Duration::from_secs(600);
 
 /// At most one subscriber-lag warning per this interval.
 const LAG_WARN_INTERVAL: Duration = Duration::from_secs(60);
@@ -284,7 +287,7 @@ impl AlertsHub {
             // outage under way is resumed without a second report.
             let alert = OpenAlert::unsaved(&transition);
             if alert.details.contains_key("target") && !self.outage_is_over(&alert, &targets) {
-                self.pillar.restore_held(transition, not_before);
+                self.pillar.restore_held(transition, now, not_before);
             }
         }
         if stale && self.pillar.held().is_empty() {
@@ -296,8 +299,9 @@ impl AlertsHub {
     }
 
     /// Raises each held alert when its cooldown ends and keeps the saved list
-    /// of them current. Sleeps until the next one is due, and without a timer
-    /// while none is held. Ends with the hub.
+    /// of them current. Sleeps until the next one is due, but no longer than
+    /// [`HELD_RECHECK`] because the clock may change meanwhile, and without a
+    /// timer while none is held. Ends with the hub.
     async fn raise_held_when_due(hub: Weak<Self>, mut schedule: watch::Receiver<HeldSchedule>) {
         let mut saved = HeldSchedule::default().revision;
         loop {
@@ -320,7 +324,7 @@ impl AlertsHub {
                 continue;
             };
             let wait = due.saturating_sub(uplink_core::time::now_unix_ms());
-            let wait = Duration::from_millis(u64::try_from(wait).unwrap_or(0));
+            let wait = Duration::from_millis(u64::try_from(wait).unwrap_or(0)).min(HELD_RECHECK);
             tokio::select! {
                 changed = schedule.changed() => match changed {
                     Ok(()) => continue,
@@ -417,7 +421,8 @@ impl AlertsHub {
             Some(Some(checks)) => *checks,
             None => 1,
         };
-        match self.persistence.answered_recently(target_id, checks) {
+        let until = uplink_core::time::now_unix_ms().saturating_add(CLOCK_SLACK_MS);
+        match self.persistence.answered_recently(target_id, checks, until) {
             Ok(answered) => answered == Some(true),
             Err(err) => {
                 tracing::warn!(%err, "latest reachability checks not read");

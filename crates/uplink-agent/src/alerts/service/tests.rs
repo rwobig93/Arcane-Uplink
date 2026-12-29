@@ -511,7 +511,8 @@ async fn snooze_suppresses_until_unsnoozed_and_rejects_past_deadlines() {
         .await
         .unwrap();
     let mut lifecycle = hub.lifecycle.subscribe();
-    hub.handle_input(&cpu(95.0, 1_000)).await;
+    let at = uplink_core::time::now_unix_ms();
+    hub.handle_input(&cpu(95.0, at)).await;
     let record = fired(lifecycle.try_recv().unwrap());
 
     let past = ConfigureCommand::SnoozeAlert {
@@ -548,7 +549,7 @@ async fn snooze_suppresses_until_unsnoozed_and_rejects_past_deadlines() {
             hub.handle_input(&cpu(95.0, resolve_ts + 1)).await;
         }
     };
-    refire(2_000).await;
+    refire(at + 1_000).await;
     assert!(matches!(lifecycle.try_recv().unwrap(), Event::Resolved(_)));
     assert!(fired(lifecycle.try_recv().unwrap()).notifications_suppressed);
 
@@ -560,7 +561,7 @@ async fn snooze_suppresses_until_unsnoozed_and_rejects_past_deadlines() {
     )
     .await
     .unwrap();
-    refire(3_000).await;
+    refire(at + 2_000).await;
     assert!(matches!(lifecycle.try_recv().unwrap(), Event::Resolved(_)));
     assert!(!fired(lifecycle.try_recv().unwrap()).notifications_suppressed);
 }

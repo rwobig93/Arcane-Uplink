@@ -303,8 +303,9 @@ impl Coalescer {
     /// record within [`REPEAT_SUPPRESSION_MS`] of the last emitted identical
     /// one is dropped unless it is fatal.
     pub fn admit(&mut self, records: Vec<Record>, now_ms: i64) -> Vec<ReliabilityEvent> {
+        let retention_ms = NOISE_RETENTION_MS.unsigned_abs();
         self.last_emitted
-            .retain(|_, ts| now_ms.saturating_sub(*ts) <= NOISE_RETENTION_MS);
+            .retain(|_, ts| now_ms.abs_diff(*ts) <= retention_ms);
 
         let mut groups: Vec<Group> = Vec::new();
         let mut open: HashMap<String, usize> = HashMap::new();
@@ -347,15 +348,18 @@ impl Coalescer {
             } = group;
             if let Some(fingerprint) = fingerprint {
                 let ts = record.event.ts_unix_ms;
-                let repeat = self
+                // An entry far ahead comes from a clock that has since gone
+                // back; it neither suppresses this record nor stays.
+                let repeated = self
                     .last_emitted
                     .get(&fingerprint)
-                    .is_some_and(|last| ts - last < REPEAT_SUPPRESSION_MS);
-                if repeat && !record.is_fatal() {
+                    .copied()
+                    .filter(|last| ts.abs_diff(*last) < REPEAT_SUPPRESSION_MS.unsigned_abs());
+                if repeated.is_some() && !record.is_fatal() {
                     continue;
                 }
-                let last = self.last_emitted.entry(fingerprint).or_insert(ts);
-                *last = (*last).max(ts);
+                let last = repeated.map_or(ts, |last| last.max(ts));
+                self.last_emitted.insert(fingerprint, last);
                 if occurrences > 1 {
                     let details = &mut record.event.details;
                     details.insert("Occurrences".into(), occurrences.to_string());
@@ -1186,6 +1190,16 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn an_entry_from_a_clock_that_was_ahead_does_not_suppress_later_records() {
+        let mut coalescer = Coalescer::default();
+        let ahead = T0 + 5 * HOUR;
+        coalescer.admit(vec![whea_record(10, ahead, false)], ahead);
+        let mut admitted = |id, ts| coalescer.admit(vec![whea_record(id, ts, false)], ts).len();
+        assert_eq!(admitted(11, T0), 1);
+        assert_eq!(admitted(12, T0 + MINUTE), 0, "still a repeat of this one");
     }
 
     #[test]

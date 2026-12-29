@@ -524,8 +524,12 @@ impl AlertEngine {
 
         if !state.firing {
             if breached {
-                let started = *state.breached_since_unix_ms.get_or_insert(ts_unix_ms);
-                let elapsed_ms = ts_unix_ms.saturating_sub(started).max(0) as u64;
+                // A start after this sample comes from a clock that was ahead.
+                let started = state
+                    .breached_since_unix_ms
+                    .map_or(ts_unix_ms, |since| since.min(ts_unix_ms));
+                state.breached_since_unix_ms = Some(started);
+                let elapsed_ms = ts_unix_ms.saturating_sub(started) as u64;
                 if elapsed_ms >= for_ms {
                     state.firing = true;
                     let mut details = BTreeMap::new();
@@ -1001,6 +1005,15 @@ mod tests {
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].kind, TransitionKind::Resolved);
         assert_eq!(resolved[0].summary, "CPU hot is back to normal (84%)");
+    }
+
+    #[test]
+    fn the_duration_starts_again_when_the_clock_goes_back() {
+        let engine = AlertEngine::new(vec![threshold_rule()]);
+        assert!(engine.evaluate(&metric(95.0, 1_000_000_000)).is_empty());
+        assert!(engine.evaluate(&metric(95.0, 1_000)).is_empty());
+        assert!(engine.evaluate(&metric(95.0, 60_999)).is_empty());
+        assert_eq!(engine.evaluate(&metric(95.0, 61_000)).len(), 1);
     }
 
     #[test]

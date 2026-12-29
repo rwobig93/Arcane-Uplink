@@ -220,13 +220,22 @@ impl<P: AlertsPersistence + ActionsAudit + 'static> AlertsPillar<P> {
 
     /// Holds an alert an earlier run was holding, at least until
     /// `not_before_unix_ms`, unless no enabled rule covers it any more.
-    pub fn restore_held(&self, transition: Transition, not_before_unix_ms: UnixMs) {
+    pub fn restore_held(
+        &self,
+        transition: Transition,
+        now_unix_ms: UnixMs,
+        not_before_unix_ms: UnixMs,
+    ) {
         if !self.engine.restore(&OpenAlert::unsaved(&transition)) {
             return;
         }
         if let Some(rule) = self.engine.rule(&transition.rule_id) {
-            self.lifecycle
-                .restore_held(transition, rule.cooldown_secs, not_before_unix_ms);
+            self.lifecycle.restore_held(
+                transition,
+                rule.cooldown_secs,
+                now_unix_ms,
+                not_before_unix_ms,
+            );
         }
     }
 

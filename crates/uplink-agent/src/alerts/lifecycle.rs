@@ -69,6 +69,14 @@ use crate::alerts::engine::{Transition, TransitionKind};
 use crate::alerts::local_clock::LocalClock;
 use crate::alerts::persistence::{AlertsPersistence, PersistenceError};
 
+/// How far ahead of now a time can be and still come from this clock. A later
+/// one was taken while the clock was ahead and must not mute anything.
+pub(super) const CLOCK_SLACK_MS: i64 = 60_000;
+
+/// The longest snooze the app offers, 14 days, and a day of slack. A deadline
+/// further away was set while the clock was ahead.
+const MAX_SNOOZE_MS: i64 = 15 * 86_400_000;
+
 /// Transitions kept for another attempt while the store refuses writes.
 const MAX_UNSAVED: usize = 512;
 
@@ -135,6 +143,16 @@ struct HeldAlert {
     due_unix_ms: UnixMs,
     /// Earliest time to raise it, whatever its cooldown becomes.
     not_before_unix_ms: UnixMs,
+    /// Since when it is held.
+    held_unix_ms: UnixMs,
+}
+
+impl HeldAlert {
+    /// Due as well once the clock is back before the time it was held, since
+    /// the due time then means nothing.
+    fn is_due(&self, now_unix_ms: UnixMs) -> bool {
+        self.due_unix_ms <= now_unix_ms || is_ahead(self.held_unix_ms, now_unix_ms)
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -270,6 +288,7 @@ impl<P: AlertsPersistence> LifecycleManager<P> {
         &self,
         transition: Transition,
         cooldown_secs: u64,
+        now_unix_ms: UnixMs,
         not_before_unix_ms: UnixMs,
     ) {
         let mut contexts = self.contexts.write();
@@ -284,6 +303,7 @@ impl<P: AlertsPersistence> LifecycleManager<P> {
             transition,
             due_unix_ms: cooldown_over.max(not_before_unix_ms),
             not_before_unix_ms,
+            held_unix_ms: now_unix_ms,
         });
         self.reschedule(&contexts);
     }
@@ -294,7 +314,7 @@ impl<P: AlertsPersistence> LifecycleManager<P> {
         let mut contexts = self.contexts.write();
         let mut due: Vec<HeldAlert> = contexts
             .values_mut()
-            .filter_map(|state| state.held.take_if(|held| held.due_unix_ms <= now_unix_ms))
+            .filter_map(|state| state.held.take_if(|held| held.is_due(now_unix_ms)))
             .collect();
         if due.is_empty() {
             return Vec::new();
@@ -375,7 +395,9 @@ impl<P: AlertsPersistence> LifecycleManager<P> {
             .read()
             .get(dedup_key)
             .and_then(|state| state.snoozed_until_unix_ms)
-            .is_some_and(|until| ts_unix_ms < until)
+            .is_some_and(|until| {
+                ts_unix_ms < until && until.saturating_sub(ts_unix_ms) <= MAX_SNOOZE_MS
+            })
     }
 
     fn in_quiet_hours(&self, ts_unix_ms: UnixMs) -> bool {
@@ -411,9 +433,10 @@ impl<P: AlertsPersistence> LifecycleManager<P> {
                     if within_cooldown(last, transition.ts_unix_ms, rule.cooldown_secs) {
                         if transition.pairs_with_resolve {
                             state.held = Some(HeldAlert {
-                                transition,
                                 due_unix_ms: cooldown_end(last, rule.cooldown_secs),
                                 not_before_unix_ms: UnixMs::MIN,
+                                held_unix_ms: transition.ts_unix_ms,
+                                transition,
                             });
                             self.reschedule(&contexts);
                         }
@@ -546,7 +569,14 @@ fn cooldown_end(last_unix_ms: UnixMs, cooldown_secs: u64) -> UnixMs {
     last_unix_ms.saturating_add(cooldown_ms)
 }
 
+fn is_ahead(unix_ms: UnixMs, now_unix_ms: UnixMs) -> bool {
+    unix_ms > now_unix_ms.saturating_add(CLOCK_SLACK_MS)
+}
+
 fn within_cooldown(last_unix_ms: UnixMs, now_unix_ms: UnixMs, cooldown_secs: u64) -> bool {
+    if is_ahead(last_unix_ms, now_unix_ms) {
+        return false;
+    }
     let elapsed_ms = now_unix_ms.saturating_sub(last_unix_ms).max(0);
     let cooldown_ms = i64::try_from(cooldown_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
     elapsed_ms < cooldown_ms
@@ -557,6 +587,8 @@ mod tests {
     use super::*;
     use crate::alerts::test_support::InMemoryPersistence;
     use uplink_proto::alerts::{Comparison, RuleKind};
+
+    const DAY_MS: i64 = 86_400_000;
 
     fn rule(cooldown_secs: u64) -> Rule {
         Rule {
@@ -839,6 +871,47 @@ mod tests {
         assert!(early.is_none());
         let late = manager.apply(&rule, fire_only(310_000)).await.unwrap();
         assert!(late.is_some());
+    }
+
+    /// A clock that was days ahead and went back must not mute anything.
+    #[tokio::test]
+    async fn an_alert_from_a_clock_that_was_ahead_does_not_start_a_cooldown() {
+        let manager = manager(Arc::new(InMemoryPersistence::default()));
+        let rule = rule(300);
+        let ahead = 10 * 365 * DAY_MS;
+        manager.apply(&rule, fire_only(ahead)).await.unwrap();
+        let back = manager.apply(&rule, fire_only(1_000)).await.unwrap();
+        assert!(back.is_some_and(|outcome| !outcome.actions.is_empty()));
+
+        let slightly_late = manager.apply(&rule, fire_only(500)).await.unwrap();
+        assert!(slightly_late.is_none(), "out of order is still a repeat");
+    }
+
+    #[tokio::test]
+    async fn a_held_alert_is_raised_once_the_clock_went_back() {
+        let manager = manager(Arc::new(InMemoryPersistence::default()));
+        let rule = rule(300);
+        let ahead = 10 * 365 * DAY_MS;
+        manager.apply(&rule, fired(ahead)).await.unwrap();
+        manager.apply(&rule, resolved(ahead + 1)).await.unwrap();
+        manager.apply(&rule, fired(ahead + 2)).await.unwrap();
+        assert!(manager.take_due_held(ahead + 3).is_empty());
+        assert_eq!(manager.take_due_held(1_000), [fired(1_000)]);
+        let raised = manager.apply(&rule, fired(1_000)).await.unwrap();
+        assert!(raised.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_snooze_set_by_a_clock_that_was_ahead_does_not_mute() {
+        let manager = manager(Arc::new(InMemoryPersistence::default()));
+        let rule = rule(0);
+        manager.snooze("r1", Some(10 * 365 * DAY_MS));
+        let outcome = manager.apply(&rule, fire_only(1_000)).await.unwrap();
+        assert!(!outcome.unwrap().actions.is_empty());
+
+        manager.snooze("r1", Some(14 * DAY_MS));
+        let outcome = manager.apply(&rule, fire_only(1_000)).await.unwrap();
+        assert!(outcome.unwrap().actions.is_empty(), "the longest offered");
     }
 
     #[tokio::test]

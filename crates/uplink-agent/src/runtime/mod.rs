@@ -9,6 +9,7 @@ pub mod config;
 pub mod demo;
 pub mod enrich;
 pub mod geoip_provisioner;
+mod history_clock;
 pub mod local_api;
 pub mod maintenance;
 pub mod network_caps;

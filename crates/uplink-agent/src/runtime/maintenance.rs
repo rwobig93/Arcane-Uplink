@@ -19,6 +19,7 @@ use uplink_store::rollup::{RollupHold, RollupJob, RollupOutcome};
 use uplink_store::Store;
 
 use super::config::{MaintenanceSettings, StorageSettingsCell};
+use super::history_clock::{HistoryClock, SystemClock};
 use crate::events::service_health::HealthSource;
 
 /// Component name of the store maintenance jobs in health events.
@@ -293,11 +294,13 @@ pub struct StoreMaintenance {
     storage: Arc<StorageSettingsCell>,
     health: Arc<MaintenanceHealth>,
     rollup_hold: RollupHold,
+    clock: HistoryClock,
 }
 
 impl StoreMaintenance {
     /// Retention windows are read from `storage` on every pass; a change to
-    /// it triggers a pass immediately.
+    /// it triggers a pass immediately. Create it before collectors store rows
+    /// (see [`HistoryClock::new`]).
     pub fn new(
         store: Arc<Store>,
         settings: MaintenanceSettings,
@@ -309,6 +312,7 @@ impl StoreMaintenance {
             storage,
             health: MaintenanceHealth::new(),
             rollup_hold: RollupHold::new(),
+            clock: HistoryClock::new(Arc::new(SystemClock)),
         }
     }
 
@@ -340,6 +344,7 @@ impl StoreMaintenance {
         let interval = self.settings.retention_interval();
         let storage = self.storage;
         let health = self.health;
+        let mut clock = self.clock;
         tasks.spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -349,20 +354,23 @@ impl StoreMaintenance {
                     _ = ticker.tick() => {}
                     _ = storage.changed() => {}
                 }
-                retention_pass(&store, &storage, &health, interval).await;
+                retention_pass(&store, &storage, &health, interval, &mut clock).await;
             }
         });
     }
 }
 
 /// Every retention runs whatever an earlier one did, so one failing or slow
-/// job never keeps the rest from running.
+/// job never keeps the rest from running. All of them prune by the one time
+/// `clock` allows.
 async fn retention_pass(
     store: &Store,
     storage: &StorageSettingsCell,
     health: &MaintenanceHealth,
     interval: Duration,
+    clock: &mut HistoryClock,
 ) {
+    let now = clock.prune_time(store).await;
     let job = storage.retention_job(store.config());
     let events = storage.events_retention();
     // These two run first so the job's vacuum, checkpoint and size cap see the
@@ -373,35 +381,25 @@ async fn retention_pass(
             interval,
             storage
                 .reachability_retention()
-                .run_once(&store.probes(), uplink_core::time::now()),
+                .run_once(&store.probes(), now),
         )
         .await;
     health
         .track(
             Job::History,
             interval,
-            storage
-                .history_retention()
-                .run_once(store.writer(), uplink_core::time::now()),
+            storage.history_retention().run_once(store.writer(), now),
         )
         .await;
     health
         .track(
             Job::Retention,
             interval,
-            job.run_once(
-                store.writer(),
-                &store.config().db_path,
-                uplink_core::time::now(),
-            ),
+            job.run_once(store.writer(), &store.config().db_path, now),
         )
         .await;
     health
-        .track(
-            Job::Events,
-            interval,
-            events.run_once(&store.events(), uplink_core::time::now()),
-        )
+        .track(Job::Events, interval, events.run_once(&store.events(), now))
         .await;
     health
         .track(
@@ -409,7 +407,7 @@ async fn retention_pass(
             interval,
             storage
                 .path_history_retention()
-                .run_once(&store.probes(), uplink_core::time::now()),
+                .run_once(&store.probes(), now),
         )
         .await;
     health
@@ -418,7 +416,7 @@ async fn retention_pass(
             interval,
             storage
                 .network_history_retention()
-                .run_once(&store.network(), uplink_core::time::now()),
+                .run_once(&store.network(), now),
         )
         .await;
     health.measure(store).await;
@@ -432,7 +430,100 @@ mod tests {
     use uplink_proto::agent::StorageSettings;
 
     use super::*;
+    use crate::runtime::history_clock::test_support::{trust_real_clock, FakeClock};
     use crate::runtime::test_support::TempStore;
+
+    const HOUR: Duration = Duration::from_secs(3600);
+    const HOUR_MS: i64 = 3_600_000;
+    const DAY_MS: i64 = 24 * HOUR_MS;
+    const TEN_YEARS_MS: i64 = 3_650 * DAY_MS;
+
+    /// One row in every table a pruner deletes from, inside its default window
+    /// at `now`. Returns those tables.
+    async fn seed_every_table(store: &Store, now: i64) -> Vec<&'static str> {
+        let sql = format!(
+            "INSERT INTO app_identity (id, exe_path, first_seen_unix_ms, last_seen_unix_ms)
+                 VALUES ('a', '/a', {now}, {now});
+             INSERT INTO series_metadata (id, pillar, series_name, series_kind, created_at_unix_ms)
+                 VALUES (1, 'test', 's', 'gauge', {now} - {DAY_MS});
+             INSERT INTO samples_raw VALUES (1, {now} - {HOUR_MS}, 1);
+             INSERT INTO rollup_1m VALUES (1, {now} - {DAY_MS}, 1, 1, 1, 1);
+             INSERT INTO rollup_1h VALUES (1, {now} - {DAY_MS}, 1, 1, 1, 1);
+             INSERT INTO process_apps (id, app_key, label, kind, last_seen_unix_ms)
+                 VALUES (900, 'k', 'l', 'app', {now} - {DAY_MS});
+             INSERT INTO process_usage_10s VALUES (1, {now} - {HOUR_MS}, 900, 1, 1);
+             INSERT INTO process_usage_1m VALUES (1, {now} - {DAY_MS}, 900, 1, 1);
+             INSERT INTO process_usage_1h VALUES (1, {now} - {DAY_MS}, 900, 1, 1);
+             INSERT INTO events (ts_unix_ms, kind, criticality, title, summary)
+                 VALUES ({now} - {DAY_MS}, 'k', 0, 't', 's');
+             INSERT INTO alerts (rule_id, fired_at_unix_ms, resolved_at_unix_ms, severity)
+                 VALUES ('r', {now} - {DAY_MS}, {now} - {DAY_MS}, 'warning');
+             INSERT INTO reliability_events
+                 (ts_unix_ms, kind, provider, source_record_id, app_name, details_json)
+                 VALUES ({now} - {DAY_MS}, 'crash', 'p', 1, 'a', '{{}}');
+             INSERT INTO reachability_events (target_id, ts_unix_ms, kind, summary, event_json)
+                 VALUES ('t', {now} - {DAY_MS}, 'path_changed', 's', '{{}}');
+             INSERT INTO network_flows_1m (app_identity_id, bucket_start_unix_ms, proto)
+                 VALUES ('a', {now} - {DAY_MS}, 'tcp');
+             INSERT INTO probe_runs (target_id, started_unix_ms, success)
+                 VALUES ('t', {now} - {DAY_MS}, 1);
+             INSERT INTO actions_log (action_kind, fired_at_unix_ms)
+                 VALUES ('k', {now} - {DAY_MS});
+             INSERT INTO installs_events (id, ts_unix_ms, change_kind, precision, detected_by,
+                                          source, package_key, name)
+                 VALUES (1, {now} - {DAY_MS}, 'installed', 'exact', 'd', 's', 'p', 'n'),
+                        (2, {now} - {HOUR_MS}, 'updated', 'exact', 'd', 's', 'p', 'n');"
+        );
+        store
+            .writer()
+            .submit(move |tx| tx.execute_batch(&sql))
+            .await
+            .expect("seed");
+        vec![
+            "series_metadata",
+            "samples_raw",
+            "rollup_1m",
+            "rollup_1h",
+            "process_apps",
+            "process_usage_10s",
+            "process_usage_1m",
+            "process_usage_1h",
+            "events",
+            "alerts",
+            "reliability_events",
+            "reachability_events",
+            "network_flows_1m",
+            "probe_runs",
+            "actions_log",
+            "installs_events",
+        ]
+    }
+
+    /// Tables of `tables` whose seeded row is gone.
+    async fn emptied(store: &Store, tables: &[&'static str]) -> Vec<&'static str> {
+        let mut empty = Vec::new();
+        for &table in tables {
+            // The schema brings a row of its own in `process_apps`, and the
+            // latest change of an app is always kept.
+            let own = match table {
+                "process_apps" => " WHERE id = 900",
+                "installs_events" => " WHERE id = 1",
+                _ => "",
+            };
+            let count: i64 = store
+                .writer()
+                .submit_returning(move |tx| {
+                    let sql = format!("SELECT COUNT(*) FROM {table}{own}");
+                    tx.query_row(&sql, [], |row| row.get(0))
+                })
+                .await
+                .expect("count");
+            if count == 0 {
+                empty.push(table);
+            }
+        }
+        empty
+    }
 
     async fn default_cell() -> Arc<StorageSettingsCell> {
         let backing: Arc<dyn SettingsStore> = Arc::new(MemorySettingsStore::default());
@@ -560,7 +651,9 @@ mod tests {
         .await
         .expect("valid settings");
         let health = MaintenanceHealth::new();
-        retention_pass(&temp.store, &cell, &health, Duration::from_secs(3600)).await;
+        trust_real_clock(&temp.store).await;
+        let mut clock = HistoryClock::new(Arc::new(SystemClock));
+        retention_pass(&temp.store, &cell, &health, HOUR, &mut clock).await;
 
         let jobs = health.jobs();
         assert_eq!(jobs[&Job::Retention].consecutive_failures, 1);
@@ -581,6 +674,116 @@ mod tests {
         let sizes = health.sizes();
         assert!(sizes.file_bytes.is_some_and(|bytes| bytes > 0));
         assert!(sizes.live_bytes.is_some_and(|bytes| bytes > 0));
+    }
+
+    #[tokio::test]
+    async fn a_start_long_after_the_newest_row_prunes_nothing_by_age_yet() {
+        let temp = TempStore::open().await;
+        let ten_years_ago =
+            (uplink_core::time::now() - time::Duration::days(3650)).unix_timestamp() * 1000;
+        temp.store
+            .writer()
+            .submit(move |tx| {
+                tx.execute(
+                    "INSERT INTO events (ts_unix_ms, kind, criticality, title, summary)
+                     VALUES (?1, 'k', 0, 't', 's')",
+                    [ten_years_ago],
+                )
+                .map(drop)
+            })
+            .await
+            .expect("seed");
+        let mut clock = HistoryClock::new(Arc::new(SystemClock));
+        let (cell, health) = (default_cell().await, MaintenanceHealth::new());
+        retention_pass(&temp.store, &cell, &health, HOUR, &mut clock).await;
+        assert!(emptied(&temp.store, &["events"]).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn every_table_survives_a_clock_ten_years_ahead_and_back() {
+        let temp = TempStore::open().await;
+        let (cell, health) = (default_cell().await, MaintenanceHealth::new());
+        let start = uplink_core::time::now_unix_ms();
+        let tables = seed_every_table(&temp.store, start).await;
+        let clock = FakeClock::at(start);
+        let mut history = HistoryClock::new(clock.clone());
+        retention_pass(&temp.store, &cell, &health, HOUR, &mut history).await;
+
+        clock.jump(TEN_YEARS_MS);
+        for _ in 0..5 {
+            retention_pass(&temp.store, &cell, &health, HOUR, &mut history).await;
+            clock.run(HOUR_MS);
+        }
+        assert!(emptied(&temp.store, &tables).await.is_empty(), "ahead");
+        let mut history = HistoryClock::new(clock.clone());
+        for _ in 0..5 {
+            retention_pass(&temp.store, &cell, &health, HOUR, &mut history).await;
+            clock.run(HOUR_MS);
+        }
+        assert!(emptied(&temp.store, &tables).await.is_empty(), "restarted");
+        clock.jump(-TEN_YEARS_MS);
+        retention_pass(&temp.store, &cell, &health, HOUR, &mut history).await;
+        assert!(emptied(&temp.store, &tables).await.is_empty(), "back");
+        assert!(health
+            .jobs()
+            .values()
+            .all(|job| job.consecutive_failures == 0));
+    }
+
+    #[tokio::test]
+    async fn a_real_gap_prunes_every_table_once_the_clock_is_synchronised() {
+        let temp = TempStore::open().await;
+        let (cell, health) = (default_cell().await, MaintenanceHealth::new());
+        let start = uplink_core::time::now_unix_ms();
+        let tables = seed_every_table(&temp.store, start).await;
+        let clock = FakeClock::at(start + TEN_YEARS_MS);
+        clock.set_synchronised(Some(true));
+        let mut history = HistoryClock::new(clock.clone());
+        retention_pass(&temp.store, &cell, &health, HOUR, &mut history).await;
+        assert!(emptied(&temp.store, &tables).await.is_empty());
+        clock.run(HOUR_MS);
+        retention_pass(&temp.store, &cell, &health, HOUR, &mut history).await;
+        assert_eq!(emptied(&temp.store, &tables).await, tables);
+    }
+
+    #[tokio::test]
+    async fn the_event_row_limit_works_while_the_clock_is_in_doubt() {
+        let temp = TempStore::open().await;
+        let start = uplink_core::time::now_unix_ms();
+        let clock = FakeClock::at(start);
+        let mut history = HistoryClock::new(clock.clone());
+        history.prune_time(&temp.store).await;
+        clock.jump(TEN_YEARS_MS);
+        let now = history.prune_time(&temp.store).await;
+        assert_eq!(now, Timestamp::UNIX_EPOCH);
+
+        for offset in 0..3 {
+            let sql = format!(
+                "INSERT INTO events (ts_unix_ms, kind, criticality, title, summary)
+                 VALUES ({start} + {offset}, 'k', 0, 't{offset}', 's')"
+            );
+            let insert = temp.store.writer().submit(move |tx| tx.execute_batch(&sql));
+            insert.await.expect("seed");
+        }
+        let limit = uplink_store::retention::EventsRetention {
+            max_rows: 1,
+            ..default_cell().await.events_retention()
+        };
+        limit
+            .run_once(&temp.store.events(), now)
+            .await
+            .expect("prune");
+        let left: String = temp
+            .store
+            .writer()
+            .submit_returning(|tx| {
+                tx.query_row("SELECT group_concat(title) FROM events", [], |row| {
+                    row.get(0)
+                })
+            })
+            .await
+            .expect("read");
+        assert_eq!(left, "t2", "the newest row stays");
     }
 
     #[tokio::test]
@@ -697,6 +900,7 @@ mod tests {
                 .len()
         };
 
+        trust_real_clock(&temp.store).await;
         let cell = default_cell().await;
         let mut tasks = JoinSet::new();
         let shutdown = CancellationToken::new();
@@ -773,6 +977,7 @@ mod tests {
                 .len()
         };
 
+        trust_real_clock(&temp.store).await;
         let cell = default_cell().await;
         let mut tasks = JoinSet::new();
         let shutdown = CancellationToken::new();
@@ -841,6 +1046,7 @@ mod tests {
                 .len()
         };
 
+        trust_real_clock(&temp.store).await;
         let cell = default_cell().await;
         let mut tasks = JoinSet::new();
         let shutdown = CancellationToken::new();

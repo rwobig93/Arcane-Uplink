@@ -271,19 +271,22 @@ impl AlertsRepo {
         Ok(rows)
     }
 
-    /// Whether any of the newest `checks` recorded checks of `target_id` got an
-    /// answer; `None` without any recorded check.
+    /// Whether any of the newest `checks` checks of `target_id` recorded up to
+    /// `until_unix_ms` got an answer; `None` without any. Later rows come from
+    /// a clock that was ahead.
     pub fn answered_recently(
         &self,
         target_id: &str,
         checks: u32,
+        until_unix_ms: i64,
     ) -> Result<Option<bool>, StoreError> {
         let conn = self.pool.get()?;
         conn.query_row(
             "SELECT MAX(success) FROM (
-                 SELECT success FROM probe_runs WHERE target_id = ?1
+                 SELECT success FROM probe_runs
+                 WHERE target_id = ?1 AND started_unix_ms <= ?3
                  ORDER BY started_unix_ms DESC, id DESC LIMIT ?2)",
-            params![target_id, checks],
+            params![target_id, checks, until_unix_ms],
             |row| row.get(0),
         )
         .map_err(StoreError::from)
@@ -532,6 +535,25 @@ mod tests {
     use super::*;
     use crate::query::TimeRange;
     use crate::test_support::open_test_store;
+
+    #[tokio::test]
+    async fn checks_recorded_by_a_clock_that_was_ahead_do_not_count_as_recent() {
+        let store = open_test_store().await;
+        store
+            .writer()
+            .submit(|tx| {
+                tx.execute_batch(
+                    "INSERT INTO probe_runs (target_id, started_unix_ms, success)
+                     VALUES ('t', 1000, 1), ('t', 2000, 0), ('t', 900000, 1);",
+                )
+            })
+            .await
+            .expect("seed");
+        let alerts = store.alerts();
+        let answered = |checks| alerts.answered_recently("t", checks, 2_000).expect("read");
+        assert_eq!(answered(1), Some(false));
+        assert_eq!(answered(2), Some(true));
+    }
 
     #[tokio::test]
     async fn action_log_round_trips_rule_and_outcome_with_filters() {

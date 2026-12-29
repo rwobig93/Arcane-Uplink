@@ -53,12 +53,13 @@ impl<V> KeyedDebouncer<V> {
     }
 
     /// The values whose window has passed with the start of that window,
-    /// oldest first.
+    /// oldest first. A start further ahead than the window comes from a clock
+    /// that has since gone back and counts as passed.
     pub fn drain_ready(&mut self, now_ms: UnixMs) -> Vec<(UnixMs, V)> {
         let ready: Vec<String> = self
             .pending
             .iter()
-            .filter(|(_, slot)| now_ms.saturating_sub(slot.first_ms) >= self.window_ms)
+            .filter(|(_, slot)| now_ms.abs_diff(slot.first_ms) >= self.window_ms.unsigned_abs())
             .map(|(key, _)| key.clone())
             .collect();
         let mut held: Vec<Slot<V>> = ready
@@ -76,7 +77,7 @@ impl<V> KeyedDebouncer<V> {
     pub fn next_ready_in(&self, now_ms: UnixMs) -> Option<UnixMs> {
         self.pending
             .values()
-            .map(|slot| (slot.first_ms + self.window_ms - now_ms).max(0))
+            .map(|slot| (slot.first_ms + self.window_ms - now_ms).clamp(0, self.window_ms))
             .min()
     }
 
@@ -218,6 +219,14 @@ mod tests {
         assert_eq!(keyed.drain_ready(15_000), vec![(5_000, 7)]);
         assert!(keyed.is_empty());
         assert_eq!(keyed.next_ready_in(15_000), None);
+    }
+
+    #[test]
+    fn a_value_held_before_the_clock_went_back_is_still_released() {
+        let mut keyed = KeyedDebouncer::<u32>::new(Duration::from_secs(10));
+        keyed.update("a".into(), 1_000_000_000, |_| Some(1));
+        assert_eq!(keyed.next_ready_in(1_000), Some(10_000));
+        assert_eq!(keyed.drain_ready(11_000), vec![(1_000_000_000, 1)]);
     }
 
     #[test]
