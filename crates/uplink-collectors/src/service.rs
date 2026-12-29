@@ -281,10 +281,44 @@ impl Default for LaneDropCounters {
     }
 }
 
+/// How long a queue may free no room before a burst stops waiting for it.
+const PACE_STALL: Duration = Duration::from_secs(5);
+
+const PACE_POLL: Duration = Duration::from_millis(5);
+
+/// Holds a burst from one producer back to the speed its queue is drained at,
+/// so that none of it is dropped. It leaves half of the queue to the other
+/// producers, which do not wait. Once a queue frees no room for
+/// [`PACE_STALL`], the producer goes on without waiting until it does.
+#[derive(Debug, Default)]
+pub struct Pacer {
+    stalled: bool,
+}
+
+impl Pacer {
+    pub async fn room_in<T>(&mut self, queue: &mpsc::Sender<T>) {
+        let reserve = (queue.max_capacity() / 2).max(1);
+        let mut free = queue.capacity();
+        let mut freed_at = tokio::time::Instant::now();
+        while free < reserve && !self.stalled && !queue.is_closed() {
+            tokio::time::sleep(PACE_POLL).await;
+            let before = std::mem::replace(&mut free, queue.capacity());
+            if free > before {
+                freed_at = tokio::time::Instant::now();
+            }
+            self.stalled = free < reserve && freed_at.elapsed() >= PACE_STALL;
+        }
+        if free >= reserve {
+            self.stalled = false;
+        }
+    }
+}
+
 /// Non-blocking producer handle into the alert engine. Never blocks a
 /// collection hot path: when the engine's queue is full the input is dropped
 /// and counted. Plain clones share one source counter; [`AlertSink::for_source`]
-/// gives a producer its own counter while the total stays shared.
+/// gives a producer its own counter while the total stays shared. A producer
+/// of bursts can wait instead with [`AlertSink::emit_paced`].
 #[derive(Debug, Clone)]
 pub struct AlertSink {
     tx: Option<AlertLanes>,
@@ -385,6 +419,15 @@ impl AlertSink {
             }
             Err(mpsc::error::TrySendError::Closed(_)) => false,
         }
+    }
+
+    /// [`Self::emit`] for one input of a burst, once `pacer` finds room.
+    pub async fn emit_paced(&self, input: AlertInput, pacer: &mut Pacer) -> bool {
+        if let Some(lanes) = &self.tx {
+            let lane = lanes.lane_for(&input);
+            pacer.room_in(lane).await;
+        }
+        self.emit(input)
     }
 
     /// Inputs this source dropped because the engine queue was full, ever.
@@ -561,6 +604,61 @@ mod tests {
     use super::*;
     use uplink_proto::network;
     use uplink_proto::resources::{self, ResourceSettings};
+
+    fn health_input() -> AlertInput {
+        AlertInput::CollectorHealth {
+            collector: "test".into(),
+            health: uplink_core::collector::CollectorHealth::Healthy,
+            ts_unix_ms: 0,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_paced_burst_leaves_room_for_other_producers() {
+        let (tx, mut queue) = mpsc::channel(8);
+        let sink = AlertSink::new(tx);
+        let burst = async {
+            let mut pacer = Pacer::default();
+            for _ in 0..100 {
+                assert!(sink.emit_paced(health_input(), &mut pacer).await);
+            }
+        };
+        let drain = async {
+            for _ in 0..100 {
+                assert!(queue.len() <= 5, "{} queued", queue.len());
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                assert!(queue.recv().await.is_some());
+            }
+        };
+        tokio::join!(burst, drain);
+        assert_eq!(sink.dropped_total(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_waits_once_for_a_queue_that_is_not_drained_and_counts_its_drops() {
+        let (tx, mut queue) = mpsc::channel(8);
+        let sink = AlertSink::new(tx);
+        let mut pacer = Pacer::default();
+        let started = tokio::time::Instant::now();
+        for _ in 0..100 {
+            sink.emit_paced(health_input(), &mut pacer).await;
+        }
+        let waited = started.elapsed();
+        assert!(
+            waited >= PACE_STALL && waited < 2 * PACE_STALL,
+            "{waited:?}"
+        );
+        assert_eq!(sink.dropped_total(), 92);
+
+        while queue.try_recv().is_ok() {}
+        assert!(sink.emit_paced(health_input(), &mut pacer).await);
+        assert!(!pacer.stalled, "it waits again once the queue moves");
+
+        drop(queue);
+        let started = tokio::time::Instant::now();
+        assert!(!sink.emit_paced(health_input(), &mut pacer).await);
+        assert_eq!(started.elapsed(), Duration::ZERO, "nobody left to wait for");
+    }
 
     #[tokio::test]
     async fn unimplemented_parts_refuse_everything() {

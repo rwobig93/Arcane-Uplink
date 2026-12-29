@@ -62,7 +62,7 @@ use self::zypper::ZypperSource;
 use super::common::{ChangeStrategy, InstallsPersistence, InventoryDiff, PackageSource};
 use crate::error::SourceError;
 use crate::service::{
-    settings_key, AlertSink, BackendContext, BuildError, PillarBackend, PillarBuildContext,
+    settings_key, AlertSink, BackendContext, BuildError, Pacer, PillarBackend, PillarBuildContext,
     PillarParts,
 };
 
@@ -222,16 +222,17 @@ impl Shared {
     /// Publishes detected changes to live subscribers and, unless they are a
     /// first-run baseline (history replay), to the alert engine. A baseline
     /// reaches subscribers as one event, since they reload from the store.
-    fn publish(&self, events: Vec<InstallEvent>, baseline: bool) {
+    async fn publish(&self, events: Vec<InstallEvent>, baseline: bool) {
         if baseline {
             if let Some(summary) = events.into_iter().next_back() {
                 let _ = self.events_tx.send(Event::Install(Box::new(summary)));
             }
             return;
         }
+        let mut pacer = Pacer::default();
         for event in events {
-            self.alerts
-                .emit(AlertInput::Install(Box::new(event.clone())));
+            let input = AlertInput::Install(Box::new(event.clone()));
+            self.alerts.emit_paced(input, &mut pacer).await;
             let _ = self.events_tx.send(Event::Install(Box::new(event)));
         }
     }
@@ -309,18 +310,18 @@ async fn reconcile_snapshot(
         },
         &kind,
     );
-    if !events.is_empty() {
-        if shared.store.record_events(events.clone()).await.is_err() {
-            // Neither the events nor the new inventory are stored, so the
-            // next reconcile finds the same difference again.
-            if baseline {
-                shared.forget_first_snapshot(&kind);
-            }
-            return;
+    if !events.is_empty() && shared.store.record_events(events.clone()).await.is_err() {
+        // Neither the events nor the new inventory are stored, so the next
+        // reconcile finds the same difference again.
+        if baseline {
+            shared.forget_first_snapshot(&kind);
         }
-        shared.publish(events, baseline);
+        return;
     }
+    // Publishing a burst takes a while; stopping in between must not record
+    // the same events again at the next start.
     store_inventory(&kind, shared, state, current).await;
+    shared.publish(events, baseline).await;
 }
 
 /// Writes `current` to the store unless it holds the same packages and
@@ -386,11 +387,11 @@ async fn reconcile_journal(
                     return false;
                 }
                 changed = true;
-                shared.publish(batch.events, baseline);
             }
             if let Some(cursor) = batch.cursor {
                 let _ = shared.store.save_cursor(&kind, cursor).await;
             }
+            shared.publish(batch.events, baseline).await;
         }
         // No journal available right now (e.g. dnf built without the
         // `rusqlite` feature) - degrade to snapshot diffing rather than

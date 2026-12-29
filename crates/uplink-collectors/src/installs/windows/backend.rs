@@ -36,7 +36,7 @@ use crate::installs::common::{
     InstallsPersistence, InventoryDiff, PackageSource, RemovalHold, Settle,
 };
 use crate::service::{
-    settings_key, AlertSink, BackendContext, BuildError, PillarBackend, PillarBuildContext,
+    settings_key, AlertSink, BackendContext, BuildError, Pacer, PillarBackend, PillarBuildContext,
     PillarParts,
 };
 
@@ -139,7 +139,7 @@ struct Inner {
 /// Sends changes to live subscribers and, unless they are a first-run
 /// baseline, to the alert engine. A baseline reaches subscribers as one event,
 /// since they reload from the store.
-fn publish_events(
+async fn publish_events(
     events_tx: &broadcast::Sender<Event>,
     alerts: &AlertSink,
     events: &[uplink_proto::installs::InstallEvent],
@@ -151,8 +151,10 @@ fn publish_events(
         }
         return;
     }
+    let mut pacer = Pacer::default();
     for event in events {
-        alerts.emit(AlertInput::Install(Box::new(event.clone())));
+        let input = AlertInput::Install(Box::new(event.clone()));
+        alerts.emit_paced(input, &mut pacer).await;
         let _ = events_tx.send(Event::Install(Box::new(event.clone())));
     }
 }
@@ -193,7 +195,7 @@ impl Inner {
         let events = self.removals.release_due(self.store.as_ref(), now_ms).await;
         if !events.is_empty() {
             let _ = self.store.record_events(events.clone()).await;
-            publish_events(&self.events_tx, &self.ctx.alerts, &events, false);
+            publish_events(&self.events_tx, &self.ctx.alerts, &events, false).await;
         }
     }
 
@@ -273,7 +275,7 @@ impl Inner {
         )
         .await;
         let baseline = first_cycle && previous_all.is_empty();
-        publish_events(&self.events_tx, &self.ctx.alerts, &events, baseline);
+        publish_events(&self.events_tx, &self.ctx.alerts, &events, baseline).await;
         self.sync_reliability().await;
         Ok(events)
     }
@@ -425,10 +427,14 @@ async fn run_loop(inner: Arc<Inner>, mut stop_rx: watch::Receiver<bool>) {
     let (registry, msix) = (&inner.registry_signal, &inner.msix_signal);
 
     loop {
-        let release_at = inner.removals.next_due().await.map(|due_ms| {
-            let wait_ms = u64::try_from(due_ms.saturating_sub(now_unix_ms())).unwrap_or(0);
-            tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms)
-        });
+        let release_at = inner
+            .removals
+            .next_due_in(now_unix_ms())
+            .await
+            .map(|wait_ms| {
+                tokio::time::Instant::now()
+                    + std::time::Duration::from_millis(wait_ms.unsigned_abs())
+            });
         tokio::select! {
             detected_by = next_change(registry, msix) => {
                 tokio::select! {
@@ -679,20 +685,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn baseline_reaches_subscribers_as_one_event_and_skips_the_alert_sink() {
+    #[tokio::test]
+    async fn baseline_reaches_subscribers_as_one_event_and_skips_the_alert_sink() {
         let (events_tx, mut subscriber) = broadcast::channel(4);
         let (tx, mut alerts) = mpsc::channel(4);
         let sink = AlertSink::new(tx);
 
-        publish_events(&events_tx, &sink, &[installed(), installed()], true);
+        publish_events(&events_tx, &sink, &[installed(), installed()], true).await;
         assert!(subscriber.try_recv().is_ok());
         assert!(subscriber.try_recv().is_err());
         assert!(alerts.try_recv().is_err());
 
-        publish_events(&events_tx, &sink, &[installed()], false);
+        publish_events(&events_tx, &sink, &[installed()], false).await;
         assert!(subscriber.try_recv().is_ok());
         assert!(matches!(alerts.try_recv().unwrap(), AlertInput::Install(_)));
+    }
+
+    #[tokio::test]
+    async fn a_burst_larger_than_the_lane_loses_nothing() {
+        let (events_tx, _subscriber) = broadcast::channel(4);
+        let (tx, mut alerts) = mpsc::channel(4);
+        let sink = AlertSink::new(tx);
+        let burst = vec![installed(); 100];
+        let publish = publish_events(&events_tx, &sink, &burst, false);
+        let receive = async {
+            for _ in 0..burst.len() {
+                assert!(alerts.recv().await.is_some());
+            }
+        };
+        tokio::join!(publish, receive);
+        assert_eq!(sink.dropped_total(), 0);
     }
 
     #[tokio::test]
@@ -852,7 +874,7 @@ mod tests {
                 }
             );
             assert_eq!(*store.events.lock().await, back);
-            assert!(removals.next_due().await.is_none());
+            assert!(removals.next_due_in(T0).await.is_none());
         }
 
         #[tokio::test]
@@ -905,7 +927,7 @@ mod tests {
             );
             let out = commit_cycle(&store, &removals, removed, Vec::new(), T0).await;
             assert_eq!(out.len(), 1);
-            assert!(removals.next_due().await.is_none());
+            assert!(removals.next_due_in(T0).await.is_none());
         }
     }
 

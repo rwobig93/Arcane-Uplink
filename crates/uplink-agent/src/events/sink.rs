@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
+use uplink_collectors::service::Pacer;
 use uplink_proto::events::{limits, Criticality, EventField, EventKind, SourceRef};
 use uplink_proto::query::UnixMs;
 
@@ -183,6 +184,17 @@ impl EventSink {
     /// [`Self::emit`] for adapters that may produce nothing.
     pub fn try_emit(&self, draft: Option<EventDraft>) -> bool {
         draft.is_some_and(|draft| self.emit(draft))
+    }
+
+    /// [`Self::try_emit`] for one draft of a burst, once `pacer` finds room.
+    pub async fn try_emit_paced(&self, draft: Option<EventDraft>, pacer: &mut Pacer) -> bool {
+        let Some(draft) = draft else {
+            return false;
+        };
+        if let Some(tx) = &self.tx {
+            pacer.room_in(tx).await;
+        }
+        self.emit(draft)
     }
 
     /// Drafts dropped because the queue was full.

@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uplink_collectors::health_window::HEALTH_WINDOW_MINUTES;
-use uplink_collectors::service::AlertSink;
+use uplink_collectors::service::{AlertSink, Pacer};
 use uplink_core::collector::{Collector, CollectorError, CollectorHealth, PrivilegeMode};
 use uplink_proto::alerts::AlertInput;
 
@@ -132,13 +132,16 @@ impl Collector for AlertFanIn {
         let events = self.events.clone();
         let task = tokio::spawn(async move {
             let mut inputs = inputs.lock().await;
+            let mut pacer = Pacer::default();
             loop {
                 tokio::select! {
                     _ = stop.cancelled() => break,
                     input = inputs.recv() => match input {
                         Some(input) => {
+                            events
+                                .try_emit_paced(from_alert_input(&input), &mut pacer)
+                                .await;
                             let started = Instant::now();
-                            events.try_emit(from_alert_input(&input));
                             hub.handle_input(&input).await;
                             let took = started.elapsed();
                             if took >= SLOW_INPUT {
@@ -316,6 +319,85 @@ mod tests {
             CollectorHealth::Healthy
         );
         fan_in.stop().await.unwrap();
+    }
+
+    /// One system upgrade reports thousands of packages at once.
+    #[tokio::test]
+    async fn a_burst_of_package_events_reaches_the_event_log_without_a_gap() {
+        use tokio::sync::mpsc;
+        use uplink_collectors::service::MemorySettingsStore;
+        use uplink_proto::installs::{
+            InstallEvent, InstallEventKind, PackageKey, PackageRecord, PackageSourceKind,
+            TimestampPrecision,
+        };
+
+        use crate::alerts::local_clock::LocalClock;
+        use crate::alerts::persistence::StoreAlertsPersistence;
+        use crate::alerts::secrets::FileSecretStore;
+        use crate::alerts::service::AlertsHubDeps;
+        use crate::events::hub::test_support::Fixture;
+        use crate::events::sink::DEFAULT_EVENT_QUEUE;
+
+        const PACKAGES: u64 = 5_000;
+
+        let fixture = Fixture::open().await;
+        let temp = &fixture.temp;
+        let hub = AlertsHub::load(AlertsHubDeps {
+            persistence: StoreAlertsPersistence::new(temp.store.alerts()),
+            settings: Arc::new(MemorySettingsStore::default()),
+            secrets: Arc::new(FileSecretStore::new(temp.path("secrets.json"))),
+            clock: Arc::new(LocalClock::utc()),
+        })
+        .await
+        .unwrap();
+        let (events, drafts): (EventSink, mpsc::Receiver<_>) =
+            EventSink::channel(DEFAULT_EVENT_QUEUE);
+        let (fan_in, sink) = AlertFanIn::new(hub, PrivilegeMode::Degraded, 1);
+        let fan_in = fan_in.with_events(events.clone());
+        fan_in.start().await.unwrap();
+        let shutdown = CancellationToken::new();
+        let log = tokio::spawn(fixture.hub.clone().run(drafts, shutdown.clone()));
+
+        let mut pacer = Pacer::default();
+        for index in 0..PACKAGES {
+            let name = format!("package-{index}");
+            let input = AlertInput::Install(Box::new(InstallEvent {
+                package: PackageRecord::new(
+                    PackageKey::source_name(&PackageSourceKind::Pacman, &name),
+                    &name,
+                    PackageSourceKind::Pacman,
+                ),
+                kind: InstallEventKind::Installed,
+                ts_unix_ms: 1_000,
+                precision: TimestampPrecision::Exact,
+                detected_by: PackageSourceKind::Pacman,
+            }));
+            sink.emit_paced(input, &mut pacer).await;
+        }
+
+        let stored = || {
+            let conn = rusqlite::Connection::open(&temp.store.config().db_path).unwrap();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(DISTINCT title) FROM events", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            count.unsigned_abs()
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(60), async {
+            while stored() + sink.dropped_events_total() + events.dropped() < PACKAGES {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert_eq!(
+            (stored(), sink.dropped_events_total(), events.dropped()),
+            (PACKAGES, 0, 0)
+        );
+
+        fan_in.stop().await.unwrap();
+        shutdown.cancel();
+        log.await.unwrap();
     }
 
     #[test]
