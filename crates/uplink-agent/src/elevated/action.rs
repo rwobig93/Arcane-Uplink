@@ -183,6 +183,7 @@ impl ActionHelper<'_> {
                 ClientError::Io(_)
                 | ClientError::Handshake(_)
                 | ClientError::Disconnected
+                | ClientError::OutcomeUnknown
                 | ClientError::NotConnected,
             )) => HelperExit::ServiceUnreachable,
             Ok(Err(_)) | Err(_) => HelperExit::Failed,

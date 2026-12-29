@@ -940,3 +940,12 @@ fn a_lagged_subscription_reloads_the_shown_screen_and_not_a_hidden_one() {
     ctx.main_visible = true;
     assert!(state.on_pillar(PillarEvent::resync(), &mut ctx).units() > 0);
 }
+
+#[test]
+fn the_shown_screen_is_read_again_when_it_is_told_twice_that_it_is_shown() {
+    let (_rt, mut ctx, mut state) = state();
+    let first = state.on_activity(true, true, &mut ctx).units();
+    assert!(first > 0);
+    let _ = state.update(Message::TargetsLoaded(Ok(Vec::new())), &mut ctx);
+    assert_eq!(state.on_activity(true, true, &mut ctx).units(), first);
+}

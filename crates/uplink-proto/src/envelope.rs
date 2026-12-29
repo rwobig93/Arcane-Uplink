@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use uplink_core::tier::PermissionTier;
 
 use crate::codec::{FrameCodec, FrameError};
+use crate::compat::defaulted_fields;
 use crate::error::RemoteError;
 use crate::handshake::PROTOCOL_VERSION;
 use crate::pillar::{PillarCommand, PillarTopic};
@@ -87,6 +88,13 @@ pub struct Request {
     pub pillar: String,
     #[serde(with = "serde_bytes")]
     pub body: Vec<u8>,
+    /// Names of fields that a `Configure` body leaves out because they are at
+    /// their default. The agent takes any other absent field for one that the
+    /// sender does not know and keeps its stored value. Absent when there are
+    /// none and from releases before the field, see
+    /// [`PeerCompat::missing_settings`](crate::compat::PeerCompat::missing_settings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defaulted: Option<Vec<String>>,
 }
 
 impl Request {
@@ -95,6 +103,7 @@ impl Request {
             tier: command.tier(),
             pillar: C::PILLAR.to_string(),
             body: FrameCodec::encode(command)?,
+            defaulted: defaulted_fields(command),
         })
     }
 }
@@ -162,6 +171,7 @@ mod tests {
                 tier: PermissionTier::Configure,
                 pillar: "agent".into(),
                 body: vec![1, 2, 3],
+                defaulted: None,
             }),
             Message::Response(Response::Error(RemoteError::new(
                 ErrorCode::PermissionDenied,

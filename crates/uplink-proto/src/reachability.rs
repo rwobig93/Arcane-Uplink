@@ -10,7 +10,7 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 use uplink_core::tier::PermissionTier;
 
-use crate::pillar::{PillarCommand, PillarTopic};
+use crate::pillar::{PillarCommand, PillarTopic, ReplyLimit};
 use crate::query::{EventQuery, HistoryQuery, SeriesPoint, UnixMs};
 
 pub const PILLAR: &str = "reachability";
@@ -791,6 +791,14 @@ impl PillarCommand for Command {
         match self {
             Command::Read(_) => PermissionTier::Read,
             Command::Configure(_) => PermissionTier::Configure,
+        }
+    }
+
+    fn reply_limit(&self) -> ReplyLimit {
+        match self {
+            // Collects the measurements around an incident from every table.
+            Command::Read(ReadCommand::IncidentReport { .. }) => ReplyLimit::Long,
+            _ => ReplyLimit::of_tier(self.tier()),
         }
     }
 }

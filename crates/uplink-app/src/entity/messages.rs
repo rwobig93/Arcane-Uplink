@@ -12,6 +12,8 @@ pub const UPDATE_SERVICE: &str = "Update the Arcane Uplink service to use this."
 pub const NOT_CONNECTED: &str = "The Arcane Uplink service is not running. Start it and try again.";
 pub const CONNECTION_LOST: &str =
     "The service connection was lost. The action may still finish; check again.";
+pub const NOT_CONFIRMED: &str =
+    "The service did not answer. The action may still finish; check again.";
 pub const NOT_RECEIVED: &str = "The service did not receive the action. Try again.";
 pub const HELPER_MISSING: &str = "Reinstall Arcane Uplink to use this.";
 pub const UAC_REFUSES: &str =
@@ -72,6 +74,7 @@ pub const FIXED: &[&str] = &[
     UPDATE_SERVICE,
     NOT_CONNECTED,
     CONNECTION_LOST,
+    NOT_CONFIRMED,
     NOT_RECEIVED,
     HELPER_MISSING,
     UAC_REFUSES,
@@ -141,6 +144,10 @@ impl ActionError {
         match failure {
             Failure::Unsupported { .. } => Self::new(ActionErrorCode::Unsupported, UPDATE_SERVICE),
             Failure::NotConnected => Self::new(ActionErrorCode::Internal, NOT_CONNECTED),
+            Failure::Unconfirmed => Self {
+                connection_lost: true,
+                ..Self::new(ActionErrorCode::Internal, NOT_CONFIRMED)
+            },
             other => Self::new(ActionErrorCode::Internal, other.message()),
         }
     }
@@ -186,10 +193,17 @@ impl ActionError {
         }
     }
 
-    pub fn cancelled() -> Self {
+    /// `deleted` is what a delete had already removed, where that is known.
+    pub fn cancelled(deleted: Option<u64>) -> Self {
+        let message = match deleted {
+            None => JOB_CANCELLED.to_owned(),
+            Some(0) => format!("{JOB_CANCELLED} Nothing was deleted."),
+            Some(1) => format!("{JOB_CANCELLED} 1 item was already deleted."),
+            Some(items) => format!("{JOB_CANCELLED} {items} items were already deleted."),
+        };
         Self {
             cancelled: true,
-            ..Self::new(ActionErrorCode::Internal, JOB_CANCELLED)
+            ..Self::new(ActionErrorCode::Internal, message)
         }
     }
 
@@ -338,7 +352,28 @@ mod tests {
     #[test]
     fn connection_loss_and_cancel_are_flagged() {
         assert!(ActionError::connection_lost().connection_lost);
-        assert!(ActionError::cancelled().cancelled);
+        assert!(ActionError::cancelled(None).cancelled);
         assert!(!ActionError::not_received().connection_lost);
+        let unconfirmed = ActionError::from_client(&Failure::Unconfirmed);
+        assert!(unconfirmed.connection_lost);
+        assert_eq!(unconfirmed.message, NOT_CONFIRMED);
+    }
+
+    #[test]
+    fn a_cancelled_delete_says_what_is_gone() {
+        let text = |deleted| ActionError::cancelled(deleted).message;
+        assert_eq!(text(None), "The action was cancelled.");
+        assert_eq!(
+            text(Some(0)),
+            "The action was cancelled. Nothing was deleted."
+        );
+        assert_eq!(
+            text(Some(1)),
+            "The action was cancelled. 1 item was already deleted."
+        );
+        assert_eq!(
+            text(Some(12)),
+            "The action was cancelled. 12 items were already deleted."
+        );
     }
 }

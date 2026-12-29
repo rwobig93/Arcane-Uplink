@@ -195,6 +195,7 @@ async fn act_tier_requests_are_refused_for_every_pillar_and_caller() {
                     tier: PermissionTier::Act,
                     pillar: (*pillar).to_string(),
                     body: body.clone(),
+                    defaulted: None,
                 };
                 assert_eq!(
                     error_code(dispatcher.handle_request(&request, &ctx()).await),

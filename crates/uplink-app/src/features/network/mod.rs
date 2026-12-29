@@ -466,6 +466,9 @@ impl State {
             Message::GeoipSettled(result) => {
                 if let Some(failure) = self.geoip.settled(result) {
                     ctx.toast_failure("GeoIP database", &failure);
+                    if failure == Failure::Unconfirmed {
+                        return Task::perform(self.client.clone().geoip(), Message::GeoipLoaded);
+                    }
                 } else if let Some(status) = self.geoip.reported_status() {
                     // The refresh reply says Updating before the capabilities stream does.
                     if let Some(capabilities) = &mut self.capabilities {
@@ -1160,6 +1163,19 @@ mod tests {
         let _ = state.update(Message::GeoipSettled(Err(unimplemented)), &mut ctx);
         let hint = state.geoip.hint(Some(&GeoIpStatus::Missing)).expect("hint");
         assert!(hint.controls.is_none());
+    }
+
+    #[test]
+    fn an_unconfirmed_geoip_change_reads_the_state_again() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        let mut state = State::new(&ctx);
+        let mut reads = |failure| {
+            let settled = Message::GeoipSettled(Err(failure));
+            state.update(settled, &mut ctx).units()
+        };
+        assert_eq!(reads(Failure::Unconfirmed), 1);
+        assert_eq!(reads(Failure::Denied), 0);
     }
 
     #[test]

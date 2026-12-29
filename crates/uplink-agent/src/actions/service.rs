@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use uplink_core::tier::PermissionTier;
 use uplink_proto::actions::{
     ActClass, ActCommand, ActRequest, ActionErrorCode, ActionFailure, Command, ConfigureCommand,
-    JobId, JobState, JobView, ReadCommand, Response, WatchToken,
+    JobId, JobResult, JobState, JobView, ReadCommand, Response, WatchToken,
 };
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::pillar::NoTopic;
@@ -301,6 +301,7 @@ impl Inner {
                 progress: None,
                 started_at_ms,
                 finished_at_ms: None,
+                deleted_items: None,
             };
             self.audit
                 .record(AuditRecord::of(&command, &caller, &running, started_at_ms))
@@ -323,6 +324,10 @@ impl Inner {
         // the caller's slot.
         let outcome =
             tokio::spawn(async move { executor.run(request, progress, job_cancel).await }).await;
+        let deleted = match &outcome {
+            Ok(Ok(JobResult::Deleted(report))) => Some(report.items),
+            _ => None,
+        };
         let state = if cancel.is_cancelled() {
             JobState::Cancelled
         } else {
@@ -339,7 +344,7 @@ impl Inner {
             }
         };
         let now = uplink_core::time::now_unix_ms();
-        let Some(view) = self.registry.finish(&id, state, now) else {
+        let Some(view) = self.registry.finish(&id, state, deleted, now) else {
             return;
         };
         tracing::info!(job = %id, kind = ?view.kind, outcome = crate::actions::audit::outcome_label(&view.state), "entity action finished");

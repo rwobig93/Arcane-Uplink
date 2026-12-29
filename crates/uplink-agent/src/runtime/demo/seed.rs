@@ -255,6 +255,7 @@ impl DemoSeed {
             progress: None,
             started_at_ms: now - ago - 4_000,
             finished_at_ms: Some(now - ago),
+            deleted_items: None,
         };
         let end_build_agent = ActCommand::KillProcess(KillProcess {
             target: ProcessTarget {

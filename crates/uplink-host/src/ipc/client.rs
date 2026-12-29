@@ -34,6 +34,8 @@ const ENDPOINT_OVERRIDE_ENV: &str = "ARCANE_UPLINK_ENDPOINT";
 pub enum IpcCommandError {
     /// No agent connection: the UI should fall back to degraded mode.
     NotConnected,
+    /// A change was sent but not answered; it may or may not have been made.
+    OutcomeUnknown,
     /// The agent refused the request (e.g. `PermissionDenied`).
     Rejected {
         code: String,
@@ -48,6 +50,7 @@ impl From<ClientError> for IpcCommandError {
     fn from(err: ClientError) -> Self {
         match err {
             ClientError::NotConnected | ClientError::Disconnected => IpcCommandError::NotConnected,
+            ClientError::OutcomeUnknown => IpcCommandError::OutcomeUnknown,
             ClientError::Remote(remote) => IpcCommandError::Rejected {
                 code: remote.code.to_string(),
                 message: remote.message,

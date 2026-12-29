@@ -470,6 +470,35 @@ fn connection_events_drive_degraded_mode() {
     assert!(app.ctx.degraded().degraded);
 }
 
+/// The identities of the subscriptions that `subscription` runs.
+fn identities<M>(subscription: iced::Subscription<M>) -> Vec<u64> {
+    use iced::advanced::subscription::{into_recipes, Hasher};
+    use std::hash::Hasher as _;
+    into_recipes(subscription)
+        .iter()
+        .map(|recipe| {
+            let mut hasher = Hasher::default();
+            recipe.hash(&mut hasher);
+            hasher.finish()
+        })
+        .collect()
+}
+
+/// A change without an answer may have been made, so every screen that sends
+/// changes starts its reload again.
+#[test]
+fn an_unconfirmed_change_makes_the_screens_read_their_state_again() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut app = app(&runtime);
+    let before = identities(app.features.subscription(&app.ctx));
+    assert_eq!(before, identities(app.features.subscription(&app.ctx)));
+    let _ = app.update(Message::Host(vec![HostEvent::ChangeUnconfirmed]));
+    let after = identities(app.features.subscription(&app.ctx));
+    let restarted = after.iter().filter(|id| !before.contains(id)).count();
+    // Alerts, Events, Reachability, Settings and Updates.
+    assert_eq!(restarted, 5);
+}
+
 #[test]
 fn a_batch_applies_every_event_in_order() {
     use uplink_proto::client::ConnectionStatus;

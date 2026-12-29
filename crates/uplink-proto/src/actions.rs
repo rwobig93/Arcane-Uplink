@@ -602,6 +602,10 @@ pub struct JobView {
     pub started_at_ms: UnixMs,
     #[serde(default)]
     pub finished_at_ms: Option<UnixMs>,
+    /// How many items a cancelled delete had already removed. `None` for
+    /// every other job and from an agent that does not count them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_items: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -934,6 +938,7 @@ mod tests {
             }),
             started_at_ms: 1,
             finished_at_ms: Some(2),
+            deleted_items: None,
         };
         for response in [
             Response::Capabilities(ActionCapabilities::all(Availability::Available)),

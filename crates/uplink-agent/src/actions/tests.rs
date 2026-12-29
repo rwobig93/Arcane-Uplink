@@ -318,12 +318,12 @@ async fn cancel_stops_between_items_and_is_audited() {
     );
     let done = h.until_finished(&running.id, &admin()).await;
     assert_eq!(done.state, JobState::Cancelled);
-    assert!(
-        h.executor
-            .items_done
-            .load(std::sync::atomic::Ordering::SeqCst)
-            < 50
-    );
+    let removed = h
+        .executor
+        .items_done
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert!(removed < 50);
+    assert_eq!(done.deleted_items, Some(removed as u64));
     assert_eq!(
         h.audit.outcomes().last(),
         Some(&("finished".to_string(), "cancelled".to_string()))

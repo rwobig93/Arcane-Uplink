@@ -41,7 +41,10 @@ impl State {
             Subscription::none()
         };
         Subscription::batch([
-            Subscription::run_with((connected, visible), activity_changes),
+            Subscription::run_with(
+                (connected, visible, ctx.unconfirmed_changes),
+                activity_changes,
+            ),
             pulse,
             escape,
             hop_keys,
@@ -101,12 +104,8 @@ impl State {
         visible: bool,
         ctx: &mut AppCtx,
     ) -> Task<Message> {
-        let changed = connected != self.connected || visible != self.visible;
         self.connected = connected;
         self.visible = visible;
-        if !changed {
-            return Task::none();
-        }
         self.close_subscriptions();
         if !visible {
             return Task::none();
@@ -235,8 +234,8 @@ fn escape_pressed(
 }
 
 /// Emits the activity once when the subscription starts and again whenever it flips.
-fn activity_changes(activity: &(bool, bool)) -> impl Stream<Item = Message> + use<> {
-    let (connected, visible) = *activity;
+fn activity_changes(activity: &(bool, bool, u64)) -> impl Stream<Item = Message> + use<> {
+    let (connected, visible, _) = *activity;
     stream::once(std::future::ready(Message::Activity { connected, visible }))
         .chain(stream::pending())
 }

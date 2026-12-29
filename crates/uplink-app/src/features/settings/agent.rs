@@ -204,7 +204,8 @@ impl RestartPhase {
             return;
         }
         *self = match result {
-            Ok(()) => Self::Restarting {
+            // An unanswered restart most likely runs; watching for the service tells.
+            Ok(()) | Err(Failure::Unconfirmed) => Self::Restarting {
                 started: now,
                 stage: RestartStage::Stopping,
                 elapsed_secs: 0,
@@ -896,6 +897,13 @@ mod tests {
         let _ = state.update(Message::RestartCancel, &client, &mut ctx);
         assert_eq!(state.restart, RestartPhase::Idle);
         assert!(!state.confirm_dialog());
+    }
+
+    #[test]
+    fn a_restart_without_an_answer_waits_for_the_service() {
+        let mut phase = RestartPhase::Sending;
+        phase.sent(&Err(Failure::Unconfirmed), Instant::now());
+        assert!(phase.is_restarting());
     }
 
     #[test]

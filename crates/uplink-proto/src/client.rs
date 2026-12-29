@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -17,14 +17,17 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use uplink_core::tier::PermissionTier;
 
+use crate::agent;
 use crate::codec::{FrameCodec, FrameError};
 use crate::envelope::{
     Envelope, Message, Request, Response, Subscribe, SubscriptionId, Unsubscribe,
 };
 use crate::error::RemoteError;
 use crate::handshake::{client_handshake, ClientHello, HandshakeError};
-use crate::pillar::{PillarCommand, PillarTopic};
+use crate::pillar::{PillarCommand, PillarTopic, ReplyLimit};
 use crate::transport::{Endpoint, Transport};
 
 #[derive(Debug, Error)]
@@ -43,6 +46,10 @@ pub enum ClientError {
     NotConnected,
     #[error("timed out waiting for the agent")]
     Timeout,
+    /// A change was sent but no answer came back, so it may or may not have
+    /// been made.
+    #[error("the agent did not answer, so the result of the change is unknown")]
+    OutcomeUnknown,
     #[error("protocol violation: {0}")]
     Protocol(String),
 }
@@ -75,9 +82,18 @@ pub struct ConnectionConfig {
     /// Label sent in the hello (logged by the agent, not trusted).
     pub client_name: String,
     pub handshake_timeout: Duration,
-    /// Upper bound for one request/response round trip. Generous because
-    /// `Configure` requests may wait on an interactive polkit prompt.
+    /// Upper bound for the answer to a [`ReplyLimit::Short`] request. A read
+    /// of the whole history from a slow, busy disk takes most of a minute; an
+    /// agent that hangs is noticed earlier, by `liveness_timeout`.
     pub request_timeout: Duration,
+    /// Upper bound for the answer to a [`ReplyLimit::Long`] request. The
+    /// polkit prompt stays open for 2 minutes and the change it guards may
+    /// take another minute.
+    pub long_request_timeout: Duration,
+    /// How long the agent may be silent before it is asked for a sign of life.
+    pub liveness_interval: Duration,
+    /// How long that sign of life may take before the connection is closed.
+    pub liveness_timeout: Duration,
     pub max_frame_len: u32,
     /// Buffered events per subscription before back-pressure applies.
     pub subscription_buffer: usize,
@@ -88,19 +104,69 @@ impl Default for ConnectionConfig {
         Self {
             client_name: "uplink-client".to_string(),
             handshake_timeout: Duration::from_secs(5),
-            request_timeout: Duration::from_secs(150),
+            request_timeout: Duration::from_secs(60),
+            long_request_timeout: Duration::from_secs(240),
+            liveness_interval: Duration::from_secs(15),
+            liveness_timeout: Duration::from_secs(30),
             max_frame_len: crate::codec::DEFAULT_MAX_FRAME_LEN,
             subscription_buffer: 256,
         }
     }
 }
 
+/// Requests an agent works on at once before it stops reading new ones.
+const AGENT_IN_FLIGHT: usize = 32;
+
+const TICK: Duration = Duration::from_secs(1);
+
+/// A tick that took this long means that this computer slept or the app was
+/// suspended.
+const SUSPENDED: Duration = Duration::from_secs(5);
+
+/// Sleeps for `limit` of running time. Time that the computer sleeps counts
+/// as one tick, so a request does not expire the moment it wakes up.
+async fn sleep_awake(limit: Duration) {
+    let mut left = limit;
+    while !left.is_zero() {
+        let step = left.min(TICK);
+        tokio::time::sleep(step).await;
+        left -= step;
+    }
+}
+
+/// What the agent answered to one request.
+enum Answer {
+    Message(Response),
+    Stream(StreamGuard),
+}
+
+/// A request the agent has not answered yet. It stays here after its caller
+/// gave up, because the agent still works on it.
 enum Pending {
-    Request(oneshot::Sender<Response>),
+    Request(oneshot::Sender<Answer>),
     Subscribe {
-        reply: oneshot::Sender<Response>,
+        reply: oneshot::Sender<Answer>,
         events: mpsc::Sender<Vec<u8>>,
     },
+}
+
+/// One open stream on the agent. Dropping it unsubscribes, wherever the drop
+/// happens: in the caller, or in an answer that nobody waited for.
+struct StreamGuard {
+    id: SubscriptionId,
+    shared: Arc<Shared>,
+    open: bool,
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        self.shared.subscriptions.lock().remove(&self.id);
+        if self.open && !self.shared.is_closed() {
+            let subscription = self.id;
+            self.shared
+                .post(Message::Unsubscribe(Unsubscribe { subscription }));
+        }
+    }
 }
 
 /// A mutex around plain maps that stays usable if a holder panicked: the maps
@@ -122,8 +188,14 @@ struct Shared {
     version: u16,
     agent_version: String,
     request_timeout: Duration,
+    long_request_timeout: Duration,
     subscription_buffer: usize,
+    runtime: tokio::runtime::Handle,
     next_id: AtomicU64,
+    /// Envelopes received so far; any of them proves the agent is alive.
+    received: AtomicU64,
+    /// The reader waits for a slow subscriber, so it cannot see answers.
+    delivering: AtomicBool,
     outgoing: mpsc::Sender<Envelope>,
     pending: Registry<HashMap<u64, Pending>>,
     subscriptions: Registry<HashMap<SubscriptionId, mpsc::Sender<Vec<u8>>>>,
@@ -139,6 +211,38 @@ impl Shared {
 
     fn is_closed(&self) -> bool {
         *self.closed_tx.borrow()
+    }
+
+    fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Sends a message whose answer nobody waits for and returns its id. Never
+    /// blocks: with a full queue it is sent as soon as there is room.
+    fn post(&self, message: Message) -> u64 {
+        let id = self.next_id();
+        let envelope = Envelope::with_version(self.version, id, message);
+        if let Err(mpsc::error::TrySendError::Full(envelope)) = self.outgoing.try_send(envelope) {
+            let outgoing = self.outgoing.clone();
+            self.runtime.spawn(async move {
+                let _ = outgoing.send(envelope).await;
+            });
+        }
+        id
+    }
+
+    /// Whether requests sent before `id` can keep the agent from reading it:
+    /// it opens streams one by one and handles a limited number of requests.
+    fn is_occupied_before(&self, id: u64) -> bool {
+        let pending = self.pending.lock();
+        let mut requests = 0;
+        for (_, earlier) in pending.iter().filter(|(earlier, _)| **earlier < id) {
+            match earlier {
+                Pending::Subscribe { .. } => return true,
+                Pending::Request(_) => requests += 1,
+            }
+        }
+        requests >= AGENT_IN_FLIGHT
     }
 }
 
@@ -181,8 +285,12 @@ impl Connection {
             version: negotiated.version,
             agent_version: negotiated.agent_version,
             request_timeout: config.request_timeout,
+            long_request_timeout: config.long_request_timeout,
             subscription_buffer: config.subscription_buffer.max(1),
+            runtime: tokio::runtime::Handle::current(),
             next_id: AtomicU64::new(1),
+            received: AtomicU64::new(0),
+            delivering: AtomicBool::new(false),
             outgoing,
             pending: Registry::new(HashMap::new()),
             subscriptions: Registry::new(HashMap::new()),
@@ -225,23 +333,32 @@ impl Connection {
                     );
                     break;
                 }
+                reader_shared.received.fetch_add(1, Ordering::Relaxed);
                 match envelope.message {
                     Message::Response(response) => {
                         let pending = reader_shared.pending.lock().remove(&envelope.id);
                         match pending {
                             Some(Pending::Request(reply)) => {
-                                let _ = reply.send(response);
+                                let _ = reply.send(Answer::Message(response));
                             }
                             Some(Pending::Subscribe { reply, events }) => {
-                                // Register before handing back the reply so no
-                                // event that follows can be missed.
-                                if let Response::Subscribed { subscription } = &response {
-                                    reader_shared
-                                        .subscriptions
-                                        .lock()
-                                        .insert(*subscription, events);
-                                }
-                                let _ = reply.send(response);
+                                let answer = match response {
+                                    Response::Subscribed { subscription } => {
+                                        // Register before handing back the reply
+                                        // so no event that follows can be missed.
+                                        reader_shared
+                                            .subscriptions
+                                            .lock()
+                                            .insert(subscription, events);
+                                        Answer::Stream(StreamGuard {
+                                            id: subscription,
+                                            shared: Arc::clone(&reader_shared),
+                                            open: true,
+                                        })
+                                    }
+                                    other => Answer::Message(other),
+                                };
+                                let _ = reply.send(answer);
                             }
                             None => {
                                 tracing::debug!(id = envelope.id, "response for unknown request")
@@ -255,7 +372,10 @@ impl Connection {
                             .get(&push.subscription)
                             .cloned();
                         if let Some(sender) = sender {
-                            if sender.send(push.body).await.is_err() {
+                            reader_shared.delivering.store(true, Ordering::Relaxed);
+                            let delivered = sender.send(push.body).await;
+                            reader_shared.delivering.store(false, Ordering::Relaxed);
+                            if delivered.is_err() {
                                 reader_shared
                                     .subscriptions
                                     .lock()
@@ -299,21 +419,91 @@ impl Connection {
         let _ = rx.wait_for(|closed| *closed).await;
     }
 
+    /// Closes the connection for every clone of it.
+    fn close(&self) {
+        self.shared.mark_closed();
+        for task in &self._tasks.0 {
+            task.abort();
+        }
+    }
+
+    /// Resolves when the agent stopped answering: it was silent for the
+    /// liveness interval and then also left a request unanswered that every
+    /// agent answers from memory. A refusal is an answer too.
+    async fn unresponsive(&self, config: &ConnectionConfig) {
+        let command = agent::Command::Read(agent::ReadCommand::Status);
+        let Ok(question) = Request::from_command(&command) else {
+            return std::future::pending().await;
+        };
+        let mut received = self.shared.received.load(Ordering::Relaxed);
+        let mut silent = Duration::ZERO;
+        let mut asked = None;
+        loop {
+            let before = Instant::now();
+            tokio::time::sleep(TICK).await;
+            let now_received = self.shared.received.load(Ordering::Relaxed);
+            if now_received != received
+                || self.shared.delivering.load(Ordering::Relaxed)
+                || before.elapsed() >= SUSPENDED
+            {
+                received = now_received;
+                silent = Duration::ZERO;
+                asked = None;
+                continue;
+            }
+            silent += TICK;
+            match asked {
+                None if silent >= config.liveness_interval => {
+                    asked = Some(self.shared.post(Message::Request(question.clone())));
+                    silent = Duration::ZERO;
+                }
+                None => {}
+                Some(id) => {
+                    let limit = if self.shared.is_occupied_before(id) {
+                        config.long_request_timeout
+                    } else {
+                        config.liveness_timeout
+                    };
+                    if silent >= limit {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     /// Sends a typed pillar command and decodes its typed response.
     pub async fn request<C: PillarCommand>(&self, command: &C) -> Result<C::Response, ClientError> {
-        let body = self.request_raw(Request::from_command(command)?).await?;
+        let request = Request::from_command(command)?;
+        let body = self.send_request(request, command.reply_limit()).await?;
         Ok(FrameCodec::decode(&body)?)
     }
 
     /// Sends a pre-built request (tier, pillar and body chosen by the
     /// caller) and returns the raw response body.
     pub async fn request_raw(&self, request: Request) -> Result<Vec<u8>, ClientError> {
-        match self.round_trip(Message::Request(request), None).await? {
-            Response::Ok { body } => Ok(body),
-            Response::Error(err) => Err(ClientError::Remote(err)),
-            other => Err(ClientError::Protocol(format!(
+        let limit = ReplyLimit::of_tier(request.tier);
+        self.send_request(request, limit).await
+    }
+
+    async fn send_request(
+        &self,
+        request: Request,
+        limit: ReplyLimit,
+    ) -> Result<Vec<u8>, ClientError> {
+        let changes = request.tier != PermissionTier::Read;
+        let reply = self.send(Message::Request(request), None).await?;
+        match self.answer(reply, limit).await {
+            Ok(Answer::Message(Response::Ok { body })) => Ok(body),
+            Ok(Answer::Message(Response::Error(err))) => Err(ClientError::Remote(err)),
+            Ok(Answer::Message(other)) => Err(ClientError::Protocol(format!(
                 "unexpected reply to request: {other:?}"
             ))),
+            Ok(Answer::Stream(_)) => Err(ClientError::Protocol(
+                "a stream was opened for a request".to_string(),
+            )),
+            Err(_) if changes => Err(ClientError::OutcomeUnknown),
+            Err(err) => Err(err),
         }
     }
 
@@ -335,41 +525,40 @@ impl Connection {
         E: serde::de::DeserializeOwned,
     {
         let (events_tx, events_rx) = mpsc::channel(self.shared.subscription_buffer);
-        match self
-            .round_trip(Message::Subscribe(subscribe), Some(events_tx))
-            .await?
-        {
-            Response::Subscribed { subscription } => Ok(Subscription {
-                id: subscription,
+        let reply = self
+            .send(Message::Subscribe(subscribe), Some(events_tx))
+            .await?;
+        match self.answer(reply, ReplyLimit::Long).await? {
+            Answer::Stream(stream) => Ok(Subscription {
+                stream,
                 events: events_rx,
                 connection: self.clone(),
-                active: true,
                 _event: PhantomData,
             }),
-            Response::Error(err) => Err(ClientError::Remote(err)),
-            other => Err(ClientError::Protocol(format!(
+            Answer::Message(Response::Error(err)) => Err(ClientError::Remote(err)),
+            Answer::Message(other) => Err(ClientError::Protocol(format!(
                 "unexpected reply to subscribe: {other:?}"
             ))),
         }
     }
 
-    fn next_id(&self) -> u64 {
-        self.shared.next_id.fetch_add(1, Ordering::Relaxed)
-    }
-
-    async fn round_trip(
+    /// Queues `message` and returns where its answer arrives. An error means
+    /// that it was not sent.
+    async fn send(
         &self,
         message: Message,
         events: Option<mpsc::Sender<Vec<u8>>>,
-    ) -> Result<Response, ClientError> {
-        let id = self.next_id();
-        let (reply_tx, reply_rx) = oneshot::channel();
+    ) -> Result<oneshot::Receiver<Answer>, ClientError> {
+        let id = self.shared.next_id();
+        let (reply, answer) = oneshot::channel();
         let pending = match events {
-            Some(events) => Pending::Subscribe {
-                reply: reply_tx,
-                events,
-            },
-            None => Pending::Request(reply_tx),
+            Some(events) => Pending::Subscribe { reply, events },
+            None => Pending::Request(reply),
+        };
+        // Reserved first, so a caller that leaves while the queue is full
+        // leaves no entry behind for a message that was never sent.
+        let Ok(slot) = self.shared.outgoing.reserve().await else {
+            return Err(ClientError::Disconnected);
         };
         self.shared.pending.lock().insert(id, pending);
         // Checked after inserting: `mark_closed` sets the flag before clearing
@@ -378,34 +567,38 @@ impl Connection {
             self.shared.pending.lock().remove(&id);
             return Err(ClientError::Disconnected);
         }
-        let envelope = Envelope::with_version(self.shared.version, id, message);
-        if self.shared.outgoing.send(envelope).await.is_err() {
-            self.shared.pending.lock().remove(&id);
-            return Err(ClientError::Disconnected);
-        }
-        match tokio::time::timeout(self.shared.request_timeout, reply_rx).await {
-            Ok(Ok(response)) => Ok(response),
-            Ok(Err(_)) => Err(ClientError::Disconnected),
-            Err(_) => {
-                self.shared.pending.lock().remove(&id);
-                Err(ClientError::Timeout)
-            }
+        slot.send(Envelope::with_version(self.shared.version, id, message));
+        Ok(answer)
+    }
+
+    async fn answer(
+        &self,
+        reply: oneshot::Receiver<Answer>,
+        limit: ReplyLimit,
+    ) -> Result<Answer, ClientError> {
+        let limit = match limit {
+            ReplyLimit::Short => self.shared.request_timeout,
+            ReplyLimit::Long => self.shared.long_request_timeout,
+        };
+        tokio::select! {
+            biased;
+            reply = reply => reply.map_err(|_| ClientError::Disconnected),
+            () = sleep_awake(limit) => Err(ClientError::Timeout),
         }
     }
 }
 
 /// A server-push stream. Dropping it unsubscribes (best effort).
 pub struct Subscription<E> {
-    id: SubscriptionId,
+    stream: StreamGuard,
     events: mpsc::Receiver<Vec<u8>>,
     connection: Connection,
-    active: bool,
     _event: PhantomData<fn() -> E>,
 }
 
 impl<E: serde::de::DeserializeOwned> Subscription<E> {
     pub fn id(&self) -> SubscriptionId {
-        self.id
+        self.stream.id
     }
 
     /// Next event; `None` once the subscription or connection has ended.
@@ -416,37 +609,22 @@ impl<E: serde::de::DeserializeOwned> Subscription<E> {
 
     /// Explicitly closes the stream and waits for the agent to confirm.
     pub async fn unsubscribe(mut self) -> Result<(), ClientError> {
-        self.active = false;
-        self.connection.shared.subscriptions.lock().remove(&self.id);
         let message = Message::Unsubscribe(Unsubscribe {
-            subscription: self.id,
+            subscription: self.stream.id,
         });
-        match self.connection.round_trip(message, None).await? {
-            Response::Unsubscribed => Ok(()),
-            Response::Error(err) => Err(ClientError::Remote(err)),
-            other => Err(ClientError::Protocol(format!(
-                "unexpected reply to unsubscribe: {other:?}"
-            ))),
-        }
-    }
-}
-
-impl<E> Drop for Subscription<E> {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        let shared = &self.connection.shared;
-        shared.subscriptions.lock().remove(&self.id);
-        if !shared.is_closed() {
-            let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
-            let _ = shared.outgoing.try_send(Envelope::with_version(
-                shared.version,
-                id,
-                Message::Unsubscribe(Unsubscribe {
-                    subscription: self.id,
-                }),
-            ));
+        let reply = self.connection.send(message, None).await?;
+        self.stream.open = false;
+        self.connection
+            .shared
+            .subscriptions
+            .lock()
+            .remove(&self.stream.id);
+        match self.connection.answer(reply, ReplyLimit::Short).await? {
+            Answer::Message(Response::Unsubscribed) => Ok(()),
+            Answer::Message(Response::Error(err)) => Err(ClientError::Remote(err)),
+            _ => Err(ClientError::Protocol(
+                "unexpected reply to unsubscribe".to_string(),
+            )),
         }
     }
 }
@@ -587,9 +765,17 @@ impl ReconnectingClient {
                         agent_version: connection.agent_version().to_string(),
                     });
                     connection_tx.send_replace(Some(connection.clone()));
-                    connection.closed().await;
-                    tracing::warn!(%endpoint, "agent connection closed");
-                    Some("connection closed".to_string())
+                    tokio::select! {
+                        () = connection.closed() => {
+                            tracing::warn!(%endpoint, "agent connection closed");
+                            Some("connection closed".to_string())
+                        }
+                        () = connection.unresponsive(&config) => {
+                            tracing::warn!(%endpoint, "the agent stopped answering; closing the connection");
+                            connection.close();
+                            Some("the agent stopped answering".to_string())
+                        }
+                    }
                 }
                 Err(err) => {
                     tracing::debug!(%endpoint, %err, "agent connection attempt failed");

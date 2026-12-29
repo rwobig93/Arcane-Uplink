@@ -30,6 +30,8 @@ use crate::events::{HostEvent, HostEvents};
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum PillarError {
     NotConnected,
+    /// A change was sent but not answered; it may or may not have been made.
+    OutcomeUnknown,
     UnknownPillar {
         pillar: String,
     },
@@ -65,6 +67,7 @@ impl From<ClientError> for PillarError {
     fn from(err: ClientError) -> Self {
         match err {
             ClientError::NotConnected | ClientError::Disconnected => PillarError::NotConnected,
+            ClientError::OutcomeUnknown => PillarError::OutcomeUnknown,
             ClientError::Remote(remote) => remote.into(),
             other => PillarError::Failed {
                 message: other.to_string(),
@@ -215,6 +218,10 @@ mod tests {
         assert_eq!(
             PillarError::from(ClientError::Disconnected),
             PillarError::NotConnected
+        );
+        assert_eq!(
+            PillarError::from(ClientError::OutcomeUnknown),
+            PillarError::OutcomeUnknown
         );
         assert_eq!(
             PillarError::from(ClientError::Remote(RemoteError::new(

@@ -17,6 +17,9 @@ const USER_GRADE_DENIALS: &[&str] = &[NEEDS_ELEVATION_TO_SILENCE_SYSTEM_FILES];
 const FAILED: &str =
     "Could not complete the request. Try again, and restart Arcane Uplink if it keeps failing.";
 
+const UNCONFIRMED: &str = "The Arcane Uplink service did not answer, so the change may or may \
+     not have been made. Check the current value before you try again.";
+
 const UNEXPECTED_REPLY: &str =
     "Got an unexpected reply from the service. Restart Arcane Uplink; if it continues, update both.";
 
@@ -28,6 +31,8 @@ const UNEXPECTED_REPLY: &str =
 pub enum Failure {
     /// No service connection, or the active route cannot serve the call without one.
     NotConnected,
+    /// A change was sent but the service never answered; it may or may not have been made.
+    Unconfirmed,
     /// The connected service does not offer this pillar.
     Unsupported { feature: &'static str },
     /// The service refused the call for lack of permission.
@@ -50,6 +55,7 @@ impl Failure {
     pub fn message(&self) -> String {
         match self {
             Failure::NotConnected => copy::NOT_CONNECTED.to_owned(),
+            Failure::Unconfirmed => UNCONFIRMED.to_owned(),
             Failure::Unsupported { feature } => copy::feature_unsupported(feature),
             Failure::Denied => copy::permission_denied().to_owned(),
             Failure::DeniedBecause(reason) => {
@@ -126,6 +132,7 @@ impl From<PillarError> for Failure {
             // The tier guard only refuses while the route is the in-process fallback, which
             // means there is no service connection.
             PillarError::NotConnected | PillarError::TierNotAllowed { .. } => Failure::NotConnected,
+            PillarError::OutcomeUnknown => Failure::Unconfirmed,
             PillarError::UnknownPillar { pillar } => Failure::unsupported(&pillar),
             PillarError::Rejected { code, message } => Failure::rejected(code, message),
             PillarError::BadRequest { message } | PillarError::Failed { message } => {
@@ -139,6 +146,7 @@ impl From<IpcCommandError> for Failure {
     fn from(error: IpcCommandError) -> Self {
         match error {
             IpcCommandError::NotConnected => Failure::NotConnected,
+            IpcCommandError::OutcomeUnknown => Failure::Unconfirmed,
             IpcCommandError::Rejected { code, message } => Failure::rejected(code, message),
             IpcCommandError::Failed { message } => Failure::Failed(message),
         }
@@ -191,6 +199,7 @@ mod tests {
     fn every_failure() -> Vec<Failure> {
         vec![
             Failure::NotConnected,
+            Failure::Unconfirmed,
             Failure::unsupported("events"),
             Failure::unsupported("something-new"),
             Failure::Denied,
@@ -219,6 +228,7 @@ mod tests {
     fn pillar_errors_map_to_one_failure_each() {
         let cases = [
             (PillarError::NotConnected, Failure::NotConnected),
+            (PillarError::OutcomeUnknown, Failure::Unconfirmed),
             (
                 PillarError::TierNotAllowed {
                     tier: PermissionTier::Configure,

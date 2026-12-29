@@ -35,9 +35,44 @@ Every change inside a protocol version is additive, as the append-only rules in 
   - `WatchGuard.excluded_mode` and `WatchGuard.system_file_exclusions`, so the privileged `SetWatchPaths` command can change the `SystemFileChanged` exclusion list and the mode. `SetSettings` refuses those changes (see [contracts.md](contracts.md#event-criticality-protocol-version-2)).
   - New `ExclusionSubject` variants `Path`, `Release`, `Action` and `Source`, and new `ExclusionProblem` variants `PatternEmpty`, `PatternTooLong`, `PatternInvalid`, `PatternTooComplex` and `DuplicatePattern`. Both are app-side types that never cross the wire as values (the subject follows from the event kind and a refusal reaches the app as a `BadRequest` message), so an older peer is unaffected.
 - `alerts` `ChannelKind::Smtp.allow_private_networks` and `ChannelView.problem`, both serde-defaulted and absent from the wire at their defaults. Golden frames `mail_channel_request` and `mail_channel_reply` pin the bytes.
-  - An older app does not show the choice and drops it when it saves the channel again. The service then refuses a mail server on the local network and keeps the stored channel.
+  - An older app does not show the choice. The service keeps the stored choice when that app saves the channel again (see [Settings an older app does not know](#settings-an-older-app-does-not-know)).
   - An older service ignores the choice and goes on refusing a mail server on the local network.
   - An older app does not show `problem`. It still sees the reason in the service status and in the answer to a test notification.
+
+- `Request.defaulted`, serde-defaulted and absent when empty. A `Configure` request names the settings fields it left out because they are at their default. An older service ignores the list. Golden frame `configure_request` pins the bytes.
+- `actions` `JobView.deleted_items`, serde-defaulted and absent when unknown. A cancelled delete carries the number of items it had already removed. An older app ignores it, and an app that gets no number from an older service says only that the action was cancelled. Golden frame `cancelled_delete_reply` pins the bytes.
+
+## Settings an older app does not know
+
+A settings command replaces the whole stored value, and an older app drops the fields it does not know when it reads the settings. Before the service runs such a command, `crates/uplink-proto/src/compat/unsent.rs` finds the fields the request does not contain, and the dispatcher (`crates/uplink-agent/src/dispatch.rs`) reads the stored value and fills them in. If the stored value cannot be read, the save is refused.
+
+Covered types:
+
+| Pillar | Command | Settings type |
+|---|---|---|
+| `agent` | `SetLocalApi` | `LocalApiConfig` |
+| `agent` | `SetStorage` | `StorageSettings` |
+| `alerts` | `UpsertRule` | `Rule` |
+| `alerts` | `UpsertChannel` | `ChannelConfig` with `ChannelKind` |
+| `alerts` | `SetQuietHours` | `QuietHours` |
+| `events` | `SetSettings` | `EventSettings` |
+| `events` | `SetWatchPaths` | `WatchGuard` |
+| `installs`, `network`, `resources`, `updates` | `SetSettings` | `InstallsSettings`, `NetworkSettings`, `ResourceSettings`, `UpdateSettings` |
+| `reachability` | `UpsertTarget` | `Target` |
+
+Rules:
+
+- A field named in `Request.defaulted` was left out because it is at its default, so the default is used. Any other absent field is one the app does not know, so the stored value is kept.
+- Releases that do not send `Request.defaulted` are judged by `RELEASED_DEFAULTED`, which lists the fields that a release may leave out at their default and the protocol version that introduced each. Do not add new fields to it.
+- Map keys and list entries are never put back, so what the app removed stays removed. A list entry gets its unknown fields back only when every field the app sent matches the stored entry.
+- The fields of an enum variant are filled in only when the stored value has the same variant.
+- `schema_version` is never filled in, because its absence marks an old layout.
+- A new command that replaces settings needs an entry in the `SettingsCommand` implementation of its pillar.
+
+Limits:
+
+- Apps 1.0 to 1.2 use version 3 but do not know `EventSettings.excluded_mode` and `EntityExclusion.pattern`. The service cannot tell them from later version 3 apps, so a save from one of them still resets both.
+- A list entry that the older app edited loses the fields that app does not know.
 
 ## Bumping the version
 
@@ -55,5 +90,7 @@ Bump `PROTOCOL_VERSION` only when a change cannot be made additive, or when the 
 |---|---|
 | `crates/uplink-proto/tests/protocol_versions.rs` | Which version pairs negotiate and which are refused, and which side the refusal names |
 | `crates/uplink-proto/tests/golden_frames.rs` | Previous-version frames from the release decode with current types; current frames match the reviewed golden files; the shim sends the previous version exactly what that release sent |
+| `crates/uplink-proto/src/compat/unsent/tests.rs` | Every settings type keeps each field that a request does not contain; removed entries stay removed |
+| `crates/uplink-agent/tests/older_app_settings.rs` | The service completes and stores a save from an older app, and refuses it when the stored settings cannot be read |
 | `crates/uplink-agent/tests/ipc_transport.rs` | A previous-version client connects to a real agent and is answered on its version |
 | `crates/uplink-app/src/shell/degraded.rs` tests | The banner and guidance for each refused side, and no banner for a previous-version service |

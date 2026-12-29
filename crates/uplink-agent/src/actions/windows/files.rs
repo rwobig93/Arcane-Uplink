@@ -351,6 +351,13 @@ impl FileActions<'_> {
                     let cancelled = report.cancelled;
                     tally.add(path, report);
                     if cancelled {
+                        // Steps are reported now and then, so the last ones
+                        // may be missing from the count.
+                        self.progress.report(JobProgress {
+                            items_done: tally.items,
+                            bytes_done: tally.bytes,
+                            ..JobProgress::default()
+                        });
                         return Err(stopped());
                     }
                 }

@@ -10,6 +10,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use uplink_proto::actions::{self, JobId, JobKind, JobState, JobView};
 use uplink_proto::alerts::{
     self, ChannelConfig, ChannelKind, ChannelView, ConfigureCommand, SmtpTls,
 };
@@ -29,7 +30,7 @@ use uplink_proto::resources::{self, MemoryBreakdown, ResourceMetric, SeriesDescr
 
 /// The frames the current version's fixtures hold: the six the previous
 /// version's fixtures hold, then frames appended since.
-const FRAMES: [&str; 11] = [
+const FRAMES: [&str; 12] = [
     "client_hello",
     "server_hello",
     "read_request",
@@ -41,6 +42,7 @@ const FRAMES: [&str; 11] = [
     "mail_channel_request",
     "mail_channel_reply",
     "network_live_push",
+    "cancelled_delete_reply",
 ];
 
 fn fixture_dir(version: u16) -> PathBuf {
@@ -171,6 +173,20 @@ fn live_view() -> LiveView {
     }
 }
 
+/// A delete that was cancelled after it removed twelve items.
+fn cancelled_delete() -> JobView {
+    let id: JobId = FrameCodec::decode(&encode(&"0123456789abcdef0123456789abcdef")).unwrap();
+    JobView {
+        id,
+        kind: JobKind::DeletePaths,
+        state: JobState::Cancelled,
+        progress: None,
+        started_at_ms: 1_765_620_000_000,
+        finished_at_ms: Some(1_765_620_001_000),
+        deleted_items: Some(12),
+    }
+}
+
 fn reply_body(envelope: &Envelope) -> &[u8] {
     match &envelope.message {
         Message::Response(Response::Ok { body }) => body,
@@ -256,6 +272,12 @@ fn current_frames() -> Vec<Vec<u8>> {
             Message::Event(EventPush {
                 subscription: SubscriptionId(2),
                 body: encode(&network::Event::Live(Arc::new(live_view()))),
+            }),
+        )),
+        encode(&Envelope::new(
+            6,
+            Message::Response(Response::Ok {
+                body: encode(&actions::Response::Job(cancelled_delete())),
             }),
         )),
     ]
@@ -455,6 +477,80 @@ fn mail_channels_cross_to_and_from_a_peer_without_the_new_fields() {
         resent,
         "both fields stay off the wire at their defaults"
     );
+}
+
+/// The types as they were before `Request::defaulted` and
+/// `JobView::deleted_items`, standing in for an older app or service.
+mod before_defaulted_fields {
+    use serde::{Deserialize, Serialize};
+    use uplink_core::tier::PermissionTier;
+    use uplink_proto::actions::{JobId, JobKind, JobProgress, JobState};
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    pub struct Request {
+        pub tier: PermissionTier,
+        pub pillar: String,
+        #[serde(with = "serde_bytes")]
+        pub body: Vec<u8>,
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    pub struct JobView {
+        pub id: JobId,
+        pub kind: JobKind,
+        pub state: JobState,
+        #[serde(default)]
+        pub progress: Option<JobProgress>,
+        pub started_at_ms: i64,
+        #[serde(default)]
+        pub finished_at_ms: Option<i64>,
+    }
+}
+
+/// An older service reads a request that names left-out fields, and a request
+/// from an older app reads as naming none.
+#[test]
+fn requests_cross_to_and_from_a_peer_without_the_defaulted_list() {
+    let mut off = mail_channel();
+    if let ChannelKind::Smtp {
+        allow_private_networks,
+        ..
+    } = &mut off.kind
+    {
+        *allow_private_networks = false;
+    }
+    let command = alerts::Command::Configure(ConfigureCommand::UpsertChannel(off));
+    let mut request = Request::from_command(&command).unwrap();
+    assert!(request.defaulted.is_some());
+
+    let old: before_defaulted_fields::Request = FrameCodec::decode(&encode(&request)).unwrap();
+    assert_eq!(
+        FrameCodec::decode::<alerts::Command>(&old.body).unwrap(),
+        command
+    );
+
+    request.defaulted = None;
+    let resent = encode(&old);
+    assert_eq!(FrameCodec::decode::<Request>(&resent).unwrap(), request);
+    assert_eq!(
+        encode(&request),
+        resent,
+        "an absent list stays off the wire"
+    );
+}
+
+/// An older app reads a cancelled delete without its count, and a job from an
+/// older service reads as one that does not know it.
+#[test]
+fn cancelled_deletes_cross_to_and_from_a_peer_without_the_count() {
+    let mut job = cancelled_delete();
+    let old: before_defaulted_fields::JobView = FrameCodec::decode(&encode(&job)).unwrap();
+    assert_eq!(old.state, JobState::Cancelled);
+
+    job.deleted_items = None;
+    let resent = encode(&old);
+    assert_eq!(FrameCodec::decode::<JobView>(&resent).unwrap(), job);
+    assert_eq!(encode(&job), resent, "an absent count stays off the wire");
 }
 
 /// A breakdown with only some figures (a Linux service before it reads

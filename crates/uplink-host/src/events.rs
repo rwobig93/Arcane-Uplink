@@ -18,6 +18,9 @@ use crate::hostlog::host_log;
 pub enum HostEvent {
     Connection(ConnectionStatus),
     Agent(AgentStatus),
+    /// The agent never answered a change, so it may have been made; whatever
+    /// shows the agent's state must read it again.
+    ChangeUnconfirmed,
     /// Where pillar calls are currently served: the agent or the in-process fallback.
     PillarMode {
         agent: bool,

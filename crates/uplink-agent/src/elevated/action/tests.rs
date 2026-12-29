@@ -76,6 +76,7 @@ impl AgentClient for FakeAgent {
                 progress: None,
                 started_at_ms: NOW,
                 finished_at_ms: None,
+                deleted_items: None,
             })),
             Answer::Ack => Ok(Response::Ack),
             Answer::Refused => Err(ClientError::Remote(RemoteError::new(

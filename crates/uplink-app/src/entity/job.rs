@@ -298,7 +298,7 @@ impl JobRunner {
                 match job.state {
                     JobState::Succeeded(result) => return Ok(result),
                     JobState::Failed(failure) => return Err(ActionError::from_failure(failure)),
-                    JobState::Cancelled => return Err(ActionError::cancelled()),
+                    JobState::Cancelled => return Err(ActionError::cancelled(job.deleted_items)),
                     JobState::Running => {
                         if job.progress.is_some() && job.progress != last_progress {
                             last_progress = job.progress.clone();
@@ -451,6 +451,7 @@ pub(crate) mod tests {
             progress: None,
             started_at_ms: 1,
             finished_at_ms: None,
+            deleted_items: None,
         }
     }
 
@@ -649,7 +650,10 @@ pub(crate) mod tests {
         {
             let mut replies = api.watched_replies.lock().unwrap();
             replies.extend((0..8).map(|_| Ok(Some(view(JobState::Running)))));
-            replies.push_back(Ok(Some(view(JobState::Cancelled))));
+            replies.push_back(Ok(Some(JobView {
+                deleted_items: Some(12),
+                ..view(JobState::Cancelled)
+            })));
         }
         let elevator = Arc::new(FakeElevator::approving());
         let route = Route::ElevatedHelper;
@@ -683,7 +687,9 @@ pub(crate) mod tests {
         let Some(JobEvent::Finished(done)) = last else {
             panic!("finished");
         };
-        assert!(done.result.clone().unwrap_err().cancelled);
+        let error = done.result.clone().unwrap_err();
+        assert!(error.cancelled);
+        assert_eq!(error.message, ActionError::cancelled(Some(12)).message);
         assert_eq!(
             api.calls()
                 .iter()

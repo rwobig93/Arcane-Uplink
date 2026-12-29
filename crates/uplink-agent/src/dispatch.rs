@@ -27,6 +27,7 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 use uplink_core::tier::PermissionTier;
 use uplink_proto::codec::FrameCodec;
+use uplink_proto::compat::PeerCompat;
 use uplink_proto::envelope::{Request, Response, Subscribe};
 use uplink_proto::error::{ErrorCode, PolkitDenial, RemoteError};
 use uplink_proto::pillar::{PillarCommand, PillarTopic, NO_TOPIC_PILLAR};
@@ -82,7 +83,8 @@ pub enum RegistrationError {
 trait ErasedPillar: Send + Sync {
     fn command_tier(&self, body: &[u8]) -> Result<PermissionTier, RemoteError>;
     fn topic_tier(&self, topic: &[u8]) -> Result<PermissionTier, RemoteError>;
-    async fn handle(&self, body: &[u8], ctx: &RequestContext) -> Result<Vec<u8>, RemoteError>;
+    async fn handle(&self, request: &Request, ctx: &RequestContext)
+        -> Result<Vec<u8>, RemoteError>;
     async fn subscribe(
         &self,
         topic: &[u8],
@@ -91,6 +93,20 @@ trait ErasedPillar: Send + Sync {
 }
 
 struct Erased<S>(S);
+
+impl<S: PillarService> Erased<S> {
+    async fn run(&self, body: &[u8], ctx: &RequestContext) -> Result<Vec<u8>, RemoteError> {
+        let command =
+            FrameCodec::decode::<S::Command>(body).map_err(|err| bad_request("command", err))?;
+        let response = self.0.handle(command, ctx).await?;
+        FrameCodec::encode(&response).map_err(|err| {
+            RemoteError::new(
+                ErrorCode::Internal,
+                format!("failed to encode response: {err}"),
+            )
+        })
+    }
+}
 
 fn bad_request(what: &str, err: impl std::fmt::Display) -> RemoteError {
     tracing::debug!(%err, what, "request could not be decoded");
@@ -114,16 +130,23 @@ impl<S: PillarService> ErasedPillar for Erased<S> {
             .map_err(|err| bad_request("topic", err))
     }
 
-    async fn handle(&self, body: &[u8], ctx: &RequestContext) -> Result<Vec<u8>, RemoteError> {
-        let command =
-            FrameCodec::decode::<S::Command>(body).map_err(|err| bad_request("command", err))?;
-        let response = self.0.handle(command, ctx).await?;
-        FrameCodec::encode(&response).map_err(|err| {
-            RemoteError::new(
-                ErrorCode::Internal,
-                format!("failed to encode response: {err}"),
-            )
-        })
+    async fn handle(
+        &self,
+        request: &Request,
+        ctx: &RequestContext,
+    ) -> Result<Vec<u8>, RemoteError> {
+        let peer = PeerCompat::new(ctx.protocol_version);
+        let completed = match peer.missing_settings(request) {
+            // Without the stored value the save would reset it, so a failed
+            // read refuses the save.
+            Some(missing) => {
+                let stored = self.run(missing.query(), ctx).await?;
+                missing.completed(&stored)
+            }
+            None => None,
+        };
+        self.run(completed.as_deref().unwrap_or(&request.body), ctx)
+            .await
     }
 
     async fn subscribe(
@@ -215,7 +238,7 @@ impl Dispatcher {
                     ctx,
                 )
                 .await?;
-            pillar.handle(&request.body, ctx).await
+            pillar.handle(request, ctx).await
         }
         .await;
         match result {
@@ -634,6 +657,7 @@ mod tests {
             tier: PermissionTier::Act,
             pillar: "does-not-exist".into(),
             body: vec![0xC1],
+            defaulted: None,
         };
         assert_eq!(
             error_code(

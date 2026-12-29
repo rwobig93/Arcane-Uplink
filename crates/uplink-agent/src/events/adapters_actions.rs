@@ -240,6 +240,7 @@ mod tests {
             progress: None,
             started_at_ms: 10,
             finished_at_ms: Some(20),
+            deleted_items: None,
         }
     }
 

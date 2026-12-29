@@ -6,6 +6,7 @@
 //!
 //! - [`HostEvent::Connection`] - `ConnectionStatus` on every change.
 //! - [`HostEvent::Agent`] - `AgentStatus` pushed while connected.
+//! - [`HostEvent::ChangeUnconfirmed`] - a change got no answer.
 //! - [`HostEvent::PillarMode`] - on every agent connect/disconnect.
 //! - [`HostEvent::Pillar`] - one serialised [`pillars::PillarMessage`] per
 //!   subscription event, keyed by the subscription id.
@@ -102,12 +103,20 @@ impl HostHandle {
     }
 
     pub async fn set_agent_log_level(&self, level: LogLevel) -> Result<(), IpcCommandError> {
-        self.ipc.set_log_level(level).await
+        let result = self.ipc.set_log_level(level).await;
+        if result == Err(IpcCommandError::OutcomeUnknown) {
+            self.events.emit(HostEvent::ChangeUnconfirmed);
+        }
+        result
     }
 
     /// Sends one command (`command` is the pillar's generated `Command` JSON).
     pub async fn request(&self, pillar: &str, command: Value) -> Result<PillarReply, PillarError> {
-        self.router.request(pillar, command).await
+        let reply = self.router.request(pillar, command).await;
+        if reply == Err(PillarError::OutcomeUnknown) {
+            self.events.emit(HostEvent::ChangeUnconfirmed);
+        }
+        reply
     }
 
     /// Tier of `command` for `pillar` (validates its shape); lets a caller

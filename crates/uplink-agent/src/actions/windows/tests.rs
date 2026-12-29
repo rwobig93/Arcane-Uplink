@@ -17,8 +17,8 @@ use uplink_osops::scan::CancelToken as ScanCancel;
 use uplink_osops::{ErrorCode, FailureList, PathFailure as OsPathFailure, StartTime};
 use uplink_proto::actions::{
     ActCommand, ActionErrorCode, ActionFailure, DeletePaths, ForceDelete, ForceDeleteFallback,
-    HolderPolicy, JobResult, KillMode, KillProcess, LockHolderQuery, MeasureTree, ProcessStart,
-    ProcessTarget, ServiceControl, ServiceVerb,
+    HolderPolicy, JobProgress, JobResult, KillMode, KillProcess, LockHolderQuery, MeasureTree,
+    ProcessStart, ProcessTarget, ServiceControl, ServiceVerb,
 };
 
 use super::errors::{ERROR_DEPENDENT_SERVICES_RUNNING, ERROR_SERVICE_DISABLED};
@@ -281,6 +281,8 @@ fn target(pid: u32, name: &str) -> ProcessTarget {
 struct FakeFiles {
     /// What deleting each path leaves behind; absent paths delete cleanly.
     outcomes: HashMap<String, Vec<(String, ErrorCode)>>,
+    /// Every delete stops halfway, as after a cancel.
+    stops: bool,
     log: Log,
 }
 
@@ -288,7 +290,15 @@ impl FakeFiles {
     fn new(log: &Log) -> Self {
         Self {
             outcomes: HashMap::new(),
+            stops: false,
             log: Arc::clone(log),
+        }
+    }
+
+    fn stopping(log: &Log) -> Self {
+        Self {
+            stops: true,
+            ..Self::new(log)
         }
     }
 
@@ -334,7 +344,7 @@ impl FileOps for FakeFiles {
             items: 3,
             bytes: 300,
             failures,
-            cancelled: false,
+            cancelled: self.stops,
         })
     }
 
@@ -726,6 +736,23 @@ fn files_harness(files: impl FnOnce(&Log) -> FakeFiles + 'static, holders: Vec<H
         files,
         holders,
     )
+}
+
+#[test]
+fn a_cancelled_delete_reports_everything_it_removed() {
+    let harness = files_harness(FakeFiles::stopping, Vec::new());
+    let last: Arc<Mutex<Option<JobProgress>>> = Arc::default();
+    let seen = Arc::clone(&last);
+    let failure = harness
+        .parts
+        .run(
+            &request(delete(&[r"D:\scratch\a"])),
+            &ProgressSink::new(move |step| *seen.lock() = Some(step)),
+            &ScanCancel::new(),
+        )
+        .unwrap_err();
+    assert_eq!(failure.code, ActionErrorCode::Internal);
+    assert_eq!(last.lock().as_ref().map(|step| step.items_done), Some(3));
 }
 
 #[test]

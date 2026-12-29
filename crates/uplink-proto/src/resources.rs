@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use uplink_core::tier::PermissionTier;
 
-use crate::pillar::{PillarCommand, PillarTopic};
+use crate::pillar::{PillarCommand, PillarTopic, ReplyLimit};
 use crate::query::{HistoryQuery, SeriesPoint, TimeRange, UnixMs};
 
 pub const PILLAR: &str = "resources";
@@ -1155,6 +1155,14 @@ impl PillarCommand for Command {
         match self {
             Command::Read(_) => PermissionTier::Read,
             Command::Configure(_) => PermissionTier::Configure,
+        }
+    }
+
+    fn reply_limit(&self) -> ReplyLimit {
+        match self {
+            // Loads a driver or starts a helper before it can answer.
+            Command::Read(ReadCommand::ProbeCpuSensor) => ReplyLimit::Long,
+            _ => ReplyLimit::of_tier(self.tier()),
         }
     }
 }

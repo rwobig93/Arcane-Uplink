@@ -212,7 +212,7 @@ impl LocalExecutor {
         let mut denied = 0usize;
         for path in paths {
             if self.cancel.load(Ordering::Relaxed) {
-                return Err(ActionError::cancelled());
+                return Err(ActionError::cancelled(Some(report.items)));
             }
             let base_items = report.items;
             let base_bytes = report.bytes;
@@ -249,7 +249,7 @@ impl LocalExecutor {
                 .failures
                 .extend(removed.failures.items.iter().map(Self::path_failure));
             if removed.cancelled {
-                return Err(ActionError::cancelled());
+                return Err(ActionError::cancelled(Some(report.items)));
             }
             progress(JobProgress {
                 items_done: report.items,
@@ -275,7 +275,7 @@ impl LocalExecutor {
     ) -> Result<JobResult, ActionError> {
         for holder in &choice.terminate {
             if self.cancel.load(Ordering::Relaxed) {
-                return Err(ActionError::cancelled());
+                return Err(ActionError::cancelled(Some(0)));
             }
             match Self::end_process(holder, KillMode::Force) {
                 Ok(()) => {}
@@ -434,6 +434,7 @@ mod tests {
             .run(&target, &EntityVerb::DeletePermanently, &|_| {})
             .unwrap_err();
         assert!(error.cancelled);
+        assert_eq!(error.message, ActionError::cancelled(Some(0)).message);
         assert!(root.join("keep.txt").exists());
         std::fs::remove_dir_all(root).unwrap();
     }

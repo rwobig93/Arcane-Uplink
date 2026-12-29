@@ -174,6 +174,7 @@ impl JobRegistry {
                     progress: None,
                     started_at_ms: now_ms,
                     finished_at_ms: None,
+                    deleted_items: None,
                 },
                 owner: owner.to_string(),
                 class,
@@ -210,6 +211,7 @@ impl JobRegistry {
             progress: None,
             started_at_ms: now_ms,
             finished_at_ms: Some(now_ms),
+            deleted_items: None,
         };
         let mut inner = self.inner.lock();
         inner.prune(Instant::now());
@@ -241,11 +243,25 @@ impl JobRegistry {
     }
 
     /// Ends a running job. `None` when it was already finished or is gone.
-    pub fn finish(&self, id: &JobId, state: JobState, now_ms: UnixMs) -> Option<JobView> {
+    /// `deleted` is what the executor counted in the end; a cancelled delete
+    /// without it keeps the count of its last progress report.
+    pub fn finish(
+        &self,
+        id: &JobId,
+        state: JobState,
+        deleted: Option<u64>,
+        now_ms: UnixMs,
+    ) -> Option<JobView> {
         let mut inner = self.inner.lock();
         let job = inner.jobs.get_mut(id)?;
         if job.finished_at.is_some() {
             return None;
+        }
+        if state == JobState::Cancelled
+            && matches!(job.view.kind, JobKind::DeletePaths | JobKind::ForceDelete)
+        {
+            let reported = job.view.progress.as_ref().map(|step| step.items_done);
+            job.view.deleted_items = deleted.or(reported).or(Some(0));
         }
         job.view.state = state;
         job.view.finished_at_ms = Some(now_ms);
@@ -408,8 +424,9 @@ mod tests {
                 1,
             )
             .unwrap();
-        assert!(registry.finish(&job.id, JobState::Cancelled, 2).is_some());
-        assert!(registry.finish(&job.id, JobState::Cancelled, 3).is_none());
+        let finish = |now| registry.finish(&job.id, JobState::Cancelled, None, now);
+        assert!(finish(2).is_some());
+        assert!(finish(3).is_none());
         assert!(*job.finished.borrow());
         tokio::time::advance(FINISHED_JOB_TTL - Duration::from_secs(1)).await;
         assert!(registry.get_watched(hash).is_some());

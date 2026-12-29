@@ -1132,6 +1132,7 @@ impl App {
                 }
             }
             HostEvent::Agent(status) => self.ctx.agent = Some(status),
+            HostEvent::ChangeUnconfirmed => self.ctx.unconfirmed_changes += 1,
             HostEvent::PillarMode { agent } => self.ctx.pillars_via_agent = agent,
             HostEvent::Pillar { subscription, data } => {
                 if !self.ctx.feed_hub.ingest(subscription, &data) {

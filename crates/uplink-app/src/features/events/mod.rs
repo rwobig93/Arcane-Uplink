@@ -562,7 +562,7 @@ impl State {
             Subscription::none()
         };
         Subscription::batch([
-            Subscription::run_with(connected, connection_changes),
+            Subscription::run_with((connected, ctx.unconfirmed_changes), connection_changes),
             escape,
         ])
     }
@@ -1048,9 +1048,10 @@ fn escape_pressed(
     modal::escape_pressed(&event, status).then_some(Message::Escape)
 }
 
-/// Emits the connection state once when the subscription starts and again whenever it flips.
-fn connection_changes(connected: &bool) -> impl Stream<Item = Message> + use<> {
-    stream::once(std::future::ready(Message::Connection(*connected))).chain(stream::pending())
+/// Emits the connection state once when the subscription starts, whenever it flips and after a
+/// change that was not confirmed.
+fn connection_changes(key: &(bool, u64)) -> impl Stream<Item = Message> + use<> {
+    stream::once(std::future::ready(Message::Connection(key.0))).chain(stream::pending())
 }
 
 #[cfg(test)]

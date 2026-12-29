@@ -31,6 +31,30 @@ pub trait PillarCommand: Serialize + DeserializeOwned + Send + Sync + 'static {
     /// Permission tier this command belongs to. Must be derived from the
     /// tier namespace variant, never from runtime data.
     fn tier(&self) -> PermissionTier;
+
+    /// How long the client waits for the answer. A command that legitimately
+    /// takes longer than its tier suggests overrides this.
+    fn reply_limit(&self) -> ReplyLimit {
+        ReplyLimit::of_tier(self.tier())
+    }
+}
+
+/// Which of the client's time limits applies to a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyLimit {
+    /// Answered from memory or the database.
+    Short,
+    /// May wait for the user to approve it, for the network or for hardware.
+    Long,
+}
+
+impl ReplyLimit {
+    pub fn of_tier(tier: PermissionTier) -> Self {
+        match tier {
+            PermissionTier::Read => Self::Short,
+            PermissionTier::Configure | PermissionTier::Act => Self::Long,
+        }
+    }
 }
 
 /// A pillar's subscription topic type. One implementation per pillar that

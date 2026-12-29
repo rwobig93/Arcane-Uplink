@@ -113,6 +113,9 @@ pub struct AppCtx {
     pub theme: ThemeRuntime,
     pub clock: MotionClock,
     pub connection: ConnectionStatus,
+    /// Counts changes that the service never answered. Part of the key of every subscription that
+    /// reloads a screen, so each count makes the shown screen read its state again.
+    pub unconfirmed_changes: u64,
     pub agent: Option<AgentStatus>,
     /// Whether pillar calls are currently served by the agent rather than the in-process fallback.
     pub pillars_via_agent: bool,
@@ -175,6 +178,7 @@ impl AppCtx {
         });
         Self {
             connection: host.connection_status(),
+            unconfirmed_changes: 0,
             host,
             runtime,
             config,
@@ -373,6 +377,10 @@ impl std::fmt::Debug for AppCtx {
 }
 
 fn failure_toast(title: &str, failure: &Failure, can_request_elevation: bool) -> ToastOptions {
+    // The title of a caller says that the change failed, which nobody knows here.
+    if *failure == Failure::Unconfirmed {
+        return ToastOptions::warning(failure.message()).title("Change not confirmed");
+    }
     let options = ToastOptions::error(failure.message()).title(title);
     if failure.requires_elevation() && can_request_elevation {
         options.action("Run as administrator", ToastActionKind::RunAsAdministrator)
@@ -439,6 +447,15 @@ mod tests {
                 "{failure:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_unconfirmed_change_is_not_called_a_failure() {
+        let options = failure_toast("Could not save", &Failure::Unconfirmed, true);
+        assert_eq!(options.kind, ToastOptions::warning("").kind);
+        assert_eq!(options.title.as_deref(), Some("Change not confirmed"));
+        assert!(options.message.contains("may or may not have been made"));
+        assert!(options.action.is_none());
     }
 
     #[test]

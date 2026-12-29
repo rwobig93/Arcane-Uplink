@@ -300,7 +300,10 @@ impl State {
     pub fn subscription(&self, ctx: &AppCtx) -> Subscription<Message> {
         let shown = ctx.route == Route::Settings && ctx.main_visible;
         let connected = matches!(ctx.connection, ConnectionStatus::Connected { .. });
-        let mut subscriptions = vec![Subscription::run_with((connected, shown), entered)];
+        let mut subscriptions = vec![Subscription::run_with(
+            (connected, shown, ctx.unconfirmed_changes),
+            entered,
+        )];
         if shown && self.tab == Tab::Appearance {
             subscriptions.push(self.appearance.subscription(ctx).map(Message::Appearance));
         }
@@ -331,8 +334,8 @@ fn restart_escape(
 }
 
 /// Emits [`Message::Entered`] when the subscription starts, i.e. whenever Settings is shown or
-/// the connection flips while it is.
-fn entered(key: &(bool, bool)) -> impl Stream<Item = Message> + use<> {
+/// the connection flips or a change is not confirmed while it is.
+fn entered(key: &(bool, bool, u64)) -> impl Stream<Item = Message> + use<> {
     let shown = key.1;
     let first = if shown {
         stream::once(std::future::ready(Message::Entered)).left_stream()

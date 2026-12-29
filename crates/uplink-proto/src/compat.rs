@@ -10,8 +10,16 @@
 //! [`SUPPORTED_PROTOCOL_VERSIONS`](crate::handshake::SUPPORTED_PROTOCOL_VERSIONS),
 //! its filter goes too.
 //!
-//! Requests from a previous-version peer need no adapting: every field added
-//! since is defaulted when absent.
+//! In a request, a field added since the peer's release is defaulted when
+//! absent. That is right for a question, but a command that replaces stored
+//! settings would reset what the peer does not know. The agent completes those
+//! from the stored value first, see [`PeerCompat::missing_settings`].
+
+mod tree;
+mod unsent;
+
+pub(crate) use self::unsent::defaulted_fields;
+pub use self::unsent::MissingSettings;
 
 use crate::codec::FrameCodec;
 use crate::envelope::Response;

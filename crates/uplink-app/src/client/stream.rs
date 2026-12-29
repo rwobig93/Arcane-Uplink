@@ -39,6 +39,7 @@ enum WireMessage<E> {
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum WireError {
     NotConnected,
+    OutcomeUnknown,
     UnknownPillar { pillar: String },
     BadRequest { message: String },
     TierNotAllowed,
@@ -51,6 +52,7 @@ impl From<WireError> for Failure {
     fn from(error: WireError) -> Self {
         match error {
             WireError::NotConnected | WireError::TierNotAllowed => Failure::NotConnected,
+            WireError::OutcomeUnknown => Failure::Unconfirmed,
             WireError::UnknownPillar { pillar } => Failure::unsupported(&pillar),
             WireError::Rejected { code, message } => Failure::rejected(code, message),
             WireError::BadRequest { message } | WireError::Failed { message } => {
