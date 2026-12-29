@@ -6,6 +6,8 @@ The Arcane Uplink service checks the project's GitHub release page for a newer v
 
 The service contacts github.com and its release download host. Only if GitHub cannot be reached or returns an unusable answer does it ask the project's GitLab release page (gitlab.wobig.tech) instead. A package that fails to download is retried from the other source when both list the same version and checksum. Every package is verified with its checksum and signature before it installs, whichever source it came from.
 
+Behind a proxy, set it in **Settings > Service** ([Use a proxy](settings.md#use-a-proxy)). Update checks and downloads follow redirects only to public addresses. On Linux, apt and dnf use their own proxy settings for anything they download during an install.
+
 ## Check for updates
 
 Open **Settings > Updates**. It shows the current version, when the service last checked, and a **Check now** button.

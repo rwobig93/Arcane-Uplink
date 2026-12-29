@@ -17,6 +17,7 @@ mod local_api;
 mod location;
 mod lookups;
 mod network;
+mod proxy;
 mod startup;
 #[cfg(test)]
 mod testing;
@@ -101,6 +102,7 @@ pub struct State {
     network: network::State,
     agent: agent::State,
     local_api: local_api::State,
+    proxy: proxy::State,
     startup: startup::State,
 }
 
@@ -119,6 +121,7 @@ pub enum Message {
     Network(network::Message),
     Agent(agent::Message),
     LocalApi(local_api::Message),
+    Proxy(proxy::Message),
     Startup(startup::Message),
     OpenAlerts,
     SystemNotifications(bool),
@@ -140,6 +143,7 @@ impl State {
             network: network::State::default(),
             agent: agent::State::default(),
             local_api: local_api::State::default(),
+            proxy: proxy::State::default(),
             startup: startup::State::new(ctx),
         }
     }
@@ -205,6 +209,9 @@ impl State {
                     .update(m, &self.client, ctx)
                     .map(Message::LocalApi);
             }
+            Message::Proxy(m) => {
+                return self.proxy.update(m, &self.client, ctx).map(Message::Proxy);
+            }
             Message::Startup(m) => return self.startup.update(m, ctx).map(Message::Startup),
             Message::OpenAlerts => ctx.navigate(Route::Alerts),
             Message::SystemNotifications(enabled) => {
@@ -225,7 +232,10 @@ impl State {
                 self.network.load(&self.client).map(Message::Network),
                 self.hardware.load(&self.client).map(Message::Hardware),
             ]),
-            Tab::Service => self.local_api.load(&self.client).map(Message::LocalApi),
+            Tab::Service => Task::batch([
+                self.proxy.load(&self.client).map(Message::Proxy),
+                self.local_api.load(&self.client).map(Message::LocalApi),
+            ]),
             Tab::Data => self.data.load(&self.client).map(Message::Data),
             Tab::Notifications => self.excluded.load(&ctx.connection).map(Message::Excluded),
             Tab::Os => Task::batch([
@@ -248,6 +258,7 @@ impl State {
             || self.network.blocks_restart()
             || self.agent.blocks_restart()
             || self.local_api.blocks_restart()
+            || self.proxy.blocks_restart()
             || self.startup.blocks_restart()
     }
 
@@ -278,11 +289,10 @@ impl State {
             ),
             Tab::Notifications => scroll_page(notifications_view(self, ctx), p),
             Tab::Service => scroll_page(
-                column![
-                    self.agent.view(ctx).map(Message::Agent),
-                    self.local_api.view(ctx).map(Message::LocalApi),
-                ]
-                .spacing(16),
+                column![self.agent.view(ctx).map(Message::Agent)]
+                    .extend(self.proxy.view(ctx).map(|v| v.map(Message::Proxy)))
+                    .push(self.local_api.view(ctx).map(Message::LocalApi))
+                    .spacing(16),
                 p,
             ),
             Tab::Os => self.startup.view(ctx).map(Message::Startup),

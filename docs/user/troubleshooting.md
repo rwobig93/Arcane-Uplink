@@ -160,6 +160,19 @@ Causes and fixes:
 
 See [Updates](updates.md).
 
+## Updates, notifications or checks fail behind a proxy
+
+Start with **Settings > Service**: **In use now** shows the proxy the service uses, and **Test** says why the update address is not reached. See [Use a proxy](settings.md#use-a-proxy).
+
+| You see | Cause | Fix |
+|---|---|---|
+| "the proxy refused the user name or password, or needs them (HTTP 407)" | Sign-in is missing or wrong | Enter the user name and password again. NTLM and Kerberos are not supported |
+| "the proxy did not open a connection to the destination" | The proxy blocks the host or port, or cannot reach it | Allow it on the proxy, or add it to the addresses that skip the proxy |
+| An HTTP status such as 502, 503 or 403 for an `http://` check, although the target is fine | The answer can come from the proxy, and looks the same as one from the target | Check the proxy's log, or add the target to the addresses that skip the proxy |
+| "the proxy in the environment variables cannot be used" | A variable holds a `socks5://` or otherwise unusable address | Correct or remove it ([Set the proxy variables](settings.md#set-the-proxy-variables)), or choose **Manual** or **No proxy** |
+| A name is not found, but the proxy could reach it | Names without a dot and names ending in `.local`, `.internal`, `.localhost` or `.home.arpa` never go to the proxy | Use a name this computer can resolve |
+| Email fails, or ping, TCP, DNS and TLS checks fail | These never use a proxy | Allow the direct connection in your network |
+
 ## Linux says `libc6 (>= 2.39)` or `GLIBC_2.39 not found`
 
 The system's glibc is older than Arcane Uplink needs. Use Ubuntu 24.04, Debian 13, Fedora 40 or a newer system ([Install on Linux](install-linux.md#requirements))

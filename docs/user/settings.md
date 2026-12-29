@@ -112,6 +112,7 @@ Choose **Compact database** to compact it now, whatever its size. Compacting nee
 
 - **Service** panel: the connection state ("Connected" with the service version, access level and uptime), the state of each part of the service (Working, Starting, Limited, Not available, or Not supported here when this computer cannot provide it by design, such as no eBPF support in the Linux kernel), and **Logging detail**: Errors only, Warnings, Normal, Detailed or Very detailed. Use Detailed only when support asks, because it writes more to the log
 - **Restart service**: restarts the service when monitoring looks stuck. Choose it, then confirm. Monitoring pauses for a few seconds and your history is kept. The button shows "Restarting..." and a message appears when the service is back. If it is not back within 30 seconds, the panel shows the steps to start it by hand. The button is unavailable while the app is not connected, and a service that is too old to restart itself shows those steps instead
+- **Proxy**: how the service reaches the internet, see [Use a proxy](#use-a-proxy)
 - **Local API**: a read-only web address that scripts and dashboards on this computer can use to read your monitoring data. It is off by default and only reachable from this computer
 
 To use the local API:
@@ -122,6 +123,72 @@ To use the local API:
 4. Use the "Example command" shown, for example `curl -H "Authorization: Bearer <your token>" http://127.0.0.1:9713/v1/reachability`
 
 Turning the local API on or off, changing its port and creating a token need administrator rights.
+
+### Use a proxy
+
+The proxy applies to what the service sends: update checks and downloads, IP location databases, Discord, Slack, ntfy, Gotify and webhook notifications, and HTTP checks. Changing or testing it needs administrator rights.
+
+1. Open **Settings > Service** and find **Proxy**
+2. Choose **Manual**
+3. Enter the address, for example `http://proxy.example.com:3128`
+4. If the proxy asks for a sign-in, enter the user name and password
+5. Choose **Save**, then **Test**. The test requests the update address with the saved setting, so save first
+
+| Choice | Effect |
+|---|---|
+| Environment variables | The default. The service uses its own `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`, see [Set the proxy variables](#set-the-proxy-variables) |
+| Manual | The address you enter, for both `http://` and `https://` destinations |
+| No proxy | The service connects directly and ignores the variables |
+
+- **Addresses that skip the proxy**: host names, domains, IP addresses or ranges such as `203.0.113.0/24`, separated by commas
+- **Always direct**: this computer, private network addresses, and names that only exist locally (a name without a dot, or ending in `.local`, `.internal`, `.localhost` or `.home.arpa`)
+- **Sign-in**: the password is stored by the service and never shown again. **Replace** and **Remove** change it. It belongs to one address: saving another address, or changing between `http://` and `https://`, deletes it, so enter it again
+- **In use now** shows the proxy for `http://` and `https://` addresses and whether it comes from this setting or from a variable
+- With an `http://` proxy the user name and password cross the network unencrypted
+
+Update and location database downloads follow redirects only to public addresses.
+
+Not supported:
+
+- SOCKS proxies, proxy scripts (PAC) and automatic discovery
+- NTLM and Kerberos sign-in
+- The proxy settings of Windows or your desktop, which the service does not read
+- Email through a proxy
+- The proxy settings of apt, dnf and winget. Set those in the tool itself
+- A separate choice per check. Use the addresses that skip the proxy instead
+
+Ping, TCP, DNS and TLS checks and route traces always connect directly.
+
+### Set the proxy variables
+
+Only the variables of the service count, not those of your account. Write `http://` or `https://` proxy addresses. A variable that cannot be used, such as a `socks5://` address, makes the requests that would need it fail instead of connecting directly.
+
+Linux:
+
+1. Run `sudo systemctl edit arcane-uplink-agent`
+2. Add:
+
+   ```ini
+   [Service]
+   Environment="HTTPS_PROXY=http://proxy.example.com:3128"
+   Environment="HTTP_PROXY=http://proxy.example.com:3128"
+   Environment="NO_PROXY=intranet.example.com"
+   ```
+
+3. Run `sudo systemctl restart arcane-uplink-agent`
+
+Windows:
+
+1. In PowerShell run as administrator, set the variables for the whole computer. Other programs see them too:
+
+   ```powershell
+   [Environment]::SetEnvironmentVariable('HTTPS_PROXY', 'http://proxy.example.com:3128', 'Machine')
+   [Environment]::SetEnvironmentVariable('HTTP_PROXY', 'http://proxy.example.com:3128', 'Machine')
+   ```
+
+2. Restart the computer, so that the service sees them
+
+Other users of the computer may be able to read these variables, so enter a password in the **Manual** setting instead.
 
 ## OS
 

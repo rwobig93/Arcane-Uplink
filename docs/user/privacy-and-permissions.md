@@ -46,6 +46,14 @@ Look up, search and release page buttons, for example in Event details, open the
 
 The "Search the web" button in a Reliability record opens your browser with a search built from the application name, the error code and the module name, for example `"Widget" "0xC0000005" "ntdll.dll"`. The button's tooltip shows the exact text. Paths, user names, process ids and fault offsets are never part of it, and nothing is sent until you click.
 
+If you use a [proxy](settings.md#use-a-proxy), the service sends these requests through it, except email and private destinations:
+
+- For an `https://` address the proxy sees the host name, the port, the time and the amount of data, not the content. A proxy that decrypts TLS with a certificate your system trusts sees everything
+- For an `http://` address it sees and can change the whole request and answer
+- It resolves the names itself and decides which address they reach
+- Over an `http://` proxy address, its user name and password can be read on the network
+- Every local user can see the proxy address and the addresses that skip it. The password is kept like channel credentials and never shown
+
 The app can export tables as CSV or JSON files and save incident reports. These go only where you save them.
 
 ## What needs administrator rights
@@ -57,7 +65,7 @@ The service runs with elevated rights so it can see network activity per app, wa
 - Installing, updating and uninstalling needs an administrator (UAC prompt)
 - The service runs as the local system account. The app talks to it over a local pipe, available to signed-in interactive users
 - Most settings changes need no extra rights for a normal user
-- These changes need Arcane Uplink started as administrator ("Run as administrator"): turning the local API on or off, changing its port or creating its token; changing how long history is kept; compacting the database; and, in the event settings, changing watched paths and turning System file changed off or lowering its criticality. Turning other event types on or off and changing criticality or thresholds needs no extra rights. The app puts your old values back and tells you when a change is refused
+- These changes need Arcane Uplink started as administrator ("Run as administrator"): turning the local API on or off, changing its port or creating its token; changing or testing the proxy; changing how long history is kept; compacting the database; and, in the event settings, changing watched paths and turning System file changed off or lowering its criticality. Turning other event types on or off and changing criticality or thresholds needs no extra rights. The app puts your old values back and tells you when a change is refused
 - CPU temperature on Windows comes from the firmware thermal zones and needs no driver or extra rights ([Screens](screens.md#resources)). Many desktop PCs report none; for those you can add the optional PawnIO driver, see [CPU temperature driver (Windows)](#cpu-temperature-driver-windows)
 
 ### CPU temperature driver (Windows)
@@ -116,7 +124,7 @@ To avoid this step, an administrator can turn on **Settings > OS > Always run as
 - The deb and rpm install a system service `arcane-uplink-agent` that runs as the unprivileged `arcane-uplink` account with only the network and performance capabilities it needs
 - To use the app without limited mode, your user must be in the `arcane-uplink` group. The deb and rpm add the account that installed them; for any other account use `sudo usermod -aG arcane-uplink "$USER"` and sign in again. Signing in again is needed only so the app can connect to the service
 - Members of the `arcane-uplink` group can change targets, alert rules, channels, quiet hours and event types, mark events read or unread, check for updates and install the offered update without a prompt. This works from any session, including a remote one such as SSH, so add only accounts you trust with these changes
-- Protected settings ask an administrator to authorize the change through polkit: how long history is kept and how often readings are taken, compacting the database, the local API, the Network settings, and, in the event settings, changing watched paths and turning System file changed off or lowering its criticality
+- Protected settings ask an administrator to authorize the change through polkit: how long history is kept and how often readings are taken, compacting the database, the local API, the proxy, the Network settings, and, in the event settings, changing watched paths and turning System file changed off or lowering its criticality
 - Installing an update through the app starts a root helper, allowed by a polkit rule that covers only that one unit
 
 ### Flatpak permissions

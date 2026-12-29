@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use uplink_host::ipc::HostHandle;
 use uplink_proto::agent::{
-    self, CompactionView, LocalApiConfig, LocalApiToken, LocalApiView, LogLevel, StorageSettings,
+    self, CompactionView, LocalApiConfig, LocalApiToken, LocalApiView, LogLevel, ProxyChange,
+    ProxyTest, ProxyView, StorageSettings,
 };
 use uplink_proto::network::{self, NetworkSettings};
 use uplink_proto::resources::{self, DiskStats, InterfaceStats, ResourceSettings};
@@ -109,6 +110,25 @@ impl SettingsClient {
         }
     }
 
+    pub async fn proxy(self) -> Result<ProxyView, Failure> {
+        let command = agent::Command::Read(agent::ReadCommand::Proxy);
+        proxy_view(self.pillar.request(command).await?)
+    }
+
+    pub async fn set_proxy(self, change: ProxyChange) -> Result<ProxyView, Failure> {
+        let command = agent::Command::Configure(agent::ConfigureCommand::SetProxy(change));
+        proxy_view(self.pillar.request(command).await?)
+    }
+
+    /// Has the service request the update address with its saved proxy setting.
+    pub async fn test_proxy(self) -> Result<ProxyTest, Failure> {
+        let command = agent::Command::Configure(agent::ConfigureCommand::TestProxy);
+        match self.pillar.request(command).await? {
+            agent::Response::ProxyTest(test) => Ok(test),
+            other => Err(Failure::unexpected(agent::PILLAR, &other)),
+        }
+    }
+
     /// Asks the service to restart; the reply arrives just before the connection drops.
     pub async fn restart_agent(self) -> Result<(), Failure> {
         let command = agent::Command::Configure(agent::ConfigureCommand::Restart);
@@ -170,6 +190,13 @@ impl SettingsClient {
 fn local_api_view(response: agent::Response) -> Result<LocalApiView, Failure> {
     match response {
         agent::Response::LocalApi(view) => Ok(view),
+        other => Err(Failure::unexpected(agent::PILLAR, &other)),
+    }
+}
+
+fn proxy_view(response: agent::Response) -> Result<ProxyView, Failure> {
+    match response {
+        agent::Response::Proxy(view) => Ok(view),
         other => Err(Failure::unexpected(agent::PILLAR, &other)),
     }
 }
