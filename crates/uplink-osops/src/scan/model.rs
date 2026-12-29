@@ -1050,7 +1050,11 @@ impl ScanTree {
                 && link_ok(node.first_child)
                 && link_ok(node.next_sibling)
                 && name_ok(node.name)
+                && node.dirs < n
         });
+        if !dirs_ok {
+            return false;
+        }
         let files_ok = self.files.iter().all(|file| {
             file.dir < n && name_ok(file.name) && usize::from(file.ext) < self.exts.names.len()
         }) && self.files.windows(2).all(|pair| pair[0].dir <= pair[1].dir);
@@ -1059,13 +1063,14 @@ impl ScanTree {
             .iter()
             .all(|root| root.dir.0 < n && self.dirs[root.dir.0 as usize].parent == NONE);
         let failures_ok = self.failures.iter().all(|failure| failure.dir.0 < n);
-        // Child lists must not loop: each node is visited at most once.
+        // Child lists must not loop: each node is listed at most once, and
+        // only under its own parent, which precedes it.
         let mut seen = vec![false; self.dirs.len()];
         let mut lists_ok = true;
-        'outer: for node in &self.dirs {
+        'outer: for (index, node) in self.dirs.iter().enumerate() {
             let mut child = node.first_child;
             while child != NONE {
-                if seen[child as usize] {
+                if seen[child as usize] || self.dirs[child as usize].parent != index as u32 {
                     lists_ok = false;
                     break 'outer;
                 }
@@ -1073,8 +1078,7 @@ impl ScanTree {
                 child = self.dirs[child as usize].next_sibling;
             }
         }
-        dirs_ok
-            && files_ok
+        files_ok
             && roots_ok
             && failures_ok
             && lists_ok
@@ -1384,6 +1388,38 @@ mod tests {
         builder.add_file(c, &n("z.TXT"), 1000, 999, FileFlags::empty());
         builder.add_file(root, &n("top.log"), 200, 150, FileFlags::empty());
         (builder.finish(), root, a, b, c)
+    }
+
+    #[test]
+    fn damaged_saved_scans_are_rejected_and_deleted() {
+        use crate::scan::persist::{PersistError, ScanCache};
+
+        type Damage = fn(&mut ScanTree);
+        let cases: [(&str, Damage); 6] = [
+            ("child out of range", |t| t.dirs[0].first_child = 999),
+            ("sibling out of range", |t| t.dirs[1].next_sibling = 999),
+            ("root is its own child", |t| t.dirs[0].first_child = 0),
+            ("child of another folder", |t| t.dirs[3].parent = 1),
+            ("parent out of range", |t| t.dirs[1].parent = 999),
+            ("more folders than exist", |t| t.dirs[1].dirs = u32::MAX),
+        ];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../temp/osops-tests/model/damaged");
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ScanCache::new(&dir, "u", false);
+        let mut accepted = Vec::new();
+        for (case, damage) in cases {
+            let mut tree = sample().0;
+            damage(&mut tree);
+            cache
+                .save("vol", &tree, &crate::scan::ScanReport::default())
+                .unwrap();
+            let loaded = std::panic::catch_unwind(|| cache.load("vol"));
+            if !matches!(loaded, Ok(Err(PersistError::Corrupt))) || cache.file_for("vol").exists() {
+                accepted.push(case);
+            }
+        }
+        assert!(accepted.is_empty(), "not rejected: {accepted:?}");
     }
 
     #[test]
