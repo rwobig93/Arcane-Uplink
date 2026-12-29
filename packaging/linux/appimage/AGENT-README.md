@@ -12,6 +12,9 @@ attribution, install-event journaling, reachability probing that needs raw
 sockets) are unavailable or fall back to best-effort user-space data. See the
 in-app degraded-mode indicator for exactly what is and isn't available.
 
+The app and the agent both need glibc 2.39 or newer, such as Ubuntu 24.04,
+Debian 13, or Fedora 40 or newer.
+
 To get full functionality, install the agent once using the standalone
 tarball published alongside this AppImage in the same GitHub release
 (`arcane-uplink-agent-<version>-linux-x86_64.tar.gz`):

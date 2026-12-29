@@ -15,11 +15,13 @@
 # (`packaging/linux/build-packages.sh`) and the standalone tarball built
 # (`packaging/linux/tarball/build-agent-tarball.sh`).
 #
+# ubuntu22 has an older glibc than the deb declares: apt must refuse it there.
+#
 # Usage: packaging/linux/test-matrix.sh [--bundle-dir DIR] [distro ...]
 #   --bundle-dir DIR takes a repo-relative directory holding prebuilt deb/
 #   and rpm/ sets (default target/release/bundle), e.g. a set built by
 #   cross-version-upgrade.sh build.
-#   No distro arguments runs the full matrix. Distro names: debian12 debian13
+#   No distro arguments runs the full matrix. Distro names: debian13
 #   ubuntu22 ubuntu24 fedora arch opensuse. `systemd-analyze security` is
 #   additionally recorded for ubuntu24 (the representative distro for
 #   that criterion).
@@ -147,6 +149,26 @@ test_deb_distro() {
     echo "=== $label: PASS ==="
 }
 
+test_deb_refused() {
+    local label="$1" image="$2" output
+    local name="arcane-uplink-matrix-test-${label}"
+    require_artifact "$BUNDLE_DIR/deb/*.deb" ".deb package"
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    echo "=== $label ($image): the deb is refused ==="
+    if output="$(docker run --rm --name "$name" -v "$ARCANE_REPO_ROOT:/workspace:ro" "$image" bash -c \
+        "apt-get update -qq >/dev/null && apt-get install -y /workspace/$BUNDLE_DIR/deb/*.deb" 2>&1)"; then
+        echo "  FAIL - apt installed the deb" >&2
+        return 1
+    fi
+    if ! grep -qF 'Depends: libc6 (>=' <<<"$output"; then
+        printf '%s\n' "$output" >&2
+        echo "  FAIL - apt failed for another reason than the glibc requirement" >&2
+        return 1
+    fi
+    echo "  ok   - apt refuses the deb over its libc6 requirement"
+    echo "=== $label: PASS ==="
+}
+
 test_rpm_distro() {
     local label="$1" image="$2"
     local name="arcane-uplink-matrix-test-${label}"
@@ -221,15 +243,14 @@ test_tarball_distro() {
 
 run_one() {
     case "$1" in
-        debian12) test_deb_distro debian12 debian:12 ;;
         debian13) test_deb_distro debian13 debian:13 ;;
-        ubuntu22) test_deb_distro ubuntu22 ubuntu:22.04 ;;
+        ubuntu22) test_deb_refused ubuntu22 ubuntu:22.04 ;;
         ubuntu24) test_deb_distro ubuntu24 ubuntu:24.04 ;;
         fedora) test_rpm_distro fedora fedora:latest ;;
         arch) test_tarball_distro arch archlinux:latest "pacman -Sy --noconfirm --needed systemd >/dev/null" ;;
         opensuse) test_tarball_distro opensuse opensuse/tumbleweed "$ZYPPER_BOOTSTRAP" ;;
         *)
-            echo "unknown distro '$1' (expected one of: debian12 debian13 ubuntu22 ubuntu24 fedora arch opensuse)" >&2
+            echo "unknown distro '$1' (expected one of: debian13 ubuntu22 ubuntu24 fedora arch opensuse)" >&2
             exit 1
             ;;
     esac
@@ -243,7 +264,7 @@ fi
 
 distros=("$@")
 if [[ ${#distros[@]} -eq 0 ]]; then
-    distros=(debian12 debian13 ubuntu22 ubuntu24 fedora arch opensuse)
+    distros=(debian13 ubuntu22 ubuntu24 fedora arch opensuse)
 fi
 
 for d in "${distros[@]}"; do

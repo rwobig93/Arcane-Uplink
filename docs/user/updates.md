@@ -40,7 +40,7 @@ Every download is checked before anything runs: its SHA-256 hash must match the 
 | Linux rpm | The same, using `dnf` (or `rpm -U` without dnf) |
 | AppImage and agent tarball | Notify only: the app shows that a new version exists and links to the release page. Download the new file yourself |
 
-On Linux the helper is started through polkit, which grants the `arcane-uplink` service account the right to start only that one update unit. On Ubuntu 22.04 (polkit 0.105) that rule is ignored, so in-app installs are refused and the app tells you to install the new package yourself.
+On Linux the helper is started through polkit, which grants the `arcane-uplink` service account the right to start only that one update unit. If polkit refuses that, the app tells you to install the new package yourself.
 
 When the service starts again after an update, it compares its version with the one it tried to install. **Settings > Updates** then shows "Last update" with the result, and an update that did not install is also recorded in Events. This works for updates started by a version newer than 1.4.0.
 
@@ -51,8 +51,6 @@ A deb or rpm upgrade replaces the app while it is still running. When the servic
 The restart waits while a dialog, an export, a delete or an unsaved change is open, and follows when that ends. Until then the app shows "Arcane Uplink was updated" with a **Restart now** button. **Restart now** does not wait, so save your changes first.
 
 To restart the app yourself instead, turn off **Restart the app after an update** in **Settings > Updates**. It is on by default. The app tries to restart by itself only once: if that fails, use **Restart now**.
-
-On a system with systemd 249 or older, such as Ubuntu 22.04, an app that was started at sign-in cannot restart itself. It shows the notice without the button: quit the app from the tray and open it again.
 
 The update to the first version that can do this does not restart the app, because the older app is still the one running. Quit it and open it again once.
 

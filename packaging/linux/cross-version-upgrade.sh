@@ -25,8 +25,9 @@
 #               process runs the installed B binary
 #             - deb and rpm, `restart_after_update` off: the old process keeps
 #               running and no second one starts
-#             - with deb, Ubuntu 22.04 (systemd 249), app in the unit of an XDG
-#               autostart entry: it does not restart itself
+#             - with deb, app in the unit systemd generates for an XDG
+#               autostart entry: one new process runs the B binary and outlives
+#               the old one. `app autostart` runs this check alone
 #   all     build, then test (default)
 #   release upgrades REAL published packages to a candidate. FROM_RELEASE holds
 #           one or more tags (default "v0.1.0 v0.5.0"). Each tag's deb/rpm is
@@ -55,6 +56,7 @@
 # Prerequisites: docker (privileged), tar. Test mode needs the package sets
 # under the repo (they are mounted at /workspace).
 # Usage: packaging/linux/cross-version-upgrade.sh [build|test|app|all|release] [deb|rpm|both]
+#        packaging/linux/cross-version-upgrade.sh app autostart
 #   FROM_RELEASE                   space or comma separated tags (release mode)
 #   ARCANE_CANDIDATE_DIR           repo-relative flat dir with the candidate
 #                                  arcane-uplink_<ver>_linux_{amd64.deb,x86_64.rpm}
@@ -65,7 +67,6 @@
 #                                  (default temp/cross-upgrade/pkgs/{A,B})
 #   ARCANE_SOURCE                  head (default) or worktree, build mode only
 #   ARCANE_DEB_IMAGE / ARCANE_RPM_IMAGE  default debian:13 / fedora:latest
-#   ARCANE_UBUNTU_IMAGE            default ubuntu:22.04 (pinned by digest)
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=packaging/linux/lib/docker-systemd.sh
@@ -81,7 +82,6 @@ PKGS_A="${ARCANE_PKGS_A:-$WORK_DIR/pkgs/A}"
 PKGS_B="${ARCANE_PKGS_B:-$WORK_DIR/pkgs/B}"
 DEB_IMAGE="${ARCANE_DEB_IMAGE:-debian:13}"
 RPM_IMAGE="${ARCANE_RPM_IMAGE:-fedora:latest}"
-UBUNTU_IMAGE="${ARCANE_UBUNTU_IMAGE:-ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f}"
 UI_IMAGE="arcane-uplink-app-linux:latest"
 DEB_BOOTSTRAP='export DEBIAN_FRONTEND=noninteractive; apt-get update -qq >/dev/null && apt-get install -y -qq --no-install-recommends systemd systemd-sysv dbus >/dev/null'
 RPM_BOOTSTRAP='dnf install -y -q systemd >/dev/null'
@@ -466,7 +466,8 @@ run_release() {
 mode="${1:-all}"
 kinds="${2:-both}"
 case "$mode" in build | test | app | all | release) ;; *) die "usage: $0 [build|test|app|all|release] [deb|rpm|both]" ;; esac
-case "$kinds" in deb | rpm) kind_list=("$kinds") ;; both) kind_list=(deb rpm) ;; *) die "unknown format '$kinds'" ;; esac
+case "$kinds" in deb | rpm) kind_list=("$kinds") ;; both) kind_list=(deb rpm) ;; autostart) kind_list=(deb) ;; *) die "unknown format '$kinds'" ;; esac
+[[ "$kinds" != autostart || "$mode" == app ]] || die "autostart goes with app only"
 
 if [[ "$mode" == release ]]; then
     run_release
@@ -482,6 +483,12 @@ if [[ "$mode" == test || "$mode" == all ]]; then
 fi
 if [[ "$mode" == test || "$mode" == app || "$mode" == all ]]; then
     trap app_cleanup EXIT
-    for k in "${kind_list[@]}"; do test_app "$k"; done
+    if [[ "$kinds" == autostart ]]; then
+        require_set "$PKGS_A" deb
+        require_set "$PKGS_B" deb
+        app_autostart_leg
+    else
+        for k in "${kind_list[@]}"; do test_app "$k"; done
+    fi
     echo "Cross-version upgrade passed for: ${kind_list[*]}"
 fi

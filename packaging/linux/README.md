@@ -146,13 +146,16 @@ The UI loads its windowing, keyboard and GPU libraries with `dlopen` at
 runtime (winit, wgpu, rfd), so neither tool can detect them: the deb `depends`
 and rpm `requires` list them explicitly. The rpm additionally gets the
 linked libraries (glibc, libgcc) from cargo-generate-rpm's automatic
-requirements; the deb lists them by hand. The tray and notifications speak
+requirements; the deb lists them by hand. The binaries are built on Debian 13
+and need glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40 or newer),
+AppImage and agent tarball included; `build-packages.sh` fails when they need
+more than the deb declares. The tray and notifications speak
 D-Bus natively and need only a session bus, which every desktop provides;
 file dialogs load `libdbus` (rfd).
 
 | Library | Used for | Debian/Ubuntu (deb) | Fedora (rpm) |
 |---|---|---|---|
-| glibc, libgcc | linked | `libc6`, `libgcc-s1` | automatic |
+| glibc, libgcc | linked | `libc6 (>= 2.39)`, `libgcc-s1` | automatic |
 | CA certificates | agent HTTPS client (updates and HTTP alert channels) - without them the agent still runs and those features report the error | `ca-certificates` | `ca-certificates` |
 | libxkbcommon (+ X11 variant) | keyboard input | `libxkbcommon0`, `libxkbcommon-x11-0` | `libxkbcommon`, `libxkbcommon-x11` |
 | Wayland client, Wayland EGL | Wayland windows | `libwayland-client0`, `libwayland-egl1` | `libwayland-client`, `libwayland-egl` |
@@ -223,11 +226,9 @@ v1/v2/v3 packages around the byte-for-byte real maintainer scripts and a
 stub binary/unit, then upgrades between them inside a systemd container. It
 runs as the third step of `verify-units.sh`.
 
-`test-matrix.sh` drives install/start/upgrade/remove across the plan's
-seven distro/version targets (Ubuntu 22.04/24.04, Debian 12/13, Fedora
-latest, Arch, openSUSE Tumbleweed - the plan's success-criteria section
-calls this "six" but its own context section lists seven; implemented
-against the explicit list) in Docker. Arch and openSUSE have no deb/rpm
+`test-matrix.sh` drives install/start/upgrade/remove across Ubuntu 24.04,
+Debian 13, Fedora latest, Arch and openSUSE Tumbleweed in Docker, and checks
+that apt refuses the deb on Ubuntu 22.04. Arch and openSUSE have no deb/rpm
 target to install natively - for those two the matrix instead validates the
 standalone tarball's `install.sh`/`uninstall.sh` path, which is
 distro-agnostic (plain `systemd-sysusers`/`useradd` fallback, no package
@@ -290,7 +291,7 @@ rpm and agent tarball (removed again on uninstall):
 |---|---|---|
 | `dev.arcaneuplink.policy` | `/usr/share/polkit-1/actions/` | the four actions and their defaults; each names `unix-user:arcane-uplink` in `org.freedesktop.policykit.owner` |
 | `50-arcane-uplink.rules` | `/usr/share/polkit-1/rules.d/` | polkit 0.106+: `configure-egress` is `YES` for `subject.isInGroup("arcane-uplink")`; the update-helper start rule |
-| `dev.arcaneuplink.pkla` | `/var/lib/polkit-1/localauthority/10-vendor.d/` | polkit 0.105 (Ubuntu 22.04, Debian 11), which ignores `.rules`: the same group grant |
+| `dev.arcaneuplink.pkla` | `/var/lib/polkit-1/localauthority/10-vendor.d/` | polkit 0.105, which ignores `.rules`: the same group grant |
 
 Why each piece exists:
 
@@ -336,20 +337,10 @@ only *start*:
   AppImage, tarball and non-service runs stay notify-only.
 - polkit (`crates/uplink-agent/dist/linux/50-arcane-uplink.rules`) grants the
   `arcane-uplink` user `org.freedesktop.systemd1.manage-units` only for unit
-  `arcane-uplink-update.service` and verb `start`. polkit 0.105 (Ubuntu
-  22.04) ignores `.rules` files, so there the start is refused and the
-  update fails closed - install the new package manually.
-  Decision: stay on `.rules` and accept this gap rather than add
-  a second mechanism. A `.pkla` file for 0.105 would keep the same
-  D-Bus start/wait/result path working, but it duplicates the authorization
-  decision in a second, deprecated-upstream format that has to be kept in
-  lockstep with `50-arcane-uplink.rules` forever. A root `.path` unit
-  watching a drop file avoids polkit but is fire-and-forget, breaking the
-  agent's wait-for-completion contract (it polls the systemd job and the
-  unit's `Result` property - see `install_linux.rs`). Ubuntu 22.04 standard
-  support ends April 2027. The failure already surfaces to the user with the
-  cause and the manual-install fallback (`InstallState::Failed`), so nothing
-  hangs or silently no-ops.
+  `arcane-uplink-update.service` and verb `start`. polkit 0.105 (older than
+  any supported system) ignores `.rules` files: the start is refused and the
+  update fails closed (`InstallState::Failed`, with the manual install as the
+  fallback). No `.pkla` covers it: a `.pkla` cannot scope by unit or verb.
 - The helper (`uplink-agent update-helper`, root) re-validates everything
   itself (no-follow opens, owner/type/link/size checks, strict request
   schema, newer-than-installed, sha256 + minisign on its own root-owned copy

@@ -89,6 +89,22 @@ assert_ebpf_object() {
 		die "$what does not install /usr/lib/arcane-uplink/uplink-ebpf.bpf.o (packager tables in crates/uplink-app/Cargo.toml)"
 }
 
+# The rpm gets its glibc requirement from cargo-generate-rpm; the deb's is
+# written by hand, so it is compared with what the binaries really need.
+assert_glibc_floor() {
+	local manifest="crates/uplink-app/Cargo.toml" release_dir="${CARGO_TARGET_DIR:-target}/release"
+	local declared name needed
+	declared="$(sed -n 's/^ *"libc6 (>= \([0-9.]*\))",.*/\1/p' "$manifest")"
+	[[ -n "$declared" ]] || die "no \"libc6 (>= x.y)\" entry in the deb depends of $manifest"
+	command -v objdump >/dev/null || die "objdump not found (install binutils)"
+	for name in uplink-ui uplink-agent; do
+		needed="$(objdump -T "$release_dir/$name" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' |
+			cut -d_ -f2 | sort -uV | tail -n1)" || die "cannot read the glibc symbol versions of $release_dir/$name"
+		[[ "$(printf '%s\n' "$needed" "$declared" | sort -V | tail -n1)" == "$declared" ]] ||
+			die "$name needs GLIBC_$needed, but $manifest declares libc6 (>= $declared): raise it there and in the docs, or build on an older system"
+	done
+}
+
 # Renders the metainfo template (release version from the workspace manifest,
 # date from SOURCE_DATE_EPOCH when set) into the generated/ path the packager
 # tables in crates/uplink-app/Cargo.toml install from, then validates it.
@@ -135,6 +151,9 @@ if [[ $skip_build -eq 0 ]]; then
 		cargo build --release --locked -p uplink-app -p uplink-agent --features uplink-agent/https-checks
 	split_debug_symbols
 fi
+
+log "glibc requirement"
+assert_glibc_floor
 
 log "AppStream metainfo"
 render_metainfo

@@ -131,13 +131,15 @@ installerIcon = "resources/icon.ico"
 # adds packaging/linux/agent/debian/{postinst,prerm,postrm} to the built deb.
 # Nothing generates shlibs dependencies, so `depends` lists glibc/libgcc, the
 # CA store the agent's HTTPS client refuses to start without and the
-# libraries the UI dlopens at runtime (winit, wgpu, rfd file dialogs).
+# libraries the UI dlopens at runtime (winit, wgpu, rfd file dialogs). The
+# libc6 version is the glibc of the build image; build-packages.sh fails when
+# the binaries need a newer one.
 [package.metadata.packager.deb]
 packageName = "arcane-uplink"
 section = "admin"
 desktopTemplate = "../../packaging/linux/app/uplink-ui.desktop"
 depends = [
-  "libc6",
+  "libc6 (>= 2.39)",
   "ca-certificates",
   "libgcc-s1",
   "libdbus-1-3",

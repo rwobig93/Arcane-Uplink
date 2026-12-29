@@ -16,7 +16,7 @@ APP_CONTAINER=
 
 APP_DEB_TOOLS='DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends xvfb xauth dbus python3-dbus python3-gi fonts-dejavu-core >/dev/null'
 APP_RPM_TOOLS='dnf install -y -q xorg-x11-server-Xvfb dbus-daemon python3-dbus python3-gobject-base dejavu-sans-fonts util-linux shadow-utils >/dev/null'
-# Ubuntu additionally needs a systemd user session.
+# The autostart leg additionally needs a systemd user session.
 APP_USER_SESSION_TOOLS='DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends dbus-user-session libpam-systemd >/dev/null'
 
 app_cleanup() {
@@ -147,13 +147,13 @@ app_open_leg() {
     echo "=== $kind, restart $setting: PASS ($(( SECONDS - started ))s) ==="
 }
 
-# app_autostart_leg - the app inside the unit systemd 249 generates for an XDG
-# autostart entry, which would take a restarted copy down with it.
+# app_autostart_leg - the app inside the unit systemd generates for an XDG
+# autostart entry, restart setting on by default. The unit has ExitType=cgroup,
+# so the restarted copy must survive the old process.
 app_autostart_leg() {
     local name="arcane-uplink-app-autostart" started=$SECONDS
-    echo "=== deb ($UBUNTU_IMAGE): app in an autostart unit during A -> B ==="
-    app_machine "$name" "$UBUNTU_IMAGE" "$DEB_BOOTSTRAP" "$APP_DEB_TOOLS && $APP_USER_SESSION_TOOLS" deb
-    check "systemd is 249" cexec "$name" '[[ "$(systemctl --version | awk "NR==1 {print \$2}")" == 249 ]]'
+    echo "=== deb ($DEB_IMAGE): app in an autostart unit during A -> B ==="
+    app_machine "$name" "$DEB_IMAGE" "$DEB_BOOTSTRAP" "$APP_DEB_TOOLS && $APP_USER_SESSION_TOOLS" deb
 
     local uid
     uid="$(docker exec "$name" id -u "$APP_USER")"
@@ -173,21 +173,23 @@ app_autostart_leg() {
     unit="$("${as_user[@]}" systemctl --user list-unit-files --no-legend 'app-*@autostart.service' |
         awk '/uplink/ {print $1}')"
     [[ -n "$unit" ]] || die "the XDG autostart generator made no unit for uplink-ui.desktop"
+    check "$unit has ExitType=cgroup" test "$("${as_user[@]}" systemctl --user show -p ExitType --value "$unit")" = cgroup
     "${as_user[@]}" systemctl --user start "$unit"
 
     app_wait_running "$name"
-    local pid_a="$APP_PID" sha_a
+    local pid_a="$APP_PID" sha_a sha_b
     sha_a="$(ui_sha "$name")"
     check "the app is inside $unit" docker exec "$name" grep -qF '@autostart.service' "/proc/$pid_a/cgroup"
 
     pkg_install deb "$name" "$PKGS_B"
     wait_active "$name"
-    check "the installed app binary changed" test "$sha_a" != "$(ui_sha "$name")"
-    check "the app noticed the update and leaves the restart to the user" \
-        wait_until app_logged "$name" "restart: the app was updated (restart by hand: true)"
+    sha_b="$(ui_sha "$name")"
+    check "the installed app binary changed" test "$sha_a" != "$sha_b"
+    check "the app noticed the update and may restart itself" \
+        wait_until app_logged "$name" "restart: the app was updated (restart by hand: false)"
+    check "one new app process runs the B binary (old pid $pid_a)" wait_until app_replaced "$name" "$pid_a" "$sha_b"
     sleep "$APP_SETTLE"
-    check "the old app is still the only app process (pid $pid_a)" only_app "$name" "$pid_a"
-    check "it still runs the A binary" test "$(running_sha "$name" "$pid_a")" = "$sha_a"
+    check "it is still the only one ${APP_SETTLE}s later" app_replaced "$name" "$pid_a" "$sha_b"
     check "the autostart unit is still active" test "$("${as_user[@]}" systemctl --user is-active "$unit" || true)" = active
     app_cleanup
     echo "=== autostart unit: PASS ($(( SECONDS - started ))s) ==="

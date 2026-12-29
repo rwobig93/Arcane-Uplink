@@ -12,6 +12,8 @@ Everything is stored on your computer. See [Privacy and permissions](privacy-and
 2. Open the app and follow [First run](first-run.md)
 3. Read [Screens](screens.md) for a tour of every page
 
+On Linux, Arcane Uplink needs glibc 2.39 or newer, such as Ubuntu 24.04, Debian 13, or Fedora 40 or newer
+
 ## Pages
 
 | Page | What it covers |

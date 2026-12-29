@@ -6,7 +6,7 @@ Arcane Uplink has two parts: the desktop app and the Arcane Uplink service, a ba
 
 ## Requirements
 
-- 64-bit Linux (x86_64) with systemd
+- 64-bit Linux (x86_64) with systemd and glibc 2.39 or newer, such as Ubuntu 24.04, Debian 13, or Fedora 40 or newer. This applies to every release file, the AppImage and the service tarball included. Ubuntu 22.04 and Debian 12 are too old
 - A desktop session. The tray icon needs a host for StatusNotifierItem icons. GNOME needs the "AppIndicator and KStatusNotifierItem Support" extension, otherwise leave closing to the tray off (see [Tray icon](tray.md))
 - `ca-certificates`, so update checks and HTTPS notification channels work. Both packages depend on it
 - Download everything from the project's [releases page](https://github.com/rwobig93/Arcane-Uplink/releases)
@@ -17,7 +17,7 @@ Release files:
 |---|---|
 | `arcane-uplink_<version>_linux_amd64.deb` | Debian, Ubuntu and derivatives |
 | `arcane-uplink_<version>_linux_x86_64.rpm` | Fedora and other rpm distributions |
-| `arcane-uplink_<version>_linux_x86_64.AppImage` | Any distribution, app only |
+| `arcane-uplink_<version>_linux_x86_64.AppImage` | Other distributions, app only |
 | `arcane-uplink-agent-<version>-linux-x86_64.tar.gz` | The service for AppImage users |
 | `RPM-GPG-KEY-arcane-uplink.asc` | Public key for checking the rpm |
 

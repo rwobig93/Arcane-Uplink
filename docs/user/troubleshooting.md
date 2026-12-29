@@ -149,9 +149,13 @@ Causes and fixes:
 
 See [Updates](updates.md).
 
+## Linux says `libc6 (>= 2.39)` or `GLIBC_2.39 not found`
+
+The system's glibc is older than Arcane Uplink needs. Use Ubuntu 24.04, Debian 13, Fedora 40 or a newer system ([Install on Linux](install-linux.md#requirements))
+
 ## An in-app update does not install on Linux
 
-On Ubuntu 22.04 the polkit version ignores the rule that lets the service start the update helper, so the install is refused and the app says "This system does not let the service install updates". Choose **Open release page** in the sidebar, download the new package and install it yourself. AppImage and tarball installs only notify you about new versions.
+If the app says "This system does not let the service install updates", polkit refused to let the service start the update helper. Choose **Open release page** in the sidebar, download the new package and install it yourself. AppImage and tarball installs only notify you about new versions.
 
 ## CPU temperature is missing or constant on Windows
 

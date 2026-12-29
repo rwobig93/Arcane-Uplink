@@ -2,7 +2,7 @@
 
 Arcane Uplink is a desktop monitor for Windows and Linux. It shows what your computer is doing, which apps use the network and what changed on the machine, and it tells you when something needs attention. All data stays on your computer.
 
-Status: 1.0, stable. Supported platforms: Windows 11 and Linux on x86_64 (Debian and Ubuntu through the deb, Fedora and other rpm distributions through the rpm, any distribution through the AppImage plus the service tarball).
+Status: 1.0, stable. Supported platforms: Windows 11 and Linux on x86_64 with glibc 2.39 or newer, such as Ubuntu 24.04, Debian 13 and Fedora 40 or newer (Debian and Ubuntu through the deb, Fedora and other rpm distributions through the rpm, other distributions through the AppImage plus the service tarball).
 
 ![The Overview page](docs/user/images/overview.png)
 

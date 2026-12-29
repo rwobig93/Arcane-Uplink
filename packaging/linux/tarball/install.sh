@@ -16,6 +16,11 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
+# Before anything is installed: the binary does not start on an older glibc.
+if ! "$script_dir/uplink-agent" version >/dev/null; then
+    echo "install.sh: uplink-agent cannot run on this system (it needs glibc 2.39 or newer); nothing was installed" >&2
+    exit 1
+fi
 prefix="${PREFIX:-/usr/local}"
 
 install -Dm755 "$script_dir/uplink-agent" "$prefix/bin/uplink-agent"

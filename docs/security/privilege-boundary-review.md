@@ -869,8 +869,8 @@ setup".
   `MemoryDenyWriteExecute` and `SystemCallFilter`, because a package transaction runs arbitrary
   maintainer scripts and SELinux transitions; the reasoning is in
   `dist/linux/arcane-uplink-update.service`. The agent unit's hardening is unchanged.
-- Ubuntu 22.04 (polkit 0.105) ignores `.rules` files: `StartUnit` is refused and the install
-  fails closed with a message naming the rules file. No `.pkla` grants this start because a
+- polkit 0.105 (older than any supported system) ignores `.rules` files: `StartUnit` is refused
+  and the install fails closed with a message naming the rules file. No `.pkla` grants this start because a
   `.pkla` cannot scope by unit or verb. (The `.pkla` added on 2026-12-13 covers only
   `dev.arcaneuplink.configure-egress`; the former `org.freedesktop.policykit.check` rule was removed
   then, because polkit has no such action and never consulted it.)
