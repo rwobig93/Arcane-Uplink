@@ -1,7 +1,8 @@
 # Linux packaging
 
-Produces the deb, rpm and AppImage packages of the desktop UI and agent plus
-a standalone `arcane-uplink-agent` tarball for AppImage users.
+Produces the deb, rpm and AppImage packages of the desktop UI and agent, a
+Flatpak bundle of the UI, and a standalone `arcane-uplink-agent` tarball for
+AppImage and Flatpak users.
 
 ## Build
 
@@ -14,9 +15,9 @@ packaging/linux/build-packages.sh
 ```
 
 It builds `uplink-ui` and `uplink-agent` in release mode and writes
-`target/release/bundle/{deb,rpm,appimage}/`. Prerequisites: the pinned Rust
-toolchain, `cargo-packager` 0.11.8, `cargo-generate-rpm` 0.21.1 and
-`dpkg-deb`. The AppImage step downloads linuxdeploy, its AppImage plugin and
+`target/release/bundle/{deb,rpm,appimage,flatpak}/`. Prerequisites: the pinned
+Rust toolchain, `cargo-packager` 0.11.8, `cargo-generate-rpm` 0.21.1,
+`dpkg-deb`, `appstreamcli` and `flatpak`. The AppImage step downloads linuxdeploy, its AppImage plugin and
 AppRun from GitHub on first use (cargo-packager pins no version or checksum
 for them; the plugin comes from a `continuous` release).
 
@@ -25,6 +26,7 @@ for them; the plugin comes from a `continuous` release).
 | deb | cargo-packager | `[package.metadata.packager]` + `.deb` |
 | AppImage | cargo-packager | `[package.metadata.packager]` + `.appimage` |
 | rpm | cargo-generate-rpm | `[package.metadata.generate-rpm]` |
+| Flatpak | `flatpak/build-bundle.sh` | the script itself |
 
 Why the script and not a bare `cargo packager`:
 
@@ -69,9 +71,24 @@ recommended route, since apt resolves the dependencies and reads the package
 metadata. A software center may still show a filename-derived placeholder
 name for a deb that is not installed yet.
 
+## Flatpak
+
+`flatpak/build-bundle.sh` turns the built `uplink-ui` into
+`dev.arcaneuplink.app` on `org.freedesktop.Platform` 26.08, branch `stable`,
+and writes a single-file bundle. It needs no `flatpak-builder`, runtime, SDK
+or privileged container. The bundle holds the app only; it talks to the agent
+installed on the host through `/run/arcane-uplink`, and there is no hosted
+repository, so users install each new release's bundle themselves. The desktop
+entry, icons and metainfo are the ones in `app/`, renamed to the app id.
+
+The permissions are listed in the script. Desktop portals (file dialogs,
+links, autostart, settings) need none. Add one only for a feature that fails
+without it; network, home and `org.gnome.Shell` access are deliberately absent.
+
 ## Layout
 
-- `build-packages.sh` - builds all three packages (see above).
+- `build-packages.sh` - builds all four packages (see above).
+- `flatpak/` - `build-bundle.sh` (see "Flatpak").
 - `app/` - desktop entry and hicolor icon set for the UI.
 - `agent/` - files bundled *inside* the deb/rpm packages alongside the UI:
   - `debian/{postinst,prerm,postrm,copyright}` - Debian maintainer scripts

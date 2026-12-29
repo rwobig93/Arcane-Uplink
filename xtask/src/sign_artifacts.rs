@@ -38,7 +38,7 @@ pub struct ArtifactDiscovery;
 impl ArtifactDiscovery {
     /// Whether a bare file name matches one of the release asset patterns:
     /// `*-setup.exe`,
-    /// `*.deb`, `*.rpm`, `*.AppImage`. Case-sensitive suffix match - these are
+    /// `*.deb`, `*.rpm`, `*.AppImage`, `*.flatpak`. Case-sensitive suffix match - these are
     /// the exact extensions/suffixes the release job produces, not a
     /// case-insensitive glob.
     pub fn is_installer_name(name: &str) -> bool {
@@ -46,6 +46,7 @@ impl ArtifactDiscovery {
             || name.ends_with(".deb")
             || name.ends_with(".rpm")
             || name.ends_with(".AppImage")
+            || name.ends_with(".flatpak")
     }
 
     /// The standalone agent tarball
@@ -172,7 +173,7 @@ pub fn run(_repo_root: &Path, args: &[String]) -> Result<i32> {
     let artifacts = ArtifactDiscovery::find_artifacts(&dir)?;
     if artifacts.is_empty() {
         bail!(
-            "sign-artifacts: no release artifacts (*-setup.exe, *.deb, *.rpm, *.AppImage, \
+            "sign-artifacts: no release artifacts (*-setup.exe, *.deb, *.rpm, *.AppImage, *.flatpak, \
              arcane-uplink-agent-*-linux-x86_64.tar.gz, *.sbom.tar.gz) found in '{}'",
             dir.display()
         );
@@ -220,6 +221,7 @@ mod tests {
             "arcane-uplink_1.2.3_linux_amd64.deb",
             "arcane-uplink_1.2.3_linux_x86_64.rpm",
             "arcane-uplink_1.2.3_linux_x86_64.AppImage",
+            "arcane-uplink_1.2.3_linux_x86_64.flatpak",
         ] {
             assert!(
                 ArtifactDiscovery::is_installer_name(name),

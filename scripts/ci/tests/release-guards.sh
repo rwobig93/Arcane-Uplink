@@ -43,6 +43,9 @@ demo="$work/demo.bin"
 { head -c 1024 /dev/urandom; printf 'arcane-uplink-demo-data.marker'; head -c 1024 /dev/urandom; } >"$demo"
 check "guard fails a binary with the demo data marker" 1 "$(run bash "$guard" "$demo")"
 
+sed 's/\r*$/\r/' "$here/scripts/ci/release-markers.txt" >"$work/markers-crlf.txt"
+check "guard finds markers from a list with Windows line endings" 1 "$(RELEASE_MARKERS="$work/markers-crlf.txt" run bash "$guard" "$demo")"
+
 for name in dev.arcaneuplink.app-dev '\\.\pipe\arcane-uplink-dev' /run/arcane-uplink-dev/agent.sock \
 	ArcaneUplinkAgent-Dev ArcaneUplink-Dev /var/lib/arcane-uplink-dev arcane-uplink-alerts-dev; do
 	{ head -c 1024 /dev/urandom; printf '%s' "$name"; head -c 1024 /dev/urandom; } >"$work/dev.bin"
@@ -63,5 +66,16 @@ check "sizes fail an oversized file" 1 "$(ARTIFACT_CEILINGS="$work/ceilings.txt"
 head -c 1000 /dev/zero >"$work/dist/a.deb"
 head -c 10 /dev/zero >"$work/dist/unknown.bin"
 check "sizes fail a file without a ceiling" 1 "$(ARTIFACT_CEILINGS="$work/ceilings.txt" run bash "$sizes" "$work/dist")"
+
+# The committed ceilings, on the Flatpak bundle.
+mkdir "$work/release"
+bundle="$work/release/arcane-uplink_1.2.3_linux_x86_64.flatpak"
+# A Windows checkout may give the file CRLF line ends, which CI never has.
+tr -d '\r' <"$here/scripts/ci/artifact-size-ceilings.txt" >"$work/release-ceilings.txt"
+limit="$(awk '$1 == "*.flatpak" { print $2 }' "$work/release-ceilings.txt")"
+head -c "${limit:-0}" /dev/zero >"$bundle"
+check "sizes pass a Flatpak bundle at its ceiling" 0 "$(ARTIFACT_CEILINGS="$work/release-ceilings.txt" run bash "$sizes" "$work/release")"
+head -c 1 /dev/zero >>"$bundle"
+check "sizes fail a Flatpak bundle over its ceiling" 1 "$(ARTIFACT_CEILINGS="$work/release-ceilings.txt" run bash "$sizes" "$work/release")"
 
 [[ $failures -eq 0 ]] || exit 1

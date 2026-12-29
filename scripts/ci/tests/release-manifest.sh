@@ -59,7 +59,8 @@ done < <(
 		"arcane-uplink_${v}_windows_x86_64-setup.exe" \
 		"arcane-uplink_${v}_linux_amd64.deb" \
 		"arcane-uplink_${v}_linux_x86_64.rpm" \
-		"arcane-uplink_${v}_linux_x86_64.AppImage"
+		"arcane-uplink_${v}_linux_x86_64.AppImage" \
+		"arcane-uplink_${v}_linux_x86_64.flatpak"
 )
 
 run() { # extra env assignments as args; prints the exit code
@@ -68,6 +69,14 @@ run() { # extra env assignments as args; prints the exit code
 		CI_PROJECT_URL="$gitlab" "$@" bash "$here/scripts/ci/release-manifest.sh" "$work/dist" >/dev/null 2>&1 || rc=$?
 	echo "$rc"
 }
+
+# The manifests list only ci_release_installers, so the Flatpak bundle must be
+# signed without being one of them.
+listed() { # ci_release_* function: how often it names the Flatpak bundle
+	bash -c '. "$1/scripts/ci/lib.sh"; "$2" "$3"' _ "$here" "$1" "$version" | grep -c '\.flatpak$' || true
+}
+check "the Flatpak bundle is signed" 1 "$(listed ci_release_signed)"
+check "the Flatpak bundle is not an updater installer" 0 "$(listed ci_release_installers)"
 
 check "manifest script succeeds" 0 "$(run)"
 check "gitlab manifest uses gitlab downloads" 1 "$(grep -c "\"url\": \"$gitlab/-/releases/v$version/downloads/f.deb\"" "$work/dist/latest.json")"

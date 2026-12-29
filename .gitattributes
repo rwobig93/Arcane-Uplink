@@ -66,5 +66,8 @@ THIRD_PARTY_NOTICES text eol=lf
 Dockerfile text eol=lf
 packaging/linux/agent/debian/copyright text eol=lf
 
+# Read line by line by the CI scripts, which also run in Linux containers.
+scripts/ci/*.txt text eol=lf
+
 # Linux procfs route fixtures are parsed byte-for-byte; keep LF on Windows checkouts.
 crates/uplink-collectors/tests/fixtures/resources/proc_net_* text eol=lf

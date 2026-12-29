@@ -25,7 +25,7 @@ cargo xtask build --release
 Packages the release installers:
 
 - Windows: `scripts/ci/Build-Windows.ps1` writes the NSIS installer to `target/release/dist`. Needs `cargo-packager` 0.11.8 (`cargo install cargo-packager --version 0.11.8 --locked`). See [`packaging/windows/README.md`](../../packaging/windows/README.md).
-- Linux: `packaging/linux/build-packages.sh` writes the deb, rpm and AppImage to `target/release/bundle`. Needs `cargo-packager` 0.11.8 and `cargo-generate-rpm` 0.21.1. See [`packaging/linux/README.md`](../../packaging/linux/README.md).
+- Linux: `packaging/linux/build-packages.sh` writes the deb, rpm, AppImage and Flatpak bundle to `target/release/bundle`. Needs `cargo-packager` 0.11.8, `cargo-generate-rpm` 0.21.1 and `flatpak`. See [`packaging/linux/README.md`](../../packaging/linux/README.md).
 
 Release builds always enable the agent's `https-checks` feature (HTTP and TLS service checks). See [Building with/without `https-checks`](../../CONTRIBUTING.md#building-withwithout-https-checks) for what it needs.
 
@@ -34,7 +34,7 @@ Release builds always enable the agent's `https-checks` feature (HTTP and TLS se
 The CI build scripts (`scripts/ci/build-linux.sh`, `scripts/ci/Build-Windows.ps1`) run three checks:
 
 - Release guard: the built `uplink-ui` and `uplink-agent` must not contain any string from `scripts/ci/release-markers.txt` (test-only environment variables). `scripts/ci/check-release-binaries.sh <path>...` runs the same check by hand, and `release:publish` scans `dist/` again before uploading.
-- Size ceilings: every file in `dist/` must stay under its ceiling in `scripts/ci/artifact-size-ceilings.txt`, and `dist/` under `@total`. The GitLab per-job artifact limit on the CI instance is 100 MB, and the Linux set is about 74 MB. `scripts/ci/check-artifact-sizes.sh <dist-dir>` runs it by hand.
+- Size ceilings: every file in `dist/` must stay under its ceiling in `scripts/ci/artifact-size-ceilings.txt`, and `dist/` under `@total`. The ceilings stop unwanted growth; the GitLab per-job artifact limit on the CI instance (2 GB) is far above them. `scripts/ci/check-artifact-sizes.sh <dist-dir>` runs it by hand.
 - Locked dependencies: every release build uses `--locked`.
 
 Builds set `SOURCE_DATE_EPOCH` to the commit time and remap the checkout path (`--remap-path-prefix`), so two builds of one commit on the same toolchain image should produce identical Linux binaries. To compare, build twice with `cargo xtask docker-cargo-ui build --release --locked` (same `RUSTFLAGS` and `SOURCE_DATE_EPOCH` both times) and compare `sha256sum` of `uplink-ui` and `uplink-agent`.

@@ -52,6 +52,13 @@ rpm_install_block() {
 	printf '`gpg --show-keys` must print the fingerprint above and `rpm -K` must report `digests signatures OK`; stop if either differs. The key is imported once and covers later releases signed with it\n\n'
 }
 
+flatpak_install_block() {
+	local bundle
+	bundle="$(ci_release_flatpak "$version")"
+	printf '### Flatpak\n\n```sh\nflatpak install ./%s\n```\n\n' "$bundle"
+	printf 'The Flatpak runs the desktop app only and needs the agent service of this release or newer, from the deb, rpm or agent tarball. Flatpak downloads its runtime from Flathub. It does not update itself: install the bundle of each new release the same way\n\n'
+}
+
 install_block() {
 	local installer="arcane-uplink_${version}_windows_x86_64-setup.exe"
 	local deb="arcane-uplink_${version}_linux_amd64.deb"
@@ -64,6 +71,7 @@ install_block() {
 	rpm_install_block
 	printf '### AppImage\n\n```sh\nchmod +x %s\n./%s\n```\n\n' "$appimage" "$appimage"
 	printf 'The AppImage runs the desktop app only; without an installed agent service it starts in degraded mode\n\n'
+	flatpak_install_block
 }
 
 verify_block() {
@@ -72,7 +80,7 @@ verify_block() {
 	[[ -n "$public_key" ]] || ci_die "could not read the minisign public key from packaging/updater/updater.pub"
 
 	printf '## Verify\n\n'
-	printf 'Every installer, the agent tarball and the SBOM archives have a `.sha256` checksum and a minisign `.sig`. With `<file>` standing for the file you downloaded:\n\n'
+	printf 'Every installer, the Flatpak bundle, the agent tarball and the SBOM archives have a `.sha256` checksum and a minisign `.sig`. With `<file>` standing for the file you downloaded:\n\n'
 	printf '```sh\nsha256sum -c <file>.sha256\nbase64 -d <file>.sig > <file>.minisig\nminisign -Vm <file> -x <file>.minisig -P %s\n```\n\n' "$public_key"
 	printf 'The public key is also committed as `packaging/updater/updater.pub`\n\n'
 	printf 'Other files attached to this release:\n\n'

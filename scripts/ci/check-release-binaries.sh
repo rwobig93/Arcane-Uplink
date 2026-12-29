@@ -19,7 +19,8 @@ ci_require_file "$markers_file"
 
 patterns="$(mktemp)"
 trap 'rm -f "$patterns"' EXIT
-grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$markers_file" >"$patterns" || true
+# A CR from a Windows checkout would be part of every marker and match nothing.
+tr -d '\r' <"$markers_file" | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' >"$patterns" || true
 [[ -s "$patterns" ]] || ci_die "no markers in $markers_file"
 
 files=()

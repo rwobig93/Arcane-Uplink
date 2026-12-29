@@ -1,14 +1,14 @@
 # Per-file size ceilings in bytes (scripts/ci/check-artifact-sizes.sh and
 # Build-Windows.ps1). `<glob> <max-bytes>`; the first matching glob wins, a
 # file with no match fails. `@total` caps the whole directory.
-# The GitLab per-job artifact limit on this instance is 100 MB (zip), which
-# the Linux dist (about 74 MB zipped) approaches most closely: keep @total
-# below it with margin. Re-derive the ceilings (about 125 percent of the
-# measured size) when a release candidate is measured.
+# The GitLab per-job artifact limit on this instance is 2 GB, far above these:
+# the ceilings only stop unwanted growth. Re-derive them (about 125 percent of
+# the measured size) when a release candidate is measured.
 *.deb 30000000
 *.rpm 30000000
 *.AppImage 45000000
+*.flatpak 16600000
 *.tar.gz 30000000
 *-setup.exe 27200000
 *.sha256 1024
-@total 88000000
+@total 104600000

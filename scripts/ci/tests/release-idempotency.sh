@@ -166,9 +166,21 @@ for sbom in $(ci_release_sboms "$version"); do
 	grep -qx "$sbom.sig" "$FAKE_CURL_LOG" || { echo "FAIL publish: $sbom.sig not uploaded"; failures=$((failures + 1)); }
 done
 
+flatpak="$(ci_release_flatpak "$version")"
+grep -q "\"name\":\"$flatpak\".*\"link_type\":\"package\"" "$work/out/assets-links.json" ||
+	{ echo "FAIL publish: $flatpak not linked as a package"; failures=$((failures + 1)); }
+
 run_publish
 check "publish: no tag, every file uploaded skips" 0 "$rc"
 uploads 0
+
+for missing in "$flatpak" "$flatpak.sig"; do
+	mv "$work/dist/$missing" "$work/held"
+	run_publish
+	check "publish: without $missing fails" 1 "$rc"
+	uploads 0
+	mv "$work/held" "$work/dist/$missing"
+done
 
 run_publish FAKE_TAG_COMMIT=abc
 check "publish: tag at this commit, every file uploaded skips" 0 "$rc"
