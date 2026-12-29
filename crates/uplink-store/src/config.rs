@@ -117,10 +117,13 @@ impl StoreConfig {
                 .mode(OWNER_ONLY)
                 .create(parent)?;
         }
-        let mut permissions = std::fs::metadata(parent)?.permissions();
+        // One descriptor for the check and the change, so both see the same
+        // directory. A link is followed: the data directory may be relocated.
+        let dir = std::fs::File::open(parent)?;
+        let mut permissions = dir.metadata()?.permissions();
         if permissions.mode() & 0o777 != OWNER_ONLY {
             permissions.set_mode(OWNER_ONLY);
-            std::fs::set_permissions(parent, permissions)?;
+            dir.set_permissions(permissions)?;
         }
         Ok(())
     }

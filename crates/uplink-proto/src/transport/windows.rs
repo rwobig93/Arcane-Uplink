@@ -3,6 +3,7 @@
 //! owner check against pipe squatting.
 
 use std::ffi::{c_void, OsStr, OsString};
+use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, RawHandle};
@@ -20,8 +21,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    GetNamedSecurityInfoW, GetSecurityInfo, SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
-    SE_KERNEL_OBJECT,
+    GetNamedSecurityInfoW, GetSecurityInfo, SetNamedSecurityInfoW, SetSecurityInfo,
+    SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
 };
 use windows::Win32::Security::{
     CheckTokenMembership, CreateWellKnownSid, GetAce, GetSecurityDescriptorControl,
@@ -431,6 +432,41 @@ pub fn set_protected_dacl(path: &Path, descriptor: &SecurityDescriptor) -> io::R
     let status = unsafe {
         SetNamedSecurityInfoW(
             PCWSTR(wide.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(dacl as *const ACL),
+            None,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status.0 as i32));
+    }
+    Ok(())
+}
+
+/// Owner SID of an open file or directory. The handle needs `READ_CONTROL`.
+pub fn open_file_owner(file: &File) -> io::Result<String> {
+    query_handle_security(HANDLE(file.as_raw_handle()), OWNER_SECURITY_INFORMATION)?
+        .0
+        .ok_or_else(|| io::Error::other("the file has no owner"))
+}
+
+/// [`set_protected_dacl`] on an open file or directory, so that the change
+/// cannot land on something else that took over its path. Existing children
+/// inherit the new entries as they do there. The handle needs `WRITE_DAC` and
+/// `READ_CONTROL`.
+pub fn set_open_file_protected_dacl(
+    file: &File,
+    descriptor: &SecurityDescriptor,
+) -> io::Result<()> {
+    let dacl = descriptor.raw_dacl()?;
+    // SAFETY: the handle is open for as long as `file` is borrowed and `dacl`
+    // lives as long as `descriptor`.
+    let status = unsafe {
+        SetSecurityInfo(
+            HANDLE(file.as_raw_handle()),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             None,

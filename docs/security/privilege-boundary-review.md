@@ -979,7 +979,9 @@ Each item below was reviewed and holds as designed.
 - **Secure directory handling (Windows).** Reparse points are never followed, untrusted owners are
   renamed aside, the DACL is protected from inheritance, and creation failures are surfaced rather
   than trusted - so the service refuses to start rather than writing into an attacker-prepared
-  directory (`crates/uplink-agent/src/secure_dir.rs:67`). This closes the classic
+  directory (`crates/uplink-agent/src/secure_dir.rs`). An existing directory is checked and
+  re-secured through one handle that does not follow links and blocks renames of the directory
+  meanwhile (`secure_in_place`). This closes the classic
   symlink/junction TOCTOU on the logs and custom data directories; no other agent-side path is
   derived from client input (there is no export/report path surface yet).
 - **systemd hardening.** Ambient capability set limited to `CAP_BPF CAP_PERFMON CAP_NET_RAW
