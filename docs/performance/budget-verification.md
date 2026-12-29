@@ -110,7 +110,7 @@ Findings:
 - `bench_writer` reproduces the high number rather than the recorded 5.43%: 29.0% process CPU per tick (the earlier loaded run showed 31%). It was run with `--test-threads=1`. It is not a build-load artifact: CPU is 91% kernel time and the run wrote 101 GB for a 179 MB database, which points at the VM's storage path under per-tick commits. The 5.43% figure came from the Ryzen physical machine, so the two are not comparable, and this machine was loaded (43-61% machine-wide), so a quiet-disk rerun on physical hardware is still needed before calling it a store regression. The 5 s window cadence roughly halves CPU (14.2%) and bytes written, as designed, and still fails the 2% budget here
 - `bench_writer --ignored` without `--test-threads=1` runs both tests concurrently in one process, so each test's process CPU and bytes lines include the other's work; use `--test-threads=1` for a valid reading
 - Harness gaps closed for this run: `Measure-WidgetPerf.ps1 -Kind` accepts `network-map` (360 x 180), and `-Page` of `Measure-FramePacing.ps1` and `-Route` of `Measure-UiPerf.ps1` accept `network/map`
-- Not run: frame pacing detached pass (stopping the service needs elevation), the 24-4 manual edge and fade check on opaque and glass themes, and the elevated runs in `temp/human-review/perf-human-runs.md`
+- Not run: frame pacing detached pass (stopping the service needs elevation), the 24-4 manual edge and fade check on opaque and glass themes, and the elevated runs
 
 ## Widget reflow and effects verification (2026-12-17)
 

@@ -208,7 +208,7 @@ Format: `path - what lives here / when to look here`.
 - `temp/finished/` - completed plan items land here; gitignored and intentionally untracked. Contents are disposable and periodically purged - losing them is expected, not a defect.
 - `temp/todo/` - active plan items, each paired with an overview; empty when no plan is in flight
 - `temp/human-review/upstream-watch.md` - work blocked on an upstream change (what we need, project/link, action when it lands); human audience.
-- `temp/backlog.md` - deferred and extensive follow-ups, one line each with the why; `temp/human-review/kubuntu-evidence.md` - open Kubuntu manual checks and evidence requests
+- `temp/backlog.md` - deferred and extensive follow-ups, one line each with the why
 - `xtask/` - `cargo xtask` entry for build/test/lint/dev/license/notices/checksums/agent/agent-install/docker-cargo/docker-cargo-ui/smoke/test-network-linux/test-installs-linux/test-reachability-netns/build-ebpf/version/changelog/sign-artifacts/verify-signature/updater-manifest; `build --release` packages via `scripts/ci/Build-Windows.ps1` or `packaging/linux/build-packages.sh`.
 - `xtask/src/verify.rs` - `cargo xtask verify` full check sweep.
 - `cliff.toml` + `xtask/src/changelog.rs` - git-cliff (2.14.2, pinned in `docker/ui-build/Dockerfile`) config and runner: `cargo xtask changelog` renders the uncommitted `CHANGELOG.md`, `cargo xtask version notes [--summary]` one release's notes for the release page (`##` sections, `scripts/ci/release-notes.sh` adds Install and Verify) and the plain-text summary for `latest.json`, which `scripts/ci/version-check.sh` keeps free of Markdown.
