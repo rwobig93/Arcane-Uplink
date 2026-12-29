@@ -95,13 +95,15 @@ impl Tile {
         self.content.loading
     }
 
-    /// Takes the next reading; the visual eases to it. Unknown readings leave the visual where
-    /// it is (a sparkline records a gap) rather than drawing a zero.
+    /// Takes the next reading; the visual eases to it. An unknown reading empties a bar and
+    /// records a gap in a sparkline.
     pub fn apply(&mut self, view: TileView, clock: &MotionClock) {
         let tone = chart_tone(view.tone);
         match (&mut self.visual, view.reading) {
             (Visual::Gauge(gauge), Some(reading)) => gauge.set(reading as f32, tone, clock),
-            (Visual::Bar(bar), Some(reading)) => bar.set(reading as f32 / 100.0, tone, clock),
+            (Visual::Bar(bar), reading) => {
+                bar.set(reading.unwrap_or(0.0) as f32 / 100.0, tone, clock);
+            }
             (Visual::Spark(spark), reading) => spark.push(reading.map(|r| r as f32), clock),
             _ => {}
         }
@@ -259,5 +261,17 @@ mod tests {
                 let _: Element<'_, Route> = tile.view(p, &clock, zen);
             }
         }
+    }
+
+    #[test]
+    fn a_bar_is_empty_once_its_reading_is_unknown() {
+        let clock = MotionClock::new(std::time::Instant::now(), true);
+        let mut tile = Tile::new("Disk space", Route::Resources, Visual::bar());
+        let mut view = tile.content.clone();
+        view.reading = Some(40.0);
+        tile.apply(view.clone(), &clock);
+        view.reading = None;
+        tile.apply(view, &clock);
+        assert!(matches!(&tile.visual, Visual::Bar(bar) if bar.target() == 0.0));
     }
 }

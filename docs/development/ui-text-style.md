@@ -47,7 +47,7 @@ Use the shape `<What happened>. <What to do next>.` Two short sentences, with no
 
 - Action failed: "Could not save the channel. Check the server address and try again."
 - Validation: "<Field> must be <rule>." Name the field so the message still makes sense in a summary.
-- Connection: "Could not reach the Arcane Uplink service. Start it and try again."
+- Connection: "Could not reach the Arcane Uplink service. The main window says how to fix this."
 
 Log the technical detail; show the user the plain version. Good existing examples are `crates/uplink-app/src/features/reachability/client.rs` and `crates/uplink-app/src/features/network/lib/geolocation.rs`.
 

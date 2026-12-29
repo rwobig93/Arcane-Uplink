@@ -19,8 +19,9 @@ use uplink_proto::client::{
 };
 use uplink_proto::transport::{Endpoint, PlatformTransport, ServerTrust, TransportOptions};
 
-use super::outage::OutageTracker;
+use super::outage::{OutageTracker, ProblemLog};
 use crate::events::{HostEvent, HostEvents};
+use crate::hostlog::HostLog;
 
 const AGENT_STATUS_INTERVAL_MS: u32 = 2_000;
 
@@ -154,9 +155,13 @@ impl IpcClient {
         let mut agent_status_task: Option<JoinHandle<()>> = None;
         let mut update_exit_task: Option<JoinHandle<()>> = None;
         let mut outages = OutageTracker::default();
+        let mut problems = ProblemLog::default();
         loop {
             let current = status.borrow_and_update().clone();
             events.emit(HostEvent::Connection(current.clone()));
+            if let Some(problem) = problems.observe(&current) {
+                HostLog::record(format_args!("service: not connected ({problem})"));
+            }
             if let Some(report) = outages.observe(&current, Self::now_ms()) {
                 if let Ok(connection) = self.connection() {
                     tokio::spawn(Self::report_connection_loss(connection, report));

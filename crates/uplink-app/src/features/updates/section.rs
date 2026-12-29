@@ -445,7 +445,7 @@ mod tests {
         let text = unavailable_text(crate::copy::NOT_CONNECTED);
         assert_eq!(
             text,
-            "Update settings are unavailable. Not connected to the Arcane Uplink service. Start it and try again."
+            "Update settings are unavailable. Not connected to the Arcane Uplink service. The main window says how to fix this."
         );
         assert!(!text.contains('('));
     }

@@ -7,8 +7,9 @@
 use uplink_proto::events::{Criticality, EventKind, ExclusionSubject, HardwareClass};
 use uplink_proto::reachability::ReachabilityEventKind;
 
-/// Shown for a connection-dependent screen when the service is unreachable.
-pub const SERVICE_NEEDED_ACTION: &str = "Start the service and reopen this page.";
+/// Shown for a connection-dependent screen when the service is unreachable. The banner names the
+/// cause, so this does not guess one.
+pub const SERVICE_NEEDED_ACTION: &str = "The main window says how to fix this.";
 
 /// Button label for taking the current position from the operating system.
 pub const USE_CURRENT_LOCATION: &str = "Use my current location";
@@ -18,7 +19,7 @@ pub const GRAPHICS_MODE: &str = "Graphics mode";
 
 /// Message when the app has no connection to the service.
 pub const NOT_CONNECTED: &str =
-    "Not connected to the Arcane Uplink service. Start it and try again.";
+    "Not connected to the Arcane Uplink service. The main window says how to fix this.";
 
 /// Message when the service refuses a change for lack of permission. On
 /// Windows the refused changes need an elevated app; on Linux they need
@@ -461,6 +462,18 @@ mod tests {
             labels,
             ["Window", "Always on top", "On desktop", "Docked at top"]
         );
+    }
+
+    #[test]
+    fn connection_messages_fit_every_cause() {
+        for message in [
+            NOT_CONNECTED,
+            SERVICE_NEEDED_ACTION,
+            crate::entity::messages::NOT_CONNECTED,
+        ] {
+            assert!(!message.contains("Start"), "{message}");
+            assert!(!message.contains("not running"), "{message}");
+        }
     }
 
     #[test]

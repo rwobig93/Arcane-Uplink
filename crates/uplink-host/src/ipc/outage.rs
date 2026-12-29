@@ -14,6 +14,36 @@ struct Outage {
     access_denied: bool,
 }
 
+/// Picks the connection problems worth a log line: each one once, however often it is retried.
+#[derive(Debug, Default)]
+pub struct ProblemLog {
+    last: Option<String>,
+}
+
+impl ProblemLog {
+    pub fn observe(&mut self, status: &ConnectionStatus) -> Option<String> {
+        let problem = match status {
+            ConnectionStatus::Connected { .. } => {
+                self.last = None;
+                return None;
+            }
+            ConnectionStatus::Connecting { .. } => return None,
+            ConnectionStatus::Disconnected {
+                access_denied: true,
+                ..
+            } => "no access to the service",
+            ConnectionStatus::Disconnected { last_error, .. } => {
+                last_error.as_deref().unwrap_or("not connected")
+            }
+        };
+        if self.last.as_deref() == Some(problem) {
+            return None;
+        }
+        self.last = Some(problem.to_owned());
+        self.last.clone()
+    }
+}
+
 /// Turns connection status transitions into at most one report per outage.
 #[derive(Debug, Default)]
 pub struct OutageTracker {
@@ -149,6 +179,22 @@ mod tests {
         assert_eq!(report.restored_at_ms, 40_000);
         assert_eq!(report.reason, ConnectionLossReason::Timeout);
         assert!(tracker.observe(&connected(), 50_000).is_none());
+    }
+
+    #[test]
+    fn each_connection_problem_is_logged_once() {
+        let mut log = ProblemLog::default();
+        let refused = disconnected(Some("refused"), false);
+        let connecting = ConnectionStatus::Connecting { attempt: 2 };
+        assert_eq!(log.observe(&refused).as_deref(), Some("refused"));
+        assert_eq!(log.observe(&connecting), None);
+        assert_eq!(log.observe(&refused), None);
+        assert_eq!(
+            log.observe(&disconnected(Some("denied"), true)).as_deref(),
+            Some("no access to the service")
+        );
+        assert_eq!(log.observe(&connected()), None);
+        assert_eq!(log.observe(&refused).as_deref(), Some("refused"));
     }
 
     #[test]

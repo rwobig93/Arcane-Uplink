@@ -9,7 +9,7 @@ use crate::client::Failure;
 use crate::platform::elevated_request::ElevatedActionError;
 
 pub const UPDATE_SERVICE: &str = "Update the Arcane Uplink service to use this.";
-pub const NOT_CONNECTED: &str = "The Arcane Uplink service is not running. Start it and try again.";
+pub const NOT_CONNECTED: &str = crate::copy::NOT_CONNECTED;
 pub const CONNECTION_LOST: &str =
     "The service connection was lost. The action may still finish; check again.";
 pub const NOT_CONFIRMED: &str =
