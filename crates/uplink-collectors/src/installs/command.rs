@@ -179,22 +179,34 @@ mod tests {
     #[tokio::test]
     async fn a_timeout_ends_the_commands_children_too() {
         let pid_file = std::env::temp_dir().join(format!("uplink-bounded-{}", std::process::id()));
-        let mut command = Command::new("sh");
-        command
-            .args(["-c", "sleep 20 & echo $! > \"$0\"; wait"])
-            .arg(&pid_file);
-        let result = BoundedCommand::new(command, Duration::from_millis(500))
-            .output()
-            .await;
-        assert!(
-            matches!(result, Err(SourceError::TimedOut(_))),
-            "{result:?}"
-        );
-        let pid = std::fs::read_to_string(&pid_file).unwrap();
-        std::fs::remove_file(&pid_file).ok();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let state = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()));
-        assert!(state.map_or(true, |stat| stat.contains(") Z ")));
+        let mut pid = None;
+        // On a busy computer the shell can be ended before it wrote the file.
+        for limit in [500, 4_000, 15_000] {
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", "sleep 60 & echo $! > \"$0\"; wait"])
+                .arg(&pid_file);
+            let result = BoundedCommand::new(command, Duration::from_millis(limit))
+                .output()
+                .await;
+            assert!(
+                matches!(result, Err(SourceError::TimedOut(_))),
+                "{result:?}"
+            );
+            let written = std::fs::read_to_string(&pid_file).unwrap_or_default();
+            std::fs::remove_file(&pid_file).ok();
+            pid = written.trim().parse::<u32>().ok();
+            if pid.is_some() {
+                break;
+            }
+        }
+        let stat = format!("/proc/{}/stat", pid.expect("the shell started its child"));
+        let ended = || std::fs::read_to_string(&stat).map_or(true, |stat| stat.contains(") Z "));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ended() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(ended(), "the child outlived the timeout");
     }
 
     #[tokio::test]
