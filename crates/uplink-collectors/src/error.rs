@@ -20,6 +20,9 @@ pub enum SourceError {
     /// Input the source could not parse (unexpected schema, corrupt log).
     #[error("parse error: {0}")]
     Parse(String),
+    /// The source did not answer within its time limit.
+    #[error("timed out: {0}")]
+    TimedOut(String),
     #[error("i/o error: {0}")]
     Io(String),
 }

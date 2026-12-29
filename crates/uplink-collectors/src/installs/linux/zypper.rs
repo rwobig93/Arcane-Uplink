@@ -21,6 +21,7 @@ use super::watch::FileWatcher;
 use crate::error::SourceError;
 use crate::installs::common::source::{ChangeStrategy, JournalBatch, PackageSource};
 use crate::installs::common::PackageIdentity;
+use crate::installs::log_text;
 
 const DEFAULT_HISTORY_PATH: &str = "/var/log/zypp/history";
 const RPM_QUERY_FORMAT: &str = "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\t%{SIZE}\n";
@@ -173,7 +174,7 @@ fn parse_line(line: &str) -> Option<InstallEvent> {
 }
 
 fn read_journal_blocking(path: &Path, cursor: Option<&str>) -> Result<JournalBatch, SourceError> {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(path) else {
         return Ok(JournalBatch::default());
     };
@@ -181,8 +182,7 @@ fn read_journal_blocking(path: &Path, cursor: Option<&str>) -> Result<JournalBat
     let offset: u64 = cursor.and_then(|c| c.parse().ok()).unwrap_or(0);
     let start = if offset > len { 0 } else { offset };
     file.seek(SeekFrom::Start(start))?;
-    let mut contents = String::new();
-    file.read_to_string(&mut contents)?;
+    let contents = log_text::read_to_end(file)?;
     // installonly packages (kernels) log the new version as an install and
     // the evicted old one as a removal.
     let events = super::pair_transactions(contents.lines().filter_map(parse_line).collect());

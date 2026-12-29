@@ -71,6 +71,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-collectors/src/resources/windows/{drive_temp,battery_temp}.rs` - SSD/NVMe drive temperatures (storage IOCTL) and laptop battery temperature (battery IOCTL); `resources/common/virt.rs` VM detection for the no-sensor explanation.
 - `crates/uplink-collectors/tests/fixtures/installs/` - install tracker fixtures (Windows reliability event XML, Linux package DB samples, `linux/journal/` journalctl JSON and `--list-boots` samples).
 - `crates/uplink-collectors/src/installs/linux/mod.rs` - Linux installs engine; per-source reconcile loop with hourly or on-signal inventory refresh for journal sources
+- `crates/uplink-collectors/src/installs/{command,log_text}.rs` - time-limited package commands with the timed-out status, and lossy log reading; used by Linux, tested on Windows too.
 - `crates/uplink-collectors/src/installs/linux/reliability/` - Linux reliability records from journalctl (coredumps, failed units, OOM, kernel faults; unexpected shutdowns from `--list-boots` + stop markers); message ids in `mod.rs`
 - `scripts/test-installs-linux.sh` - Docker distro matrix for installs Linux backends; `--journal` checks journald ids, `--list-boots` formats and the clean-halt marker per distro
 - `crates/uplink-collectors/tests/resources_service.rs` - collector health accuracy: health must not claim "not started" while writes succeed, nor "healthy" after stop.

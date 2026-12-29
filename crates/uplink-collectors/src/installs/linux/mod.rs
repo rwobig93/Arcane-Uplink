@@ -61,6 +61,7 @@ use self::zypper::ZypperSource;
 
 use super::common::{ChangeStrategy, InstallsPersistence, InventoryDiff, PackageSource};
 use crate::error::SourceError;
+use crate::installs::command::Stalls;
 use crate::service::{
     settings_key, AlertSink, BackendContext, BuildError, Pacer, PillarBackend, PillarBuildContext,
     PillarParts,
@@ -180,12 +181,20 @@ struct Shared {
 /// Detected source statuses reused for [`DETECT_CACHE_TTL`], so capability
 /// and health reads do not probe every package manager each time.
 #[derive(Default)]
-struct DetectCache(Mutex<HashMap<PackageSourceKind, (Instant, SourceStatus)>>);
+struct DetectCache {
+    detected: Mutex<HashMap<PackageSourceKind, (Instant, SourceStatus)>>,
+    /// Applied over the cached status, which only says what `detect` found.
+    stalls: Stalls,
+}
 
 impl DetectCache {
     fn status(&self, source: &dyn PackageSource) -> SourceStatus {
+        self.stalls.apply(self.detected(source))
+    }
+
+    fn detected(&self, source: &dyn PackageSource) -> SourceStatus {
         let kind = source.kind();
-        let mut cache = self.0.lock();
+        let mut cache = self.detected.lock();
         if let Some((at, status)) = cache.get(&kind) {
             if at.elapsed() < DETECT_CACHE_TTL {
                 return status.clone();
@@ -296,7 +305,14 @@ async fn reconcile_snapshot(
         }
     };
     let baseline = shared.first_snapshot(&kind, previous.is_empty());
-    let Ok(current) = source.inventory().await else {
+    let listed = source.inventory().await;
+    shared.detect_cache.stalls.record(&kind, &listed);
+    let Ok(current) = listed else {
+        // Still a first run: the next listing must not report every package
+        // as newly installed.
+        if baseline {
+            shared.forget_first_snapshot(&kind);
+        }
         return;
     };
     let events = shared.diff.diff(
@@ -355,7 +371,9 @@ async fn refresh_inventory(
     shared: &Shared,
     state: &mut SourceState,
 ) {
-    if let Ok(current) = source.inventory().await {
+    let listed = source.inventory().await;
+    shared.detect_cache.stalls.record(&source.kind(), &listed);
+    if let Ok(current) = listed {
         store_inventory(&source.kind(), shared, state, current).await;
     }
 }
@@ -623,7 +641,8 @@ impl Collector for LinuxInstallsCollector {
                 .availability
             {
                 let note = format!("{:?}: {reason}", source.kind());
-                if source.degraded_by_design() {
+                let stalled = self.shared.detect_cache.stalls.contains(&source.kind());
+                if source.degraded_by_design() && !stalled {
                     limits.push(note);
                 } else {
                     faults.push(note);

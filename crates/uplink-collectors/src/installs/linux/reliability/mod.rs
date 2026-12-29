@@ -17,6 +17,7 @@ pub use self::boots::JournalBoots;
 pub use self::journal::JournalReliability;
 
 use super::exec::{command_exists, CommandRunner, SystemCommandRunner};
+use crate::error::SourceError;
 use crate::installs::common::InstallsPersistence;
 
 const JOURNAL_NOT_READABLE: &str =
@@ -129,6 +130,8 @@ impl ReliabilityMonitor {
         let cursor = store.load_cursor(&source).await.ok().flatten();
         let batch = match self.journal.read_after(cursor.as_deref()).await {
             Ok(batch) => batch,
+            // A slow journal has not rejected the cursor.
+            Err(SourceError::TimedOut(_)) => return false,
             // A cursor the journal no longer accepts (journal deleted or
             // rebuilt) would block every later read; start over instead.
             // Stored records are unique per (provider, record id).

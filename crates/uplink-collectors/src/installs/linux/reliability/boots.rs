@@ -108,6 +108,15 @@ impl JournalBoots {
     pub async fn check(&self, evaluated: &[String], now_ms: i64) -> BootCheck {
         let boots = match self.list().await {
             Ok(boots) if !boots.is_empty() => boots,
+            Err(error @ SourceError::TimedOut(_)) => {
+                return BootCheck {
+                    status: status(SourceAvailability::Degraded {
+                        reason: error.to_string(),
+                    }),
+                    events: Vec::new(),
+                    evaluated: evaluated.to_vec(),
+                };
+            }
             _ => return self.unavailable(JOURNAL_NOT_READABLE, evaluated),
         };
         if boots.len() == 1 && !self.persistent_dir.is_dir() {
@@ -115,6 +124,7 @@ impl JournalBoots {
         }
         let mut events = Vec::new();
         let mut judged = Vec::new();
+        let mut stalled = None;
         let previous = boots
             .iter()
             .rev()
@@ -125,13 +135,24 @@ impl JournalBoots {
                 judged.push(boot.boot_id.clone());
                 continue;
             }
-            if let Ok(outcome) = self.judge(boot, now_ms).await {
-                judged.push(boot.boot_id.clone());
-                events.extend(outcome);
+            // After one timeout the remaining boots wait for the next check.
+            if stalled.is_some() {
+                continue;
+            }
+            match self.judge(boot, now_ms).await {
+                Ok(outcome) => {
+                    judged.push(boot.boot_id.clone());
+                    events.extend(outcome);
+                }
+                Err(error @ SourceError::TimedOut(_)) => stalled = Some(error.to_string()),
+                Err(_) => {}
             }
         }
         BootCheck {
-            status: status(SourceAvailability::Available),
+            status: status(match stalled {
+                Some(reason) => SourceAvailability::Degraded { reason },
+                None => SourceAvailability::Available,
+            }),
             events,
             evaluated: judged,
         }

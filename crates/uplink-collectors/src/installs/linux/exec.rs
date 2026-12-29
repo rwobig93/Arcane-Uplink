@@ -2,9 +2,17 @@
 //! -qa`, `flatpak list`, `rpm-ostree status --json`) can be unit-tested
 //! against fixed fixture output instead of a live system.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 
 use crate::error::SourceError;
+use crate::installs::command::BoundedCommand;
+
+/// Listing every package or reading a long journal takes seconds, or a few
+/// minutes on a busy machine with a slow disk and a cold cache. A shorter
+/// limit would leave such a machine never listed.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Runs an external command and returns its stdout as a `String`.
 #[async_trait]
@@ -19,12 +27,17 @@ pub struct SystemCommandRunner;
 #[async_trait]
 impl CommandRunner for SystemCommandRunner {
     async fn run(&self, program: &str, args: &[&str]) -> Result<String, SourceError> {
-        let output = tokio::process::Command::new(program)
-            .args(args)
-            .kill_on_drop(true)
+        let mut command = tokio::process::Command::new(program);
+        command.args(args);
+        let output = BoundedCommand::new(command, COMMAND_TIMEOUT)
             .output()
             .await
-            .map_err(SourceError::from)?;
+            .map_err(|err| match err {
+                SourceError::TimedOut(reason) => {
+                    SourceError::TimedOut(format!("`{program} {}`: {reason}", args.join(" ")))
+                }
+                other => other,
+            })?;
         if !output.status.success() {
             return Err(SourceError::Unavailable(format!(
                 "`{program} {}` exited with {}: {}",

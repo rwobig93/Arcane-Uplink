@@ -6,7 +6,6 @@
 //! `Requested-By:` context to events whose timestamp falls inside a history
 //! transaction's `[Start-Date, End-Date]` window.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -25,6 +24,7 @@ use super::watch::FileWatcher;
 use crate::error::SourceError;
 use crate::installs::common::source::{ChangeStrategy, JournalBatch, PackageSource};
 use crate::installs::common::PackageIdentity;
+use crate::installs::log_text;
 
 const DEFAULT_LOG_PATH: &str = "/var/log/dpkg.log";
 const DEFAULT_HISTORY_PATH: &str = "/var/log/apt/history.log";
@@ -303,12 +303,9 @@ fn discover_rotated(base: &Path) -> Vec<PathBuf> {
 fn read_maybe_gz(path: &Path) -> Result<String, SourceError> {
     if path.extension().and_then(|e| e.to_str()) == Some("gz") {
         let file = std::fs::File::open(path)?;
-        let mut decoder = flate2::read::GzDecoder::new(file);
-        let mut contents = String::new();
-        decoder.read_to_string(&mut contents)?;
-        Ok(contents)
+        Ok(log_text::read_to_end(flate2::read::GzDecoder::new(file))?)
     } else {
-        Ok(std::fs::read_to_string(path)?)
+        Ok(log_text::read_to_end(std::fs::File::open(path)?)?)
     }
 }
 
@@ -324,9 +321,7 @@ fn read_from_offset(path: &Path, offset: u64) -> Result<(String, u64), SourceErr
     let len = file.metadata()?.len();
     let start = if offset > len { 0 } else { offset };
     file.seek(SeekFrom::Start(start))?;
-    let mut contents = String::new();
-    file.read_to_string(&mut contents)?;
-    Ok((contents, len))
+    Ok((log_text::read_to_end(file)?, len))
 }
 
 fn read_journal_blocking(
@@ -346,7 +341,7 @@ fn read_journal_blocking(
     changes.extend(tail.lines().filter_map(parse_line));
 
     let mut events: Vec<InstallEvent> = changes.into_iter().map(to_event).collect();
-    if let Ok(history) = std::fs::read_to_string(history_path) {
+    if let Ok(history) = std::fs::File::open(history_path).and_then(log_text::read_to_end) {
         enrich_with_history(&mut events, &history);
     }
     // A kernel ABI bump or a t64 library transition is logged as a remove of

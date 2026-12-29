@@ -22,6 +22,7 @@ use super::watch::FileWatcher;
 use crate::error::SourceError;
 use crate::installs::common::source::{ChangeStrategy, JournalBatch, PackageSource};
 use crate::installs::common::PackageIdentity;
+use crate::installs::log_text;
 
 const DEFAULT_LOG_PATH: &str = "/var/log/pacman.log";
 const DEFAULT_LOCAL_DB_DIR: &str = "/var/lib/pacman/local";
@@ -227,7 +228,7 @@ fn read_journal_blocking(
     log_path: &Path,
     cursor: Option<&str>,
 ) -> Result<JournalBatch, SourceError> {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(log_path) else {
         return Ok(JournalBatch::default());
     };
@@ -235,8 +236,7 @@ fn read_journal_blocking(
     let offset: u64 = cursor.and_then(|c| c.parse().ok()).unwrap_or(0);
     let start = if offset > len { 0 } else { offset };
     file.seek(SeekFrom::Start(start))?;
-    let mut contents = String::new();
-    file.read_to_string(&mut contents)?;
+    let contents = log_text::read_to_end(file)?;
     let events = contents
         .lines()
         .filter_map(parse_line)
@@ -308,6 +308,25 @@ mod tests {
 
         let second = source.read_journal(Some(&cursor)).await.unwrap();
         assert!(second.events.is_empty());
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn invalid_bytes_in_the_log_do_not_block_the_journal() {
+        let dir = std::env::temp_dir().join(format!(
+            "uplink-installs-linux-pacman-bytes-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("pacman.log");
+        let mut log = b"[2024-01-15T10:00:00+0000] [ALPM-SCRIPTLET] \xff\xfe\n".to_vec();
+        log.extend(fs::read(fixture_path()).unwrap());
+        fs::write(&log_path, log).unwrap();
+
+        let source = PacmanSource::with_path(log_path);
+        let batch = source.read_journal(None).await.unwrap();
+        assert_eq!(batch.events.len(), 3);
 
         fs::remove_dir_all(&dir).ok();
     }

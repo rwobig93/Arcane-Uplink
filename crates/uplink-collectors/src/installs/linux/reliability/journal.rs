@@ -16,6 +16,7 @@ use uplink_proto::installs::{
 use super::entry::JournalEntry;
 use super::{insert, message_id, record, stable_record_id, JOURNAL_NOT_READABLE};
 use crate::error::SourceError;
+use crate::installs::command::Stalls;
 use crate::installs::linux::exec::CommandRunner;
 
 /// Entries read per poll once a cursor exists; the next poll continues
@@ -108,6 +109,8 @@ pub struct JournalReliability {
     journalctl_present: bool,
     /// Outcome and time of the last readability probe.
     probed: Mutex<Option<(Instant, bool)>>,
+    /// Set while journal reads time out.
+    stalls: Stalls,
 }
 
 impl JournalReliability {
@@ -118,6 +121,7 @@ impl JournalReliability {
             runner,
             journalctl_present,
             probed: Mutex::new(None),
+            stalls: Stalls::default(),
         }
     }
 
@@ -144,8 +148,9 @@ impl JournalReliability {
         let limit = MAX_PER_READ.to_string();
         args.extend(["-n", limit.as_str()]);
         args.extend(MATCHES);
-        let output = self.runner.run("journalctl", &args).await?;
-        Ok(Self::parse_batch(&output))
+        let output = self.runner.run("journalctl", &args).await;
+        self.stalls.record(&Self::source(), &output);
+        Ok(Self::parse_batch(&output?))
     }
 
     pub async fn status(&self) -> SourceStatus {
@@ -160,11 +165,11 @@ impl JournalReliability {
                 reason: JOURNAL_NOT_READABLE.into(),
             }
         };
-        SourceStatus {
+        self.stalls.apply(SourceStatus {
             source: Self::source(),
             availability,
             live_changes: false,
-        }
+        })
     }
 
     /// Whether the system journal is readable; the probe result is reused for
@@ -178,11 +183,12 @@ impl JournalReliability {
                 return readable;
             }
         }
-        let readable = self
-            .runner
-            .run("journalctl", &PROBE)
-            .await
-            .is_ok_and(|output| !JournalEntry::parse_all(&output).is_empty());
+        let output = self.runner.run("journalctl", &PROBE).await;
+        // A probe that answers says nothing about slower reads.
+        if output.is_err() {
+            self.stalls.record(&Self::source(), &output);
+        }
+        let readable = output.is_ok_and(|output| !JournalEntry::parse_all(&output).is_empty());
         *self.probed.lock() = Some((Instant::now(), readable));
         readable
     }
