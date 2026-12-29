@@ -51,7 +51,13 @@ fn is_placeholder(view: &LiveView) -> bool {
 
 impl LiveFeed {
     /// A fresh frame from `source`.
-    pub fn on_event(&mut self, source: RouteMode, view: LiveView, received_ms: u64) {
+    pub fn on_event(
+        &mut self,
+        source: RouteMode,
+        view: impl Into<Arc<LiveView>>,
+        received_ms: u64,
+    ) {
+        let view = view.into();
         self.degraded = None;
         self.error = None;
 
@@ -93,7 +99,7 @@ impl LiveFeed {
         self.held = true;
     }
 
-    fn settle(&mut self, source: RouteMode, view: LiveView, received_ms: u64) {
+    fn settle(&mut self, source: RouteMode, view: Arc<LiveView>, received_ms: u64) {
         let fresh_ms = match &self.settled {
             Some(previous)
                 if previous.source == source && view.ts_unix_ms <= previous.view.ts_unix_ms =>
@@ -103,7 +109,7 @@ impl LiveFeed {
             _ => received_ms,
         };
         self.settled = Some(Settled {
-            view: Arc::new(view),
+            view,
             source,
             fresh_ms,
         });

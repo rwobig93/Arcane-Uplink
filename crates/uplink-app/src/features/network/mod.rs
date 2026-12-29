@@ -874,6 +874,8 @@ fn wanted(route: Route, main_visible: bool, map_widgets_open: bool) -> Topics {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use uplink_host::ipc::RouteMode;
     use uplink_proto::network::{
         AppRef, AppTraffic, CollectionMode, LiveView, NetworkCapabilities,
@@ -977,7 +979,7 @@ mod tests {
     fn live_event(subscription: u64, view: LiveView) -> Message {
         let message = uplink_host::ipc::PillarMessage::Event {
             source: RouteMode::Agent,
-            data: serde_json::to_value(NetworkEvent::Live(view)).unwrap(),
+            data: serde_json::to_value(NetworkEvent::Live(Arc::new(view))).unwrap(),
         };
         Message::Pillar(PillarEvent {
             subscription,

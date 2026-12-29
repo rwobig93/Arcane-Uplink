@@ -5,6 +5,7 @@
 
 pub mod common;
 pub mod enrich_worker;
+pub(crate) mod live_slot;
 pub mod service;
 pub mod throughput_watch;
 

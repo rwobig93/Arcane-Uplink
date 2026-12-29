@@ -8,6 +8,7 @@
 //! `#[serde(default)]` only - never reorder or remove existing items.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use uplink_core::tier::PermissionTier;
@@ -122,8 +123,9 @@ pub enum Topic {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum Event {
-    Live(LiveView),
+    Live(Arc<LiveView>),
     Activity(ActivityEvent),
     CapabilitiesChanged(NetworkCapabilities),
 }
@@ -979,7 +981,7 @@ mod tests {
         }
         assert_round_trip(&Topic::Live { interval_ms: 1_000 });
         assert_round_trip(&Topic::Activity);
-        assert_round_trip(&Event::Live(live));
+        assert_round_trip(&Event::Live(Arc::new(live)));
         assert_eq!(activity.kind(), ActivityKind::BandwidthThresholdCrossed);
         assert_round_trip(&Event::Activity(activity));
         assert_round_trip(&Event::CapabilitiesChanged(degraded()));

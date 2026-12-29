@@ -1,7 +1,6 @@
 //! Linux network pillar backend + collector: source selection, the event
 //! loop (1s live / rollup cadence), persistence and subscriptions.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,6 +34,7 @@ use crate::network::common::{
     PersistReport, PersistTotals, PERSIST_DRAIN_TIMEOUT, PERSIST_QUEUE_CAPACITY,
 };
 use crate::network::enrich_worker::{EnrichedBatch, EnrichmentWorker};
+use crate::network::live_slot::LiveSlot;
 use crate::service::{settings_key, BackendContext, PillarBackend, PillarBuildContext};
 
 pub const COLLECTOR_NAME: &str = "network.linux";
@@ -77,10 +77,7 @@ pub struct Shared {
     store: Arc<dyn FlowPersistence>,
     proc: ProcFs,
     resolver: SharedResolver,
-    latest: Mutex<LiveView>,
-    /// Set once the run loop has published a real view; `latest` is a
-    /// placeholder before that and must not reach subscribers.
-    primed: AtomicBool,
+    live: Arc<LiveSlot>,
     capabilities: Mutex<NetworkCapabilities>,
     /// Health of the last published capabilities.
     health: Mutex<CollectorHealth>,
@@ -98,14 +95,13 @@ impl Shared {
             store,
             proc: ProcFs::default(),
             resolver: AppResolver::default().shared(),
-            latest: Mutex::new(LiveView {
+            live: LiveSlot::new(LiveView {
                 ts_unix_ms: now_unix_ms(),
                 window_ms: 0,
                 apps: Vec::new(),
                 flows: Vec::new(),
                 capabilities: capabilities.clone(),
             }),
-            primed: AtomicBool::new(false),
             health: Mutex::new(health_from(&capabilities, false)),
             capabilities: Mutex::new(capabilities),
             settings: watch::Sender::new(NetworkSettings::default()),
@@ -275,9 +271,7 @@ impl PillarBackend for LinuxNetworkBackend {
         let shared = &self.0;
         Ok(match command {
             Command::Read(ReadCommand::Live) => {
-                Response::Live(shared.latest.lock().map(|l| l.clone()).map_err(|_| {
-                    RemoteError::from(crate::error::PersistError("live view lock poisoned".into()))
-                })?)
+                Response::Live(shared.live.read(now_unix_ms()).await)
             }
             Command::Read(ReadCommand::Flows {
                 query,
@@ -328,45 +322,23 @@ impl PillarBackend for LinuxNetworkBackend {
         topic: Topic,
         _ctx: &BackendContext,
     ) -> Result<mpsc::Receiver<Event>, RemoteError> {
-        let (tx, rx) = mpsc::channel(64);
         let shared = self.0.clone();
-        match topic {
+        Ok(match topic {
             Topic::Live { interval_ms } => {
                 let period =
                     Duration::from_millis(u64::from(interval_ms.max(MIN_LIVE_INTERVAL_MS)));
-                tokio::spawn(async move {
-                    let mut ticker = tokio::time::interval(period);
-                    // Sent only when the loop produced something new, so a
-                    // stalled loop reads as silence, not as fresh data.
-                    let mut last_sent = None;
-                    loop {
-                        ticker.tick().await;
-                        if !shared.primed.load(Ordering::Acquire) {
-                            continue;
-                        }
-                        let Ok(view) = shared.latest.lock().map(|l| l.clone()) else {
-                            break;
-                        };
-                        let stamp = (view.ts_unix_ms, view.capabilities.clone());
-                        if last_sent.as_ref() == Some(&stamp) {
-                            continue;
-                        }
-                        last_sent = Some(stamp);
-                        if tx.send(Event::Live(view)).await.is_err() {
-                            break;
-                        }
-                    }
-                });
+                shared.live.subscribe(period)
             }
             Topic::Activity => {
+                let (tx, rx) = mpsc::channel(64);
                 let events = shared.events.subscribe();
                 tokio::spawn(async move {
                     forward_activity(events, tx, &shared.activity_lag, || shared.capabilities())
                         .await;
                 });
+                rx
             }
-        }
-        Ok(rx)
+        })
     }
 }
 
@@ -573,14 +545,17 @@ impl Sources {
 }
 
 fn record_flow(shared: &Shared, engine: &Mutex<NetworkEngine>, event: FlowEvent) {
-    let app = match shared.resolver.lock() {
-        Ok(mut r) => r.observe(event.key.process, None).clone(),
-        Err(_) => return,
+    // The resolver stays locked while the engine borrows the app from it.
+    let activity = {
+        let Ok(mut resolver) = shared.resolver.lock() else {
+            return;
+        };
+        let app = resolver.observe(event.key.process, None);
+        engine
+            .lock()
+            .ok()
+            .and_then(|mut e| e.record_flow(event, app))
     };
-    let activity = engine
-        .lock()
-        .ok()
-        .and_then(|mut e| e.record_flow(event, &app));
     if let Some(activity) = activity {
         shared.publish_activity(activity);
     }
@@ -754,6 +729,8 @@ async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInp
                 let mut fault_notes = persister.notes(started);
                 fault_notes.extend(shared.activity_lag.note(started));
                 fault_notes.extend(sources.notes(started));
+                let now = now_unix_ms();
+                let full = shared.live.wants_rows(now);
                 let (tick, faulted) = {
                     let Ok(mut e) = engine.lock() else { break };
                     let (caps, faulted) = shared.compose_capabilities(
@@ -767,11 +744,10 @@ async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInp
                     e.set_capabilities(caps);
                     e.set_watch_thresholds(shared.ctx.throughput_watch.thresholds());
                     e.sync_enrichment_generation(shared.ctx.enricher.generation());
-                    (e.tick_live(now_unix_ms(), elapsed_window_ms), faulted)
+                    (e.tick(now, elapsed_window_ms, full), faulted)
                 };
                 shared.publish_capabilities(tick.view.capabilities.clone(), faulted);
-                if let Ok(mut latest) = shared.latest.lock() { *latest = tick.view; }
-                shared.primed.store(true, Ordering::Release);
+                shared.live.publish(tick.view, full);
                 for activity in tick.activities {
                     shared.publish_activity(activity);
                 }
@@ -805,13 +781,15 @@ async fn run_loop(shared: Arc<Shared>, engine: NetworkEngine, mut inputs: RunInp
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use tokio::sync::Semaphore;
     use uplink_proto::network::{HostSource, RemoteEndpoint, Transport};
 
     use super::*;
     use crate::error::SourceError;
     use crate::network::common::test_store::TestStore;
-    use crate::network::common::{FlowEvent, HEALTH_WINDOW};
+    use crate::network::common::{FlowActivity, FlowEvent, FlowKey, HEALTH_WINDOW};
 
     /// A source with full visibility, so only persistence can degrade health.
     struct FullSource;
@@ -980,6 +958,77 @@ mod tests {
         persister.submit(vec![row("b", 1)], vec![identity("b")]);
         assert!(persister.held.is_empty() && persister.pending_identities.is_empty());
         persister
+    }
+
+    #[tokio::test]
+    async fn without_a_subscriber_rows_are_built_only_for_a_one_shot_read() {
+        let store = Arc::new(TestStore::default());
+        let shared = Shared::new(
+            PillarBuildContext::in_memory(PrivilegeMode::Privileged),
+            Arc::clone(&store) as Arc<dyn FlowPersistence>,
+        );
+        let (flow_tx, flow_rx) = mpsc::channel(4);
+        let (_dns_tx, dns_rx) = mpsc::channel(4);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let inputs = RunInputs {
+            plan: SourcePlan {
+                flow: Vec::new(),
+                dns: Vec::new(),
+                ebpf_blockers: Vec::new(),
+                warnings: Vec::new(),
+            },
+            probe: EnvProbe::gather(&shared.proc, false),
+            failures: Vec::new(),
+            dns_ok: false,
+            flow: Some(Arc::new(FullSource)),
+            flow_rx,
+            dns: Arc::new(FallbackDnsObserver::new(Vec::new())),
+            dns_rx,
+            stop: stop_rx,
+        };
+        let engine = NetworkEngine::new(
+            NetworkSettings::default(),
+            Vec::new(),
+            FullSource.capabilities(),
+        );
+        let task = tokio::spawn(run_loop(Arc::clone(&shared), engine, inputs));
+        flow_tx
+            .send(FlowEvent {
+                key: FlowKey {
+                    process: uplink_core::identity::ProcessKey {
+                        pid: std::process::id(),
+                        start_time_ticks: 0,
+                    },
+                    transport: Transport::Tcp,
+                    direction: uplink_proto::network::Direction::Outbound,
+                    remote_ip: [10, 0, 0, 1].into(),
+                    remote_port: 443,
+                },
+                activity: FlowActivity::Connected,
+                ts_unix_ms: now_unix_ms(),
+            })
+            .await
+            .unwrap();
+        assert!(wait_until(|| !shared.live.latest().0.apps.is_empty()).await);
+        let (view, full) = shared.live.latest();
+        assert!(!full);
+        assert_eq!((view.apps.len(), view.flows.len()), (1, 0));
+
+        let response = LinuxNetworkBackend::new(Arc::clone(&shared))
+            .handle(
+                Command::Read(ReadCommand::Live),
+                &BackendContext::in_process(),
+            )
+            .await
+            .unwrap();
+        let Response::Live(view) = response else {
+            panic!("expected a live view");
+        };
+        assert_eq!((view.apps.len(), view.flows.len()), (1, 1));
+
+        stop_tx.send(true).unwrap();
+        task.await.unwrap();
+        assert_eq!(store.rows().len(), 1, "history does not need a subscriber");
     }
 
     #[tokio::test]

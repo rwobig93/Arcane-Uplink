@@ -6,6 +6,7 @@ mod tile;
 mod tiles;
 mod view;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iced::futures::{stream, Stream, StreamExt};
@@ -87,7 +88,7 @@ pub struct State {
     client: OverviewClient,
     subs: Subscriptions,
     resources: Feed<ResourceSnapshot>,
-    network: Feed<LiveView>,
+    network: Feed<Arc<LiveView>>,
     targets: Feed<Vec<TargetStatus>>,
     alerts: Feed<Vec<AlertRecord>>,
     events: Feed<Vec<EventRecord>>,
@@ -156,7 +157,7 @@ impl State {
                 Task::none()
             }
             Message::Network(result) => {
-                absorb(&mut self.network, result.map(|boxed| *boxed));
+                absorb(&mut self.network, result.map(Into::into));
                 self.refresh_network_tile(ctx);
                 Task::none()
             }

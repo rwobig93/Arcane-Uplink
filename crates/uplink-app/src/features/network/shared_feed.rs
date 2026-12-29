@@ -26,7 +26,7 @@ pub struct SharedLiveFeed {
 }
 
 impl SharedLiveFeed {
-    pub fn on_event(&self, source: RouteMode, view: LiveView, received_ms: u64) {
+    pub fn on_event(&self, source: RouteMode, view: impl Into<Arc<LiveView>>, received_ms: u64) {
         self.write().on_event(source, view, received_ms);
         self.bump();
     }

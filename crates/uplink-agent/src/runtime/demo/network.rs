@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -360,9 +361,9 @@ impl PillarBackend for DemoNetwork {
     ) -> Result<mpsc::Receiver<Event>, RemoteError> {
         let clock = self.clock;
         Ok(match topic {
-            Topic::Live { interval_ms } => {
-                periodic(interval_ms, move || Event::Live(live_view(clock.now_ms())))
-            }
+            Topic::Live { interval_ms } => periodic(interval_ms, move || {
+                Event::Live(Arc::new(live_view(clock.now_ms())))
+            }),
             Topic::Activity => idle(),
         })
     }

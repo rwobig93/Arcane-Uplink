@@ -51,7 +51,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-collectors/src/network/linux/` - Linux flow sources (eBPF, sock_diag, proc_net) and the run loop (`backend.rs`, restarts in `recovery.rs`); `dns/matcher.rs` decides which captured DNS replies are believed.
 - `crates/uplink-collectors/src/network/common/coalesce.rs` - `FlowCoalescer`: per-key Sent/Received folding into `FlowActivity::Burst` before the pump (used by `windows/etw.rs`).
 - `crates/uplink-collectors/src/network/windows/events.rs` - ETW property decode; `EventProperties` typed accessors (u16/u32/u64/ip_addr) with raw defaults, `ParserProps` adapter in `etw.rs`.
-- `crates/uplink-collectors/src/network/windows/{monitor,live}.rs` - Windows live-view gating (`wants_full_live`, `LiveSubscription` in `monitor.rs`) and `build_totals` in `live.rs`.
+- `crates/uplink-collectors/src/network/live_slot.rs` - `LiveSlot`: shared live view, flow-row demand, one-shot read wait and push stream for both OSes; `build_totals` in `windows/live.rs` and `NetworkEngine::tick` in `linux/engine.rs` skip the rows.
 - `crates/uplink-collectors/src/network/common/persist_{queue,health,backlog}.rs` - non-blocking network flow write queue (single FIFO writer), windowed persist health notes, held-row cap shared by the Windows and Linux pumps.
 - `crates/uplink-collectors/src/reachability/checks/` - HTTP/TLS/DNS/TCP check execution (HTTP+TLS behind the default-off `https-checks` feature).
 - `crates/uplink-collectors/src/reachability/checks/url_contract.rs` - `WriteOnlyUrl`: check URLs redacted at Read tier, `url_set` keeps the stored value on edit.

@@ -8,28 +8,59 @@
 //! `Activity` subscription is also sent a `CapabilitiesChanged` whenever it
 //! changes, while `Live` views carry it on their next push.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch};
 use uplink_collectors::service::{BackendContext, PillarBackend, SharedBackend};
 use uplink_proto::error::RemoteError;
 use uplink_proto::network::{
-    Command, Event, GeoIpStatus, NetworkCapabilities, ReadCommand, Response, Topic,
+    Command, Event, GeoIpStatus, LiveView, NetworkCapabilities, ReadCommand, Response, Topic,
 };
 use uplink_proto::pillar::PillarCommand;
 
 type NetworkBackend = SharedBackend<Command, Topic>;
 
+/// The last stamped view and the view it was made from, so that all
+/// subscribers share one copy per push.
+#[derive(Default)]
+struct StampedLive(Mutex<Option<(Weak<LiveView>, Arc<LiveView>)>>);
+
+impl StampedLive {
+    fn stamp(&self, live: &mut Arc<LiveView>, geoip: &GeoIpStatus) {
+        if live.capabilities.geoip == *geoip {
+            return;
+        }
+        let source = Arc::downgrade(live);
+        let mut last = self.0.lock();
+        if let Some((from, stamped)) = &*last {
+            if from.ptr_eq(&source) && stamped.capabilities.geoip == *geoip {
+                *live = Arc::clone(stamped);
+                return;
+            }
+        }
+        let mut view = LiveView::clone(live);
+        GeoIpCapabilityBackend::stamp(&mut view.capabilities, geoip);
+        *live = Arc::new(view);
+        *last = Some((source, Arc::clone(live)));
+    }
+}
+
 pub struct GeoIpCapabilityBackend {
     inner: NetworkBackend,
     geoip: watch::Receiver<GeoIpStatus>,
+    live: Arc<StampedLive>,
 }
 
 impl GeoIpCapabilityBackend {
     /// Wraps `inner`, returning a backend usable anywhere the original was.
     pub fn wrap(inner: NetworkBackend, geoip: watch::Receiver<GeoIpStatus>) -> NetworkBackend {
-        Arc::new(Self { inner, geoip })
+        Arc::new(Self {
+            inner,
+            geoip,
+            live: Arc::default(),
+        })
     }
 
     fn stamp(caps: &mut NetworkCapabilities, geoip: &GeoIpStatus) {
@@ -44,10 +75,10 @@ impl GeoIpCapabilityBackend {
         }
     }
 
-    fn stamp_event(event: &mut Event, geoip: &GeoIpStatus) {
+    fn stamp_event(event: &mut Event, geoip: &GeoIpStatus, shared: &StampedLive) {
         match event {
             Event::CapabilitiesChanged(caps) => Self::stamp(caps, geoip),
-            Event::Live(live) => Self::stamp(&mut live.capabilities, geoip),
+            Event::Live(live) => shared.stamp(live, geoip),
             Event::Activity(_) => {}
         }
     }
@@ -103,6 +134,7 @@ impl PillarBackend for GeoIpCapabilityBackend {
         let mut geoip = self.geoip.clone();
         geoip.mark_unchanged();
         let inner = Arc::clone(&self.inner);
+        let live = Arc::clone(&self.live);
         let ctx = ctx.clone();
         tokio::spawn(async move {
             loop {
@@ -111,7 +143,7 @@ impl PillarBackend for GeoIpCapabilityBackend {
                     event = upstream.recv() => {
                         let Some(mut event) = event else { break };
                         let current = geoip.borrow().clone();
-                        Self::stamp_event(&mut event, &current);
+                        Self::stamp_event(&mut event, &current, &live);
                         event
                     }
                     changed = geoip.changed(), if watching => {
@@ -138,7 +170,6 @@ impl PillarBackend for GeoIpCapabilityBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parking_lot::Mutex;
     use uplink_proto::error::ErrorCode;
 
     /// Answers capabilities and sends one `CapabilitiesChanged` per
@@ -187,6 +218,38 @@ mod tests {
             panic!("expected a capabilities event");
         };
         caps.geoip
+    }
+
+    #[test]
+    fn subscribers_share_one_stamped_view() {
+        let source = Arc::new(LiveView {
+            ts_unix_ms: 1,
+            window_ms: 1_000,
+            apps: Vec::new(),
+            flows: Vec::new(),
+            capabilities: NetworkCapabilities::unavailable("test"),
+        });
+        let shared = StampedLive::default();
+        let stamp = |view: &Arc<LiveView>, geoip: GeoIpStatus| {
+            let mut view = Arc::clone(view);
+            shared.stamp(&mut view, &geoip);
+            assert_eq!(view.capabilities.geoip, geoip);
+            view
+        };
+        let first = stamp(&source, GeoIpStatus::Unreadable);
+        assert!(Arc::ptr_eq(
+            &first,
+            &stamp(&source, GeoIpStatus::Unreadable)
+        ));
+
+        let next = Arc::new(LiveView {
+            ts_unix_ms: 2,
+            ..LiveView::clone(&source)
+        });
+        assert_eq!(stamp(&next, GeoIpStatus::Unreadable).ts_unix_ms, 2);
+        // A state the view already has needs no copy.
+        let own = source.capabilities.geoip.clone();
+        assert!(Arc::ptr_eq(&source, &stamp(&source, own)));
     }
 
     #[tokio::test]

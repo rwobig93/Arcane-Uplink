@@ -8,6 +8,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use uplink_proto::alerts::{
     self, ChannelConfig, ChannelKind, ChannelView, ConfigureCommand, SmtpTls,
@@ -23,11 +24,12 @@ use uplink_proto::handshake::{
     evaluate_client_hello, ClientHello, ServerHello, PREVIOUS_PROTOCOL_VERSION, PROTOCOL_VERSION,
     SUPPORTED_PROTOCOL_VERSIONS,
 };
+use uplink_proto::network::{self, LiveView};
 use uplink_proto::resources::{self, MemoryBreakdown, ResourceMetric, SeriesDescriptor, SeriesKey};
 
 /// The frames the current version's fixtures hold: the six the previous
-/// version's fixtures hold, then frames of commands appended since.
-const FRAMES: [&str; 10] = [
+/// version's fixtures hold, then frames appended since.
+const FRAMES: [&str; 11] = [
     "client_hello",
     "server_hello",
     "read_request",
@@ -38,6 +40,7 @@ const FRAMES: [&str; 10] = [
     "memory_breakdown_reply",
     "mail_channel_request",
     "mail_channel_reply",
+    "network_live_push",
 ];
 
 fn fixture_dir(version: u16) -> PathBuf {
@@ -123,6 +126,51 @@ fn mail_channel_view() -> ChannelView {
     }
 }
 
+/// One app with one open flow.
+fn live_view() -> LiveView {
+    let app = network::AppRef {
+        app_identity_id: "app-1".into(),
+        display_name: "Code.exe".into(),
+        exe_path: Some(r"C:\Apps\Code.exe".into()),
+        pid: Some(4_242),
+        services: Vec::new(),
+        system_process: false,
+        systemd_unit: None,
+    };
+    LiveView {
+        ts_unix_ms: 1_765_620_000_000,
+        window_ms: 1_000,
+        apps: vec![network::AppTraffic {
+            app: app.clone(),
+            tx_bps: Some(1_024.0),
+            rx_bps: Some(2_048.0),
+            bytes_sent: Some(1_024),
+            bytes_recv: Some(2_048),
+            active_flows: 1,
+        }],
+        flows: vec![network::FlowStat {
+            app,
+            transport: network::Transport::Tcp,
+            direction: network::Direction::Outbound,
+            remote: network::RemoteEndpoint::new(
+                [93, 184, 216, 34].into(),
+                443,
+                Some("example.com".into()),
+                network::HostSource::DnsObserved,
+            ),
+            bytes_sent: Some(1_024),
+            bytes_recv: Some(2_048),
+            tx_bps: Some(1_024.0),
+            rx_bps: Some(2_048.0),
+            connection_count: 1,
+            first_seen_unix_ms: 1_765_619_999_000,
+            last_seen_unix_ms: 1_765_620_000_000,
+            idle_secs: Some(0),
+        }],
+        capabilities: network::NetworkCapabilities::unavailable("test"),
+    }
+}
+
 fn reply_body(envelope: &Envelope) -> &[u8] {
     match &envelope.message {
         Message::Response(Response::Ok { body }) => body,
@@ -201,6 +249,13 @@ fn current_frames() -> Vec<Vec<u8>> {
             5,
             Message::Response(Response::Ok {
                 body: encode(&alerts::Response::Channels(vec![mail_channel_view()])),
+            }),
+        )),
+        encode(&Envelope::new(
+            0,
+            Message::Event(EventPush {
+                subscription: SubscriptionId(2),
+                body: encode(&network::Event::Live(Arc::new(live_view()))),
             }),
         )),
     ]

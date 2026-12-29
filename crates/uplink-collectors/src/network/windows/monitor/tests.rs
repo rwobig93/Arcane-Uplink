@@ -6,6 +6,7 @@ use uplink_proto::network::{ActivityEvent, Direction};
 use super::*;
 use crate::network::common::test_store::TestStore;
 use crate::network::common::{FlowActivity, FlowKey};
+use crate::network::live_slot::LiveSubscription;
 use crate::network::windows::process::ProcessInfoProvider;
 use crate::network::windows::services::ServiceMap;
 
@@ -115,7 +116,7 @@ impl Harness {
     }
 
     fn live_ts(&self) -> UnixMs {
-        read(&self.inner.state).live.ts_unix_ms
+        self.inner.live.latest().0.ts_unix_ms
     }
 
     async fn stop(self) {
@@ -370,7 +371,7 @@ async fn a_failing_store_surfaces_the_persistence_note() {
 async fn announced_app(subscribed: bool, pid: u32) -> (ActivityEvent, bool, usize, usize) {
     let harness = Harness::start(Arc::new(TestStore::default()), 64, 8);
     let mut events = harness.inner.events.subscribe();
-    let _subscription = subscribed.then(|| LiveSubscription::new(&harness.inner));
+    let _subscription = subscribed.then(|| LiveSubscription::new(&harness.inner.live));
     harness
         .send(
             connection_at(pid, 443, unix_now_ms()),
@@ -390,20 +391,16 @@ async fn announced_app(subscribed: bool, pid: u32) -> (ActivityEvent, bool, usiz
     .expect("the app is announced");
     let settled = wait_until(
         || {
-            let state = read(&harness.inner.state);
-            !state.live.apps.is_empty() && state.live_full == subscribed
+            let (view, full) = harness.inner.live.latest();
+            !view.apps.is_empty() && full == subscribed
         },
         Duration::from_secs(10),
     )
     .await;
     assert!(settled, "a view with the app totals is stored");
     let (full, apps, rows) = {
-        let state = read(&harness.inner.state);
-        (
-            state.live_full,
-            state.live.apps.len(),
-            state.live.flows.len(),
-        )
+        let (view, full) = harness.inner.live.latest();
+        (full, view.apps.len(), view.flows.len())
     };
     harness.stop().await;
     (announced, full, apps, rows)
@@ -459,7 +456,7 @@ async fn a_one_shot_read_without_subscribers_still_gets_flow_rows() {
     })
     .await
     .expect("the app is announced");
-    assert!(!read(&harness.inner.state).live_full);
+    assert!(!harness.inner.live.latest().1);
 
     let monitor = WindowsNetworkMonitor {
         inner: Arc::clone(&harness.inner),

@@ -34,7 +34,7 @@ publish = false
 # in the crate's own Cargo.toml instead.
 [workspace.dependencies]
 tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util"] }
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 thiserror = "2.0"
 anyhow = "1.0"

@@ -3,6 +3,8 @@
 //! Every function returns an unknown tile (no value, a reason) rather than a fabricated zero
 //! when the data it needs is missing.
 
+use std::sync::Arc;
+
 use uplink_proto::network::{AppTraffic, LiveView};
 use uplink_proto::reachability::{TargetState, TargetStatus};
 use uplink_proto::resources::{DiskStats, ResourceSnapshot};
@@ -242,7 +244,7 @@ fn sum_direction(apps: &[AppTraffic], pick: impl Fn(&AppTraffic) -> Option<f64>)
 }
 
 /// Combined throughput as the value, with the up and down split as the detail.
-pub fn network_tile(feed: &Feed<LiveView>, unit: NetworkRateUnit) -> TileView {
+pub fn network_tile(feed: &Feed<Arc<LiveView>>, unit: NetworkRateUnit) -> TileView {
     let Some(live) = &feed.data else {
         return TileView::unknown(feed.unknown_reason(), feed.loading);
     };
@@ -385,8 +387,8 @@ mod tests {
         }
     }
 
-    fn live(apps: Vec<AppTraffic>) -> LiveView {
-        LiveView {
+    fn live(apps: Vec<AppTraffic>) -> Arc<LiveView> {
+        Arc::new(LiveView {
             ts_unix_ms: 0,
             window_ms: 1000,
             apps,
@@ -401,7 +403,7 @@ mod tests {
                 degraded_reason: None,
                 geoip: Default::default(),
             },
-        }
+        })
     }
 
     fn target(state: TargetState) -> TargetStatus {
@@ -496,7 +498,7 @@ mod tests {
 
     #[test]
     fn network_tile_is_unknown_while_loading() {
-        let feed: Feed<LiveView> = Feed::default();
+        let feed: Feed<Arc<LiveView>> = Feed::default();
         let tile = network_tile(&feed, NetworkRateUnit::Bits);
         assert_eq!(tile.value, None);
         assert_eq!(tile.reason.as_deref(), Some("Loading..."));

@@ -199,6 +199,12 @@ impl NetworkEngine {
     /// traffic of the window just ended; flows idle past
     /// `live_idle_prune_secs` are pruned first.
     pub fn tick_live(&mut self, now: UnixMs, window_ms: u32) -> LiveTick {
+        self.tick(now, window_ms, true)
+    }
+
+    /// [`Self::tick_live`], building the flow rows only `with_rows`. The
+    /// per-app totals, activities and enrichment requests do not depend on it.
+    pub fn tick(&mut self, now: UnixMs, window_ms: u32, with_rows: bool) -> LiveTick {
         let window = u64::from(window_ms);
         let mut flows = Vec::new();
         let mut apps: HashMap<String, AppTraffic> = HashMap::new();
@@ -214,7 +220,6 @@ impl NetworkEngine {
                 continue;
             };
             let visible = self.bytes_visible(key.transport);
-            let remote = self.remote(key.remote_ip, key.remote_port, now);
             // A DNS name says nothing about geolocation or ASN, so every
             // not-yet-enriched remote is queued, named or not.
             if enrich.len() < ENRICH_BATCH
@@ -224,20 +229,10 @@ impl NetworkEngine {
             {
                 enrich.push(key.remote_ip);
             }
-            let stat = FlowStat {
-                app: resolved.app.clone(),
-                transport: key.transport,
-                direction: key.direction,
-                remote,
-                bytes_sent: visible.then_some(counters.bytes_sent),
-                bytes_recv: visible.then_some(counters.bytes_recv),
-                tx_bps: visible.then(|| counters.tx_bps(window)),
-                rx_bps: visible.then(|| counters.rx_bps(window)),
-                connection_count: counters.connections,
-                first_seen_unix_ms: counters.first_seen_unix_ms,
-                last_seen_unix_ms: counters.last_seen_unix_ms,
-                idle_secs: if visible { live_flow.idle_secs() } else { None },
-            };
+            let tx_bps = visible.then(|| counters.tx_bps(window));
+            let rx_bps = visible.then(|| counters.rx_bps(window));
+            let bytes_sent = visible.then_some(counters.bytes_sent);
+            let bytes_recv = visible.then_some(counters.bytes_recv);
             let entry = apps
                 .entry(resolved.identity.id.clone())
                 .or_insert_with(|| AppTraffic {
@@ -249,11 +244,27 @@ impl NetworkEngine {
                     active_flows: 0,
                 });
             entry.active_flows += 1;
-            add_opt(&mut entry.tx_bps, stat.tx_bps);
-            add_opt(&mut entry.rx_bps, stat.rx_bps);
-            add_opt(&mut entry.bytes_sent, stat.bytes_sent);
-            add_opt(&mut entry.bytes_recv, stat.bytes_recv);
-            flows.push(stat);
+            add_opt(&mut entry.tx_bps, tx_bps);
+            add_opt(&mut entry.rx_bps, rx_bps);
+            add_opt(&mut entry.bytes_sent, bytes_sent);
+            add_opt(&mut entry.bytes_recv, bytes_recv);
+            if !with_rows {
+                continue;
+            }
+            flows.push(FlowStat {
+                app: resolved.app.clone(),
+                transport: key.transport,
+                direction: key.direction,
+                remote: self.remote(key.remote_ip, key.remote_port, now),
+                bytes_sent,
+                bytes_recv,
+                tx_bps,
+                rx_bps,
+                connection_count: counters.connections,
+                first_seen_unix_ms: counters.first_seen_unix_ms,
+                last_seen_unix_ms: counters.last_seen_unix_ms,
+                idle_secs: if visible { live_flow.idle_secs() } else { None },
+            });
         }
         for ip in &enrich {
             if self.enrichment.len() >= ENRICH_CAPACITY {
