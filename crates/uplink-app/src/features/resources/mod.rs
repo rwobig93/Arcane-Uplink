@@ -7,12 +7,13 @@ pub mod memory;
 pub mod processes;
 pub mod storage;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use iced::futures::{stream, Stream, StreamExt};
 use iced::widget::{column, row, space, text};
 use iced::{Alignment, Element, Length, Subscription, Task};
 use uplink_proto::client::ConnectionStatus;
+use uplink_proto::resources::MAX_SAMPLE_INTERVAL_MS;
 
 use crate::features::Route;
 use crate::kit::last_updated::{now_ms, ticks, LastUpdated};
@@ -21,6 +22,9 @@ use crate::kit::tabs::{TabItem, Tabs, TabsState};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::selection::{Progress, Selection as DeepSelection};
 use crate::theme::Palette;
+
+/// Live values count as stale once a sample at the longest interval is overdue by half of it.
+const LIVE_STALE_AFTER: Duration = Duration::from_millis(MAX_SAMPLE_INTERVAL_MS as u64 * 3 / 2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -182,6 +186,7 @@ impl State {
             .and_then(|s| u64::try_from(s.ts_unix_ms).ok());
         let updated = LastUpdated::new(self.live.received_ms(), now_ms())
             .sampled_at(sampled)
+            .stale_after(LIVE_STALE_AFTER)
             .view(p);
         let header = row![
             text("Resources").size(22).color(p.text),
