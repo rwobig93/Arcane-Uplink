@@ -10,9 +10,14 @@ use super::super::rule_kinds::Choice;
 use super::PORT_INVALID;
 use super::{ChannelEdit, ChannelForm};
 use crate::kit::dropdown::dropdown;
-use crate::kit::form::{action_button, error_text, field, input, small_button, switch};
+use crate::kit::form::{
+    action_button, error_text, field, input, muted_text, small_button, switch, warning_text,
+};
 use crate::kit::panel::Section;
 use crate::theme::{ButtonKind, Palette};
+
+const LOCAL_MAIL_SERVER: &str = "Allow a mail server on my local network";
+const LOCAL_MAIL_SERVER_HELP: &str = "For a server at an address such as 192.168.x.x or 10.x.x.x. A server on this computer always works. Default: off.";
 
 impl ChannelForm {
     pub fn view<'a>(
@@ -43,6 +48,9 @@ impl ChannelForm {
         ]
         .spacing(12);
 
+        if let Some(problem) = &self.problem {
+            body = body.push(warning_text(p, problem));
+        }
         body = match &self.channel.draft().kind {
             ChannelKind::Ntfy {
                 server_url,
@@ -88,6 +96,7 @@ impl ChannelForm {
                 tls,
                 username_set,
                 from,
+                allow_private_networks,
                 ..
             } => body
                 .push(
@@ -151,7 +160,14 @@ impl ChannelForm {
                     input(p, "me@example.com", &self.to_text, move |v| {
                         wrap(ChannelEdit::SmtpTo(v))
                     }),
-                )),
+                ))
+                .push(switch(
+                    p,
+                    LOCAL_MAIL_SERVER,
+                    *allow_private_networks,
+                    move |v| wrap(ChannelEdit::SmtpLocalNetwork(v)),
+                ))
+                .push(muted_text(p, LOCAL_MAIL_SERVER_HELP)),
             _ => body,
         };
         if self.tag() == ChannelKindTag::Smtp && !self.port_is_valid() {

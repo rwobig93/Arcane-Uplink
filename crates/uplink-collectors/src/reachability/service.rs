@@ -30,7 +30,7 @@ use uplink_proto::alerts::AlertInput;
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::query::{EventQuery, TimeRange};
 use uplink_proto::reachability::{
-    Command, ConfigureCommand, Event, HopEnrichment, HopStat, PingSummary, ProbeRun,
+    Command, ConfigureCommand, Event, HopEnrichment, HopStat, PingSummary, ProbeModes, ProbeRun,
     ReachabilityCapabilities, ReachabilityEvent, ReachabilityEventRecord, ReadCommand, Response,
     Target, TargetStatus, Topic, TraceStrategy, PILLAR,
 };
@@ -43,8 +43,8 @@ use super::common::limits::{self, ProbeLimits};
 use super::common::scheduler::{Jitter, ProbeScheduler, SchedulerConfig};
 use super::common::stats::{hop_stat, summarise};
 use super::common::{
-    resolve_target, AnalyzerConfig, HopPathAnalyzer, PathAnalyzer, PingOptions, ProbeError,
-    ProbePersistence, Prober, TraceOptions,
+    resolve_target, AnalyzerConfig, HopPathAnalyzer, PathAnalyzer, PingOptions, PingSeries,
+    ProbeError, ProbePersistence, Prober, ResolvedTarget, TraceOptions,
 };
 use super::consent::ConsentGate;
 use crate::health_window::{WindowedTally, HEALTH_WINDOW_MINUTES};
@@ -526,8 +526,33 @@ impl ReachabilityEngine {
         // prober another way - persisted by an older build, or written
         // straight into the settings store - is refused here too (F3).
         let ping_options = PingOptions::for_target(target, self.config.limits)?;
-        let series = self.prober.ping(&resolved, &ping_options).await?;
+        let (series, beyond_limit) = match self.prober.ping(&resolved, &ping_options).await {
+            Ok(series) => (series, Ok(())),
+            Err(err @ ProbeError::HopLimit(_)) => {
+                let unanswered = PingSeries {
+                    rtts_ms: vec![None; ping_options.count as usize],
+                };
+                (unanswered, Err(err))
+            }
+            Err(err) => return Err(err),
+        };
         run.ping = summarise(&series);
+        // The route up to the limit is still worth a trace: it shows whether
+        // the target is far away or the packets go round in a loop.
+        let traced = self
+            .trace_into(target, &resolved, modes, with_trace, run)
+            .await;
+        beyond_limit.and(traced)
+    }
+
+    async fn trace_into(
+        &self,
+        target: &Target,
+        resolved: &ResolvedTarget,
+        modes: ProbeModes,
+        with_trace: bool,
+        run: &mut ProbeRun,
+    ) -> Result<(), ProbeError> {
         if !modes.trace
             || !self
                 .forced_traces
@@ -539,7 +564,7 @@ impl ReachabilityEngine {
         if !modes.ecmp_strategies {
             options.strategy = TraceStrategy::Classic;
         }
-        match self.prober.trace(&resolved, &options).await {
+        match self.prober.trace(resolved, &options).await {
             Ok(hops) => {
                 let mut stats: Vec<HopStat> = hops.iter().map(hop_stat).collect();
                 self.enrich(&mut stats).await;

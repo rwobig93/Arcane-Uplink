@@ -53,6 +53,20 @@ const BLOCKED: &[(&str, AddressClass)] = &[
     ("fe80::1", AddressClass::LinkLocal),
     ("ff02::1", AddressClass::Multicast),
     ("2001:db8::1", AddressClass::Documentation),
+    ("fec0::1", AddressClass::UniqueLocal),
+    ("feff::1", AddressClass::UniqueLocal),
+    // 6to4 around a loopback, a private and a routable address.
+    ("2002:7f00:1::1", AddressClass::Reserved),
+    ("2002:c0a8:101::1", AddressClass::Reserved),
+    ("2002:808:808::1", AddressClass::Reserved),
+    // Teredo.
+    (
+        "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+        AddressClass::Reserved,
+    ),
+    // IPv4-translated, and unicast space nobody has been given.
+    ("::ffff:0:7f00:1", AddressClass::Reserved),
+    ("4000::1", AddressClass::Reserved),
 ];
 
 const ROUTABLE: &[&str] = &[
@@ -63,6 +77,8 @@ const ROUTABLE: &[&str] = &[
     "100.63.255.255",
     "100.128.0.1",
     "2606:4700:4700::1111",
+    // Next to the Teredo prefix.
+    "2001:4860:4860::8888",
 ];
 
 /// Hands out a scripted answer per lookup, so resolution can change between
@@ -473,4 +489,43 @@ async fn the_system_resolver_refuses_a_name_that_resolves_into_a_blocked_range()
             class: AddressClass::Loopback
         })
     );
+}
+
+/// The loopback opt-in goes by where the packet ends up, not by the class: a
+/// wrapped loopback address leaves for a gateway.
+#[test]
+fn the_this_computer_opt_in_allows_loopback_and_nothing_else() {
+    let guard = NetGuard::new(GuardPolicy::strict().with_this_computer());
+    for address in ["127.0.0.1", "127.8.9.10", "::1", "::ffff:127.0.0.1"] {
+        assert!(guard.validate_address(ip(address)).is_ok(), "{address}");
+    }
+    for (address, class) in BLOCKED {
+        if *class != AddressClass::Loopback {
+            assert!(guard.validate_address(ip(address)).is_err(), "{address}");
+        }
+    }
+    for address in ["64:ff9b::7f00:1", "64:ff9b:1::7f00:1", "::127.0.0.1"] {
+        assert!(guard.validate_address(ip(address)).is_err(), "{address}");
+    }
+}
+
+#[tokio::test]
+async fn a_checked_destination_tells_this_computer_from_the_rest() {
+    let policy = GuardPolicy::strict().with_private_networks();
+    for (answer, this_computer, public) in [
+        (vec!["127.0.0.1", "::1"], true, false),
+        (vec!["127.0.0.1", "192.168.1.9"], false, false),
+        (vec!["1.1.1.1", "192.168.1.9"], false, false),
+        (vec!["1.1.1.1", "2606:4700:4700::1111"], false, true),
+    ] {
+        let answer: Vec<IpAddr> = answer.into_iter().map(ip).collect();
+        let checked = guard_resolving([answer.clone()])
+            .with_policy(policy)
+            .check_host("mail.example.com", 25)
+            .await
+            .expect("allowed");
+        assert_eq!(checked.is_this_computer(), this_computer, "{answer:?}");
+        assert_eq!(checked.is_public(), public, "{answer:?}");
+        assert_eq!(checked.socket_addresses().len(), answer.len());
+    }
 }

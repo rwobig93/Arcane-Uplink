@@ -15,6 +15,7 @@ use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 mod continuity;
+mod mail;
 mod reserved_ids;
 
 /// An interactive Windows caller; `elevated` is the token's elevation.
@@ -1207,6 +1208,7 @@ async fn gotify_server_path_and_smtp_username_are_withheld_and_kept() {
         username_set: false,
         from: "uplink@example.com".into(),
         to: vec!["me@example.com".into()],
+        allow_private_networks: false,
     };
     let mail = ChannelConfig {
         id: "mail".into(),
@@ -1291,6 +1293,7 @@ async fn a_lost_field_key_leaves_encrypted_channels_unusable_and_degraded() {
             username_set: false,
             from: "uplink@example.com".into(),
             to: vec!["me@example.com".into()],
+            allow_private_networks: false,
         },
     };
     assert_eq!(upsert(&hub, mail.clone()).await, Ok(()));

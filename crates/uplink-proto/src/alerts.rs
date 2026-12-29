@@ -466,6 +466,10 @@ pub enum ChannelKind {
         username_set: bool,
         from: String,
         to: Vec<String>,
+        /// Opt in to a mail server on the local network. Not needed for one on
+        /// this computer. Off by default, and absent from the wire when off.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_private_networks: bool,
     },
 }
 
@@ -481,6 +485,10 @@ pub struct ChannelConfig {
 pub struct ChannelView {
     pub config: ChannelConfig,
     pub secret_set: bool,
+    /// Why the service refuses to send through this channel as it is set up,
+    /// in words for the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 /// Write-only secret value; `Debug` is redacted so it never reaches logs.
@@ -647,6 +655,7 @@ mod tests {
                 username_set: false,
                 from: "uplink@example.com".into(),
                 to: vec!["me@example.com".into()],
+                allow_private_networks: false,
             },
         };
         for command in [
@@ -724,6 +733,7 @@ mod tests {
             Response::Channels(vec![ChannelView {
                 config: channel,
                 secret_set: true,
+                problem: None,
             }]),
             Response::QuietHours(QuietHours {
                 enabled: true,
@@ -1023,6 +1033,7 @@ mod tests {
                     username_set: false,
                     from: "uplink@example.com".into(),
                     to: vec!["me@example.com".into()],
+                    allow_private_networks: false,
                 },
             ),
         ];
@@ -1046,6 +1057,7 @@ mod tests {
                 },
             },
             secret_set: false,
+            problem: None,
         });
     }
 

@@ -9,6 +9,9 @@
 
 use std::path::PathBuf;
 
+use uplink_proto::alerts::{
+    self, ChannelConfig, ChannelKind, ChannelView, ConfigureCommand, SmtpTls,
+};
 use uplink_proto::codec::FrameCodec;
 use uplink_proto::compat::PeerCompat;
 use uplink_proto::envelope::{Envelope, EventPush, Message, Request, Response, SubscriptionId};
@@ -24,7 +27,7 @@ use uplink_proto::resources::{self, MemoryBreakdown, ResourceMetric, SeriesDescr
 
 /// The frames the current version's fixtures hold: the six the previous
 /// version's fixtures hold, then frames of commands appended since.
-const FRAMES: [&str; 8] = [
+const FRAMES: [&str; 10] = [
     "client_hello",
     "server_hello",
     "read_request",
@@ -33,6 +36,8 @@ const FRAMES: [&str; 8] = [
     "configure_request",
     "memory_breakdown_request",
     "memory_breakdown_reply",
+    "mail_channel_request",
+    "mail_channel_reply",
 ];
 
 fn fixture_dir(version: u16) -> PathBuf {
@@ -91,6 +96,33 @@ fn memory_breakdown() -> MemoryBreakdown {
     }
 }
 
+/// A channel to a mail server on the local network.
+fn mail_channel() -> ChannelConfig {
+    ChannelConfig {
+        id: "mail".into(),
+        name: "Mail".into(),
+        enabled: true,
+        kind: ChannelKind::Smtp {
+            host: "mail.example.lan".into(),
+            port: 587,
+            tls: SmtpTls::StartTls,
+            username: None,
+            username_set: true,
+            from: "uplink@example.com".into(),
+            to: vec!["me@example.com".into()],
+            allow_private_networks: true,
+        },
+    }
+}
+
+fn mail_channel_view() -> ChannelView {
+    ChannelView {
+        config: mail_channel(),
+        secret_set: true,
+        problem: Some("Set Encryption to STARTTLS or SSL/TLS.".into()),
+    }
+}
+
 fn reply_body(envelope: &Envelope) -> &[u8] {
     match &envelope.message {
         Message::Response(Response::Ok { body }) => body,
@@ -123,6 +155,7 @@ fn current_frames() -> Vec<Vec<u8>> {
     );
     let configure = events::Command::Configure(events::ConfigureCommand::SetSettings(settings));
     let memory = resources::Command::Read(resources::ReadCommand::MemoryBreakdown);
+    let mail = alerts::Command::Configure(ConfigureCommand::UpsertChannel(mail_channel()));
     vec![
         encode(&ClientHello::new("uplink-ui")),
         encode(&ServerHello::Accepted {
@@ -158,6 +191,16 @@ fn current_frames() -> Vec<Vec<u8>> {
             3,
             Message::Response(Response::Ok {
                 body: encode(&resources::Response::MemoryBreakdown(memory_breakdown())),
+            }),
+        )),
+        encode(&Envelope::new(
+            4,
+            Message::Request(Request::from_command(&mail).unwrap()),
+        )),
+        encode(&Envelope::new(
+            5,
+            Message::Response(Response::Ok {
+                body: encode(&alerts::Response::Channels(vec![mail_channel_view()])),
             }),
         )),
     ]
@@ -274,6 +317,88 @@ fn memory_breakdown_frames_decode_to_the_appended_types() {
     assert_eq!(
         FrameCodec::decode::<resources::Response>(reply_body(&reply)).unwrap(),
         resources::Response::MemoryBreakdown(memory_breakdown())
+    );
+}
+
+/// The channel types as they were before `allow_private_networks` and
+/// `problem`, standing in for an older app or service.
+mod before_mail_fields {
+    use serde::{Deserialize, Serialize};
+    use uplink_proto::alerts::SmtpTls;
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    pub enum Kind {
+        Smtp {
+            host: String,
+            port: u16,
+            tls: SmtpTls,
+            username: Option<String>,
+            username_set: bool,
+            from: String,
+            to: Vec<String>,
+        },
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    pub struct Config {
+        pub id: String,
+        pub name: String,
+        pub enabled: bool,
+        pub kind: Kind,
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    pub struct View {
+        pub config: Config,
+        pub secret_set: bool,
+    }
+}
+
+#[test]
+fn mail_channel_frames_decode_to_the_current_types() {
+    let current = PROTOCOL_VERSION;
+    let request: Envelope = FrameCodec::decode(&fixture(current, "mail_channel_request")).unwrap();
+    let Message::Request(request) = request.message else {
+        panic!("expected a request");
+    };
+    assert_eq!(request.pillar, alerts::PILLAR);
+    assert_eq!(
+        FrameCodec::decode::<alerts::Command>(&request.body).unwrap(),
+        alerts::Command::Configure(ConfigureCommand::UpsertChannel(mail_channel()))
+    );
+
+    let reply: Envelope = FrameCodec::decode(&fixture(current, "mail_channel_reply")).unwrap();
+    assert_eq!(
+        FrameCodec::decode::<alerts::Response>(reply_body(&reply)).unwrap(),
+        alerts::Response::Channels(vec![mail_channel_view()])
+    );
+}
+
+/// An older peer reads a mail channel that uses the new fields, and what it
+/// sends back reads as the local network not being allowed.
+#[test]
+fn mail_channels_cross_to_and_from_a_peer_without_the_new_fields() {
+    let old: before_mail_fields::View = FrameCodec::decode(&encode(&mail_channel_view())).unwrap();
+    assert!(old.secret_set);
+
+    let mut expected = mail_channel_view();
+    expected.problem = None;
+    if let ChannelKind::Smtp {
+        allow_private_networks,
+        ..
+    } = &mut expected.config.kind
+    {
+        *allow_private_networks = false;
+    }
+    let resent = encode(&old);
+    assert_eq!(
+        FrameCodec::decode::<ChannelView>(&resent).unwrap(),
+        expected
+    );
+    assert_eq!(
+        encode(&expected),
+        resent,
+        "both fields stay off the wire at their defaults"
     );
 }
 

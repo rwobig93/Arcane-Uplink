@@ -115,6 +115,22 @@ Each channel has a name and a "Channel is on" switch. Enter the password, access
 
 Email, Discord, Slack, ntfy, Gotify and webhook channels send from the service. If the service has no system certificate store (a Linux system without `ca-certificates`), those channels report an error asking you to install the `ca-certificates` package and restart the service. Other features keep running.
 
+### Email and encryption
+
+A password is only sent to a mail server over an encrypted connection. With **Encryption** set to None, a channel that has a username and a password is not saved and does not send. The one exception is a mail server on this computer, such as `localhost`.
+
+An Email channel from an earlier version that has a password and no encryption stops sending after the update. The Channels tab shows it as **Failing** with the reason, and so does **Send test notification**. To fix it:
+
+1. Open the channel and set **Encryption** to STARTTLS (usually port 587) or SSL/TLS (usually port 465)
+2. If your mail server needs no sign-in, clear the username instead
+3. Save the channel, then choose **Send test notification**
+
+### Mail server on your local network
+
+A mail server at a local network address, such as 192.168.x.x or 10.x.x.x, is refused unless you switch on **Allow a mail server on my local network** in the channel. It is off by default. A mail server on this computer does not need it.
+
+When such a server, or one on this computer, does not take a message, the error is always the same text and does not repeat the server's answer. Look in the mail server's own log for the cause.
+
 ## Quiet hours
 
 Quiet hours stop notifications during a time window each day, using this computer's time. Alerts are still recorded and appear in the app.

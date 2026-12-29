@@ -31,6 +31,8 @@
 //! loopback/private/link-local/CGNAT/unique-local only - unspecified,
 //! multicast, broadcast, documentation, benchmarking and reserved space are
 //! refused for every caller, opted in or not.
+//! [`GuardPolicy::with_this_computer`] unlocks loopback alone; mail channels
+//! use it.
 //!
 //! No rejection message carries the host or URL: for a webhook channel the
 //! URL *is* the secret, and these strings reach `actions_log` and `Read`-tier
@@ -48,7 +50,7 @@ use ::url::Url;
 use async_trait::async_trait;
 use thiserror::Error;
 
-pub use address::{classify, AddressClass};
+pub use address::{classify, is_this_computer, AddressClass};
 pub use policy::{
     validate_condition_count, validate_interval_secs, validate_timeout_ms, GuardPolicy,
     SchemeAllowList, MAX_BODY_BYTES, MAX_CHECK_REDIRECTS, MAX_CONDITIONS, MAX_INTERVAL_SECS,
@@ -150,6 +152,27 @@ impl CheckedDestination {
         &self.addresses
     }
 
+    /// Every checked address with the port, for a client that tries them in
+    /// turn.
+    pub fn socket_addresses(&self) -> Vec<SocketAddr> {
+        self.addresses
+            .iter()
+            .map(|address| SocketAddr::new(*address, self.port))
+            .collect()
+    }
+
+    /// Whether a connection can only end on this computer.
+    pub fn is_this_computer(&self) -> bool {
+        self.addresses.iter().copied().all(is_this_computer)
+    }
+
+    /// Whether every address is an ordinary internet address.
+    pub fn is_public(&self) -> bool {
+        self.addresses
+            .iter()
+            .all(|address| classify(*address).is_global())
+    }
+
     /// The address the connection must be pinned to. Never empty: a
     /// destination that resolved to nothing is [`GuardError::Unresolvable`].
     pub fn pinned(&self) -> SocketAddr {
@@ -195,6 +218,12 @@ impl NetGuard {
     /// Swaps the resolver. Used by tests to simulate a rebinding answer.
     pub fn with_resolver(mut self, resolver: Arc<dyn HostResolver>) -> Self {
         self.resolver = resolver;
+        self
+    }
+
+    /// The same guard, resolver included, under another policy.
+    pub fn with_policy(mut self, policy: GuardPolicy) -> Self {
+        self.policy = policy;
         self
     }
 
@@ -256,6 +285,7 @@ impl NetGuard {
             false
         } else {
             self.policy.allows_private_networks()
+                || (self.policy.allows_this_computer() && is_this_computer(address))
         };
         if allowed {
             Ok(())

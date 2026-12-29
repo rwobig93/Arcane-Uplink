@@ -14,6 +14,7 @@ fn stored_ntfy() -> ChannelView {
             },
         },
         secret_set: false,
+        problem: None,
     }
 }
 
@@ -26,6 +27,7 @@ fn webhook(secret_set: bool) -> ChannelView {
             kind: ChannelKind::Webhook,
         },
         secret_set,
+        problem: None,
     }
 }
 
@@ -127,9 +129,11 @@ fn stored_smtp() -> ChannelView {
                 username_set: true,
                 from: "a@example.com".into(),
                 to: vec!["b@example.com".into()],
+                allow_private_networks: false,
             },
         },
         secret_set: true,
+        problem: None,
     }
 }
 
@@ -229,4 +233,49 @@ fn optional_credentials_and_existing_channels_save_without_a_secret() {
         assert!(form.can_save());
     }
     assert!(ChannelForm::edit(&webhook(true)).can_save());
+}
+
+#[test]
+fn a_mail_server_on_the_local_network_is_a_choice_that_starts_off() {
+    let allowed = |form: &ChannelForm| {
+        matches!(
+            form.to_config().kind,
+            ChannelKind::Smtp {
+                allow_private_networks: true,
+                ..
+            }
+        )
+    };
+    let mut form = ChannelForm::blank();
+    form.apply(ChannelEdit::Kind(ChannelKindTag::Smtp));
+    assert!(!allowed(&form));
+    form.apply(ChannelEdit::SmtpLocalNetwork(true));
+    assert!(allowed(&form));
+
+    let mut view = stored_smtp();
+    view.config = form.to_config();
+    let mut stored = ChannelForm::edit(&view);
+    assert!(allowed(&stored), "an edit keeps the stored choice");
+    stored.apply(ChannelEdit::SmtpLocalNetwork(false));
+    assert!(!allowed(&stored));
+}
+
+/// A channel the service refuses to use opens with the reason, and encryption
+/// can be turned on.
+#[test]
+fn a_failing_mail_channel_shows_the_reason_and_stays_editable() {
+    let mut view = stored_smtp();
+    if let ChannelKind::Smtp { tls, .. } = &mut view.config.kind {
+        *tls = SmtpTls::None;
+    }
+    view.problem = Some("Turn on encryption.".into());
+    let mut form = ChannelForm::edit(&view);
+    assert_eq!(form.problem.as_deref(), Some("Turn on encryption."));
+    assert!(form.can_save());
+
+    form.apply(ChannelEdit::SmtpTls(SmtpTls::StartTls));
+    assert_eq!(form.to_config(), stored_smtp().config);
+
+    form.refresh_from(&stored_smtp());
+    assert_eq!(form.problem, None);
 }

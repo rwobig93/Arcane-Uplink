@@ -34,7 +34,7 @@ use super::lifecycle::{AlertEvent, HeldSchedule, OpenAlert, CLOCK_SLACK_MS};
 use super::local_clock::LocalClock;
 use super::notify::desktop::ToastSink;
 use super::notify::sender::HttpSender;
-use super::notify::{build_notifier, ChannelRegistry, Notifier, NotifierError};
+use super::notify::{build_notifier, stored_notifier, ChannelRegistry, Notifier, NotifierError};
 use super::persistence::{AlertsPersistence, PersistenceError, StoreAlertsPersistence};
 use super::secrets::{ReservedIds, SecretStore};
 use super::target_watch::TargetWatch;
@@ -638,11 +638,23 @@ impl AlertsHub {
 
     /// One line per stored channel that cannot be used.
     pub fn channel_faults(&self) -> Vec<String> {
-        self.unreadable
+        let mut faults: Vec<String> = self
+            .unreadable
             .read()
             .iter()
             .map(|channel| format!("channel '{}': {}", channel.sealed.id, channel.error))
-            .collect()
+            .collect();
+        for config in self.channel_configs.read().iter() {
+            if let Some(problem) = self.channel_problem(&config.id) {
+                faults.push(format!("channel '{}': {problem}", config.id));
+            }
+        }
+        faults
+    }
+
+    /// Why the channel refuses to send as it is configured.
+    fn channel_problem(&self, channel_id: &str) -> Option<String> {
+        self.channels.get(channel_id)?.problem()
     }
 
     fn is_unreadable(&self, channel_id: &str) -> bool {
@@ -666,9 +678,14 @@ impl AlertsHub {
                         .secrets
                         .get(&config.id)
                         .is_ok_and(|secret| secret.is_some());
+                let problem = self.channel_problem(&config.id);
                 let mut config = config.clone();
                 config.kind.redact_for_read(self.sender.guard());
-                ChannelView { config, secret_set }
+                ChannelView {
+                    config,
+                    secret_set,
+                    problem,
+                }
             })
             .collect()
     }
@@ -685,7 +702,14 @@ impl AlertsHub {
             self.channels.remove(channel_id);
             return;
         };
-        match self.notifier_for(&config, None).await {
+        let built = match self.secrets.get(channel_id) {
+            Ok(secret) => {
+                let (sender, toasts) = (self.sender.clone(), self.toasts.clone());
+                stored_notifier(&config, secret, sender, toasts).await
+            }
+            Err(err) => Err(NotifierError::Config(err.to_string())),
+        };
+        match built {
             Ok(notifier) => self.channels.insert(channel_id, notifier),
             Err(err) => {
                 tracing::warn!(%channel_id, %err, "alert channel unavailable");
@@ -721,9 +745,11 @@ impl AlertsHub {
         build_notifier(config, secret, self.sender.clone(), self.toasts.clone()).await
     }
 
-    /// Save-time destination check (F2): refuses to persist a channel the
-    /// agent must not send to. Any other build failure - notably "no secret
-    /// set yet" - is not a reason to reject the configuration.
+    /// Save-time check (F2): refuses to persist a channel the agent must not
+    /// send to, or must not send its password to. Any other build failure -
+    /// notably "no secret set yet" - is not a reason to reject the
+    /// configuration. A channel that would expose its password can still be
+    /// saved turned off, because it sends nothing.
     async fn check_destination(
         &self,
         config: &ChannelConfig,
@@ -734,6 +760,11 @@ impl AlertsHub {
                 ErrorCode::BadRequest,
                 rejection.to_string(),
             )),
+            Err(NotifierError::PasswordWithoutEncryption) if !config.enabled => Ok(()),
+            Err(
+                refusal @ (NotifierError::PasswordWithoutEncryption
+                | NotifierError::MailServerOnLocalNetwork),
+            ) => Err(RemoteError::new(ErrorCode::BadRequest, refusal.to_string())),
             _ => Ok(()),
         }
     }

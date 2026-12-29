@@ -60,6 +60,14 @@ pub enum NotifierError {
     TlsUnavailable,
     #[error("refused to send: {0}")]
     Destination(#[from] GuardError),
+    #[error("Email passwords are only sent over an encrypted connection. Set Encryption to STARTTLS or SSL/TLS, or clear the username if the mail server needs no sign-in.")]
+    PasswordWithoutEncryption,
+    #[error("The mail server is on the local network. Turn on \"Allow a mail server on my local network\" in the channel, or use another server.")]
+    MailServerOnLocalNetwork,
+    /// Fixed text: what a server on this computer or the local network
+    /// answered, and whether one is there, is never passed on.
+    #[error("The mail server on this computer or the local network did not take the message. Check the server, port, encryption and password.")]
+    LocalMailServerFailed,
 }
 
 impl NotifierError {
@@ -81,6 +89,11 @@ impl NotifierError {
 #[async_trait]
 pub trait Notifier: Send + Sync {
     async fn notify(&self, event: &AlertEvent) -> Result<(), NotifierError>;
+
+    /// Why this channel cannot send until its configuration is changed.
+    fn problem(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Adapts a bound `(Arc<dyn Notifier>, AlertEvent)` pair to `ActionHandler`.
@@ -171,7 +184,7 @@ impl ChannelRegistry {
                     continue;
                 }
             };
-            match build_notifier(config, secret, sender.clone(), toast_sink.clone()).await {
+            match stored_notifier(config, secret, sender.clone(), toast_sink.clone()).await {
                 Ok(notifier) => registry.insert(config.id.clone(), notifier),
                 Err(err) => errors.push((config.id.clone(), err)),
             }
@@ -240,28 +253,64 @@ pub async fn build_notifier(
                 token,
             )))
         }
-        ChannelKind::Smtp {
-            host,
-            port,
-            tls,
-            username,
-            from,
-            to,
-            ..
-        } => {
-            sender.guard().check_host(host, *port).await?;
-            Ok(Arc::new(smtp::SmtpNotifier::new(
-                sender.guard().clone(),
-                host,
-                *port,
-                *tls,
-                username.clone(),
-                secret,
-                from.clone(),
-                to.clone(),
-            )?))
+        ChannelKind::Smtp { .. } => {
+            let notifier = smtp_notifier(config, secret, &sender)?;
+            notifier.check().await?;
+            Ok(Arc::new(notifier))
         }
     }
+}
+
+/// The notifier of a channel that is already stored. A mail channel that may
+/// not send is built all the same: each of its sends then fails with the
+/// reason, and [`Notifier::problem`] tells it before the first one.
+pub async fn stored_notifier(
+    config: &ChannelConfig,
+    secret: Option<String>,
+    sender: HttpSender,
+    toast_sink: Arc<dyn desktop::ToastSink>,
+) -> Result<Arc<dyn Notifier>, NotifierError> {
+    if !matches!(config.kind, ChannelKind::Smtp { .. }) {
+        return build_notifier(config, secret, sender, toast_sink).await;
+    }
+    let notifier = smtp_notifier(config, secret, &sender)?;
+    if let Err(err) = notifier.check().await {
+        tracing::warn!(channel_id = %config.id, %err, "mail channel cannot send");
+    }
+    Ok(Arc::new(notifier))
+}
+
+fn smtp_notifier(
+    config: &ChannelConfig,
+    secret: Option<String>,
+    sender: &HttpSender,
+) -> Result<smtp::SmtpNotifier, NotifierError> {
+    let ChannelKind::Smtp {
+        host,
+        port,
+        tls,
+        username,
+        from,
+        to,
+        allow_private_networks,
+        ..
+    } = &config.kind
+    else {
+        return Err(NotifierError::Config("not a mail channel".to_string()));
+    };
+    smtp::SmtpNotifier::new(
+        sender.guard().clone(),
+        host,
+        *port,
+        *tls,
+        smtp::MailLogin {
+            username: username.clone(),
+            password: secret,
+        },
+        from.clone(),
+        to.clone(),
+        *allow_private_networks,
+    )
 }
 
 /// Failure reason of an aggregated overflow row: the drop count and the span
@@ -518,20 +567,19 @@ mod tests {
     /// and it is validated on save - before the channel is usable at all.
     #[tokio::test]
     async fn smtp_channels_pointing_at_an_internal_host_are_refused_on_save() {
-        use uplink_core::net_guard::AddressClass;
-
         let config = ChannelConfig {
             id: "mail".into(),
             name: "mail".into(),
             enabled: true,
             kind: ChannelKind::Smtp {
-                host: "127.0.0.1".into(),
+                host: "192.168.1.9".into(),
                 port: 25,
                 tls: uplink_proto::alerts::SmtpTls::None,
                 username: None,
                 username_set: false,
                 from: "uplink@example.com".into(),
                 to: vec!["me@example.com".into()],
+                allow_private_networks: false,
             },
         };
 
@@ -549,15 +597,10 @@ mod tests {
         };
 
         assert!(
-            matches!(
-                err,
-                NotifierError::Destination(GuardError::BlockedAddress {
-                    class: AddressClass::Loopback
-                })
-            ),
+            matches!(err, NotifierError::MailServerOnLocalNetwork),
             "{err}"
         );
-        assert!(!err.to_string().contains("127.0.0.1"), "{err}");
+        assert!(!err.to_string().contains("192.168"), "{err}");
     }
 
     /// F2 gap: the Gotify server URL must be refused on save even

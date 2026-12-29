@@ -25,7 +25,8 @@ pub enum AddressClass {
     LinkLocal,
     /// `100.64/10` carrier-grade NAT.
     Cgnat,
-    /// `fc00::/7` IPv6 unique local.
+    /// `fc00::/7` IPv6 unique local, and its deprecated predecessor
+    /// `fec0::/10` (site-local).
     UniqueLocal,
     /// `198.18/15` benchmarking.
     Benchmarking,
@@ -35,7 +36,8 @@ pub enum AddressClass {
     Multicast,
     /// `255.255.255.255`
     Broadcast,
-    /// `192.0.0/24`, `240/4` and other reserved space, plus NAT64 wrappers.
+    /// `192.0.0/24`, `240/4`, IPv6 outside `2000::/3` that has no class of its
+    /// own, and the NAT64, 6to4 and Teredo wrappers.
     Reserved,
     /// Ordinary routable internet address.
     Global,
@@ -92,6 +94,13 @@ pub fn classify(address: IpAddr) -> AddressClass {
         IpAddr::V4(v4) => classify_v4(v4),
         IpAddr::V6(v6) => classify_v6(v6),
     }
+}
+
+/// Whether `address` is this computer itself. Stricter than
+/// [`AddressClass::Loopback`], which also covers a loopback address inside a
+/// NAT64 or IPv4-compatible wrapper: those packets leave for a gateway.
+pub fn is_this_computer(address: IpAddr) -> bool {
+    address.to_canonical().is_loopback()
 }
 
 fn classify_v4(address: Ipv4Addr) -> AddressClass {
@@ -155,12 +164,20 @@ fn classify_v6(address: Ipv6Addr) -> AddressClass {
     }
     if address.is_multicast() {
         AddressClass::Multicast
-    } else if (segments[0] & 0xfe00) == 0xfc00 {
+    } else if (segments[0] & 0xfe00) == 0xfc00 || (segments[0] & 0xffc0) == 0xfec0 {
         AddressClass::UniqueLocal
     } else if (segments[0] & 0xffc0) == 0xfe80 {
         AddressClass::LinkLocal
     } else if segments[0] == 0x2001 && segments[1] == 0x0db8 {
         AddressClass::Documentation
+    } else if segments[0] == 0x2002
+        || (segments[0] == 0x2001 && segments[1] == 0)
+        || (segments[0] & 0xe000) != 0x2000
+    {
+        // 6to4 and Teredo tunnel to an embedded IPv4 address, which can be
+        // this network's own public one, so not even a routable one is
+        // public. Global unicast is `2000::/3` only.
+        AddressClass::Reserved
     } else {
         AddressClass::Global
     }

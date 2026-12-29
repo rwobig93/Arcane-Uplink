@@ -104,6 +104,10 @@ pub enum ProbeError {
     Timeout,
     #[error("i/o error: {0}")]
     Io(String),
+    /// Routers still answered at the last hop the target allows. Nothing was
+    /// learned about the target, so this is not packet loss.
+    #[error("the target was not reached within {0} hops; raise its maximum hops, or look for a routing loop")]
+    HopLimit(u8),
 }
 
 impl ProbeError {
@@ -114,7 +118,8 @@ impl ProbeError {
             ProbeError::Unsupported(_) => ProbeFailureKind::UnsupportedProtocol,
             ProbeError::PermissionDenied(_) => ProbeFailureKind::PermissionDenied,
             ProbeError::Timeout => ProbeFailureKind::Timeout,
-            ProbeError::Io(_) => ProbeFailureKind::Io,
+            // A kind of its own would not decode in an older app.
+            ProbeError::Io(_) | ProbeError::HopLimit(_) => ProbeFailureKind::Io,
         };
         ProbeFailure {
             kind,

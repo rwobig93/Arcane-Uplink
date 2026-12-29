@@ -150,10 +150,13 @@ behaviour of each side: full range classification with IPv4-mapped, NAT64 and IP
 unwrapping; validation when a destination is saved *and* again immediately before every send
 (SMTP included); re-validation of every address after DNS resolution and on every redirect hop;
 and, for every HTTP(S), TCP and TLS destination, the connection pinned to the address that was
-validated, so a re-resolve cannot swap it. SMTP is the documented exception: `lettre` resolves the
-relay host itself and offers no address override, so an SMTP channel is re-validated immediately
-before every send (`SmtpNotifier::notify`) but not pinned - a residual rebinding window that would
-take a different mail transport to close.
+validated, so a re-resolve cannot swap it. SMTP is pinned the same way since 2026-12-29: the notifier
+opens `lettre`'s connection on the checked addresses and passes the host name only for TLS.
+Mail also has rules of its own (`SmtpNotifier::check`), applied on save and before every send: a
+password without TLS is refused unless every checked address is loopback; loopback is allowed, for
+mail only; the local network needs the channel's `allow_private_networks`. A failure at a loopback
+or local address is reported with one fixed text, so it is no oracle. 6to4, Teredo and IPv4-translated
+addresses are refused for every caller, and `fec0::/10` counts as the local network.
 Per-caller differences are `GuardPolicy` values rather than weaker code paths - alert channels
 use `GuardPolicy::strict` (`https` only, redirect cap 0, 5 s connect / 15 s total; a guard with a
 non-zero cap is refused at `HttpSender` construction) and service checks
@@ -436,7 +439,7 @@ access:
 | ntfy, Gotify | token | `secret_set` only (unchanged) | credential |
 | SMTP | `username` | withheld, `username_set` | half of the credential pair |
 | SMTP | password | `secret_set` only (unchanged) | credential |
-| SMTP | `host`, `port`, `tls`, `from`, `to` | shown | locate the relay and recipients, grant no access |
+| SMTP | `host`, `port`, `tls`, `from`, `to`, `allow_private_networks` | shown | locate the relay and recipients, grant no access |
 | Desktop toast | - | - | no configuration |
 
 The fields stay in the settings store rather than moving to the keyring, which holds one secret per

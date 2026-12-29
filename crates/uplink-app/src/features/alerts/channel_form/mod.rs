@@ -38,6 +38,7 @@ pub enum ChannelEdit {
     SmtpUsernameKept(bool),
     SmtpFrom(String),
     SmtpTo(String),
+    SmtpLocalNetwork(bool),
     SecretInput(String),
     ReplaceSecret(bool),
 }
@@ -46,6 +47,8 @@ pub enum ChannelEdit {
 pub struct ChannelForm {
     channel: FormDraft<ChannelConfig, Failure>,
     stored: StoredChannelFields,
+    /// Why the service refuses to send through the stored channel.
+    problem: Option<String>,
     secret_set: bool,
     is_new: bool,
     port_text: String,
@@ -76,12 +79,15 @@ impl ChannelForm {
 
     /// A form for an existing channel as returned at Read tier.
     pub fn edit(view: &ChannelView) -> Self {
-        Self::seed(
-            channel_for_edit(&view.config),
-            stored_channel_fields(Some(&view.config.kind)),
-            view.secret_set,
-            false,
-        )
+        Self {
+            problem: view.problem.clone(),
+            ..Self::seed(
+                channel_for_edit(&view.config),
+                stored_channel_fields(Some(&view.config.kind)),
+                view.secret_set,
+                false,
+            )
+        }
     }
 
     fn seed(
@@ -103,6 +109,7 @@ impl ChannelForm {
         Self {
             channel: FormDraft::new(channel),
             stored,
+            problem: None,
             secret_set,
             is_new,
             port_text,
@@ -164,6 +171,7 @@ impl ChannelForm {
     pub fn refresh_from(&mut self, view: &ChannelView) {
         self.stored = stored_channel_fields(Some(&view.config.kind));
         self.secret_set = view.secret_set;
+        self.problem = view.problem.clone();
         self.refresh_pending = false;
     }
 
@@ -324,6 +332,13 @@ impl ChannelForm {
             (ChannelKind::Smtp { host, .. }, ChannelEdit::SmtpHost(value)) => *host = value,
             (ChannelKind::Smtp { tls, .. }, ChannelEdit::SmtpTls(value)) => *tls = value,
             (ChannelKind::Smtp { from, .. }, ChannelEdit::SmtpFrom(value)) => *from = value,
+            (
+                ChannelKind::Smtp {
+                    allow_private_networks,
+                    ..
+                },
+                ChannelEdit::SmtpLocalNetwork(allowed),
+            ) => *allow_private_networks = allowed,
             _ => {}
         }
     }

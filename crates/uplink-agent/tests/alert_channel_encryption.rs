@@ -61,6 +61,7 @@ fn legacy_channels() -> Vec<ChannelConfig> {
                 username_set: false,
                 from: "uplink@example.com".into(),
                 to: vec!["me@example.com".into()],
+                allow_private_networks: false,
             },
         ),
     ]

@@ -96,6 +96,7 @@ fn seeded_channels() -> Vec<ChannelConfig> {
                 username_set: false,
                 from: "uplink@example.com".into(),
                 to: vec!["me@example.com".into()],
+                allow_private_networks: false,
             },
         ),
     ]
@@ -128,6 +129,7 @@ fn expected_read_kinds() -> Vec<ChannelKind> {
             username_set: true,
             from: "uplink@example.com".into(),
             to: vec!["me@example.com".into()],
+            allow_private_networks: false,
         },
     ]
 }

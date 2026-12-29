@@ -59,6 +59,7 @@ impl SchemeAllowList {
 pub struct GuardPolicy {
     schemes: SchemeAllowList,
     allow_private_networks: bool,
+    allow_this_computer: bool,
     max_redirects: u8,
     timeout: Duration,
     connect_timeout: Option<Duration>,
@@ -82,6 +83,7 @@ impl GuardPolicy {
         Self {
             schemes: SchemeAllowList::HttpsOnly,
             allow_private_networks: false,
+            allow_this_computer: false,
             max_redirects: 0,
             timeout: Duration::from_secs(15),
             connect_timeout: Some(Duration::from_secs(5)),
@@ -115,6 +117,13 @@ impl GuardPolicy {
         self
     }
 
+    /// Opt in to loopback only: a service on this computer, and nothing else
+    /// on the local network.
+    pub const fn with_this_computer(mut self) -> Self {
+        self.allow_this_computer = true;
+        self
+    }
+
     pub const fn with_max_redirects(mut self, hops: u8) -> Self {
         self.max_redirects = hops;
         self
@@ -143,6 +152,10 @@ impl GuardPolicy {
 
     pub fn allows_private_networks(&self) -> bool {
         self.allow_private_networks
+    }
+
+    pub fn allows_this_computer(&self) -> bool {
+        self.allow_this_computer
     }
 
     pub fn max_redirects(&self) -> u8 {

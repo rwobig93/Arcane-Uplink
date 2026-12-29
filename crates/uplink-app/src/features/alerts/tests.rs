@@ -152,6 +152,7 @@ fn deleting_a_rule_or_channel_needs_a_confirmation() {
             kind: ChannelKind::Discord,
         },
         secret_set: true,
+        problem: None,
     };
     let _ = state.update(Message::RulesLoaded(Ok(vec![rule])), &mut ctx);
     let _ = state.update(Message::ChannelsLoaded(Ok(vec![channel])), &mut ctx);

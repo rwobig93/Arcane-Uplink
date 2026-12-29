@@ -20,7 +20,7 @@ use crate::copy;
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::checkbox;
 use crate::kit::empty_state::EmptyState;
-use crate::kit::form::{action_button, caption, cell, small_button};
+use crate::kit::form::{action_button, caption, cell, small_button, warning_text};
 use crate::kit::list::ListRow;
 use crate::kit::modal::{Modal, ModalSize};
 use crate::kit::pager::{self, group_thousands};
@@ -640,20 +640,22 @@ fn channel_row<'a>(channel: &'a ChannelView, p: Palette) -> Element<'a, Message>
     } else {
         badge(p, "Missing", Tone::Warning)
     };
+    let mut name = column![text(&channel.config.name).size(13).color(p.text)].spacing(2);
+    let status = match &channel.problem {
+        Some(problem) => {
+            name = name.push(warning_text(p, problem));
+            badge(p, "Failing", Tone::Danger)
+        }
+        None => enabled_badge(p, channel.config.enabled),
+    };
     ListRow::new(
         row![
-            cell(
-                Length::FillPortion(3),
-                text(&channel.config.name).size(13).color(p.text),
-            ),
+            cell(Length::FillPortion(3), name),
             cell(
                 Length::FillPortion(2),
                 text(tag.label()).size(13).color(p.text_secondary),
             ),
-            cell(
-                Length::Fixed(BADGE_WIDTH),
-                enabled_badge(p, channel.config.enabled),
-            ),
+            cell(Length::Fixed(BADGE_WIDTH), status),
             cell(Length::Fixed(BADGE_WIDTH), secret),
             cell(
                 Length::Fixed(130.0),

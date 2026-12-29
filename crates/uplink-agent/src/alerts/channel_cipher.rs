@@ -367,6 +367,7 @@ mod tests {
                 username_set: false,
                 from: "a@example.com".into(),
                 to: vec!["b@example.com".into()],
+                allow_private_networks: false,
             },
         }
     }

@@ -15,7 +15,7 @@
 //! | ntfy, Gotify | access/application token | `secret_set` only | already the keyring secret |
 //! | SMTP | `username` | withheld | half of the credential pair; an API key id on several providers |
 //! | SMTP | password | `secret_set` only | already the keyring secret |
-//! | SMTP | `host`, `port`, `tls`, `from`, `to` | shown | locate the relay and recipients, grant no access |
+//! | SMTP | `host`, `port`, `tls`, `from`, `to`, `allow_private_networks` | shown | locate the relay and recipients, grant no access |
 //!
 //! Notifiers are built from the stored configuration, never from a `Read`
 //! form, so they always send with the real values.
@@ -194,6 +194,7 @@ mod tests {
             username_set: false,
             from: "uplink@example.com".into(),
             to: vec!["me@example.com".into()],
+            allow_private_networks: false,
         }
     }
 

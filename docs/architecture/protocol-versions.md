@@ -34,6 +34,10 @@ Every change inside a protocol version is additive, as the append-only rules in 
   - `EventSettings.excluded_mode` (`ExcludedMode`: `Log`, the default, or `Ignore`).
   - `WatchGuard.excluded_mode` and `WatchGuard.system_file_exclusions`, so the privileged `SetWatchPaths` command can change the `SystemFileChanged` exclusion list and the mode. `SetSettings` refuses those changes (see [contracts.md](contracts.md#event-criticality-protocol-version-2)).
   - New `ExclusionSubject` variants `Path`, `Release`, `Action` and `Source`, and new `ExclusionProblem` variants `PatternEmpty`, `PatternTooLong`, `PatternInvalid`, `PatternTooComplex` and `DuplicatePattern`. Both are app-side types that never cross the wire as values (the subject follows from the event kind and a refusal reaches the app as a `BadRequest` message), so an older peer is unaffected.
+- `alerts` `ChannelKind::Smtp.allow_private_networks` and `ChannelView.problem`, both serde-defaulted and absent from the wire at their defaults. Golden frames `mail_channel_request` and `mail_channel_reply` pin the bytes.
+  - An older app does not show the choice and drops it when it saves the channel again. The service then refuses a mail server on the local network and keeps the stored channel.
+  - An older service ignores the choice and goes on refusing a mail server on the local network.
+  - An older app does not show `problem`. It still sees the reason in the service status and in the answer to a test notification.
 
 ## Bumping the version
 

@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
@@ -42,6 +42,10 @@ const MAX_REQUEST_BYTES: usize = 8 * 1024;
 const MAX_CONNECTIONS: usize = 16;
 /// How long a peer may stall between reads before the connection is dropped.
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long one request may take from the first byte read to the last written,
+/// so a peer that trickles its request or never reads the reply gives its
+/// place back.
+const REQUEST_LIMIT: Duration = Duration::from_secs(10);
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(1);
 /// Requests allowed per [`RATE_LIMIT_WINDOW`].
 const RATE_LIMIT_BURST: usize = 20;
@@ -217,6 +221,7 @@ pub struct LocalApi<S: ReadSource> {
     token: String,
     source: S,
     limiter: Mutex<Limiter>,
+    request_limit: Duration,
     /// Why connections are not being accepted right now.
     accept_fault: Mutex<Option<String>>,
 }
@@ -252,6 +257,7 @@ impl<S: ReadSource> LocalApi<S> {
             token,
             source,
             limiter: Mutex::new(Limiter::new()),
+            request_limit: REQUEST_LIMIT,
             accept_fault: Mutex::new(None),
         })
     }
@@ -374,13 +380,20 @@ impl<S: ReadSource> LocalApi<S> {
             };
             let api = Arc::clone(&self);
             tokio::spawn(async move {
-                api.serve_one(stream).await;
+                api.serve_within_limit(stream).await;
                 drop(permit);
             });
         }
     }
 
-    async fn serve_one(&self, mut stream: TcpStream) {
+    async fn serve_within_limit(&self, stream: impl AsyncRead + AsyncWrite + Unpin) {
+        let served = tokio::time::timeout(self.request_limit, self.serve_one(stream));
+        if served.await.is_err() {
+            tracing::debug!("local api request dropped at the time limit");
+        }
+    }
+
+    async fn serve_one(&self, mut stream: impl AsyncRead + AsyncWrite + Unpin) {
         let mut buffer = vec![0u8; MAX_REQUEST_BYTES];
         let mut filled = 0;
         let response = loop {
@@ -648,6 +661,44 @@ mod tests {
             .expect("answered while another peer idles")
             .expect("read");
         assert!(body.starts_with("HTTP/1.1 200"), "{body}");
+    }
+
+    fn impatient_api() -> LocalApi<StubSource> {
+        let mut api = api();
+        api.request_limit = Duration::from_millis(500);
+        api
+    }
+
+    #[tokio::test]
+    async fn a_request_sent_a_byte_at_a_time_is_dropped_at_the_limit() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let trickle = async {
+            while client.write_all(b"G").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let api = impatient_api();
+        let both = async { tokio::join!(api.serve_within_limit(server), trickle) };
+        tokio::time::timeout(Duration::from_secs(4), both)
+            .await
+            .expect("the connection was closed");
+    }
+
+    /// The stream holds less than the reply, as a full socket buffer does.
+    #[tokio::test]
+    async fn a_reply_nobody_reads_is_dropped_at_the_limit() {
+        let (mut client, server) = tokio::io::duplex(128);
+        let api = impatient_api();
+        let request =
+            format!("GET /v1/reachability HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n");
+        client.write_all(request.as_bytes()).await.expect("write");
+        tokio::time::timeout(Duration::from_secs(4), api.serve_within_limit(server))
+            .await
+            .expect("the connection was closed");
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await.expect("read");
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert_eq!(reply.len(), 128, "only what fitted was sent");
     }
 
     #[test]

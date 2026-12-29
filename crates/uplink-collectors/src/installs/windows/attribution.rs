@@ -98,17 +98,24 @@ pub trait WingetRunner: Send + Sync {
 /// Runs the real `winget list --disable-interactivity`.
 pub struct ProcessWingetRunner {
     pub timeout: Duration,
+    /// Whether this process runs as the service; see [`installed_winget`].
+    pub privileged: bool,
 }
 
 impl WingetRunner for ProcessWingetRunner {
     fn list(&self) -> Option<String> {
-        run_with_timeout("winget", &["list", "--disable-interactivity"], self.timeout)
+        let program = installed_winget(self.privileged)?;
+        run_with_timeout(program, &["list", "--disable-interactivity"], self.timeout)
     }
 }
 
 /// Runs `program` and returns its stdout when it succeeds or printed
 /// something. The child is killed once `timeout` passes.
-pub fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+pub fn run_with_timeout(
+    program: impl AsRef<OsStr>,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
     let mut child = std::process::Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -140,16 +147,50 @@ pub fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Opti
     (status.success() || !output.is_empty()).then(|| String::from_utf8_lossy(&output).into_owned())
 }
 
-/// Whether `winget.exe` is in a directory of `path`. Looks the file up
-/// without running it; `symlink_metadata` because the app execution alias is
-/// a reparse point that `metadata` can't open.
-pub fn winget_in_path(path: &OsStr) -> bool {
-    std::env::split_paths(path).any(|dir| std::fs::symlink_metadata(dir.join("winget.exe")).is_ok())
+/// The first `winget.exe` in an absolute directory of `path` that `trusted`
+/// accepts. Looks the file up without running it; `symlink_metadata` because
+/// the app execution alias is a reparse point that `metadata` can't open.
+pub fn winget_in_path(path: &OsStr, trusted: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute() && trusted(dir))
+        .map(|dir| dir.join("winget.exe"))
+        .find(|program| std::fs::symlink_metadata(program).is_ok())
 }
 
-/// [`winget_in_path`] over the process `PATH`.
-pub fn winget_installed() -> bool {
-    std::env::var_os("PATH").is_some_and(|path| winget_in_path(&path))
+/// The `winget.exe` this process may run, by absolute path. Any program may
+/// add a directory to `PATH`, and some of those can be written by every user,
+/// so the service (`privileged`) takes only the copy Windows keeps in its
+/// protected package folder, and goes without winget otherwise.
+pub fn installed_winget(privileged: bool) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    if !privileged {
+        return winget_in_path(&path, |_| true);
+    }
+    let packages = package_folder()?;
+    winget_in_path(&path, |dir| is_app_installer(dir, &packages))
+}
+
+/// The folder of installed Store packages, which only Windows itself can
+/// write to. Read from the registry, since the environment can be changed.
+fn package_folder() -> Option<PathBuf> {
+    let program_files = windows_registry::LOCAL_MACHINE
+        .open(r"SOFTWARE\Microsoft\Windows\CurrentVersion")
+        .and_then(|key| key.get_string("ProgramFilesDir"))
+        .ok()?;
+    Some(Path::new(&program_files).join("WindowsApps"))
+}
+
+/// Whether `dir` is the package of winget's publisher directly in `packages`.
+fn is_app_installer(dir: &Path, packages: &Path) -> bool {
+    let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+    let package = dir
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    dir.parent()
+        .is_some_and(|parent| lower(parent) == lower(packages))
+        && package.starts_with("microsoft.desktopappinstaller_")
+        && package.ends_with("__8wekyb3d8bbwe")
 }
 
 struct CachedWinget {
@@ -456,10 +497,52 @@ My App               Vendor.MyApp              1.2.3                   winget
         let dir = std::env::temp_dir().join(format!("uplink-winget-path-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = std::env::join_paths([&dir]).unwrap();
-        assert!(!winget_in_path(&path));
+        assert_eq!(winget_in_path(&path, |_| true), None);
         std::fs::write(dir.join("winget.exe"), b"").unwrap();
-        assert!(winget_in_path(&path));
+        assert_eq!(
+            winget_in_path(&path, |_| true),
+            Some(dir.join("winget.exe"))
+        );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every user can write to some directories on the machine's `PATH`.
+    #[test]
+    fn the_service_ignores_a_winget_planted_on_the_path() {
+        let root = std::env::temp_dir().join(format!("uplink-winget-trust-{}", std::process::id()));
+        let packages = root.join("WindowsApps");
+        let genuine = packages.join("Microsoft.DesktopAppInstaller_1.2.3.0_x64__8wekyb3d8bbwe");
+        let planted = [
+            root.join("tools"),
+            packages.join("Other.Package_1.0.0.0_x64__abcdefghjkmnp"),
+            root.join("Microsoft.DesktopAppInstaller_1.2.3.0_x64__8wekyb3d8bbwe"),
+            genuine.join("..").join("..").join("tools"),
+        ];
+        for dir in planted.iter().chain([&genuine]) {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("winget.exe"), b"").unwrap();
+        }
+        let trusted = |dir: &Path| is_app_installer(dir, &packages);
+
+        let path = std::env::join_paths(&planted).unwrap();
+        let found = winget_in_path(&path, trusted);
+        let path = std::env::join_paths(planted.iter().chain([&genuine])).unwrap();
+        let found_with_genuine = winget_in_path(&path, trusted);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, None);
+        assert_eq!(found_with_genuine, Some(genuine.join("winget.exe")));
+    }
+
+    /// A relative entry would mean the directory the process was started in.
+    #[test]
+    fn a_relative_path_entry_is_not_searched() {
+        let asked = Mutex::new(Vec::new());
+        let found = winget_in_path(OsStr::new(r"tools;.;C:\tools"), |dir| {
+            asked.lock().push(dir.to_path_buf());
+            false
+        });
+        assert_eq!(found, None);
+        assert_eq!(asked.into_inner(), [PathBuf::from(r"C:\tools")]);
     }
 
     #[test]

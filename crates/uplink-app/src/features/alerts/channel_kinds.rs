@@ -107,6 +107,7 @@ impl ChannelKindTag {
                 username_set: false,
                 from: String::new(),
                 to: Vec::new(),
+                allow_private_networks: false,
             },
         }
     }
@@ -206,6 +207,7 @@ pub fn channel_for_edit(config: &ChannelConfig) -> ChannelConfig {
             username_set,
             from,
             to,
+            allow_private_networks,
         } => ChannelKind::Smtp {
             host: host.clone(),
             port: *port,
@@ -218,6 +220,7 @@ pub fn channel_for_edit(config: &ChannelConfig) -> ChannelConfig {
             username_set: *username_set,
             from: from.clone(),
             to: to.clone(),
+            allow_private_networks: *allow_private_networks,
         },
         other => other.clone(),
     };
@@ -300,6 +303,7 @@ mod tests {
                 username_set: true,
                 from: "a@example.com".into(),
                 to: vec!["b@example.com".into()],
+                allow_private_networks: false,
             },
         };
         let ChannelKind::Smtp {

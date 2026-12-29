@@ -1576,3 +1576,70 @@ async fn probe_errors_open_incidents_but_permission_problems_do_not() {
         }
     }
 }
+
+/// Routers answer up to the hop limit, and the target lies beyond it.
+struct BeyondHopLimit;
+
+#[async_trait]
+impl Prober for BeyondHopLimit {
+    fn mode(&self) -> ProbeMode {
+        ProbeMode::Privileged
+    }
+
+    fn probe_modes(&self) -> ProbeModes {
+        ProbeModes::FULL
+    }
+
+    async fn ping(
+        &self,
+        target: &ResolvedTarget,
+        _options: &PingOptions,
+    ) -> Result<PingSeries, ProbeError> {
+        Err(ProbeError::HopLimit(target.target.max_hops))
+    }
+
+    async fn trace(
+        &self,
+        _target: &ResolvedTarget,
+        options: &TraceOptions,
+    ) -> Result<Vec<HopSeries>, ProbeError> {
+        Ok((1..=options.max_hops)
+            .map(|ttl| HopSeries {
+                ttl,
+                address: Some(IpAddr::from([192, 0, 2, ttl])),
+                rtts_ms: vec![Some(1.0)],
+                is_destination: false,
+            })
+            .collect())
+    }
+}
+
+/// The reason names the limit, and the route up to it is kept: it shows
+/// whether the target is far away or the packets go round in a loop.
+#[tokio::test]
+async fn a_target_beyond_the_hop_limit_says_so_and_keeps_the_route() {
+    let engine = ReachabilityEngine::new(
+        EngineDeps {
+            prober: Arc::new(BeyondHopLimit),
+            store: Arc::new(MemoryStore::default()),
+            enricher: Arc::new(TransitEnricher),
+            alerts: AlertSink::disconnected(),
+            settings: Arc::new(MemorySettingsStore::default()),
+        },
+        EngineConfig::default(),
+    );
+    let mut target = Target::new("t", DEST.to_string());
+    target.max_hops = 4;
+    engine.upsert_target(target.clone()).await.unwrap();
+
+    let run = engine.run_target("t", true).await.unwrap().0;
+    let failure = run.failure.expect("the reason");
+    assert!(
+        failure.message.contains("within 4 hops"),
+        "{}",
+        failure.message
+    );
+    assert!(!run.destination_reached);
+    assert_eq!(run.hops.len(), 4);
+    assert_eq!((run.ping.sent, run.ping.received), (target.ping_count, 0));
+}

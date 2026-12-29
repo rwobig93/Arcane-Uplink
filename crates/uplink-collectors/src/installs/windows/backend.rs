@@ -99,6 +99,7 @@ pub fn build(
         winget: Arc::new(attribution::WingetCache::new(
             Arc::new(attribution::ProcessWingetRunner {
                 timeout: attribution::WINGET_TIMEOUT,
+                privileged,
             }),
             attribution::WINGET_TTL,
         )),
@@ -342,8 +343,9 @@ impl Inner {
             self.msi.is_some(),
         ));
 
-        let (winget, chocolatey, scoop) = tokio::task::spawn_blocking(|| {
-            let winget = attribution::winget_installed();
+        let privileged = self.privileged;
+        let (winget, chocolatey, scoop) = tokio::task::spawn_blocking(move || {
+            let winget = attribution::installed_winget(privileged).is_some();
             let chocolatey = attribution::default_chocolatey_lib_dir().is_dir();
             let scoop = attribution::default_scoop_apps_dir()
                 .map(|dir| dir.is_dir())

@@ -24,7 +24,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use trippy_core::{
-    Builder, Hop, MultipathStrategy, Port, PortDirection, PrivilegeMode, Protocol, State,
+    Builder, Hop, IcmpPacketType, MultipathStrategy, Port, PortDirection, PrivilegeMode, Protocol,
+    State,
 };
 use uplink_proto::reachability::{ProbeMode, ProbeModes, ProbeProtocol, TraceStrategy};
 
@@ -169,6 +170,31 @@ fn send_order_rtts(samples: &[Duration], sent: usize, received: usize) -> Vec<Op
     rtts_ms
 }
 
+/// One hop of a ping, which is a trace whose destination hop is of interest.
+struct PingHop {
+    series: HopSeries,
+    /// The last answer said that the probe ran out of hops here.
+    expired: bool,
+}
+
+/// The destination's round trips. Without an answer from it, a router that
+/// still reports expired probes at `max_hops` means the limit is too low;
+/// anything else is loss.
+fn ping_series(hops: Vec<PingHop>, count: u32, max_hops: u8) -> Result<PingSeries, ProbeError> {
+    let limit_hit = hops
+        .iter()
+        .any(|hop| hop.series.ttl == max_hops && hop.expired);
+    match hops.into_iter().find(|hop| hop.series.is_destination) {
+        Some(hop) => Ok(PingSeries {
+            rtts_ms: hop.series.rtts_ms,
+        }),
+        None if limit_hit => Err(ProbeError::HopLimit(max_hops)),
+        None => Ok(PingSeries {
+            rtts_ms: vec![None; count as usize],
+        }),
+    }
+}
+
 #[async_trait]
 impl Prober for TrippyProber {
     fn mode(&self) -> ProbeMode {
@@ -185,25 +211,28 @@ impl Prober for TrippyProber {
         options: &PingOptions,
     ) -> Result<PingSeries, ProbeError> {
         let count = options.count.max(1);
+        let max_hops = target.target.max_hops.max(1);
         let timeout = options.timeout.max(MIN_ROUND);
         let builder = Self::builder(target, TraceStrategy::Classic)
             .first_ttl(1)
-            .max_ttl(target.target.max_hops.max(1))
+            .max_ttl(max_hops)
             .max_rounds(Some(count as usize))
             .min_round_duration(options.interval.clamp(MIN_ROUND, timeout))
             .max_round_duration(timeout)
             .grace_duration(Duration::from_millis(50));
         let state = run_tracer(builder).await?;
-        let reply = state
+        let hops = state
             .hops()
             .iter()
-            .find(|hop| hop.addrs().any(|address| *address == target.address));
-        Ok(PingSeries {
-            rtts_ms: reply.map_or_else(
-                || vec![None; count as usize],
-                |hop| hop_series(hop, target.address).rtts_ms,
-            ),
-        })
+            .map(|hop| PingHop {
+                series: hop_series(hop, target.address),
+                expired: matches!(
+                    hop.last_icmp_packet_type(),
+                    Some(IcmpPacketType::TimeExceeded(_))
+                ),
+            })
+            .collect();
+        ping_series(hops, count, max_hops)
     }
 
     async fn trace(
@@ -235,6 +264,52 @@ mod tests {
 
     fn ms(value: u64) -> Duration {
         Duration::from_millis(value)
+    }
+
+    fn hop(ttl: u8, rtt: Option<f64>, expired: bool) -> PingHop {
+        PingHop {
+            series: HopSeries {
+                ttl,
+                address: rtt.map(|_| IpAddr::from([192, 0, 2, ttl])),
+                rtts_ms: vec![rtt; 2],
+                is_destination: false,
+            },
+            expired,
+        }
+    }
+
+    #[test]
+    fn a_target_beyond_the_hop_limit_is_not_packet_loss() {
+        let hops = vec![hop(1, Some(1.0), true), hop(2, Some(2.0), true)];
+        assert_eq!(ping_series(hops, 2, 2), Err(ProbeError::HopLimit(2)));
+    }
+
+    #[test]
+    fn silence_or_a_refusal_at_the_last_hop_is_still_loss() {
+        let lost = Ok(PingSeries {
+            rtts_ms: vec![None; 2],
+        });
+        // The route ends before the limit, at a silent hop.
+        let silent = vec![hop(1, Some(1.0), true), hop(2, None, false)];
+        assert_eq!(ping_series(silent, 2, 30), lost);
+        // Silent at the limit itself: the target may well be there.
+        let silent = vec![hop(1, Some(1.0), true), hop(2, None, false)];
+        assert_eq!(ping_series(silent, 2, 2), lost);
+        // A firewall answered "unreachable".
+        let refused = vec![hop(1, Some(1.0), true), hop(2, Some(2.0), false)];
+        assert_eq!(ping_series(refused, 2, 2), lost);
+        assert_eq!(ping_series(Vec::new(), 2, 2), lost);
+    }
+
+    #[test]
+    fn a_destination_at_the_hop_limit_is_reached() {
+        let mut last = hop(2, Some(2.0), false);
+        last.series.is_destination = true;
+        let hops = vec![hop(1, Some(1.0), true), last];
+        assert_eq!(
+            ping_series(hops, 2, 2).map(|series| series.rtts_ms),
+            Ok(vec![Some(2.0); 2])
+        );
     }
 
     #[test]
