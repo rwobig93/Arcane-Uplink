@@ -15,6 +15,9 @@ enum Action<'a, M> {
     },
 }
 
+/// Longer descriptions wrap at this width.
+const DESCRIPTION_WIDTH: f32 = 560.0;
+
 pub struct EmptyState<'a, M> {
     icon: Option<Element<'a, M>>,
     title: String,
@@ -67,7 +70,12 @@ impl<'a, M: Clone + 'a> EmptyState<'a, M> {
         }
         body = body.push(text(self.title).size(16).color(p.text));
         if let Some(description) = self.description {
-            body = body.push(text(description).size(13).color(p.text_secondary));
+            let description = text(description)
+                .size(13)
+                .color(p.text_secondary)
+                .width(Length::Fill)
+                .align_x(Alignment::Center);
+            body = body.push(container(description).max_width(DESCRIPTION_WIDTH));
         }
         match self.action {
             Some(Action::Element(action)) => body = body.push(action),
@@ -79,5 +87,25 @@ impl<'a, M: Clone + 'a> EmptyState<'a, M> {
             None => {}
         }
         container(body).padding(24).center_x(Length::Fill).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kit::modal::test_layout::height_of;
+
+    #[test]
+    fn a_long_description_wraps_in_a_wide_panel() {
+        let height = |description: &str| {
+            height_of(
+                EmptyState::<()>::new("Title")
+                    .description(description)
+                    .view(Palette::default()),
+                1400.0,
+            )
+        };
+        let long = "To see what uses disk space, install another package. ".repeat(3);
+        assert!(height(&long) > height("Short."));
     }
 }

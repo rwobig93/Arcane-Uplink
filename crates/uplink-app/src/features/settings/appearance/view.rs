@@ -28,6 +28,12 @@ use crate::theme::{ButtonKind, Palette};
 const CARD_WIDTH: f32 = 176.0;
 const LABEL_WIDTH: f32 = 130.0;
 
+const REDUCED_MOTION_NOTE: &str = if cfg!(windows) {
+    "With reduced motion turned on in Windows, the background stays still."
+} else {
+    "With reduced motion turned on in your system settings, the background stays still."
+};
+
 pub(super) fn page<'a>(
     state: &'a State,
     ctx: &ViewCtx,
@@ -177,7 +183,7 @@ fn gallery<'a>(
             ),
             p,
         ),
-        text("With reduced motion turned on in Windows, the background stays still.")
+        text(REDUCED_MOTION_NOTE)
             .size(12)
             .color(p.text_secondary),
         setting_row(
