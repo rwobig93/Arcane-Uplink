@@ -18,7 +18,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-iced = { version = "0.14", features = ["advanced", "canvas", "tokio", "image", "svg", "lazy"] }
+iced = { version = "0.14", features = ["advanced", "canvas", "tokio", "svg", "lazy"] }
 uplink-host = { path = "../uplink-host" }
 uplink-proto = { path = "../uplink-proto" }
 uplink-core = { path = "../uplink-core" }

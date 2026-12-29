@@ -71,10 +71,10 @@ ignore = [
   # each was re-checked and no semver-compatible update clears it. Tracked in
   # temp/human-review/upstream-watch.md.
 
-  # paste (proc-macro, archived upstream). Chains: trippy-core/trippy-privilege 0.13.0 (latest;
-  # uplink-collectors traceroute backend), metal 0.32 via wgpu-hal (iced_wgpu), rav1e 0.8 via
-  # ravif/image (iced). Remove when trippy, wgpu and rav1e all release without paste.
-  { id = "RUSTSEC-2024-0436", reason = "unmaintained, no known vulnerability - paste via trippy-core/trippy-privilege, metal (wgpu-hal) and rav1e (image)" },
+  # paste (proc-macro, archived upstream). Chain: trippy-core/trippy-privilege 0.13.0 (latest;
+  # uplink-collectors traceroute backend), Windows only. metal (wgpu-hal) also uses it, on Apple
+  # targets that are not built. Remove when trippy releases without paste.
+  { id = "RUSTSEC-2024-0436", reason = "unmaintained, no known vulnerability - paste via trippy-core/trippy-privilege on Windows" },
 
   # rustybuzz 0.20.1 via usvg/resvg 0.45 (iced_tiny_skia, iced_wgpu) and ttf-parser 0.25.1 via
   # fontdb/cosmic-text/owned_ttf_parser (iced 0.14 text and svg stack). Only bundled fonts and
