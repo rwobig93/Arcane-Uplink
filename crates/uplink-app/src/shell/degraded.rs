@@ -2,6 +2,7 @@
 
 use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Color, Element, Length, Task};
+use uplink_core::flatpak::Flatpak;
 use uplink_proto::client::ConnectionStatus;
 use uplink_proto::handshake::OutdatedSide;
 use uplink_proto::transport::policy::EndpointProblem;
@@ -128,9 +129,15 @@ fn problem_guidance(problem: EndpointProblem, start: &'static [&'static str]) ->
 }
 
 /// Steps when the app and the service have no protocol version in common.
-/// The same on every platform: the installer or package updates both halves.
-fn outdated_guidance(side: OutdatedSide) -> Guidance {
+/// The installer or package updates both halves, except that a Flatpak updates only the app.
+fn outdated_guidance(side: OutdatedSide, platform: Platform) -> Guidance {
     match side {
+        OutdatedSide::Service if platform == Platform::Flatpak => Guidance {
+            prose: "The Arcane Uplink service is older than this app. Updating the Flatpak does \
+                    not update the service. Install the latest Arcane Uplink deb or rpm package, \
+                    then reopen the app.",
+            commands: &[],
+        },
         OutdatedSide::Service => Guidance {
             prose: "The Arcane Uplink service is older than this app. Install the latest \
                     Arcane Uplink, which updates the service too, then reopen the app.",
@@ -148,6 +155,8 @@ fn outdated_guidance(side: OutdatedSide) -> Guidance {
 pub enum Platform {
     Windows,
     Linux,
+    /// The app is a Flatpak on Linux; the service comes from the deb or rpm package.
+    Flatpak,
     MacOs,
     Unknown,
 }
@@ -156,6 +165,7 @@ impl Platform {
     pub fn current() -> Self {
         match std::env::consts::OS {
             "windows" => Self::Windows,
+            "linux" if Flatpak::is_active() => Self::Flatpak,
             "linux" => Self::Linux,
             "macos" => Self::MacOs,
             _ => Self::Unknown,
@@ -176,6 +186,11 @@ impl Platform {
                 prose: "Open a terminal and run the command below. If the system says the \
                         service does not exist, install the Arcane Uplink package again.",
                 commands: &["sudo systemctl enable --now arcane-uplink-agent"],
+            },
+            Self::Flatpak => Guidance {
+                prose: "Open a terminal and run the command below. If the system says the \
+                        service does not exist, install the Arcane Uplink deb or rpm package.",
+                commands: Self::Linux.agent_install_guidance().commands,
             },
             Self::MacOs | Self::Unknown => Guidance {
                 prose: "Install and start the Arcane Uplink service for your system, then \
@@ -198,6 +213,12 @@ impl Platform {
                     "sg arcane-uplink -c uplink-ui",
                 ],
             },
+            Self::Flatpak => Guidance {
+                prose: "The service is running, but your account is not in the arcane-uplink \
+                        group. Run the command below to add your account, then log out and back \
+                        in.",
+                commands: &["sudo usermod -aG arcane-uplink $USER"],
+            },
             Self::Windows | Self::MacOs | Self::Unknown => Guidance {
                 prose: "The service is running, but your account is not allowed to use it. Ask \
                         an administrator to give your account access, then reopen Arcane Uplink.",
@@ -210,7 +231,7 @@ impl Platform {
         match kind {
             GuidanceKind::NotRunning => self.agent_install_guidance(),
             GuidanceKind::NoAccess => self.agent_access_guidance(),
-            GuidanceKind::Outdated(side) => outdated_guidance(side),
+            GuidanceKind::Outdated(side) => outdated_guidance(side, self),
             GuidanceKind::Problem(problem) => {
                 problem_guidance(problem, self.agent_install_guidance().commands)
             }
@@ -234,6 +255,7 @@ pub type GuidanceMessage = (usize, command_block::Message);
 /// [`GuidanceMessage`] index is otherwise unique across kinds.
 #[derive(Debug)]
 pub struct GuidanceBlocks {
+    platform: Platform,
     not_running: Guidance,
     no_access: Guidance,
     blocks: Vec<CommandBlock>,
@@ -244,6 +266,7 @@ impl GuidanceBlocks {
         let not_running = platform.guidance(GuidanceKind::NotRunning);
         let no_access = platform.guidance(GuidanceKind::NoAccess);
         Self {
+            platform,
             not_running,
             no_access,
             blocks: not_running
@@ -259,7 +282,7 @@ impl GuidanceBlocks {
         match kind {
             GuidanceKind::NotRunning => self.not_running,
             GuidanceKind::NoAccess => self.no_access,
-            GuidanceKind::Outdated(side) => outdated_guidance(side),
+            GuidanceKind::Outdated(side) => outdated_guidance(side, self.platform),
             GuidanceKind::Problem(problem) => problem_guidance(problem, self.not_running.commands),
         }
     }
@@ -380,7 +403,7 @@ struct BannerText {
     fixable: bool,
 }
 
-fn banner_text(info: &DegradedMode, restarting: bool) -> Option<BannerText> {
+fn banner_text(info: &DegradedMode, restarting: bool, platform: Platform) -> Option<BannerText> {
     let reason = info.reason?;
     if restarting {
         return Some(BannerText {
@@ -440,6 +463,10 @@ fn banner_text(info: &DegradedMode, restarting: bool) -> Option<BannerText> {
                 OutdatedSide::App => "This app needs an update",
             },
             detail: match side {
+                OutdatedSide::Service if platform == Platform::Flatpak => {
+                    "Limited mode: the service is older than this app. Install the latest \
+                     Arcane Uplink deb or rpm package to update it."
+                }
                 OutdatedSide::Service => {
                     "Limited mode: the service is older than this app. Install the latest \
                      Arcane Uplink to update it."
@@ -470,7 +497,7 @@ pub fn banner<'a>(
     restarting: bool,
     p: Palette,
 ) -> Option<Element<'a, Message>> {
-    let text_of = banner_text(info, restarting)?;
+    let text_of = banner_text(info, restarting, Platform::current())?;
     let no_access = text_of.fixable && info.access_denied;
 
     let mut body = column![
@@ -668,7 +695,7 @@ mod tests {
         ] {
             let info = refused(problem);
             assert_eq!(info.guidance_kind(), GuidanceKind::Problem(problem));
-            let text = banner_text(&info, false).unwrap();
+            let text = banner_text(&info, false, Platform::Linux).unwrap();
             let guidance = Platform::Linux.guidance(info.guidance_kind());
             for shown in [text.headline, text.detail, guidance.prose] {
                 assert!(!shown.contains("not running"), "{shown}");
@@ -682,7 +709,7 @@ mod tests {
     #[test]
     fn an_unsupported_flatpak_names_the_other_packages() {
         let info = refused(EndpointProblem::UnsupportedFlatpak);
-        let text = banner_text(&info, false).unwrap();
+        let text = banner_text(&info, false, Platform::Linux).unwrap();
         assert_eq!(text.headline, "This Flatpak setup is not supported");
         let guidance = Platform::Linux.guidance(info.guidance_kind());
         for package in ["deb", "rpm", "AppImage"] {
@@ -695,7 +722,10 @@ mod tests {
     fn a_folder_missing_from_the_sandbox_asks_for_an_app_restart() {
         const STEPS: &str = "Install or start the service, then restart the app.";
         let info = refused(EndpointProblem::FlatpakFolderMissing);
-        assert_eq!(banner_text(&info, false).unwrap().detail, STEPS);
+        assert_eq!(
+            banner_text(&info, false, Platform::Linux).unwrap().detail,
+            STEPS
+        );
         let blocks = GuidanceBlocks::for_platform(Platform::Linux);
         let kind = info.guidance_kind();
         let guidance = blocks.guidance(kind);
@@ -758,7 +788,7 @@ mod tests {
             info.guidance_kind(),
             GuidanceKind::Outdated(OutdatedSide::Service)
         );
-        let text = banner_text(&info, false).unwrap();
+        let text = banner_text(&info, false, Platform::Linux).unwrap();
         assert_eq!(text.headline, "The Arcane Uplink service needs an update");
         assert!(text.detail.contains("Install the latest Arcane Uplink"));
         assert!(text.fixable);
@@ -776,7 +806,7 @@ mod tests {
             info.guidance_kind(),
             GuidanceKind::Outdated(OutdatedSide::App)
         );
-        let text = banner_text(&info, false).unwrap();
+        let text = banner_text(&info, false, Platform::Linux).unwrap();
         assert_eq!(text.headline, "This app needs an update");
         assert!(text.detail.contains("Restart the app"));
         let blocks = GuidanceBlocks::for_platform(Platform::Linux);
@@ -794,7 +824,7 @@ mod tests {
         });
         assert!(!info.degraded);
         assert_eq!(info.outdated(), None);
-        assert!(banner_text(&info, false).is_none());
+        assert!(banner_text(&info, false, Platform::Linux).is_none());
     }
 
     #[test]
@@ -804,12 +834,12 @@ mod tests {
             access_denied: false,
             retry_in_ms: 500,
         });
-        let restarting = banner_text(&gone, true).unwrap();
+        let restarting = banner_text(&gone, true, Platform::Linux).unwrap();
         assert!(restarting.headline.starts_with("Restarting"));
         assert_eq!(restarting.tone, Tone::Info);
         assert!(!restarting.fixable);
 
-        let failed = banner_text(&gone, false).unwrap();
+        let failed = banner_text(&gone, false, Platform::Linux).unwrap();
         assert_eq!(failed.tone, Tone::Warning);
         assert!(failed.fixable);
         assert!(banner_text(
@@ -817,8 +847,36 @@ mod tests {
                 protocol_version: 1,
                 agent_version: "0.1.0".into(),
             }),
-            true
+            true,
+            Platform::Linux
         )
         .is_none());
+    }
+
+    #[test]
+    fn a_flatpak_is_never_told_to_start_it_through_sg_or_to_update_itself_for_the_service() {
+        let access = Platform::Flatpak.agent_access_guidance();
+        assert_eq!(access.commands, ["sudo usermod -aG arcane-uplink $USER"]);
+        assert!(access.prose.contains("log out and back in"));
+        let blocks = GuidanceBlocks::for_platform(Platform::Flatpak);
+        assert_eq!(blocks.blocks.len(), 2);
+        assert_eq!(
+            blocks.blocks[blocks.first_block(GuidanceKind::NoAccess)].command(),
+            access.commands[0]
+        );
+        assert!(Platform::Flatpak
+            .agent_install_guidance()
+            .prose
+            .contains("deb or rpm"));
+
+        let info = version_mismatch(vec![uplink_proto::handshake::PROTOCOL_VERSION - 2]);
+        let kind = info.guidance_kind();
+        for shown in [
+            blocks.guidance(kind).prose,
+            banner_text(&info, false, Platform::Flatpak).unwrap().detail,
+        ] {
+            assert!(shown.contains("deb or rpm"), "{shown}");
+            assert!(!shown.contains("updates the service too"), "{shown}");
+        }
     }
 }

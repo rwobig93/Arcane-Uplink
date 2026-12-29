@@ -151,7 +151,7 @@ fn platform_specific() -> window::settings::PlatformSpecific {
 #[cfg(target_os = "linux")]
 fn platform_specific() -> window::settings::PlatformSpecific {
     window::settings::PlatformSpecific {
-        application_id: crate::platform::LINUX_APPLICATION_ID.to_string(),
+        application_id: crate::platform::linux_application_id().to_string(),
         ..window::settings::PlatformSpecific::default()
     }
 }

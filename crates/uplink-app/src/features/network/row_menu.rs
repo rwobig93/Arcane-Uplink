@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use iced::{Point, Task};
+use uplink_core::flatpak::Flatpak;
 use uplink_host::shell_actions::ServiceGuis;
 
 use super::actions::{MenuContext, NetworkAction, NetworkActions, NetworkMenu, Surface};
@@ -184,7 +185,10 @@ impl State {
             };
         };
         let live = app.with_live_pid(view);
-        let start = live.pid.and_then(ProcessClock::start_of);
+        let sandboxed = Flatpak::is_active();
+        let start = live
+            .pid
+            .and_then(|pid| ProcessClock::start_of_reported(pid, sandboxed));
         live.with_process_start(start)
     }
 

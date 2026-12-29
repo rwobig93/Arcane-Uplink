@@ -8,6 +8,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use iced::Task;
+use uplink_core::flatpak::Flatpak;
 use uplink_host::shell_actions::{open_services_console, ServiceGui, ShellActions};
 
 use super::lib::targets::{AppTarget, HostTarget};
@@ -106,6 +107,8 @@ pub struct MenuContext {
     pub labels: LookupLabels,
     pub service_guis: Vec<ServiceGui>,
     pub windows: bool,
+    /// Inside a Flatpak, where the start time of a listed process cannot be read.
+    pub sandboxed: bool,
 }
 
 impl MenuContext {
@@ -117,6 +120,7 @@ impl MenuContext {
             labels: LookupLabels::default(),
             service_guis: Vec::new(),
             windows: cfg!(windows),
+            sandboxed: Flatpak::is_active(),
         }
     }
 }
@@ -404,6 +408,11 @@ impl NetworkMenu {
             _ if app.system_process => end(NetworkAction::EndProcess(Self::placeholder()))
                 .enabled(false)
                 .hint("System process"),
+            None if cx.sandboxed && app.pid.is_some() => {
+                end(NetworkAction::EndProcess(Self::placeholder()))
+                    .enabled(false)
+                    .hint("In a Flatpak, end it from Resources")
+            }
             Some(entity) => {
                 end(NetworkAction::EndProcess(entity)).hint("Needs administrator approval")
             }
@@ -595,6 +604,24 @@ mod tests {
             .unwrap();
         assert!(!end.enabled);
         assert_eq!(end.hint.as_deref(), Some("Not running"));
+    }
+
+    #[test]
+    fn a_flatpak_says_where_to_end_a_process_it_cannot_identify() {
+        let mut target = app();
+        target.process_start = None;
+        let mut cx = context(Surface::History, false);
+        cx.sandboxed = true;
+        let entries = NetworkMenu::for_app_and_host(Some(&target), None, &cx);
+        let end = items(&entries)
+            .into_iter()
+            .find(|i| i.label == "End process")
+            .unwrap();
+        assert!(!end.enabled);
+        assert_eq!(
+            end.hint.as_deref(),
+            Some("In a Flatpak, end it from Resources")
+        );
     }
 
     #[test]

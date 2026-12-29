@@ -435,7 +435,7 @@ fn main_window_settings(
     #[cfg(target_os = "linux")]
     {
         settings.platform_specific.application_id =
-            crate::platform::LINUX_APPLICATION_ID.to_string();
+            crate::platform::linux_application_id().to_string();
     }
     chrome::configure_main_window(&mut settings, &ctx.ui);
     glass.configure_window(&mut settings);

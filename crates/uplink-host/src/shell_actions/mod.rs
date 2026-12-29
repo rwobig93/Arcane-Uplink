@@ -1,6 +1,9 @@
 //! Non-privileged OS actions that menus and buttons need: show a file in the file manager,
 //! open a folder, open a link in the browser and open Windows Event Viewer on one event.
 //! Everything here runs in the unprivileged app and is independent of any GUI framework.
+//!
+//! In a Flatpak the paths shown are the computer's, which the sandbox cannot see, so they are
+//! not checked for existence and only the file manager on the session bus can show them.
 
 mod event_viewer;
 mod reveal;
@@ -14,6 +17,7 @@ pub use url::{LookupLink, UrlBuilder};
 
 use std::path::PathBuf;
 
+use uplink_core::flatpak::Flatpak;
 use uplink_core::SafeUrl;
 
 /// Why an action could not be performed.
@@ -47,13 +51,21 @@ pub struct ShellActions;
 impl ShellActions {
     /// Shows a file selected in the file manager, or opens a directory. Blocking.
     pub fn reveal(path: &str) -> Result<Outcome, ShellActionError> {
-        let path = Self::existing(path)?;
+        let sandboxed = Flatpak::is_active();
+        let path = Self::existing(path, sandboxed)?;
+        if sandboxed {
+            return Reveal::show_in_host(&path).map(|()| Outcome::Done);
+        }
         Reveal::show(&path)
     }
 
     /// Opens a directory, or the parent directory of a file. Blocking.
     pub fn open_folder(path: &str) -> Result<Outcome, ShellActionError> {
-        let path = Self::existing(path)?;
+        let sandboxed = Flatpak::is_active();
+        let path = Self::existing(path, sandboxed)?;
+        if sandboxed {
+            return Reveal::open_in_host(&path).map(|()| Outcome::Done);
+        }
         let folder = if path.is_dir() {
             path
         } else {
@@ -91,9 +103,10 @@ impl ShellActions {
         Self::blocking(move || Self::open_event(&target)).await
     }
 
-    /// Whether `path` is a valid local path that exists right now.
+    /// Whether `path` is a valid local path that exists right now; in a Flatpak, where that
+    /// cannot be told, whether it is a valid local path.
     pub fn is_available(path: &str) -> bool {
-        Reveal::validate(path).is_ok_and(|path| path.exists())
+        Self::existing(path, Flatpak::is_active()).is_ok()
     }
 
     pub async fn is_available_async(path: String) -> bool {
@@ -102,9 +115,9 @@ impl ShellActions {
             .unwrap_or(false)
     }
 
-    fn existing(path: &str) -> Result<PathBuf, ShellActionError> {
+    fn existing(path: &str, sandboxed: bool) -> Result<PathBuf, ShellActionError> {
         let path = Reveal::validate(path)?;
-        if !path.exists() {
+        if !sandboxed && !path.exists() {
             return Err(ShellActionError::Missing);
         }
         Ok(path)
@@ -116,5 +129,31 @@ impl ShellActions {
         tokio::task::spawn_blocking(work)
             .await
             .unwrap_or_else(|error| Err(ShellActionError::Launch(error.to_string())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_the_sandbox_cannot_see_is_not_called_missing() {
+        let hidden = if cfg!(windows) {
+            r"C:\definitely\not\here\x.exe"
+        } else {
+            "/definitely/not/here/x"
+        };
+        assert_eq!(
+            ShellActions::existing(hidden, false),
+            Err(ShellActionError::Missing)
+        );
+        assert_eq!(
+            ShellActions::existing(hidden, true),
+            Ok(PathBuf::from(hidden))
+        );
+        assert_eq!(
+            ShellActions::existing("relative", true),
+            Err(ShellActionError::NotLocal)
+        );
     }
 }

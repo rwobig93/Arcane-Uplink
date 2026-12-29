@@ -76,6 +76,17 @@ impl Reveal {
         Self::select(path)
     }
 
+    /// Selects `path` in the computer's file manager, from a sandbox that cannot see it.
+    /// Opening the folder that holds it is not possible from there, so there is no fallback.
+    pub(super) fn show_in_host(path: &Path) -> Result<(), ShellActionError> {
+        Self::file_manager("ShowItems", path).map_err(ShellActionError::Launch)
+    }
+
+    /// Opens the folder `path` in the computer's file manager, from a sandbox.
+    pub(super) fn open_in_host(path: &Path) -> Result<(), ShellActionError> {
+        Self::file_manager("ShowFolders", path).map_err(ShellActionError::Launch)
+    }
+
     pub(super) fn open_directory(path: &Path) -> Result<(), ShellActionError> {
         open::that_detached(path).map_err(|error| ShellActionError::Launch(error.to_string()))
     }
@@ -138,16 +149,16 @@ impl Reveal {
 
     #[cfg(not(windows))]
     fn select(path: &Path) -> Result<Outcome, ShellActionError> {
-        if Self::show_items(path).is_ok() {
+        if Self::file_manager("ShowItems", path).is_ok() {
             return Ok(Outcome::Done);
         }
         let parent = path.parent().ok_or(ShellActionError::Missing)?;
         Self::open_directory(parent).map(|()| Outcome::OpenedParentOnly)
     }
 
-    /// `org.freedesktop.FileManager1.ShowItems` on the session bus.
+    /// A `ShowItems` or `ShowFolders` call of `org.freedesktop.FileManager1` on the session bus.
     #[cfg(target_os = "linux")]
-    fn show_items(path: &Path) -> Result<(), String> {
+    fn file_manager(method: &str, path: &Path) -> Result<(), String> {
         let uri = file_uri(path);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -162,7 +173,7 @@ impl Reveal {
                     Some("org.freedesktop.FileManager1"),
                     "/org/freedesktop/FileManager1",
                     Some("org.freedesktop.FileManager1"),
-                    "ShowItems",
+                    method,
                     &(vec![uri], ""),
                 )
                 .await
@@ -171,8 +182,8 @@ impl Reveal {
         })
     }
 
-    #[cfg(all(not(windows), not(target_os = "linux")))]
-    fn show_items(_path: &Path) -> Result<(), String> {
+    #[cfg(not(target_os = "linux"))]
+    fn file_manager(_method: &str, _path: &Path) -> Result<(), String> {
         Err("no file manager service".to_owned())
     }
 }

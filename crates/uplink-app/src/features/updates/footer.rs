@@ -51,15 +51,17 @@ impl FooterState {
         }
     }
 
-    /// One-line summary for the sidebar slot; `None` hides it.
-    pub fn label(&self) -> Option<String> {
+    /// One-line summary for the sidebar slot; `None` hides it. `service_only`: the update
+    /// leaves the app as it is, as in a Flatpak, so the line names the service.
+    pub fn label(&self, service_only: bool) -> Option<String> {
+        let service = if service_only { "service " } else { "" };
         match self {
             Self::Hidden => None,
-            Self::Available { version } => Some(format!("Update to v{version}")),
-            Self::Downloading { version } => Some(format!("Downloading v{version}...")),
-            Self::Installing { version } => Some(format!("Installing v{version}...")),
-            Self::Overdue { version } => Some(format!("Still installing v{version}...")),
-            Self::Failed { version, .. } => Some(format!("Update to v{version} failed")),
+            Self::Available { version } => Some(format!("Update {service}to v{version}")),
+            Self::Downloading { version } => Some(format!("Downloading {service}v{version}...")),
+            Self::Installing { version } => Some(format!("Installing {service}v{version}...")),
+            Self::Overdue { version } => Some(format!("Still installing {service}v{version}...")),
+            Self::Failed { version, .. } => Some(format!("Update {service}to v{version} failed")),
         }
     }
 }
@@ -118,6 +120,16 @@ fn manual_install_page(status: Option<&UpdateStatus>) -> Option<String> {
     (!page.is_empty()).then(|| page.clone())
 }
 
+/// The release page to get a new app from, when the update offered here leaves the app as it
+/// is and no other button already opens that page.
+fn app_page(status: Option<&UpdateStatus>, service_only: bool) -> Option<String> {
+    if !service_only || manual_install_page(status).is_some() {
+        return None;
+    }
+    let page = &status?.latest.as_ref()?.release_page_url;
+    (!page.is_empty()).then(|| page.clone())
+}
+
 /// Wording for a failure whose kind the agent did not report (1.4.0 and older).
 fn plain_failure(reason: &str) -> &'static str {
     let reason = reason.to_ascii_lowercase();
@@ -169,7 +181,7 @@ pub fn view<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         return space().into();
     }
     let collapsed = ctx.config.sidebar_collapsed;
-    let label = footer.label().unwrap_or_default();
+    let label = footer.label(state.sandboxed).unwrap_or_default();
 
     let mut body = column![].spacing(6).width(Length::Fill);
     match &footer {
@@ -211,11 +223,7 @@ pub fn view<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         }
         FooterState::Failed { version, advice } => {
             if !collapsed {
-                body = body.push(
-                    text(format!("Update to v{version} failed. {advice}"))
-                        .size(11)
-                        .color(p.danger),
-                );
+                body = body.push(text(format!("{label}. {advice}")).size(11).color(p.danger));
             }
             let (caption, tooltip, press) = match manual_install_page(state.status.as_ref()) {
                 Some(page) => (
@@ -248,6 +256,21 @@ pub fn view<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
                 body = body.push(text(error.clone()).size(11).color(p.danger));
             }
         }
+    }
+    if let Some(page) = app_page(state.status.as_ref(), state.sandboxed).filter(|_| !collapsed) {
+        body = body
+            .push(
+                text("The Flatpak app updates separately.")
+                    .size(11)
+                    .color(p.text_secondary),
+            )
+            .push(
+                focus_button(p, text("Get the app").size(13).center())
+                    .width(Length::Fill)
+                    .padding([6, 10])
+                    .style(p.button(ButtonKind::Ghost))
+                    .on_press(Message::OpenReleasePage(page)),
+            );
     }
     body.into()
 }
@@ -292,7 +315,7 @@ mod tests {
                 version: "1.1.0".into()
             }
         );
-        assert_eq!(footer.label().as_deref(), Some("Update to v1.1.0"));
+        assert_eq!(footer.label(false).as_deref(), Some("Update to v1.1.0"));
     }
 
     #[test]
@@ -414,7 +437,7 @@ mod tests {
             overdue.latest = latest;
             let footer = FooterState::from_status(Some(&overdue));
             assert_eq!(
-                footer.label().as_deref(),
+                footer.label(false).as_deref(),
                 Some("Still installing v1.1.0..."),
                 "also before the first check of a restarted service"
             );
@@ -423,6 +446,25 @@ mod tests {
             assert!(text.contains("longer than usual"), "{text}");
             assert!(!text.contains("fail"), "{text}");
         }
+    }
+
+    #[test]
+    fn an_update_that_leaves_the_app_names_the_service_and_links_the_app() {
+        let footer = FooterState::from_status(Some(&status(true, InstallState::Idle)));
+        assert_eq!(
+            footer.label(true).as_deref(),
+            Some("Update service to v1.1.0")
+        );
+        let mut status = status(true, InstallState::Idle);
+        assert_eq!(app_page(Some(&status), true), None, "no page known");
+        status.latest.as_mut().unwrap().release_page_url = "https://example.test/1.1.0".into();
+        assert_eq!(app_page(Some(&status), false), None);
+        assert_eq!(
+            app_page(Some(&status), true).as_deref(),
+            Some("https://example.test/1.1.0")
+        );
+        status.install_failure = InstallFailure::NotAllowed;
+        assert_eq!(app_page(Some(&status), true), None, "one button is enough");
     }
 
     #[test]
@@ -438,11 +480,11 @@ mod tests {
             reason: "bad signature".into(),
         };
         assert_eq!(
-            FooterState::from_status(Some(&status(true, downloading))).label(),
+            FooterState::from_status(Some(&status(true, downloading))).label(false),
             Some("Downloading v1.1.0...".into())
         );
         assert_eq!(
-            FooterState::from_status(Some(&status(true, installing))).label(),
+            FooterState::from_status(Some(&status(true, installing))).label(false),
             Some("Installing v1.1.0...".into())
         );
         assert!(matches!(

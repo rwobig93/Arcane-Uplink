@@ -7,6 +7,7 @@ use std::sync::Arc;
 use uplink_core::entity_policy::{
     OsFlavor, PathEnv, PathPolicy, ProcessFacts, ProcessPolicy, ServiceOp, ServicePolicy, Verdict,
 };
+use uplink_core::flatpak::Flatpak;
 use uplink_osops::path::LocalPath;
 use uplink_proto::actions::{ActionCapabilities, Availability, ForceDeleteFallback, KillMode};
 
@@ -146,6 +147,10 @@ pub struct PlanEnv {
     pub paths: PathEnv,
     /// This app's process id, which the policy never lets the app end.
     pub own_pid: u32,
+    /// Inside a Flatpak. The app's process ids and paths are then the sandbox's, not the
+    /// computer's, so nothing runs as [`Route::Local`] and `own_pid` matches no process; the
+    /// service sees this app's real process id and guards it.
+    pub sandboxed: bool,
 }
 
 impl PlanEnv {
@@ -164,6 +169,7 @@ impl PlanEnv {
                 .is_ok(),
             paths: PathEnv::for_os(os).with_current_profile(profile),
             own_pid: std::process::id(),
+            sandboxed: Flatpak::is_active(),
         }
     }
 }
@@ -214,6 +220,9 @@ impl Planner {
     }
 
     fn is_local(&self, target: &EntityTarget, verb: &EntityVerb) -> bool {
+        if self.env.sandboxed {
+            return false;
+        }
         match (verb, target) {
             (EntityVerb::EndProcess(_), EntityTarget::Process(process)) => {
                 self.ownership.can_end(process.pid)
@@ -313,7 +322,7 @@ impl Planner {
                     pid: process.pid,
                     name: process.name.clone(),
                     exe_path: process.exe_path.clone(),
-                    is_self_app: process.pid == env.own_pid,
+                    is_self_app: !env.sandboxed && process.pid == env.own_pid,
                     ..ProcessFacts::default()
                 };
                 ProcessPolicy::check(&facts, &env.paths, env.os)
@@ -400,6 +409,7 @@ pub(crate) mod tests {
                 OsFlavor::Linux => "/home/me".into(),
             })),
             own_pid: 1,
+            sandboxed: false,
         }
     }
 
@@ -436,6 +446,26 @@ pub(crate) mod tests {
             assert_eq!(plan.route, Route::Local);
             assert_eq!(plan.approval, Approval::None);
         }
+    }
+
+    #[test]
+    fn a_sandbox_runs_nothing_locally_and_matches_no_process_as_itself() {
+        let mut env = env(OsFlavor::Linux, AdminAccess::Unsupported);
+        env.sandboxed = true;
+        env.own_pid = 50;
+        let owned = windows_path();
+        let planner = planner(env, &[&owned]);
+        let choice = EntityVerb::ForceDelete(ForceDeleteChoice::default());
+        for (target, verb) in [
+            (process(50), EntityVerb::EndProcess(KillMode::Force)),
+            (paths(), EntityVerb::DeletePermanently),
+            (paths(), EntityVerb::FindLockHolders { all_users: false }),
+            (paths(), choice),
+        ] {
+            assert_eq!(planner.plan(&target, &verb).route, Route::Agent, "{verb:?}");
+        }
+        let end = planner.plan(&process(50), &EntityVerb::EndProcess(KillMode::Force));
+        assert_eq!(end.verdict, Verdict::Allowed, "not this app's pid");
     }
 
     #[test]

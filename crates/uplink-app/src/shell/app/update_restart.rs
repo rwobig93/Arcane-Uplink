@@ -5,6 +5,7 @@ use iced::widget::{column, container, row, text};
 use iced::{Alignment, Element, Length, Task};
 use semver::Version;
 use uplink_core::build_identity::BuildIdentity;
+use uplink_core::flatpak::Flatpak;
 use uplink_host::hostlog::HostLog;
 use uplink_host::update_exit::UpdateExit;
 use uplink_proto::client::ConnectionStatus;
@@ -27,6 +28,9 @@ pub(super) struct UpdateRestart {
     pub(super) exit_ends_copy: fn() -> bool,
     /// A development build never restarts for an installed update.
     pub(super) development: bool,
+    /// Inside a Flatpak the service's update leaves the app as it is, and a restart would open
+    /// the same version again.
+    pub(super) sandboxed: bool,
     pub(super) pending: bool,
     pub(super) attempted: bool,
     /// A restart would leave no app running, so none is offered.
@@ -39,6 +43,7 @@ impl UpdateRestart {
             replaced: Relaunch::replaced,
             exit_ends_copy: Relaunch::exit_ends_copy,
             development: BuildIdentity::current().is_dev(),
+            sandboxed: Flatpak::is_active(),
             pending: false,
             attempted: false,
             manual_only: false,
@@ -51,7 +56,7 @@ impl UpdateRestart {
         let Some(newer) = Self::service_is_newer(env!("CARGO_PKG_VERSION"), status) else {
             return;
         };
-        let pending = newer && !self.development && (self.replaced)();
+        let pending = newer && !self.development && !self.sandboxed && (self.replaced)();
         if pending && !self.pending {
             self.manual_only = (self.exit_ends_copy)();
             HostLog::record(format_args!(
@@ -232,6 +237,17 @@ mod tests {
         development.replaced = || true;
         development.observe(&newer);
         assert!(!development.wanted(true), "development build");
+    }
+
+    #[test]
+    fn a_flatpak_never_restarts_or_announces_a_new_version() {
+        let newer = connected("999.0.0");
+        let mut update = observed(|| false, &newer);
+        update.sandboxed = true;
+        update.replaced = || true;
+        update.observe(&newer);
+        assert!(!update.pending);
+        assert!(!update.wanted(true));
     }
 
     #[test]

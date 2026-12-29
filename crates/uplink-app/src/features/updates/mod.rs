@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use iced::futures::{stream, Stream, StreamExt};
 use iced::{Element, Subscription, Task};
+use uplink_core::flatpak::Flatpak;
 use uplink_core::SafeUrl;
 use uplink_host::shell_actions::{ShellActionError, ShellActions};
 use uplink_proto::client::ConnectionStatus;
@@ -34,6 +35,8 @@ const SWEEP_PERIOD: Duration = Duration::from_millis(1600);
 #[derive(Debug)]
 pub struct State {
     client: UpdatesClient,
+    /// Inside a Flatpak, where an install updates the service and not this app.
+    sandboxed: bool,
     status: Option<UpdateStatus>,
     settings: Option<UpdateSettings>,
     /// Why the agent cannot serve updates right now; `None` while it can.
@@ -80,6 +83,7 @@ impl State {
     pub fn new(ctx: &AppCtx) -> Self {
         Self {
             client: UpdatesClient::new(ctx.host.clone()),
+            sandboxed: Flatpak::is_active(),
             status: None,
             settings: None,
             unavailable: None,
@@ -203,7 +207,7 @@ impl State {
                 Task::none()
             }
         };
-        ctx.sidebar.update_label = self.footer_state().label();
+        ctx.sidebar.update_label = self.footer_state().label(self.sandboxed);
         task
     }
 
