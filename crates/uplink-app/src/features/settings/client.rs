@@ -12,7 +12,9 @@ use uplink_proto::agent::{
     ProxyTest, ProxyView, StorageSettings,
 };
 use uplink_proto::network::{self, NetworkSettings};
-use uplink_proto::resources::{self, DiskStats, InterfaceStats, ResourceSettings};
+use uplink_proto::resources::{
+    self, DiskStats, InterfaceStats, ResourceCapabilities, ResourceSettings,
+};
 
 pub use crate::client::Failure;
 use crate::client::PillarClient;
@@ -22,6 +24,7 @@ use crate::client::PillarClient;
 pub struct HardwareView {
     pub interfaces: Vec<InterfaceStats>,
     pub disks: Vec<DiskStats>,
+    pub capabilities: ResourceCapabilities,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +45,7 @@ impl SettingsClient {
             resources::Response::Snapshot(snapshot) => Ok(HardwareView {
                 interfaces: snapshot.interfaces,
                 disks: snapshot.disks,
+                capabilities: snapshot.capabilities,
             }),
             other => Err(Failure::unexpected(resources::PILLAR, &other)),
         }

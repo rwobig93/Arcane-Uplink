@@ -5,6 +5,7 @@ pub mod buffer;
 pub mod client;
 mod cpu_sensor_details;
 mod cpu_sensor_repair;
+mod disk_health;
 mod heatmap;
 mod hud;
 pub mod labels;
@@ -367,9 +368,9 @@ impl State {
 
     pub fn overview<'a>(&'a self, p: Palette, ctx: &ViewCtx) -> Element<'a, Message> {
         let clock = ctx.clock;
-        if self.snapshot.is_none() {
+        let Some(snapshot) = self.snapshot() else {
             return self.feed_empty_state("Loading live data...", "Live data unavailable", p);
-        }
+        };
         let cards = self
             .rings
             .iter()
@@ -390,6 +391,7 @@ impl State {
                 clock,
             ),
         ]
+        .extend(disk_health::view(snapshot, p))
         .spacing(16)
         .into()
     }

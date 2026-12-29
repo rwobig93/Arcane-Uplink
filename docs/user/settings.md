@@ -58,10 +58,53 @@ Controls how long the service keeps data. Shorter periods save disk space.
 | Maximum database size (GB) | The most disk space history may use (default 4, 1 to 64). See [Sizing the database](#sizing-the-database) |
 | Take a reading every (seconds) | How often resource readings are taken |
 | Record which apps use CPU, memory and disk | On by default. Records the apps using the most CPU, memory and disk every 10 seconds for the per-app charts on the Resources History tab. Turning it off stops new recording; what was already recorded ages out with the history periods above |
+| Read disk health | Linux only, off by default. See [Disk health](#disk-health) |
 
 Resource readings are saved to disk in groups every 5 seconds. Live charts and history still show every reading straight away. Stopping or restarting the service normally loses nothing. If the service crashes or is ended by force, history can miss up to the last 5 seconds of readings, and after a power cut or system crash up to about the last 10 seconds.
 
 Route changes list the hop host names, networks (ASN) and countries as they were known when the route changed. They are not looked up again later, so a hop whose details could not be found at the time shows only its address, and an address reassigned afterwards is not corrected. Route changes recorded before this was added show addresses only.
+
+### Disk health
+
+On Linux, Arcane Uplink can ask your disks every 10 minutes whether they report that they are failing (SMART). The switch does not appear on Windows. It needs the service from the deb, the rpm or the agent tarball, on a system with systemd.
+
+1. Install `smartmontools`. The deb and rpm recommend it, so it is often installed already. In-app updates do not add it:
+
+   ```bash
+   sudo apt install smartmontools   # Debian, Ubuntu
+   sudo dnf install smartmontools   # Fedora
+   ```
+
+2. Turn on **Read disk health** and choose **Save**. Like the other settings on this tab, it needs administrator rights.
+
+The results are listed per volume in the **Disk health** panel on the Resources Overview tab. A volume that spans several disks shows the worst of them.
+
+| State | Meaning |
+|---|---|
+| Passed | The disk reports no problem |
+| Failing | The disk reports that it is failing. Back up your data |
+| Unknown | There is no result. The text beside it says why |
+
+| Unknown because | Meaning |
+|---|---|
+| Not checked yet | The first check has not finished |
+| The disk is asleep and was not woken | A check never wakes a sleeping disk. A disk that was checked before keeps its last result |
+| The disk could not be opened | The disk could not be opened or did not identify itself |
+| The disk did not answer the check | The check timed out or failed |
+| No disk was found behind this volume | The volume could not be traced to a disk |
+| This disk does not report its health | The disk has no SMART health to give |
+
+These are not checked: virtual disks, disks connected by USB and disks behind a RAID controller. The check reads only the disk's own overall health verdict. It does not run self-tests, check file systems or show temperatures or single SMART values, and **Passed** does not mean a disk cannot fail.
+
+If nothing can be read, a line under the switch says why. For the helper's log, run `journalctl -u 'arcane-uplink-smart@*'`.
+
+Reading disk health is done by a small helper that runs as root, started by `arcane-uplink-smart.socket`; the service itself gets no access to your disks. To turn the helper off for the whole computer on a deb or rpm install:
+
+```bash
+sudo systemctl mask --now arcane-uplink-smart.socket
+```
+
+This stays in place across updates. `sudo systemctl unmask arcane-uplink-smart.socket` followed by `sudo systemctl enable --now arcane-uplink-smart.socket` turns it back on. The units of the agent tarball cannot be masked.
 
 ### When the computer's clock is wrong
 

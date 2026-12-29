@@ -1,8 +1,8 @@
-//! Data storage tab: how long history is kept, the database size cap, the reading interval and
-//! whether per-app usage is recorded.
+//! Data storage tab: how long history is kept, the database size cap, the reading interval,
+//! whether per-app usage is recorded and whether disk health is read.
 //!
 //! The retention windows live in the agent's storage settings and the reading interval and the
-//! per-app switch in its resources settings, so one Save writes whichever of the two changed.
+//! two switches in its resources settings, so one Save writes whichever of the two changed.
 
 use std::ops::RangeInclusive;
 
@@ -12,13 +12,17 @@ use uplink_proto::agent::{
     StorageSettings, DETAILED_HISTORY_HOURS, EVENT_LOG_DAYS, HOURLY_HISTORY_DAYS, MAX_DATABASE_GB,
     MINUTE_HISTORY_DAYS, NETWORK_HISTORY_DAYS, PATH_HISTORY_DAYS, PROBE_DETAIL_DAYS,
 };
-use uplink_proto::resources::{ResourceSettings, MAX_SAMPLE_INTERVAL_MS, MIN_SAMPLE_INTERVAL_MS};
+use uplink_proto::resources::{
+    ResourceCapabilities, ResourceSettings, SmartProblem, MAX_SAMPLE_INTERVAL_MS,
+    MIN_SAMPLE_INTERVAL_MS,
+};
 
 use super::client::{Failure, SettingsClient};
 use super::compact;
 use super::form::{action, error_line, field, hint, panel, scroll_page, text_field, Save};
 use super::validation::{parse_number, seconds_text, validate_sampling_seconds, validate_whole_in};
 use crate::kit::checkbox;
+use crate::kit::command_block::{self, CommandBlock};
 use crate::kit::modal::{self, Modal};
 use crate::kit::toast::ToastOptions;
 use crate::shell::ctx::{AppCtx, ViewCtx};
@@ -34,6 +38,7 @@ const READINGS_FAILED: &str = "Could not save the reading settings";
 const READINGS_SAVED: &str = "Reading settings saved";
 const ORDER: &str = "Detailed readings cannot be kept longer than minute history, and minute \
                      history cannot be kept longer than hourly history.";
+const HELPER_LOG: &str = "journalctl -u 'arcane-uplink-smart@*'";
 
 type Loaded = Box<(StorageSettings, ResourceSettings)>;
 
@@ -58,6 +63,9 @@ pub enum Message {
     MaxSize(String),
     Sampling(String),
     ProcessHistory(bool),
+    DiskHealth(bool),
+    Capabilities(Option<Box<ResourceCapabilities>>),
+    HelperLog(command_block::Message),
     Save,
     ConfirmSave,
     CancelSave,
@@ -77,6 +85,7 @@ struct Inputs {
     max_size: String,
     sampling: String,
     process_history: bool,
+    disk_health: bool,
 }
 
 impl Inputs {
@@ -92,6 +101,7 @@ impl Inputs {
             max_size: storage.max_database_gb.to_string(),
             sampling: seconds_text(resources.sample_interval_ms),
             process_history: resources.process_history_enabled,
+            disk_health: resources.smart_enabled,
         }
     }
 }
@@ -198,6 +208,9 @@ pub struct State {
     confirming: bool,
     save: Save,
     compact: compact::State,
+    /// From the service's latest reading; `None` until one arrived.
+    capabilities: Option<Box<ResourceCapabilities>>,
+    helper_log: CommandBlock,
 }
 
 impl Default for State {
@@ -214,6 +227,8 @@ impl Default for State {
             confirming: false,
             save: Save::Idle,
             compact: compact::State::default(),
+            capabilities: None,
+            helper_log: CommandBlock::new(HELPER_LOG),
         }
     }
 }
@@ -233,6 +248,9 @@ impl State {
         self.loading = true;
         let compaction = self.compact.load(client).map(Message::Compact);
         let client = client.clone();
+        let capabilities = Task::perform(client.clone().hardware(), |result| {
+            Message::Capabilities(result.ok().map(|view| Box::new(view.capabilities)))
+        });
         let settings = Task::perform(
             async move {
                 let storage = client.clone().storage().await?;
@@ -241,7 +259,7 @@ impl State {
             },
             Message::Loaded,
         );
-        Task::batch([settings, compaction])
+        Task::batch([settings, capabilities, compaction])
     }
 
     pub fn update(
@@ -278,6 +296,14 @@ impl State {
             Message::MaxSize(text) => self.edit(|i| i.max_size = text),
             Message::Sampling(text) => self.edit(|i| i.sampling = text),
             Message::ProcessHistory(on) => self.edit(|i| i.process_history = on),
+            Message::DiskHealth(on) => self.edit(|i| i.disk_health = on),
+            Message::Capabilities(capabilities) => self.capabilities = capabilities,
+            Message::HelperLog(message) => {
+                if let Some(copied) = self.helper_log.update(message) {
+                    ctx.toast(copied.toast());
+                    return copied.write();
+                }
+            }
             Message::Save => {
                 let Some((storage, _)) = self.pending_change() else {
                     return Task::none();
@@ -318,6 +344,7 @@ impl State {
                     self.inputs = Inputs {
                         sampling: std::mem::take(&mut self.inputs.sampling),
                         process_history: self.inputs.process_history,
+                        disk_health: self.inputs.disk_health,
                         ..Inputs::from_settings(&saved, &loaded.1)
                     };
                 }
@@ -328,6 +355,7 @@ impl State {
                 Some(Ok(saved)) => {
                     self.inputs.sampling = seconds_text(saved.sample_interval_ms);
                     self.inputs.process_history = saved.process_history_enabled;
+                    self.inputs.disk_health = saved.smart_enabled;
                     loaded.1 = saved;
                 }
                 Some(Err(failure)) => resources_failure = Some(failure),
@@ -381,10 +409,26 @@ impl State {
             return None;
         }
         let (storage, ms) = Checked::new(&self.inputs).valid()?;
-        let changed = storage != loaded.0
-            || ms != loaded.1.sample_interval_ms
-            || self.inputs.process_history != loaded.1.process_history_enabled;
+        let changed = storage != loaded.0 || self.resources_change(&loaded.1, ms).is_some();
         changed.then_some((storage, ms))
+    }
+
+    /// The resources settings to send, when the fields differ from `old`.
+    fn resources_change(&self, old: &ResourceSettings, ms: u32) -> Option<ResourceSettings> {
+        let mut new = old.clone();
+        new.sample_interval_ms = ms;
+        new.process_history_enabled = self.inputs.process_history;
+        new.smart_enabled = self.inputs.disk_health;
+        (new != *old).then_some(new)
+    }
+
+    /// `None` hides the switch: a system without disk health, or a service that does not say.
+    /// The problem is only reported while the switch is on.
+    fn disk_health_switch(&self) -> Option<Option<SmartProblem>> {
+        let capabilities = self.capabilities.as_deref()?;
+        let problem = capabilities.smart_problem;
+        (capabilities.smart_available || problem.is_some())
+            .then(|| problem.filter(|_| self.inputs.disk_health))
     }
 
     fn start_save(&mut self, client: &SettingsClient) -> Task<Message> {
@@ -392,19 +436,10 @@ impl State {
         else {
             return Task::none();
         };
-        let (old_storage, old_resources) = (loaded.0, loaded.1.clone());
-        let process_history = self.inputs.process_history;
+        let storage_change = (storage != loaded.0).then_some(storage);
+        let resources_change = self.resources_change(&loaded.1, ms);
         self.save = Save::Pending;
         let client = client.clone();
-        let storage_change = (storage != old_storage).then_some(storage);
-        let resources_change = (ms != old_resources.sample_interval_ms
-            || process_history != old_resources.process_history_enabled)
-            .then(|| {
-                let mut resources = old_resources;
-                resources.sample_interval_ms = ms;
-                resources.process_history_enabled = process_history;
-                resources
-            });
         Task::perform(
             async move {
                 let mut report = SaveReport::default();
@@ -574,6 +609,29 @@ impl State {
                 ]
                 .spacing(4)
             });
+        if let Some(problem) = self.disk_health_switch() {
+            let label = "Read disk health";
+            let toggle = if editable {
+                checkbox::labelled(&p, label, self.inputs.disk_health, Message::DiskHealth)
+            } else {
+                checkbox::disabled(&p, self.inputs.disk_health, Some(label.to_owned()))
+            };
+            let mut section = column![
+                toggle,
+                hint(
+                    "Asks each disk every 10 minutes whether it is failing, without waking a sleeping disk. Results are listed per volume on the Resources Overview tab. Off by default.",
+                    p,
+                ),
+            ]
+            .spacing(4);
+            if let Some(problem) = problem {
+                section = section.push(text(problem_text(problem)).size(12).color(p.warning));
+                if problem == SmartProblem::HelperFailed {
+                    section = section.push(self.helper_log.view(p).map(Message::HelperLog));
+                }
+            }
+            body = body.push(section);
+        }
         if let Some(order) = checked.order {
             body = body.push(error_line(order, p));
         }
@@ -631,6 +689,17 @@ impl State {
         .footer(footer)
         .view(p);
         Some(dialog)
+    }
+}
+
+const fn problem_text(problem: SmartProblem) -> &'static str {
+    match problem {
+        SmartProblem::HelperMissing => {
+            "Disk health needs the Arcane Uplink service from its package, on a system with \
+             systemd, and its disk health socket turned on."
+        }
+        SmartProblem::ToolMissing => "Install the package smartmontools to read disk health.",
+        SmartProblem::HelperFailed => "The disk health helper gave no answer. See its log:",
     }
 }
 
@@ -786,6 +855,62 @@ mod tests {
         let _ = state.update(Message::Saved(Box::new(report)), &client, &mut ctx);
         assert!(!state.inputs.process_history);
         assert!(state.pending_change().is_none());
+    }
+
+    fn capabilities(available: bool, problem: Option<SmartProblem>) -> Message {
+        Message::Capabilities(Some(Box::new(ResourceCapabilities {
+            smart_available: available,
+            smart_problem: problem,
+            ..ResourceCapabilities::default()
+        })))
+    }
+
+    #[test]
+    fn the_disk_health_switch_is_hidden_where_there_is_no_disk_health() {
+        let (_rt, client, mut ctx) = fixture();
+        let mut state = ready(&client, &mut ctx);
+        assert_eq!(state.disk_health_switch(), None);
+        // Windows, and a service too old to say.
+        let _ = state.update(capabilities(false, None), &client, &mut ctx);
+        assert_eq!(state.disk_health_switch(), None);
+        let _ = state.update(capabilities(true, None), &client, &mut ctx);
+        assert_eq!(state.disk_health_switch(), Some(None));
+    }
+
+    #[test]
+    fn a_disk_health_problem_is_reported_only_while_the_switch_is_on() {
+        let (_rt, client, mut ctx) = fixture();
+        let mut state = ready(&client, &mut ctx);
+        let missing = Some(SmartProblem::ToolMissing);
+        let _ = state.update(capabilities(false, missing), &client, &mut ctx);
+        assert_eq!(state.disk_health_switch(), Some(None));
+        let _ = state.update(Message::DiskHealth(true), &client, &mut ctx);
+        assert_eq!(state.disk_health_switch(), Some(missing));
+    }
+
+    #[test]
+    fn each_disk_health_problem_has_a_text() {
+        let texts = [
+            SmartProblem::HelperMissing,
+            SmartProblem::ToolMissing,
+            SmartProblem::HelperFailed,
+        ]
+        .map(problem_text);
+        assert!(texts.iter().all(|text| !text.is_empty()));
+        assert!(texts[0] != texts[1] && texts[1] != texts[2] && texts[0] != texts[2]);
+    }
+
+    #[test]
+    fn the_disk_health_switch_sends_the_setting() {
+        let (_rt, client, mut ctx) = fixture();
+        let mut state = ready(&client, &mut ctx);
+        let old = ResourceSettings::default();
+        assert!(!state.inputs.disk_health, "disk health is off by default");
+        let _ = state.update(Message::DiskHealth(true), &client, &mut ctx);
+        let sent = state.resources_change(&old, old.sample_interval_ms);
+        assert!(sent.is_some_and(|sent| sent.smart_enabled));
+        let _ = state.update(Message::Save, &client, &mut ctx);
+        assert!(state.save.is_pending());
     }
 
     #[test]
