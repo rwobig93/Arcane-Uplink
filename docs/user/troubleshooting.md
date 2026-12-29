@@ -11,6 +11,8 @@ Audience: people fixing a problem with Arcane Uplink.
 | Service log | `%ProgramData%\ArcaneUplink\logs` (administrators only) | `journalctl -u arcane-uplink-agent`, and files in `/var/log/arcane-uplink` |
 | Service data | `%ProgramData%\ArcaneUplink` | `/var/lib/arcane-uplink` |
 
+The Flatpak app keeps both under `~/.var/app/dev.arcaneuplink.app`: the preferences folder is `config/dev.arcaneuplink.app` and the app log is in `.local/state/arcane-uplink/logs`.
+
 Inside the preferences folder:
 
 | File | Holds |
@@ -42,6 +44,12 @@ sg arcane-uplink -c uplink-ui
 
 - Linux AppImage: the AppImage has no service. Install the agent tarball ([Install on Linux](install-linux.md))
 
+The Flatpak app has no limited mode: it shows no data until it is connected, and its badge says "Not connected" for every cause. Read the banner's headline:
+
+- "Not connected to the Arcane Uplink service": install or start the service. If you installed it while the app was running, quit the app from the tray and open it again
+- "No access to the Arcane Uplink service": add your user to the group with the `usermod` command above, then log out and back in. `sg` does not apply to the Flatpak
+- "This Flatpak setup is not supported": this computer's `bwrap` is setuid. Use the deb, rpm or AppImage
+
 If the app is connected but monitoring looks stuck, open **Settings > Service** and choose **Restart service**. If the service does not come back within 30 seconds, follow the steps above to start it.
 
 The banner's **How to fix this** button shows these steps in the app.
@@ -56,6 +64,7 @@ Fix:
 
 - "This app needs an update": close Arcane Uplink completely (also from the tray) and open it again. An app left running during an upgrade is the usual cause. If the message stays, install the latest version
 - "The Arcane Uplink service needs an update": install the latest version ([Windows](install-windows.md), [Linux](install-linux.md)), which updates the service too
+- Flatpak: updating the app does not update the service, and updating the service does not update the app. Install the latest deb, rpm or agent tarball for the service (after the tarball, run `sudo systemctl restart arcane-uplink-agent`), or the latest [bundle](install-linux.md#install-the-flatpak) for the app
 
 ## The service does not start after installing an older version
 
@@ -95,7 +104,7 @@ Fix:
 
 Membership in the `arcane-uplink` group grants two things:
 
-- The app can connect to the service. A new membership takes effect for this only after you sign out and back in, or when you start the app with `sg arcane-uplink -c uplink-ui`. Until then the app shows "No access"
+- The app can connect to the service. A new membership takes effect for this only after you sign out and back in, or when you start the app with `sg arcane-uplink -c uplink-ui` (not for the Flatpak). Until then the app shows "No access"
 - Everyday changes save without a prompt: targets, alert rules, channels, quiet hours, event types, marking events read and update settings. This takes effect as soon as you are added to the group, from any session. Protected settings and actions on the machine still ask for an administrator password ([Privacy and permissions](privacy-and-permissions.md#what-needs-administrator-rights))
 
 Check that your account is in the group. The list must include `arcane-uplink`:

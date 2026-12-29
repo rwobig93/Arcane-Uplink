@@ -25,7 +25,7 @@ cargo xtask build --release
 Packages the release installers:
 
 - Windows: `scripts/ci/Build-Windows.ps1` writes the NSIS installer to `target/release/dist`. Needs `cargo-packager` 0.11.8 (`cargo install cargo-packager --version 0.11.8 --locked`). See [`packaging/windows/README.md`](../../packaging/windows/README.md).
-- Linux: `packaging/linux/build-packages.sh` writes the deb, rpm, AppImage and Flatpak bundle to `target/release/bundle`. Needs `cargo-packager` 0.11.8, `cargo-generate-rpm` 0.21.1 and `flatpak`. See [`packaging/linux/README.md`](../../packaging/linux/README.md).
+- Linux: `packaging/linux/build-packages.sh` writes the deb, rpm, AppImage and Flatpak bundle to `target/release/bundle`. Needs `cargo-packager` 0.11.8, `cargo-generate-rpm` 0.21.1, `appstreamcli` and `flatpak`. See [`packaging/linux/README.md`](../../packaging/linux/README.md).
 
 Release builds always enable the agent's `https-checks` feature (HTTP and TLS service checks). See [Building with/without `https-checks`](../../CONTRIBUTING.md#building-withwithout-https-checks) for what it needs.
 

@@ -54,7 +54,7 @@ The child pipeline in [`release-pipeline.yml`](../../.gitlab/ci/release-pipeline
 |---|---|
 | `release:version` | Log prints `RELEASE_VERSION=1.0.0`. A skip means the commit is already in a tag or the version is not above the highest `v*` tag |
 | `build:windows` | Slowest job (timeout 45 minutes) |
-| `build:linux` | deb, rpm and AppImage packages (`build-packages.sh`) |
+| `build:linux` | deb, rpm and AppImage packages and the Flatpak bundle (`build-packages.sh`) |
 | `release:sbom` | CycloneDX archives for both OS targets |
 | `release:sign` | rpm GPG signature, then a minisign `.sig` for every artifact and SBOM archive. Not retried on failure |
 | `release:manifest` | `latest.json` with the generated summary |
@@ -65,7 +65,7 @@ The child pipeline in [`release-pipeline.yml`](../../.gitlab/ci/release-pipeline
 ## Check the result
 
 1. Tag `v1.0.0` exists and points at the merge commit.
-2. The release page lists the installers, `latest.json`, SBOM archives, PawnIO source archives, `.sha256` files and `.sig` files.
+2. The release page lists the installers, the Flatpak bundle, `latest.json`, SBOM archives, PawnIO source archives, `.sha256` files and `.sig` files.
    The [GitHub release](https://github.com/rwobig93/Arcane-Uplink/releases/latest) is `v1.0.0`, marked latest, with the same files. Its `latest.json` links GitHub downloads, the GitLab one GitLab downloads
 3. Verify each downloaded asset against the committed public key:
 

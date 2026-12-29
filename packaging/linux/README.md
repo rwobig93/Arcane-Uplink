@@ -78,7 +78,13 @@ name for a deb that is not installed yet.
 and writes a single-file bundle. It needs no `flatpak-builder`, runtime, SDK
 or privileged container. The bundle holds the app only; it talks to the agent
 installed on the host through `/run/arcane-uplink`, and there is no hosted
-repository, so users install each new release's bundle themselves. The desktop
+repository, so users install each new release's bundle themselves. The release
+asset is `arcane-uplink_<version>_linux_x86_64.flatpak`; it is not an updater
+asset. It needs the service of the same version or newer: an older service
+deletes `/run/arcane-uplink` on restart, and a running app then stays
+disconnected until it is restarted. A `bwrap` that is setuid is not supported
+(the app says so). User steps are in
+[Install on Linux](../../docs/user/install-linux.md#install-the-flatpak). The desktop
 entry, icons and metainfo are the ones in `app/`, renamed to the app id.
 
 The permissions are listed in the script. Desktop portals (file dialogs,
@@ -121,7 +127,7 @@ Release artifacts are signed with minisign (`cargo xtask sign-artifacts`, see
 `packaging/updater/README.md`), which is what the agent's updater verifies.
 CI also publishes SHA-256 checksums (`cargo xtask checksums`) and GitLab SLSA
 artifact metadata provenance attestations alongside every
-deb/rpm/AppImage/tarball artifact.
+deb/rpm/AppImage/Flatpak/tarball artifact.
 
 The release rpm also carries an rpm GPG signature from the project release
 key, so `rpm` and `dnf` verify it like any distribution package. `release:sign`
