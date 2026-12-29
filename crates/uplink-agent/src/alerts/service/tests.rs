@@ -15,6 +15,7 @@ use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 mod continuity;
+mod reserved_ids;
 
 /// An interactive Windows caller; `elevated` is the token's elevation.
 /// Any interactive caller may make the agent send.

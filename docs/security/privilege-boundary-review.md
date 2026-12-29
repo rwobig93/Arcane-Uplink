@@ -30,7 +30,7 @@ elevated helpers). To report a vulnerability, see [README.md](README.md).
 | B2 | UI process -> agent (Unix socket `/run/arcane-uplink/agent.sock`) | members of group `arcane-uplink` | socket mode 0660 + `SO_PEERCRED` + start-time pinning (`crates/uplink-proto/src/transport/unix.rs:85`, `:131`) | holds |
 | B3 | Request tier -> privileged operation | any admitted client | authorisation middleware before dispatch (`crates/uplink-agent/src/dispatch.rs:241`) | holds; on Windows every `Configure` command also passes a three-class consent gate - `Privileged` needs elevation, `Egress` an interactive user - see F4 |
 | B4 | Agent -> outside world (notifier HTTP, SMTP, probes) | any `Configure`-tier caller; on Windows any interactive local user with no elevation | shared egress guard (`crates/uplink-core/src/net_guard/`), probe volume bounds (`reachability/common/limits.rs`), and a consent gate refusing non-interactive and unidentified callers (`reachability/consent.rs`) | F2, F3 fixed; F4 decided (residual accepted) |
-| B5 | Agent secrets -> any reader | any `Read`-tier caller, any local user with DB read access | keyring / 0600 file + write-only IPC contract (`crates/uplink-proto/src/alerts.rs:10`) | holds; error strings are URL- and token-free, see F1 |
+| B5 | Agent secrets -> any reader | any `Read`-tier caller, any local user with DB read access | keyring / 0600 file + write-only IPC contract (`crates/uplink-proto/src/alerts.rs:10`) | holds; error strings are URL- and token-free, see F1; internal entries are reserved from channel ids, see M1 |
 | B6 | Agent data dir / logs -> other local users | any local user (Windows), group members (Linux) | directory ACL/mode (`crates/uplink-agent/src/secure_dir.rs:32`) | restricted to SYSTEM/Administrators (Windows) and `0700` (Unix); packaging lags, see M1 |
 | B7 | Agent binary/bytecode integrity | local administrator / service manager | embedded eBPF object, quoted service ImagePath | holds except the eBPF env override, see M2 |
 | B8 | UI decisions -> agent | the UI process, unprivileged unless the user relaunched it elevated on Windows | agent re-derives tier and re-authorises every request | holds, see "Verified clean"; an elevated UI passes the `Privileged` class, see "Elevated desktop app" |
@@ -529,8 +529,16 @@ settings-store boundary only (`AlertsHub::save_channels` and `AlertsHub::load_wi
   entry `arcane-uplink.channel-fields.key` - Windows Credential Manager and macOS Keychain through
   `KeyringSecretStore`, and on Linux the `0600` `alerts-secrets.json` file under
   `/var/lib/arcane-uplink`. It is never logged or sent over IPC, and the cipher zeroises it on drop.
-  `UpsertChannel`, `DeleteChannel` and `SetChannelSecret` refuse the reserved id, so no IPC caller
-  can overwrite or delete the key.
+  No IPC caller can reach the key through a channel id, see the next point.
+- Reserved ids (extended 2026-12-29): channel secrets share the store with the agent's own entries,
+  the data key and the local REST API token, and the caller chooses the channel id. Up to v1.5.0 only
+  the exact data key id was refused, so an unelevated caller could reach the API token.
+  `ReservedIds` (`alerts/secrets.rs`) is now the one list of internal entries, plus the prefix
+  `arcane-uplink.` for later ones, matched as loosely as the Windows credential store matches names.
+  `UpsertChannel`, `DeleteChannel`, `SetChannelSecret` and `TestChannel` refuse these ids. A channel
+  already stored under one is never built, its secret is never read, and it is listed and reported as
+  `Degraded`. Deleting it removes the configuration only, not the agent's secret. Tests:
+  `alerts::service::tests::reserved_ids` and the `ReservedIds` tests in `alerts::secrets`.
 - Fail closed: a missing, corrupt or unreadable key, a malformed envelope or an authentication
   failure makes the affected channel unusable. No notifier is built, `TestChannel` returns the
   reason, and the `alerts.fan_in` collector reports `Degraded` with the channel id and reason. The

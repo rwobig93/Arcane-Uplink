@@ -31,7 +31,8 @@ use crate::local_api::{LocalApi, LocalApiConfig, LocalApiError, ReadSource};
 
 /// Settings row holding [`WireConfig`].
 pub const SETTINGS_NAME: &str = "local-api";
-/// Key the bearer token is stored under in the secret store.
+/// Key the bearer token is stored under in the secret store; one of
+/// `crate::alerts::secrets::ReservedIds`.
 pub const TOKEN_KEY: &str = "local-api.token";
 
 type Api = LocalApi<Arc<dyn ReadSource>>;

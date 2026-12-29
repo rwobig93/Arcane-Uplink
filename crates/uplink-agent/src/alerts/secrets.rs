@@ -31,8 +31,8 @@
 //! Non-secret channel configuration (URLs where not secret, recipient
 //! addresses, quiet-hours schedule) is never stored here - see
 //! `uplink_proto::alerts::ChannelConfig` / `Command::Configure` instead.
-//! The one non-channel entry is the data key that encrypts the sensitive
-//! `ChannelConfig` fields at rest - see [`super::channel_cipher`].
+//! The agent keeps entries of its own here too, which no channel may name -
+//! see [`ReservedIds`].
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -41,6 +41,9 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use thiserror::Error;
+
+use super::channel_cipher::DATA_KEY_ENTRY;
+use crate::runtime::local_api::TOKEN_KEY;
 
 #[derive(Debug, Error)]
 pub enum SecretStoreError {
@@ -54,12 +57,49 @@ pub enum SecretStoreError {
     MissingEnv(&'static str),
 }
 
-/// Keyed by `channel_id`. Implementations must never log the secret value -
-/// see `uplink_proto::alerts::Secret`'s redacted `Debug`.
+/// Keyed by `channel_id`, or by one of the agent's own [`ReservedIds`].
+/// Implementations must never log the secret value - see
+/// `uplink_proto::alerts::Secret`'s redacted `Debug`.
 pub trait SecretStore: Send + Sync {
     fn set(&self, channel_id: &str, value: &str) -> Result<(), SecretStoreError>;
     fn get(&self, channel_id: &str) -> Result<Option<String>, SecretStoreError>;
     fn delete(&self, channel_id: &str) -> Result<(), SecretStoreError>;
+}
+
+/// The ids no channel may have, because they name an entry the agent keeps in
+/// the [`SecretStore`] for itself. Callers choose channel ids, so every path
+/// from a channel id to a secret checks here first.
+pub struct ReservedIds;
+
+impl ReservedIds {
+    /// Start of the name of every new internal entry. The app's own channel
+    /// ids start with `channel-`.
+    pub const PREFIX: &'static str = "arcane-uplink.";
+
+    /// Every internal entry in use, whether or not it has the prefix.
+    pub const ENTRIES: [&'static str; 2] = [DATA_KEY_ENTRY, TOKEN_KEY];
+
+    /// Windows Credential Manager reads `LegacyGeneric:target=<name>` as
+    /// `<name>`.
+    const WINDOWS_NAMESPACE: &'static str = "LegacyGeneric:";
+
+    /// Whether `channel_id` could reach an internal entry in any store.
+    /// Credential Manager ignores ASCII case and ends a name at the first NUL,
+    /// which would cut off the service part [`KeyringSecretStore`] relies on.
+    pub fn contains(channel_id: &str) -> bool {
+        let id = channel_id.trim();
+        id.contains('\0')
+            || Self::starts_with(id, Self::WINDOWS_NAMESPACE)
+            || Self::starts_with(id, Self::PREFIX)
+            || Self::ENTRIES
+                .iter()
+                .any(|entry| id.eq_ignore_ascii_case(entry))
+    }
+
+    fn starts_with(id: &str, prefix: &str) -> bool {
+        id.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    }
 }
 
 const KEYRING_SERVICE: &str = "arcane-uplink-alerts";
@@ -222,6 +262,44 @@ pub fn default_secret_store() -> Result<Arc<dyn SecretStore>, SecretStoreError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn internal_entries_are_reserved_in_every_spelling_the_stores_accept() {
+        for entry in ReservedIds::ENTRIES {
+            for id in [
+                entry.to_string(),
+                entry.to_uppercase(),
+                format!(" {entry}\t"),
+                format!("{entry}\0"),
+                format!("{entry}.{KEYRING_SERVICE}\0"),
+                format!("LegacyGeneric:target={entry}"),
+                format!("legacygeneric:TARGET={entry}"),
+            ] {
+                assert!(ReservedIds::contains(&id), "{id:?}");
+            }
+        }
+        assert!(ReservedIds::contains("arcane-uplink.later"));
+        assert!(ReservedIds::contains("Arcane-Uplink.Later"));
+    }
+
+    #[test]
+    fn ordinary_channel_ids_are_not_reserved() {
+        for id in [
+            "",
+            "channel-19b6a3f2c10-4d2c-0",
+            "demo-desktop",
+            "mail",
+            "local-api",
+            "local-api.token.2",
+            "my local-api.token",
+            "arcane-uplink",
+            "arcane-uplink-mail",
+            "ops: mail",
+            "b\u{fc}ro-benachrichtigungen",
+        ] {
+            assert!(!ReservedIds::contains(id), "{id:?}");
+        }
+    }
 
     #[test]
     fn file_store_round_trips_a_secret_without_ever_writing_it_in_plaintext_elsewhere() {

@@ -32,9 +32,9 @@ use thiserror::Error;
 use uplink_proto::alerts::{ChannelConfig, ChannelKind};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::secrets::SecretStore;
+use super::secrets::{ReservedIds, SecretStore};
 
-/// The [`SecretStore`] entry holding the data key; never a channel id.
+/// The [`SecretStore`] entry holding the data key; one of [`ReservedIds`].
 pub const DATA_KEY_ENTRY: &str = "arcane-uplink.channel-fields.key";
 
 const ENVELOPE_PREFIX: &str = "enc:v1:";
@@ -42,8 +42,8 @@ const AAD_DOMAIN: &[u8] = b"arcane-uplink/alerts/channel-field/v1";
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
 
-/// Why a channel's encrypted fields cannot be read or written. Carries no
-/// field value.
+/// Why a channel cannot be used, or its encrypted fields cannot be read or
+/// written. Carries no field value.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum FieldCipherError {
     #[error("the channel field key is missing but encrypted fields are stored")]
@@ -60,15 +60,25 @@ pub enum FieldCipherError {
     Tampered(&'static str),
     #[error("encrypting the {0} failed")]
     Encrypt(&'static str),
+    #[error("its id is reserved for the agent; delete this channel and add it again")]
+    ReservedId,
 }
 
-/// A stored channel whose fields cannot be opened. `sealed` is kept verbatim
+/// A stored channel that cannot be used. `sealed` is kept verbatim
 /// on every save, so no ciphertext is lost or re-keyed behind the user's back.
 /// No `Debug`: a legacy `sealed` value can still be plaintext.
 #[derive(Clone)]
 pub struct UnreadableChannel {
     pub sealed: ChannelConfig,
     pub error: FieldCipherError,
+}
+
+impl UnreadableChannel {
+    /// Whether a new data key would orphan this channel's ciphertext. One with
+    /// a reserved id is never opened again, so it holds up no other channel.
+    fn needs_current_key(&self) -> bool {
+        self.error != FieldCipherError::ReservedId
+    }
 }
 
 /// The stored channel list after [`ChannelFieldCipher::open_all`].
@@ -114,25 +124,25 @@ impl ChannelFieldCipher {
         }
     }
 
-    /// Whether `channel_id` would collide with the data key's entry.
-    pub fn is_reserved(channel_id: &str) -> bool {
-        channel_id == DATA_KEY_ENTRY
-    }
-
-    /// Opens every stored channel. A legacy plaintext channel that cannot be
-    /// re-encrypted is unreadable too.
+    /// Opens every stored channel except those with a reserved id. A legacy
+    /// plaintext channel that cannot be re-encrypted is unreadable too.
     pub fn open_all(&self, stored: Vec<ChannelConfig>) -> OpenedChannels {
         let results: Vec<_> = stored
             .into_iter()
             .map(|config| {
-                let result = self.open(&config);
+                let result = match ReservedIds::contains(&config.id) {
+                    true => Err(FieldCipherError::ReservedId),
+                    false => self.open(&config),
+                };
                 (config, result)
             })
             .collect();
         let has_legacy = results
             .iter()
             .any(|(_, result)| matches!(result, Ok((_, true))));
-        let has_unreadable = results.iter().any(|(_, result)| result.is_err());
+        let has_unreadable = results.iter().any(
+            |(_, result)| matches!(result, Err(error) if *error != FieldCipherError::ReservedId),
+        );
         let reseal = match has_legacy {
             true => self.ensure_key(!has_unreadable),
             false => Ok(()),
@@ -157,13 +167,13 @@ impl ChannelFieldCipher {
     }
 
     /// The list to persist: `open` encrypted, then `unreadable` verbatim. A
-    /// missing key is generated only when `unreadable` is empty.
+    /// missing key is generated only when no unreadable channel needs it.
     pub fn seal_all(
         &self,
         open: &[ChannelConfig],
         unreadable: &[UnreadableChannel],
     ) -> Result<Vec<ChannelConfig>, FieldCipherError> {
-        let may_generate = unreadable.is_empty();
+        let may_generate = !unreadable.iter().any(UnreadableChannel::needs_current_key);
         open.iter()
             .map(|config| self.seal(config, may_generate))
             .chain(unreadable.iter().map(|channel| Ok(channel.sealed.clone())))

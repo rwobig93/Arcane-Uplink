@@ -36,7 +36,7 @@ use super::notify::desktop::ToastSink;
 use super::notify::sender::HttpSender;
 use super::notify::{build_notifier, ChannelRegistry, Notifier, NotifierError};
 use super::persistence::{AlertsPersistence, PersistenceError, StoreAlertsPersistence};
-use super::secrets::SecretStore;
+use super::secrets::{ReservedIds, SecretStore};
 use super::target_watch::TargetWatch;
 use super::AlertsPillar;
 use crate::authz::{AuthzDecision, ConsentClass, ConsentClassified, ConsentGate, ConsentPolicy};
@@ -91,7 +91,8 @@ pub struct AlertsHub {
     secrets: Arc<dyn SecretStore>,
     channels: Arc<ChannelRegistry>,
     channel_configs: RwLock<Vec<ChannelConfig>>,
-    /// Stored channels whose encrypted fields cannot be read.
+    /// Stored channels whose encrypted fields cannot be read or whose id is
+    /// reserved.
     unreadable: RwLock<Vec<UnreadableChannel>>,
     cipher: ChannelFieldCipher,
     sender: HttpSender,
@@ -619,9 +620,9 @@ impl AlertsHub {
         Ok(())
     }
 
-    /// `channel_id` names the data key's secret entry, not a channel.
+    /// `channel_id` could name a secret of the agent, not a channel's.
     fn refuse_reserved(channel_id: &str) -> Result<(), RemoteError> {
-        match ChannelFieldCipher::is_reserved(channel_id) {
+        match ReservedIds::contains(channel_id) {
             true => Err(RemoteError::new(
                 ErrorCode::BadRequest,
                 "That channel name is reserved. Choose another.",
@@ -630,13 +631,20 @@ impl AlertsHub {
         }
     }
 
-    /// One line per stored channel whose encrypted fields cannot be read.
+    /// One line per stored channel that cannot be used.
     pub fn channel_faults(&self) -> Vec<String> {
         self.unreadable
             .read()
             .iter()
             .map(|channel| format!("channel '{}': {}", channel.sealed.id, channel.error))
             .collect()
+    }
+
+    fn is_unreadable(&self, channel_id: &str) -> bool {
+        self.unreadable
+            .read()
+            .iter()
+            .any(|channel| channel.sealed.id == channel_id)
     }
 
     /// The `Read`-tier form of every channel: fields that grant access are
@@ -648,10 +656,11 @@ impl AlertsHub {
             .iter()
             .chain(unreadable.iter().map(|channel| &channel.sealed))
             .map(|config| {
-                let secret_set = self
-                    .secrets
-                    .get(&config.id)
-                    .is_ok_and(|secret| secret.is_some());
+                let secret_set = !ReservedIds::contains(&config.id)
+                    && self
+                        .secrets
+                        .get(&config.id)
+                        .is_ok_and(|secret| secret.is_some());
                 let mut config = config.clone();
                 config.kind.redact_for_read(self.sender.guard());
                 ChannelView { config, secret_set }
@@ -725,6 +734,7 @@ impl AlertsHub {
     }
 
     async fn test_channel(&self, channel_id: &str) -> Result<(), RemoteError> {
+        Self::refuse_reserved(channel_id)?;
         if let Some(fault) = self
             .unreadable
             .read()
@@ -828,13 +838,20 @@ impl AlertsHub {
                 self.rebuild_channel(&channel_id).await;
             }
             ConfigureCommand::DeleteChannel { channel_id } => {
-                Self::refuse_reserved(&channel_id)?;
+                // A stored channel with a reserved id can be removed, but the
+                // secret under that id is the agent's own and stays.
+                let owns_secret = !ReservedIds::contains(&channel_id);
+                if !owns_secret && !self.is_unreadable(&channel_id) {
+                    Self::refuse_reserved(&channel_id)?;
+                }
                 let mut configs = self.channel_configs.read().clone();
                 configs.retain(|config| config.id != channel_id);
                 self.save_channels(configs, &channel_id).await?;
                 self.channels.remove(&channel_id);
-                if let Err(err) = self.secrets.delete(&channel_id) {
-                    tracing::warn!(%channel_id, %err, "failed to delete channel secret");
+                if owns_secret {
+                    if let Err(err) = self.secrets.delete(&channel_id) {
+                        tracing::warn!(%channel_id, %err, "failed to delete channel secret");
+                    }
                 }
             }
             ConfigureCommand::SetChannelSecret { channel_id, secret } => {
