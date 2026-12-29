@@ -53,7 +53,7 @@ Measured 2026-09 to 2026-12 on a Windows 11 development machine (Ryzen 9 9950X3D
 | Widget CPU per widget, agent feed, `full` kind | <=1% | 0.47-0.94% in every window mode (N = 1 and 3), after fixing per-point clock reads in the feed update | Pass |
 | Widget private bytes per widget | <=80 MB | about 1-2 MB | Pass |
 | Disk scan throughput and memory | see budgets | Not measured | Harness added later: `Measure-DiskScan.ps1` |
-| Widget CPU and private bytes per widget, `memory-grid` kind | <=1% / <=80 MB | Not measured yet | Run `Measure-WidgetPerf.ps1 -Kind memory-grid` |
+| Widget CPU and private bytes per widget, `memory-grid` kind | <=1% / <=80 MB | 2.10% (N=1) to 1.11% (N=4) / 3.6-5.8 MB, 2026-12-28 | Fail on CPU, pass on memory; see [Memory grid widget](#memory-grid-widget-2026-12-28) |
 
 Frame pacing on the `tron` theme with effects tier `high` (Overview route, agent attached): p50 15.0 ms, p95 33.6 ms, p99 34.1 ms, max 45.6 ms over 3304 frames. A detached baseline was not taken. Compare p95, p99 and max across runs, not the missed-frame share, which the 1.5x-median rule inflates.
 
@@ -132,6 +132,21 @@ Findings:
 - The grid scene numbers on tiny-skia sit at 0.2-0.4% for both builds, which is inside the 0.15 point spread between the two launches of each build. The software adapter is not `glass_capable`, so this run does not show the static-layer cache's effect on a GPU; a hardware wgpu run is still needed to see it
 - The widget wgpu rows use the Basic Render Driver (WARP), a software adapter, so they are not a hardware GPU number
 - Not run: a 100k-row table route (no harness or route for it exists in `scripts/perf/`), N=4 widget counts, the `gauges` and `network-map` kinds
+
+## Memory grid widget (2026-12-28)
+
+Optimised build with the `dev-identity` feature, `Measure-WidgetPerf.ps1 -Kind memory-grid` with its defaults (`-Feed Agent -Counts 0,1,2,4 -Repeats 3 -WindowSeconds 30 -Mode window`), fed by an unelevated scratch console agent (`console-agent`), main window hidden to the tray, smooth animations on. Machine: Xeon Platinum 8168 virtual machine over remote desktop, tiny-skia software renderer, about 18% of one core of unrelated load (editor, assistant, installed agent service). A capture during the run showed the grid and legend with live values.
+
+| Open widgets | App CPU, median | CPU per widget | Private bytes per widget | Clean windows | Verdict |
+|---|---|---|---|---|---|
+| 0 | 0.05% | - | - | 3 of 3 | Baseline, 17.9 MB private |
+| 1 | 2.15% | 2.10% | 5.8 MB | 3 of 3 | Over the CPU budget, memory pass |
+| 2 | 2.47% | 1.21% | 4.2 MB | 3 of 3 | Over the CPU budget, memory pass |
+| 4 | 4.48% | 1.11% | 3.6 MB | 2 of 3 | Over the CPU budget, memory pass |
+
+- The widget misses the 1% CPU budget at every count. From 2 to 4 widgets each added one costs about 1.0%, so sharing the first widget's one-time cost does not bring it under budget
+- It costs more per widget at N=4 than the `full` (0.66%) and `gauges` (0.50%) kinds did on tiny-skia, although it reads memory only every 2 seconds. That run used the installed service as feed and shorter windows, so treat the gap as an indication. The cause has not been profiled
+- Not measured on hardware graphics or in the docked and on-desktop modes
 
 ## Findings that still apply
 
