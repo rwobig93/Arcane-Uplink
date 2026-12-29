@@ -39,6 +39,11 @@ NoNewPrivileges=yes
 # RuntimeDirectory - they protect different things.
 RuntimeDirectory=arcane-uplink
 RuntimeDirectoryMode=0750
+# Keep the same folder across restarts and stops: a running Flatpak app holds
+# the folder it started with and would never see a new one. The agent replaces
+# a socket left behind by a crash, and the package removal scripts delete the
+# folder.
+RuntimeDirectoryPreserve=yes
 StateDirectory=arcane-uplink
 StateDirectoryMode=0700
 LogsDirectory=arcane-uplink

@@ -2,7 +2,7 @@
 
 Static review of `uplink-agent` as a local privilege-escalation and abuse target, plus the IPC
 surface, privileged operations, data paths, untrusted input handling and supply chain around it.
-Initial review 2026-09-15, extended with each boundary added since (latest 2026-12-13). Method: source review plus targeted `cargo test` and greps. No elevated
+Initial review 2026-09-15, extended with each boundary added since (latest 2026-12-29). Method: source review plus targeted `cargo test` and greps. No elevated
 operation was performed (no service install, no driver load, no live polkit prompt).
 
 Audience: maintainers and contributors who change code across a privilege boundary. Every finding
@@ -16,11 +16,11 @@ host (`ui/src-tauri` and a React frontend) no longer exists; the findings that m
 and M4) describe what was reviewed at the time. Where a boundary changed,
 the section carries a status line.
 
-Reading order: [Trust boundaries](#trust-boundaries) is the index (B1 to B20), [Findings](#findings)
+Reading order: [Trust boundaries](#trust-boundaries) is the index (B1 to B21), [Findings](#findings)
 holds the numbered findings with their status, [Known limitations](#known-limitations) lists what
 is open and why, and the per-feature sections after "Verified clean" cover boundaries added later
-(updates, GeoIP, PawnIO, journal access, entity actions, the Linux root helper and the two Windows
-elevated helpers). To report a vulnerability, see [README.md](README.md).
+(updates, GeoIP, PawnIO, journal access, entity actions, the Linux root helper, the two Windows
+elevated helpers and the Flatpak app). To report a vulnerability, see [README.md](README.md).
 
 ## Trust boundaries
 
@@ -46,6 +46,7 @@ elevated helpers). To report a vulnerability, see [README.md](README.md).
 | B18 | Linux: agent account -> root action helper (`uplink-agent act-helper`) | the `arcane-uplink` service account only | socket `/run/arcane-uplink-act.sock` mode 0600 owned by the account, `SO_PEERCRED` re-check, one bounded request, safety policy on the request and on resolved targets, the app's process re-verified and re-authorised with polkit by the helper as root, systemd sandbox with five capabilities (`crates/uplink-agent/src/act_helper/`, `dist/linux/arcane-uplink-act.socket`, `dist/linux/arcane-uplink-act@.service`) | added 2026-12-13, see "Root action helper (Linux)" |
 | B19 | Windows: unelevated app -> per-action UAC helper (`uplink-agent elevated-action`) | any process running as the interactive user can write a request and raise the prompt; only an approved prompt starts the helper | path shape before any filesystem call, sha256 of the approved bytes pinned on the command line, 120 s freshness, exhaustive command allow-list, limits and safety policy inside the elevated process, single use through the agent's watch-token binding, no listener, 30 s watchdog (`crates/uplink-agent/src/elevated/`, `crates/uplink-app/src/platform/elevated_request.rs`) | added 2026-12-13, see "Per-action UAC helper (Windows)" |
 | B20 | Windows: unelevated app -> elevated MFT scan helper (`uplink-agent elevated-scan`) | any process running as the interactive user can write a scan request and raise the prompt; only an approved prompt starts the helper, which then reads one internal NTFS volume raw | the B19 request checks with `kind` `volume_scan`, exact pipe name, volume GUID path and app pid shapes before any pipe or volume is opened, eligibility re-checked inside the elevated process, output-only pipe created first by the app (first instance, local clients only, DACL for the user and Administrators), both pid checks, identification-level SQOS on the helper side, untrusted-input frame reader in the app, 10 minute lifetime (`crates/uplink-agent/src/elevated/scan.rs`, `crates/uplink-osops/src/scan/ntfs/frame.rs`, `crates/uplink-app/src/features/resources/storage/fast_scan.rs`) | added 2026-12-13, see "Elevated MFT scan helper (Windows)" |
+| B21 | Linux: whatever serves the agent socket -> app in a Flatpak | any program that could stand in for the agent | the ordinary server check (root or the `arcane-uplink` account); in a Flatpak also the overflow uid, only on `/run/arcane-uplink/agent.sock` in a folder that shows the same uid (`crates/uplink-proto/src/transport/policy.rs` `check_unix_server`, `crates/uplink-core/src/flatpak.rs`) | added 2026-12-29, see "Flatpak desktop app (Linux, 2026-12-29)" |
 
 ## Findings
 
@@ -1269,3 +1270,29 @@ The Storage tab's fast scan reads an internal NTFS volume's Master File Table di
 - Malware in the user's session can raise the same prompt; the prompt is the consent point, as for B19
 
 Tests: `uplink-osops` `scan::ntfs::frame::tests` (oversized lengths refused before allocation, truncation, garbage, bad names, round trip equals direct feeding), `uplink-proto` `elevated::tests::scan_bodies_accept_only_the_exact_shapes` and the exit code table, agent `elevated::scan::tests` (malformed bodies refused before any pipe or volume with openers that panic, identification-level open flags, server pid mismatch, not eligible, read failure, cancelled write, audit counts without names, the live pipe client streaming into an in-process pipe server), `elevated::audit::tests::scan_counts_follow_the_action_fields`, app `features::resources::storage::fast_scan::tests` (eligibility table, exit code reasons, a client that is not the helper, a failing exit after `Done`, a cancelled prompt, cancel within 2 s, the real pipe server fed by this process). Not verified live: no UAC prompt was shown and no volume was read raw while writing this section.
+
+## Flatpak desktop app (Linux, 2026-12-29)
+
+The desktop app can run as a Flatpak and use the agent the deb, rpm or tarball installed on the host. The agent is not in the bundle. The sandbox gets the host's `/run/arcane-uplink` folder and nothing else of the agent. This adds boundary B21: how a sandboxed app decides that the program behind the socket is the agent. The agent's own checks (B2, B3) do not change: it sees the real uid, gid and pid of the sandboxed app, so socket mode, group admission, start-time pinning and polkit work as for any other client.
+
+**Why the ordinary rule is not enough.** Outside Flatpak the app accepts a server that runs as root or as the account `arcane-uplink` (`unix_server_trusted`). Flatpak runs the app in a user namespace that maps only the app's user. The kernel reports every other uid as the overflow uid (`/proc/sys/kernel/overflowuid`, normally 65534), and the sandbox has no `arcane-uplink` account entry, so the ordinary rule refuses the real agent.
+
+**The rule** (`check_unix_server` and `FlatpakEndpoint` in `crates/uplink-proto/src/transport/policy.rs`). The ordinary rule runs first and is the only rule outside a Flatpak and for every other endpoint. A server it refuses is accepted only when all of this holds:
+
+1. The app runs in a Flatpak. The only evidence is the regular file `/.flatpak-info` (`crates/uplink-core/src/flatpak.rs`), never the variable `FLATPAK_ID`, which any program can set
+2. The endpoint is exactly `/run/arcane-uplink/agent.sock`. A development build uses another path and is not covered
+3. `SO_PEERCRED` reports the overflow uid, read from the kernel at every connect. When it cannot be read, nothing is accepted
+4. The folder `/run/arcane-uplink` is a real folder, not a link, and shows the same overflow uid
+5. The app's own uid is not the overflow uid, because such a client cannot tell its own user from any other
+
+**Why the path carries the trust.** The overflow uid says only "not the app's user". On the host `/run` is writable by root alone and `/run/arcane-uplink` by the agent's account alone (0750), so no other user can put a socket there. Inside the sandbox this argument does not hold: `/run` belongs to the app's user there, who can create the folder when the host has none. Such a folder and a socket served by that user show the user's own uid, and points 3 and 4 refuse them.
+
+**What a user can fake.** Anyone can start a program with plain `bwrap`, a self-made `/.flatpak-info` and any folder mounted over `/run/arcane-uplink`, and serve that socket from a subordinate uid that also shows as the overflow uid. The app then trusts a fake agent. This works only for processes the same user starts and only in their own mount namespace: it reaches no other user's app and not the agent, and that user can already replace or modify their own copy of the app. On the host only root can create `/.flatpak-info`.
+
+**Not supported: setuid `bwrap`.** Some systems install `bwrap` setuid root instead of using user namespaces. The app then sees the agent's real uid but no account name for it, so nothing separates the agent from another system account. The rule stays closed (`EndpointProblem::UnsupportedFlatpak`), and the app says that this Flatpak setup is not supported and names the deb, rpm and AppImage. An agent that runs as root is still accepted there by the ordinary rule. Current `bwrap` (0.12) refuses to run setuid.
+
+**Pids.** The host's processes are outside the sandbox's pid namespace, so the app sees the agent with pid 0. No client-side decision uses the server's pid; it appears only in the refusal's log text, where 0 is shown as unknown. On the agent's side a peer with pid 0 has no process to pin and is refused every action that needs polkit, as before. The single-instance check of the app (`crates/uplink-app/src/platform/single_instance.rs`) compares the uid of the peer and no longer fails when its pid is hidden.
+
+**Run folder.** The unit sets `RuntimeDirectoryPreserve=yes`, because a running sandbox keeps the folder it started with. Files in the folder now survive a restart: a stale socket is replaced after a connection attempt shows that nobody serves it, anything that is not a socket makes the agent refuse to start, and the lock file is meant to stay. Only the agent's account can write there. The deb, rpm and tarball removal scripts delete the folder.
+
+Tests: `transport::policy::tests` (the accepted case and each refusal: outside a Flatpak, another endpoint, the app's own user as server or folder owner, no folder, a client with the overflow uid, an unreadable overflow uid, a real uid without an account; the unchanged rule for every combination of identities outside a Flatpak), `transport::unix::tests`, `flatpak::tests`, `shell::degraded::tests` (the wording), `runtime::supervision::tests::the_socket_folder_outlives_restarts_and_goes_with_the_package`, and the run folder rows of `packaging/linux/scriptlet-upgrade-test.sh`. Checked by hand on a real kernel with `unshare` in place of Flatpak (own user mapped, own pid namespace, a file at `/.flatpak-info`): the agent account was accepted and every refusal above except the unreadable overflow uid was seen. Not verified live: the app was not run as a real Flatpak against a packaged agent while writing this section.

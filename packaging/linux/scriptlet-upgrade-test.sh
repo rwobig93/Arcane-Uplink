@@ -8,6 +8,8 @@
 #   upgrade while the unit is stopped  -> unit is still stopped afterwards
 #   downgrade                          -> allowed, with a warning
 #   remove                             -> unit stopped
+#   restart, stop and upgrade          -> /run/arcane-uplink is the same folder
+#   remove                             -> /run/arcane-uplink is gone
 #
 # and, for the root action helper's socket (arcane-uplink-act.socket):
 #
@@ -78,6 +80,20 @@ assert_socket() {
     ok "$what: $ACT_SOCKET enablement matches"
 }
 cexec() { docker exec "$1" bash -euo pipefail -c "$2"; }
+
+RUN_FOLDER=/run/arcane-uplink
+run_folder_id() { docker exec "$1" stat -c %i "$RUN_FOLDER" | tr -d '\r'; }
+# assert_run_folder <container> <inode> <what>: a sandbox that is already
+# running only keeps reaching the agent through the folder it started with.
+assert_run_folder() {
+    local now
+    now="$(run_folder_id "$1" || true)"
+    if [[ -n "$now" && "$now" == "$2" ]]; then
+        ok "$3 keeps $RUN_FOLDER"
+    else
+        fail "$3 replaced or deleted $RUN_FOLDER (inode $2 -> ${now:-none})"
+    fi
+}
 
 # --- static check: the scripts are wired into the slots we reason about ---
 # Everything below assumes postinst/prerm/postrm land in the deb's control
@@ -231,7 +247,7 @@ build_rpm() {
 run_upgrade_contract() {
     local name="$1" install_v1="$2" upgrade_v2="$3" upgrade_v3="$4" remove_cmd="$5"
     local downgrade_cmd="$6" upgrade_log="$7"
-    local before after
+    local before after folder
 
     echo "--- 1. fresh install must enable and start ---"
     cexec "$name" "$install_v1"
@@ -252,6 +268,9 @@ run_upgrade_contract() {
     if docker exec "$name" systemctl is-enabled "$UNIT" >/dev/null 2>&1; then
         fail "precondition: unit should be disabled before upgrade"
     fi
+    folder="$(run_folder_id "$name")"
+    docker exec "$name" systemctl restart "$UNIT"
+    assert_run_folder "$name" "$folder" "restart"
     before="$(docker exec "$name" systemctl show -p MainPID --value "$UNIT" | tr -d '\r')"
     cexec "$name" "$upgrade_v2"
     assert_state "$name" active "upgrade leaves a running service running"
@@ -265,6 +284,7 @@ run_upgrade_contract() {
         fail "upgrade re-enabled a unit the administrator disabled"
     fi
     ok "upgrade keeps a disabled unit disabled"
+    assert_run_folder "$name" "$folder" "upgrade while running"
     assert_socket "$name" active "upgrade while running"
     # Independent confirmation of which build is live: the stub logs its own
     # version at startup.
@@ -274,9 +294,11 @@ run_upgrade_contract() {
     echo "--- 3. upgrade while DELIBERATELY STOPPED must stay stopped ---"
     docker exec "$name" systemctl stop "$UNIT"
     assert_state "$name" inactive "precondition: admin stopped the service"
+    assert_run_folder "$name" "$folder" "stop"
     cexec "$name" "$upgrade_v3"
     assert_state "$name" inactive "upgrade must not start a deliberately stopped service"
     assert_socket "$name" active "upgrade while stopped"
+    assert_run_folder "$name" "$folder" "upgrade while stopped"
 
     echo "--- 3b. an older version installs as before, with a warning ---"
     local log="/tmp/downgrade.log" copy="/var/lib/arcane-uplink/store.db.pre-upgrade"
@@ -298,6 +320,10 @@ run_upgrade_contract() {
         fail "still active after remove"
     fi
     ok "remove stops the service"
+    if docker exec "$name" test -e "$RUN_FOLDER"; then
+        fail "remove left $RUN_FOLDER behind"
+    fi
+    ok "remove deletes $RUN_FOLDER"
     assert_socket "$name" inactive "remove"
 }
 

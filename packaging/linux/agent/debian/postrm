@@ -26,8 +26,13 @@ case "$1" in
         ;;
     remove | upgrade | failed-upgrade | abort-install | abort-upgrade | disappear)
         # Simple removal (not purge): keep /var/lib and /var/log - the admin
-        # may reinstall later and expect their data/history back. Just make
-        # systemd forget the now-deleted unit file.
+        # may reinstall later and expect their data/history back. The unit's
+        # RuntimeDirectoryPreserve= leaves the run folder behind when prerm
+        # stops the service, so delete it here; an upgrade must keep it.
+        if [ "$1" = "remove" ]; then
+            rm -rf /run/arcane-uplink
+        fi
+        # Make systemd forget the now-deleted unit file.
         if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
             systemctl daemon-reload || true
         fi

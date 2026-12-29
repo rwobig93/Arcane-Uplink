@@ -43,7 +43,7 @@ use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
 };
 
-use super::policy::{self, PIPE_CLIENT_ACCESS, SID_LOCAL_SYSTEM};
+use super::policy::{self, EndpointProblem, PIPE_CLIENT_ACCESS, SID_LOCAL_SYSTEM};
 use super::{
     Endpoint, Listener, PeerCredentials, ServerConnection, Transport, TransportOptions, WindowsPeer,
 };
@@ -651,13 +651,10 @@ fn verify_pipe_server(client: &NamedPipeClient, options: &TransportOptions) -> i
     unsafe {
         let _ = GetNamedPipeServerProcessId(handle, &mut server_pid);
     }
-    Err(io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        format!(
-            "refusing agent pipe owned by {owner} (server pid {server_pid}): not a trusted agent identity under {:?}",
-            options.server_trust
-        ),
-    ))
+    Err(EndpointProblem::Untrusted.into_error(format_args!(
+        "refusing agent pipe owned by {owner} (server pid {server_pid}) under {:?}",
+        options.server_trust
+    )))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -815,5 +812,9 @@ mod tests {
         // An elevated test run creates Administrators-owned pipes, which are
         // legitimately trusted; only assert when the owner is our user.
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert_eq!(
+            EndpointProblem::from_error_text(&err.to_string()),
+            Some(EndpointProblem::Untrusted)
+        );
     }
 }
