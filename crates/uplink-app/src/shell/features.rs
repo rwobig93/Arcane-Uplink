@@ -75,6 +75,13 @@ impl Features {
         }
     }
 
+    /// Work that has to run off the UI thread once the app has started.
+    pub fn start(&mut self, ctx: &AppCtx) -> Task<Message> {
+        self.settings
+            .start(ctx)
+            .map(|m| wrap(FeatureMessage::Settings(m)))
+    }
+
     /// The message that delivers `event` to the feature owning the subscription, `None` when no
     /// feature opened subscriptions under `owner`.
     pub fn pillar_message(owner: &str, event: PillarEvent) -> Option<FeatureMessage> {

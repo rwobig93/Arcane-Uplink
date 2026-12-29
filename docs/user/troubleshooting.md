@@ -22,7 +22,7 @@ Inside the preferences folder:
 | `widgets.json` | Your widget layout |
 | `themes/` | Custom themes |
 
-If one of these files is damaged, the app renames it to `<name>.bad` (for example `ui.json.bad`) and starts with defaults. Send the app log along with a problem report. For more detail in the service log, set **Settings > Service > Logging detail** to Detailed, and set it back afterwards.
+If one of these files is damaged, the app renames it to `<name>.bad` (for example `ui.json.bad`) and starts with defaults. When `ui.json` is intact but one of its values cannot be read, only that setting goes back to its default and a copy of the file is kept as `ui.json.bad`. If the app cannot write `ui.json`, it shows "Could not save your preferences": free some disk space or give your account write access to the preferences folder, then change a setting again. Send the app log along with a problem report. For more detail in the service log, set **Settings > Service > Logging detail** to Detailed, and set it back afterwards.
 
 ## The app says it is not connected or shows limited mode
 

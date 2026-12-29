@@ -26,25 +26,34 @@ impl ConfigStore {
         &self.path
     }
 
-    /// Missing file yields defaults. A corrupt file yields defaults and is
-    /// kept as `ui.json.bad` so it can be inspected.
+    /// Missing file yields defaults. A value that cannot be read yields the default for its
+    /// field only; a file that is not a JSON object yields all defaults. Either way the file is
+    /// kept as `ui.json.bad` before anything is saved over it.
     pub fn load(&self) -> UiConfig {
         let Ok(bytes) = fs::read(&self.path) else {
             return UiConfig::default();
         };
-        match serde_json::from_slice::<UiConfig>(&bytes) {
-            Ok(config) => {
-                config.log_invalid_lookup_templates();
-                config
-            }
+        let config = match serde_json::from_slice::<UiConfig>(&bytes) {
+            Ok(config) => config,
             Err(err) => {
-                tracing::warn!(path = %self.path.display(), %err, "ui config unreadable, using defaults");
                 let mut bad = self.path.clone().into_os_string();
                 bad.push(".bad");
-                let _ = fs::rename(&self.path, PathBuf::from(bad));
-                UiConfig::default()
+                let bad = PathBuf::from(bad);
+                let Ok(fields) = serde_json::from_slice(&bytes) else {
+                    tracing::warn!(path = %self.path.display(), %err, "ui config unreadable, using defaults");
+                    let _ = fs::rename(&self.path, bad);
+                    return UiConfig::default();
+                };
+                let (config, unreadable) = UiConfig::from_readable_fields(fields);
+                tracing::warn!(path = %self.path.display(), %err, ?unreadable, "ui config partly unreadable");
+                if let Err(err) = fs::copy(&self.path, &bad) {
+                    tracing::warn!(path = %bad.display(), %err, "ui config not copied aside");
+                }
+                config
             }
-        }
+        };
+        config.log_invalid_lookup_templates();
+        config
     }
 
     /// Writes a temp file beside the target, then renames it into place.

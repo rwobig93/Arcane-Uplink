@@ -13,6 +13,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
+use iced::futures::{stream, Stream};
+use iced::Subscription;
+use tokio::sync::watch;
+
 pub use crate::format::time::ClockStyle;
 pub use model::{
     BackgroundSpeed, ClickTarget, ControlFill, EffectsTier, HomeLocation, NetworkRateUnit,
@@ -31,6 +35,8 @@ struct Shared {
     store: Option<ConfigStore>,
     writer: Mutex<Option<Sender<()>>>,
     write: Mutex<()>,
+    /// Whether the last save failed.
+    failing: watch::Sender<bool>,
 }
 
 /// Cheaply cloneable handle to the live configuration. Changes are written
@@ -74,6 +80,7 @@ impl ConfigHandle {
             store,
             writer: Mutex::new(None),
             write: Mutex::new(()),
+            failing: watch::Sender::new(false),
         });
         if has_store {
             let (tx, rx) = mpsc::channel::<()>();
@@ -114,6 +121,11 @@ impl ConfigHandle {
         Some(ConfigChanged(Arc::new(snapshot)))
     }
 
+    /// Yields when saving starts to fail; further failures stay silent until a save succeeds.
+    pub fn save_failures(&self) -> Subscription<()> {
+        Subscription::run_with(SaveFailures(self.clone()), SaveFailures::stream)
+    }
+
     /// Writes the current configuration immediately.
     pub fn flush(&self) {
         self.shared.write_now();
@@ -127,9 +139,40 @@ impl Shared {
         let Some(store) = &self.store else { return };
         let _writing = lock(&self.write);
         let snapshot = lock(&self.config).clone();
-        if let Err(err) = store.save(&snapshot) {
+        let saved = store.save(&snapshot);
+        if let Err(err) = &saved {
             tracing::error!(path = %store.path().display(), %err, "failed to save ui config");
         }
+        let failed = saved.is_err();
+        self.failing
+            .send_if_modified(|failing| std::mem::replace(failing, failed) != failed);
+    }
+}
+
+/// Subscription identity of one configuration.
+struct SaveFailures(ConfigHandle);
+
+impl SaveFailures {
+    fn stream(&self) -> impl Stream<Item = ()> {
+        let mut failing = self.0.shared.failing.subscribe();
+        // A save that failed before anyone listened is still reported.
+        if *failing.borrow() {
+            failing.mark_changed();
+        }
+        stream::unfold(failing, |mut failing| async move {
+            loop {
+                failing.changed().await.ok()?;
+                if *failing.borrow_and_update() {
+                    return Some(((), failing));
+                }
+            }
+        })
+    }
+}
+
+impl std::hash::Hash for SaveFailures {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0.shared).hash(state);
     }
 }
 
@@ -210,6 +253,65 @@ mod tests {
         assert_eq!(store.load(), UiConfig::default());
         assert!(!path.exists());
         assert_eq!(fs::read(dir.join("ui.json.bad")).unwrap(), b"{ not json");
+    }
+
+    #[test]
+    fn an_unknown_value_keeps_the_other_settings() {
+        let dir = scratch("unknown-value");
+        let path = dir.join(FILE_NAME);
+        let written = br#"{"theme_id":"x","title_bar":"floating","sidebar_collapsed":true}"#;
+        fs::write(&path, written).unwrap();
+        let loaded = ConfigStore::new(path.clone()).load();
+        assert_eq!(loaded.theme_id, "x");
+        assert!(loaded.sidebar_collapsed);
+        assert_eq!(loaded.title_bar, TitleBar::Themed);
+        assert_eq!(fs::read(dir.join("ui.json.bad")).unwrap(), written);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn the_bad_copy_holds_what_the_next_save_replaces() {
+        let dir = scratch("bad-before-save");
+        let path = dir.join(FILE_NAME);
+        let written = br#"{"theme_id":"x","renderer":7}"#;
+        fs::write(&path, written).unwrap();
+        let handle = ConfigHandle::with_store(ConfigStore::new(path), Duration::from_secs(60));
+        assert_eq!(fs::read(dir.join("ui.json.bad")).unwrap(), written);
+        handle.update(|c| c.sidebar_collapsed = true);
+        handle.flush();
+        assert_eq!(fs::read(dir.join("ui.json.bad")).unwrap(), written);
+    }
+
+    #[test]
+    fn a_failed_save_is_reported_once_until_one_succeeds() {
+        use iced::futures::{FutureExt, StreamExt};
+
+        let dir = scratch("save-fails");
+        // A file where the folder should be, so nothing can be written below it.
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, b"").unwrap();
+        let handle = ConfigHandle::with_store(
+            ConfigStore::new(blocker.join(FILE_NAME)),
+            Duration::from_secs(60),
+        );
+        handle.flush();
+        let watched = SaveFailures(handle.clone());
+        let mut failures = Box::pin(watched.stream());
+        assert_eq!(failures.next().now_or_never(), Some(Some(())));
+        handle.flush();
+        assert_eq!(
+            failures.next().now_or_never(),
+            None,
+            "one report per streak"
+        );
+
+        fs::remove_file(&blocker).unwrap();
+        handle.flush();
+        assert_eq!(failures.next().now_or_never(), None);
+        fs::remove_dir_all(&blocker).unwrap();
+        fs::write(&blocker, b"").unwrap();
+        handle.flush();
+        assert_eq!(failures.next().now_or_never(), Some(Some(())));
     }
 
     #[test]

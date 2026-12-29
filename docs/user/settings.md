@@ -80,7 +80,7 @@ At the default periods each recorded series (one measurement of one disk, networ
 | 500 | about 2.75 GB | 4 GB (default) |
 | 2000 | about 11 GB | 12 GB |
 
-Each field shows its allowed range. Detailed readings cannot be kept longer than minute history, and minute history cannot be kept longer than hourly history. Choose **Save**. If the new settings shorten any period, a dialog titled "Delete older history?" warns that older readings are deleted at the next cleanup and that this cannot be undone.
+Each field shows its allowed range. Detailed readings cannot be kept longer than minute history, and minute history cannot be kept longer than hourly history. Choose **Save**. If the new settings shorten any period, a dialog titled "Delete older history?" warns that older readings are deleted at the next cleanup and that this cannot be undone. The history limits and the reading settings (interval and per-app recording) are saved separately: if only one of them fails, a message says which was saved and which was not, and the fields that were not saved keep what you typed.
 
 Changing these settings needs administrator rights (see [Privacy and permissions](privacy-and-permissions.md#what-needs-administrator-rights)). If the app is not allowed, it shows "Changing how long history is kept needs Arcane Uplink started as administrator."
 

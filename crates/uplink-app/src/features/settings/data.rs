@@ -20,6 +20,7 @@ use super::form::{action, error_line, field, hint, panel, scroll_page, text_fiel
 use super::validation::{parse_number, seconds_text, validate_sampling_seconds, validate_whole_in};
 use crate::kit::checkbox;
 use crate::kit::modal::Modal;
+use crate::kit::toast::ToastOptions;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::theme::{ButtonKind, Palette};
 
@@ -27,10 +28,21 @@ const LOAD_FAILED: &str = "Could not load the data storage settings from the Arc
                            service. If the service is an older version, update it and reopen \
                            this page.";
 const SAVE_FAILED: &str = "Could not save the data storage settings";
+const HISTORY_FAILED: &str = "Could not save the history limits";
+const HISTORY_SAVED: &str = "History limits saved";
+const READINGS_FAILED: &str = "Could not save the reading settings";
+const READINGS_SAVED: &str = "Reading settings saved";
 const ORDER: &str = "Detailed readings cannot be kept longer than minute history, and minute \
                      history cannot be kept longer than hourly history.";
 
 type Loaded = Box<(StorageSettings, ResourceSettings)>;
+
+/// The outcome of each part of one Save; `None` for a part that had nothing to change.
+#[derive(Debug, Clone, Default)]
+pub struct SaveReport {
+    storage: Option<Result<StorageSettings, Failure>>,
+    resources: Option<Result<ResourceSettings, Failure>>,
+}
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -49,7 +61,7 @@ pub enum Message {
     Save,
     ConfirmSave,
     CancelSave,
-    Saved(Result<Loaded, Failure>),
+    Saved(Box<SaveReport>),
     Compact(compact::Message),
 }
 
@@ -282,16 +294,7 @@ impl State {
                 return self.start_save(client);
             }
             Message::CancelSave => self.confirming = false,
-            Message::Saved(result) => {
-                if let Err(failure) = &result {
-                    tracing::warn!(error = %failure.message(), "saving data storage settings failed");
-                }
-                self.save.finish(SAVE_FAILED, &result, ctx);
-                if let Ok(saved) = result {
-                    self.inputs = Inputs::from_settings(&saved.0, &saved.1);
-                    self.loaded = Some(saved);
-                }
-            }
+            Message::Saved(report) => self.saved(*report, ctx),
             Message::Compact(message) => {
                 return self
                     .compact
@@ -300,6 +303,66 @@ impl State {
             }
         }
         Task::none()
+    }
+
+    /// Takes over each part the service saved and names the part it did not. The fields of a
+    /// failed part keep what was typed, so Save can be pressed again.
+    fn saved(&mut self, report: SaveReport, ctx: &mut AppCtx) {
+        let SaveReport { storage, resources } = report;
+        let both = storage.is_some() && resources.is_some();
+        let (mut storage_failure, mut resources_failure) = (None, None);
+        if let Some(loaded) = self.loaded.as_mut() {
+            match storage {
+                Some(Ok(saved)) => {
+                    loaded.0 = saved;
+                    self.inputs = Inputs {
+                        sampling: std::mem::take(&mut self.inputs.sampling),
+                        process_history: self.inputs.process_history,
+                        ..Inputs::from_settings(&saved, &loaded.1)
+                    };
+                }
+                Some(Err(failure)) => storage_failure = Some(failure),
+                None => {}
+            }
+            match resources {
+                Some(Ok(saved)) => {
+                    self.inputs.sampling = seconds_text(saved.sample_interval_ms);
+                    self.inputs.process_history = saved.process_history_enabled;
+                    loaded.1 = saved;
+                }
+                Some(Err(failure)) => resources_failure = Some(failure),
+                None => {}
+            }
+        }
+        for failure in storage_failure.iter().chain(&resources_failure) {
+            tracing::warn!(error = %failure.message(), "saving data storage settings failed");
+        }
+
+        self.save = Save::Idle;
+        match (storage_failure, resources_failure) {
+            (None, None) => {
+                self.save = Save::Done;
+                if let Some(loaded) = &self.loaded {
+                    self.inputs = Inputs::from_settings(&loaded.0, &loaded.1);
+                }
+            }
+            (Some(storage), Some(resources)) if storage == resources => {
+                ctx.toast_failure(SAVE_FAILED, &storage);
+            }
+            (storage, resources) => {
+                if both && storage.is_none() {
+                    ctx.toast(ToastOptions::success(HISTORY_SAVED));
+                }
+                if both && resources.is_none() {
+                    ctx.toast(ToastOptions::success(READINGS_SAVED));
+                }
+                for (failure, title) in [(storage, HISTORY_FAILED), (resources, READINGS_FAILED)] {
+                    if let Some(failure) = failure {
+                        ctx.toast_failure(if both { title } else { SAVE_FAILED }, &failure);
+                    }
+                }
+            }
+        }
     }
 
     fn edit(&mut self, change: impl FnOnce(&mut Inputs)) {
@@ -333,24 +396,25 @@ impl State {
         let process_history = self.inputs.process_history;
         self.save = Save::Pending;
         let client = client.clone();
+        let storage_change = (storage != old_storage).then_some(storage);
+        let resources_change = (ms != old_resources.sample_interval_ms
+            || process_history != old_resources.process_history_enabled)
+            .then(|| {
+                let mut resources = old_resources;
+                resources.sample_interval_ms = ms;
+                resources.process_history_enabled = process_history;
+                resources
+            });
         Task::perform(
             async move {
-                let saved_storage = if storage != old_storage {
-                    client.clone().set_storage(storage).await?
-                } else {
-                    old_storage
-                };
-                let saved_resources = if ms != old_resources.sample_interval_ms
-                    || process_history != old_resources.process_history_enabled
-                {
-                    let mut resources = old_resources;
-                    resources.sample_interval_ms = ms;
-                    resources.process_history_enabled = process_history;
-                    client.save_resource_settings(resources).await?
-                } else {
-                    old_resources
-                };
-                Ok(Box::new((saved_storage, saved_resources)))
+                let mut report = SaveReport::default();
+                if let Some(storage) = storage_change {
+                    report.storage = Some(client.clone().set_storage(storage).await);
+                }
+                if let Some(resources) = resources_change {
+                    report.resources = Some(client.save_resource_settings(resources).await);
+                }
+                Box::new(report)
             },
             Message::Saved,
         )
@@ -610,6 +674,14 @@ mod tests {
         Box::new((StorageSettings::default(), ResourceSettings::default()))
     }
 
+    /// A Save that changed only the history limits.
+    fn history_saved(result: Result<StorageSettings, Failure>) -> Message {
+        Message::Saved(Box::new(SaveReport {
+            storage: Some(result),
+            resources: None,
+        }))
+    }
+
     fn ready(client: &SettingsClient, ctx: &mut AppCtx) -> State {
         let mut state = State::default();
         let _ = state.update(Message::Loaded(Ok(loaded())), client, ctx);
@@ -638,9 +710,11 @@ mod tests {
         assert!(!state.confirming);
         assert!(state.save.is_pending());
 
-        let mut saved = loaded();
-        saved.0.minute_history_days = 60;
-        let _ = state.update(Message::Saved(Ok(saved)), &client, &mut ctx);
+        let saved = StorageSettings {
+            minute_history_days: 60,
+            ..StorageSettings::default()
+        };
+        let _ = state.update(history_saved(Ok(saved)), &client, &mut ctx);
         assert_eq!(state.save, Save::Done);
         assert_eq!(state.loaded.as_ref().unwrap().0.minute_history_days, 60);
         assert!(state.pending_change().is_none());
@@ -687,9 +761,14 @@ mod tests {
         assert!(!state.confirming);
         assert!(state.save.is_pending());
 
-        let mut saved = loaded();
-        saved.1.process_history_enabled = false;
-        let _ = state.update(Message::Saved(Ok(saved)), &client, &mut ctx);
+        let report = SaveReport {
+            storage: None,
+            resources: Some(Ok(ResourceSettings {
+                process_history_enabled: false,
+                ..ResourceSettings::default()
+            })),
+        };
+        let _ = state.update(Message::Saved(Box::new(report)), &client, &mut ctx);
         assert!(!state.inputs.process_history);
         assert!(state.pending_change().is_none());
     }
@@ -869,7 +948,7 @@ mod tests {
         let mut state = ready(&client, &mut ctx);
         let _ = state.update(Message::Minute("60".into()), &client, &mut ctx);
         let _ = state.update(Message::Save, &client, &mut ctx);
-        let _ = state.update(Message::Saved(Err(Failure::Denied)), &client, &mut ctx);
+        let _ = state.update(history_saved(Err(Failure::Denied)), &client, &mut ctx);
         assert_eq!(state.save, Save::Idle);
         let toasts: Vec<_> = ctx.toasts.options().collect();
         assert_eq!(toasts.len(), 1);
@@ -885,12 +964,38 @@ mod tests {
         ctx.can_request_elevation = true;
         let mut state = ready(&client, &mut ctx);
         let failed = Failure::Failed("serde: missing field".into());
-        let _ = state.update(Message::Saved(Err(failed.clone())), &client, &mut ctx);
+        let _ = state.update(history_saved(Err(failed.clone())), &client, &mut ctx);
         assert_eq!(state.save, Save::Idle);
         let toasts: Vec<_> = ctx.toasts.options().collect();
         assert_eq!(toasts.len(), 1);
         assert_eq!(toasts[0].message, failed.message());
         assert!(toasts[0].action.is_none());
+    }
+
+    #[test]
+    fn a_partly_failed_save_is_reported_per_part() {
+        let (_rt, client, mut ctx) = fixture();
+        let mut state = ready(&client, &mut ctx);
+        let _ = state.update(Message::Minute("60".into()), &client, &mut ctx);
+        let _ = state.update(Message::Sampling("2".into()), &client, &mut ctx);
+        let report = SaveReport {
+            storage: Some(Ok(StorageSettings {
+                minute_history_days: 60,
+                ..StorageSettings::default()
+            })),
+            resources: Some(Err(Failure::Denied)),
+        };
+        let _ = state.update(Message::Saved(Box::new(report)), &client, &mut ctx);
+        let toasts: Vec<_> = ctx.toasts.options().collect();
+        assert_eq!(toasts.len(), 2);
+        assert_eq!(toasts[0].message, HISTORY_SAVED);
+        assert_eq!(toasts[1].title.as_deref(), Some(READINGS_FAILED));
+        assert_eq!(state.loaded.as_ref().unwrap().0.minute_history_days, 60);
+        assert_eq!(
+            state.inputs.sampling, "2",
+            "the failed part keeps its input"
+        );
+        assert_eq!(state.pending_change().map(|c| c.1), Some(2000));
     }
 
     #[test]

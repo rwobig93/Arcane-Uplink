@@ -36,7 +36,7 @@ Widgets stay open while the app is in the tray only if "Keep widgets open while 
 
 ## Start when you sign in
 
-Turn on "Start Arcane Uplink when I sign in" in **Settings > OS**. The app then starts at sign-in with its window kept in the tray. To see the window instead, also turn on "Show the window when it starts at sign-in". It is off by default. Without a tray icon the window is always shown.
+Turn on "Start Arcane Uplink when I sign in" in **Settings > OS**. The app then starts at sign-in with its window kept in the tray. To see the window instead, also turn on "Show the window when it starts at sign-in". It is off by default. Without a tray icon the window is always shown. The switch is greyed out while your system applies the change.
 
 ## Next steps
 

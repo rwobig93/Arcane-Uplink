@@ -317,6 +317,25 @@ mod tests {
 }
 
 impl UiConfig {
+    /// Reads a file that does not load as a whole one field at a time, so a bad value costs only
+    /// its own setting. Also returns the names of the fields left at their defaults.
+    pub fn from_readable_fields(
+        fields: serde_json::Map<String, serde_json::Value>,
+    ) -> (Self, Vec<String>) {
+        let mut readable = serde_json::Map::new();
+        let mut unreadable = Vec::new();
+        for (name, value) in fields {
+            let alone = serde_json::Map::from_iter([(name.clone(), value.clone())]);
+            if Self::deserialize(serde_json::Value::Object(alone)).is_ok() {
+                readable.insert(name, value);
+            } else {
+                unreadable.push(name);
+            }
+        }
+        let config = Self::deserialize(serde_json::Value::Object(readable)).unwrap_or_default();
+        (config, unreadable)
+    }
+
     /// Logs a custom lookup template that no longer validates. It is kept as written so the
     /// user can fix it in Settings; lookups refuse it until then.
     pub fn log_invalid_lookup_templates(&self) {

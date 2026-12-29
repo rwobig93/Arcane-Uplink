@@ -144,6 +144,13 @@ impl State {
         }
     }
 
+    /// Brings the sign-in entries in line, once the app has started.
+    pub fn start(&mut self, ctx: &AppCtx) -> Task<Message> {
+        self.startup
+            .start(ctx.ui.run_elevated)
+            .map(Message::Startup)
+    }
+
     pub fn tab(&self) -> Tab {
         self.tab
     }
@@ -221,10 +228,10 @@ impl State {
             Tab::Service => self.local_api.load(&self.client).map(Message::LocalApi),
             Tab::Data => self.data.load(&self.client).map(Message::Data),
             Tab::Notifications => self.excluded.load(&ctx.connection).map(Message::Excluded),
-            Tab::Os => {
-                self.startup.refresh(ctx);
-                self.startup.detect_tray_host().map(Message::Startup)
-            }
+            Tab::Os => Task::batch([
+                self.startup.refresh(ctx).map(Message::Startup),
+                self.startup.detect_tray_host().map(Message::Startup),
+            ]),
             _ => Task::none(),
         }
     }

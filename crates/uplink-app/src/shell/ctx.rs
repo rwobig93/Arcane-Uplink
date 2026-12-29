@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use iced::{window, Size};
+use iced::{window, Size, Task};
 use tokio::runtime::Handle;
 use uplink_host::ipc::HostHandle;
 use uplink_host::paths;
@@ -149,6 +149,10 @@ pub struct AppCtx {
     pub service_restart_since: Option<Instant>,
     /// An entity action dialog is open; no second one opens until it closes.
     pub entity_flow_open: bool,
+    /// The last answer of the operating system about reduced motion.
+    system_reduced_motion: Option<bool>,
+    /// Asks the operating system; it starts a process or waits for the desktop on Linux.
+    motion_query: fn() -> Option<bool>,
     pending_config: Option<ConfigChanged>,
     pending_route: Option<Route>,
     pending_tab: Option<Destination>,
@@ -168,7 +172,13 @@ impl AppCtx {
         let now = Instant::now();
         let mut clock = MotionClock::new(now, false);
         let mut theme = ThemeRuntime::new(themes.registry(), &ui.theme_id, now);
-        apply_motion(&ui, &mut clock, &mut theme);
+        // Windows answers at once; elsewhere the answer follows from `read_system_motion`.
+        let system_reduced_motion = if cfg!(windows) {
+            system_prefers_reduced_motion()
+        } else {
+            None
+        };
+        apply_motion(&ui, system_reduced_motion, &mut clock, &mut theme);
         let feed_hub = Arc::new(WidgetFeedHub::new(host.clone(), runtime.clone()));
         let widgets = WidgetsHandle::new(paths::app_config_dir(), Arc::clone(&feed_hub));
         let tray_settings =
@@ -207,6 +217,8 @@ impl AppCtx {
             can_request_elevation: false,
             service_restart_since: None,
             entity_flow_open: false,
+            system_reduced_motion,
+            motion_query: system_prefers_reduced_motion,
             pending_config: None,
             pending_route: None,
             pending_tab: None,
@@ -318,19 +330,44 @@ impl AppCtx {
         self.pending_entity_menu.take()
     }
 
-    /// Re-resolves reduced motion from the setting and the OS preference.
+    /// Re-resolves reduced motion from the setting and the last known OS preference.
     pub fn refresh_motion(&mut self) {
-        apply_motion(&self.ui, &mut self.clock, &mut self.theme);
+        apply_motion(
+            &self.ui,
+            self.system_reduced_motion,
+            &mut self.clock,
+            &mut self.theme,
+        );
+    }
+
+    /// Reads the OS preference off the UI thread; hand the answer to
+    /// [`AppCtx::set_system_motion`].
+    pub fn read_system_motion(&self) -> Task<Option<bool>> {
+        let query = self.motion_query;
+        Task::perform(
+            async move { tokio::task::spawn_blocking(query).await.ok().flatten() },
+            std::convert::identity,
+        )
+    }
+
+    pub fn set_system_motion(&mut self, reduced: Option<bool>) {
+        self.system_reduced_motion = reduced;
+        self.refresh_motion();
     }
 }
 
-fn apply_motion(ui: &UiConfig, clock: &mut MotionClock, theme: &mut ThemeRuntime) {
+fn apply_motion(
+    ui: &UiConfig,
+    system_reduced: Option<bool>,
+    clock: &mut MotionClock,
+    theme: &mut ThemeRuntime,
+) {
     let preference = match ui.reduced_motion {
         ReducedMotion::Auto => MotionPreference::Auto,
         ReducedMotion::Reduce => MotionPreference::Reduce,
         ReducedMotion::Full => MotionPreference::Full,
     };
-    let reduced = preference.resolve(system_prefers_reduced_motion());
+    let reduced = preference.resolve(system_reduced);
     clock.set_reduced(reduced);
     theme.set_reduced_motion(reduced);
 }
@@ -456,6 +493,39 @@ mod tests {
         assert_eq!(options.title.as_deref(), Some("Change not confirmed"));
         assert!(options.message.contains("may or may not have been made"));
         assert!(options.action.is_none());
+    }
+
+    #[test]
+    fn a_slow_motion_query_does_not_hold_up_an_update() {
+        fn slow() -> Option<bool> {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            Some(true)
+        }
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        ctx.motion_query = slow;
+        ctx.system_reduced_motion = None;
+
+        let started = Instant::now();
+        ctx.update_config(|c| c.reduced_motion = ReducedMotion::Auto);
+        ctx.refresh_motion();
+        let read = ctx.read_system_motion();
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(!ctx.clock.reduced());
+
+        let actions = runtime.block_on(async {
+            use iced::futures::StreamExt;
+            iced_runtime::task::into_stream(read)
+                .expect("a task")
+                .collect::<Vec<_>>()
+                .await
+        });
+        for action in actions {
+            if let iced_runtime::Action::Output(reduced) = action {
+                ctx.set_system_motion(reduced);
+            }
+        }
+        assert!(ctx.clock.reduced());
     }
 
     #[test]

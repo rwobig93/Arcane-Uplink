@@ -62,6 +62,10 @@ const RESTART_FAILED: &str =
     "Could not start a new copy of the app. Close it and open it again from the Start menu or launcher.";
 const ELEVATION_FAILED: &str =
     "Windows did not start the app as administrator. Try again, or open it with Run as administrator.";
+const PREFERENCES_UNSAVED: &str = "Could not save your preferences";
+const PREFERENCES_UNSAVED_HELP: &str =
+    "Changes are lost when Arcane Uplink closes. Check that the disk is not full and that you can \
+     write to the preferences folder.";
 /// Quiet time after the last move or resize before the window geometry is saved.
 const GEOMETRY_SETTLE: Duration = Duration::from_millis(500);
 
@@ -101,6 +105,10 @@ pub enum Message {
     Sidebar(sidebar::Message),
     Toast(ToastMessage),
     ToastTick(Instant),
+    /// The preferences file could not be written.
+    ConfigSaveFailed,
+    /// What the operating system answered about reduced motion.
+    SystemMotion(Option<bool>),
     Frame(Instant),
     ThemeReload(crate::theme::ThemeReload),
     WindowOpened(window::Id),
@@ -460,7 +468,14 @@ impl App {
         );
         let settings = main_window_settings(&ctx, &glass, &rounded);
         ctx.secondary_transparency = SecondaryTransparency::for_session(settings.transparent);
-        let features = Features::new(&ctx);
+        let mut features = Features::new(&ctx);
+        // Unit tests never run the boot tasks, so a started one would stay pending for good.
+        let feature_start = if cfg!(test) {
+            Task::none()
+        } else {
+            features.start(&ctx)
+        };
+        let system_motion = ctx.read_system_motion().map(Message::SystemMotion);
         let sidebar = SidebarState::new(&ctx);
         let admin = AdminAccess::current();
         ctx.can_request_elevation = startup::can_request_elevation(admin, ctx.startup.args());
@@ -559,6 +574,8 @@ impl App {
             Task::batch([
                 open.map(Message::WindowOpened),
                 hooks,
+                feature_start,
+                system_motion,
                 restored,
                 elevating,
                 landing,
@@ -654,6 +671,9 @@ impl App {
             frames(self.wants_frames()).map(Message::Frame),
             crate::platform::frame_probe::subscription(),
             ctx.toasts.subscription().map(Message::ToastTick),
+            ctx.config
+                .save_failures()
+                .map(|()| Message::ConfigSaveFailed),
             self.host_events.subscription().map(Message::Host),
             self.themes.subscription().map(Message::ThemeReload),
             window::close_requests().map(Message::CloseRequested),
@@ -804,6 +824,16 @@ impl App {
                 Task::none()
             }
             Message::ToastTick(_) => Task::none(),
+            Message::ConfigSaveFailed => {
+                self.ctx.toast(
+                    ToastOptions::error(PREFERENCES_UNSAVED_HELP).title(PREFERENCES_UNSAVED),
+                );
+                Task::none()
+            }
+            Message::SystemMotion(reduced) => {
+                self.ctx.set_system_motion(reduced);
+                Task::none()
+            }
             Message::Frame(_) => self.features.on_frame(&self.ctx),
             Message::ThemeReload(_) => {
                 self.reload_themes();
@@ -1069,7 +1099,11 @@ impl App {
         if crate::format::time::take_settings_change() {
             self.features.on_time_settings_changed(&self.ctx);
         }
-        chrome::on_config_changed(&mut self.ctx, self.main, &ui)
+        // Read again, so a change of the system preference shows up without a restart.
+        Task::batch([
+            self.ctx.read_system_motion().map(Message::SystemMotion),
+            chrome::on_config_changed(&mut self.ctx, self.main, &ui),
+        ])
     }
 
     fn reload_themes(&mut self) {

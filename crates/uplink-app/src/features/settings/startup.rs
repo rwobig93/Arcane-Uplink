@@ -2,6 +2,7 @@
 //! click target, and resetting saved preferences.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use iced::widget::{column, row, text};
@@ -67,6 +68,10 @@ pub enum Message {
     ExtensionInstalled(InstallOutcome),
     HostDetected(TrayHostState),
     ClickTarget(ClickTarget),
+    /// The sign-in entries as read, and how many changes had started when the read did.
+    EntriesRead(u64, Result<LoginEntries, String>),
+    /// A change of the sign-in entries finished; `true` for the one made at start.
+    LoginSynced(bool, LoginSync),
     AskClear,
     CancelClear,
     ConfirmClear,
@@ -74,7 +79,7 @@ pub enum Message {
 
 /// The operating system's launch-at-sign-in entries: the per-user login entry and, for a
 /// Windows administrator, the task that starts the app elevated.
-pub trait LoginItem {
+pub trait LoginItem: Send + Sync {
     fn entries(&self) -> Result<LoginEntries, String>;
     fn set_run_entry(&self, enabled: bool) -> Result<(), String>;
     /// Creates or deletes the sign-in task; fails unless the process is elevated.
@@ -131,24 +136,89 @@ fn apply_plan(login: &dyn LoginItem, plan: &LoginPlan) -> Result<(), String> {
 }
 
 /// What bringing the sign-in entries in line did.
-#[derive(Debug, Default)]
-struct LoginSync {
+#[derive(Debug, Clone, Default)]
+pub struct LoginSync {
     enabled: bool,
     changed: bool,
     pending: Option<PendingTask>,
     error: Option<String>,
+    /// The entries afterwards, or why they could not be read.
+    entries: Option<Result<LoginEntries, String>>,
+}
+
+impl LoginSync {
+    fn failed(error: String) -> Self {
+        Self {
+            entries: Some(Err(error.clone())),
+            error: Some(error),
+            ..Self::default()
+        }
+    }
+
+    /// Brings the entries in line with `wanted` (or, for `None`, with whether launch at sign-in
+    /// is on now) and the "always run as administrator" setting. Blocks while it does.
+    fn run(
+        login: &dyn LoginItem,
+        wanted: Option<bool>,
+        run_elevated: bool,
+        admin: AdminAccess,
+    ) -> Self {
+        let current = match login.entries() {
+            Ok(current) => current,
+            Err(error) => return Self::failed(error),
+        };
+        let enabled = wanted.unwrap_or(current.enabled());
+        let plan = plan(current, enabled, run_elevated, admin);
+        let applied = apply_plan(login, &plan);
+        Self {
+            enabled,
+            changed: !plan.is_noop(),
+            pending: plan.pending,
+            entries: match &applied {
+                Ok(()) => Some(Ok(plan.outcome(current))),
+                Err(_) => Some(login.entries()),
+            },
+            error: applied.err(),
+        }
+    }
+}
+
+fn plan(current: LoginEntries, enabled: bool, run_elevated: bool, admin: AdminAccess) -> LoginPlan {
+    LoginPlan::new(
+        current,
+        enabled,
+        LoginMechanism::for_setting(run_elevated, admin),
+        admin == AdminAccess::Elevated,
+    )
+}
+
+/// Runs `job` on a blocking thread, since reading or changing the sign-in task starts a process.
+fn off_thread<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+    done: impl FnOnce(Result<T, String>) -> Message + Send + 'static,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(job)
+                .await
+                .map_err(|e| e.to_string())
+        },
+        done,
+    )
 }
 
 pub struct State {
-    login: Result<Box<dyn LoginItem>, String>,
+    login: Result<Arc<dyn LoginItem>, String>,
     /// Launch at sign-in cannot be turned on because this is a development build.
     dev_build: bool,
     admin: AdminAccess,
     /// Inside a Flatpak: sign-in start goes through the desktop portal and the tray extension
     /// cannot be installed.
     sandboxed: bool,
-    /// A portal request is waiting for the desktop.
+    /// A sign-in change is waiting for the desktop (a Flatpak) or the operating system.
     autostart_pending: bool,
+    /// Counts the changes started, so that a read begun before one is not shown after it.
+    login_changes: u64,
     entries: Option<LoginEntries>,
     autostart: Option<bool>,
     autostart_error: Option<String>,
@@ -181,7 +251,7 @@ impl State {
     pub fn new(ctx: &AppCtx) -> Self {
         let admin = AdminAccess::current();
         if cfg!(test) {
-            return Self::with_login(Ok(Box::new(Detached)), admin, ctx);
+            return Self::with_login(Ok(Arc::new(Detached)), admin, ctx);
         }
         let mut state = if Flatpak::is_active() {
             Self::for_flatpak(admin, ctx)
@@ -189,21 +259,20 @@ impl State {
             Self::for_dev_build(admin, ctx)
         } else {
             let login = LaunchAtLogin::new(admin.offers_run_elevated())
-                .map(|a| Box::new(a) as Box<dyn LoginItem>)
+                .map(|a| Arc::new(a) as Arc<dyn LoginItem>)
                 .map_err(|e| e.to_string());
             Self::with_login(login, admin, ctx)
         };
         if TrayHost::is_gnome() {
             state.tray_host = TrayHostState::GnomeWithHost;
         }
-        state.sync_at_start(ctx.ui.run_elevated);
         state
     }
 
     fn for_dev_build(admin: AdminAccess, ctx: &AppCtx) -> Self {
         Self {
             dev_build: true,
-            ..Self::with_login(Ok(Box::new(Detached)), admin, ctx)
+            ..Self::with_login(Ok(Arc::new(Detached)), admin, ctx)
         }
     }
 
@@ -212,14 +281,14 @@ impl State {
         let mut state = Self {
             sandboxed: true,
             dev_build: BuildIdentity::current().is_dev(),
-            ..Self::with_login(Ok(Box::new(Detached)), admin, ctx)
+            ..Self::with_login(Ok(Arc::new(Detached)), admin, ctx)
         };
-        state.refresh(ctx);
+        state.refresh_local(ctx);
         state
     }
 
     fn with_login(
-        login: Result<Box<dyn LoginItem>, String>,
+        login: Result<Arc<dyn LoginItem>, String>,
         admin: AdminAccess,
         ctx: &AppCtx,
     ) -> Self {
@@ -229,6 +298,7 @@ impl State {
             admin,
             sandboxed: false,
             autostart_pending: false,
+            login_changes: 0,
             entries: None,
             autostart: None,
             autostart_error: None,
@@ -240,12 +310,35 @@ impl State {
             confirm_clear: false,
             clear_result: None,
         };
-        state.refresh(ctx);
+        if let Err(error) = &state.login {
+            state.autostart_error = Some(error.clone());
+        }
+        state.refresh_local(ctx);
         state
     }
 
     /// Re-reads what lives outside the UI config: the login entry and the tray.
-    pub fn refresh(&mut self, ctx: &AppCtx) {
+    pub fn refresh(&mut self, ctx: &AppCtx) -> Task<Message> {
+        self.refresh_local(ctx);
+        if self.sandboxed || self.autostart_pending {
+            return Task::none();
+        }
+        let login = match &self.login {
+            Ok(login) => Arc::clone(login),
+            Err(error) => {
+                self.autostart_error = Some(error.clone());
+                return Task::none();
+            }
+        };
+        let changes = self.login_changes;
+        off_thread(
+            move || login.entries(),
+            move |read| Message::EntriesRead(changes, read.and_then(|entries| entries)),
+        )
+    }
+
+    /// The part of [`Self::refresh`] that answers at once.
+    fn refresh_local(&mut self, ctx: &AppCtx) {
         self.tray_created = ctx.tray.created();
         self.close_to_tray = ctx
             .tray_settings
@@ -256,8 +349,6 @@ impl State {
                 run_entry: ctx.ui.ui_state_bool(keys::STARTUP_PORTAL_AUTOSTART, false),
                 task: false,
             });
-        } else {
-            self.refresh_login();
         }
     }
 
@@ -291,88 +382,68 @@ impl State {
         !self.tray_host.is_gnome() || confirmed_by_user
     }
 
-    fn refresh_login(&mut self) {
-        match &self.login {
-            Ok(login) => match login.entries() {
-                Ok(entries) => self.set_entries(entries),
-                Err(error) => self.autostart_error = Some(error),
-            },
-            Err(error) => self.autostart_error = Some(error.clone()),
-        }
-    }
-
     fn set_entries(&mut self, entries: LoginEntries) {
         self.entries = Some(entries);
         self.autostart = Some(entries.enabled());
         self.autostart_error = None;
     }
 
-    fn mechanism(&self, run_elevated: bool) -> LoginMechanism {
-        LoginMechanism::for_setting(run_elevated, self.admin)
-    }
-
-    fn plan(&self, current: LoginEntries, enabled: bool, run_elevated: bool) -> LoginPlan {
-        LoginPlan::new(
-            current,
-            enabled,
-            self.mechanism(run_elevated),
-            self.admin == AdminAccess::Elevated,
-        )
-    }
-
-    /// Brings the sign-in entries in line with `wanted` (or, for `None`, with whether launch at
-    /// sign-in is on now) and the "always run as administrator" setting.
-    fn sync_login(&mut self, wanted: Option<bool>, run_elevated: bool) -> LoginSync {
-        let failed = |error: String| LoginSync {
-            error: Some(error),
-            ..LoginSync::default()
-        };
-        let login = match &self.login {
-            Ok(login) => login,
-            Err(error) => return failed(error.clone()),
-        };
-        let current = match login.entries() {
-            Ok(current) => current,
-            Err(error) => return failed(error),
-        };
-        let enabled = wanted.unwrap_or(current.enabled());
-        let plan = self.plan(current, enabled, run_elevated);
-        let applied = apply_plan(login.as_ref(), &plan);
-        match &applied {
-            Ok(()) => self.set_entries(plan.outcome(current)),
-            Err(_) => self.refresh_login(),
-        }
-        LoginSync {
-            enabled,
-            changed: !plan.is_noop(),
-            pending: plan.pending,
-            error: applied.err(),
+    fn show_entries(&mut self, entries: Result<LoginEntries, String>) {
+        match entries {
+            Ok(entries) => self.set_entries(entries),
+            Err(error) => self.autostart_error = Some(error),
         }
     }
 
     /// Completes a sign-in change an unelevated instance had to leave, once this one can.
-    fn sync_at_start(&mut self, run_elevated: bool) {
-        if self.sandboxed {
-            return;
-        }
-        let sync = self.sync_login(None, run_elevated);
-        if let Some(error) = &sync.error {
-            HostLog::record(format_args!(
-                "autostart: could not update the sign-in entries ({error})"
-            ));
-        } else if sync.changed {
-            HostLog::record(format_args!(
-                "autostart: sign-in entries now {:?}",
-                self.entries
-            ));
-        }
+    pub fn start(&mut self, run_elevated: bool) -> Task<Message> {
+        self.sync_login(None, run_elevated, true)
     }
 
-    fn sync_and_report(&mut self, wanted: Option<bool>, ctx: &mut AppCtx) {
-        if self.sandboxed {
+    /// Starts [`LoginSync::run`]; one at a time, the controls that ask for one wait for it.
+    fn sync_login(
+        &mut self,
+        wanted: Option<bool>,
+        run_elevated: bool,
+        at_start: bool,
+    ) -> Task<Message> {
+        if self.sandboxed || self.autostart_pending {
+            return Task::none();
+        }
+        let login = match &self.login {
+            Ok(login) => Arc::clone(login),
+            Err(error) => {
+                let failed = LoginSync::failed(error.clone());
+                return Task::done(Message::LoginSynced(at_start, failed));
+            }
+        };
+        self.autostart_pending = true;
+        self.login_changes += 1;
+        let admin = self.admin;
+        off_thread(
+            move || LoginSync::run(login.as_ref(), wanted, run_elevated, admin),
+            move |sync| Message::LoginSynced(at_start, sync.unwrap_or_else(LoginSync::failed)),
+        )
+    }
+
+    fn login_synced(&mut self, at_start: bool, sync: LoginSync, ctx: &mut AppCtx) {
+        self.autostart_pending = false;
+        if let Some(entries) = sync.entries {
+            self.show_entries(entries);
+        }
+        if at_start {
+            if let Some(error) = &sync.error {
+                HostLog::record(format_args!(
+                    "autostart: could not update the sign-in entries ({error})"
+                ));
+            } else if sync.changed {
+                HostLog::record(format_args!(
+                    "autostart: sign-in entries now {:?}",
+                    self.entries
+                ));
+            }
             return;
         }
-        let sync = self.sync_login(wanted, ctx.ui.run_elevated);
         if let Some(error) = sync.error {
             tracing::warn!(%error, "could not update the launch at sign-in entries");
             ctx.toast(ToastOptions::error(AUTOSTART_UPDATE_FAILED).title(AUTOSTART_FAILED));
@@ -396,7 +467,7 @@ impl State {
     /// The sign-in task change waiting for an elevated process, if any.
     fn pending_task(&self, run_elevated: bool) -> Option<PendingTask> {
         let entries = self.entries?;
-        self.plan(entries, entries.enabled(), run_elevated).pending
+        plan(entries, entries.enabled(), run_elevated, self.admin).pending
     }
 
     pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
@@ -410,7 +481,7 @@ impl State {
                 if self.sandboxed {
                     return self.request_autostart(enabled);
                 }
-                self.sync_and_report(Some(enabled), ctx);
+                return self.sync_login(Some(enabled), ctx.ui.run_elevated, false);
             }
             Message::AutostartAnswered(wanted, answer) => {
                 self.autostart_answered(wanted, answer, ctx);
@@ -421,9 +492,9 @@ impl State {
                 }
             }
             Message::RunElevated(enabled) => {
-                if self.offers_run_elevated() {
+                if self.offers_run_elevated() && !self.autostart_pending {
                     ctx.update_config(|c| c.run_elevated = enabled);
-                    self.sync_and_report(None, ctx);
+                    return self.sync_login(None, enabled, false);
                 }
             }
             Message::TrayVisibleConfirmed(confirmed) => {
@@ -456,14 +527,28 @@ impl State {
             }
             Message::HostDetected(state) => self.tray_host = state,
             Message::ClickTarget(target) => ctx.update_config(|c| c.click_target = target),
+            Message::EntriesRead(changes, entries) => {
+                if changes == self.login_changes && !self.autostart_pending {
+                    self.show_entries(entries);
+                }
+            }
+            Message::LoginSynced(at_start, sync) => self.login_synced(at_start, sync, ctx),
             Message::AskClear => {
                 self.clear_result = None;
                 self.confirm_clear = true;
             }
             Message::CancelClear => self.confirm_clear = false,
             Message::ConfirmClear => {
+                if self.autostart_pending {
+                    return Task::none();
+                }
                 self.confirm_clear = false;
                 self.clear_result = Some(self.clear_preferences(ctx));
+                // The reset turns "always run as administrator" off, which retires the sign-in
+                // task.
+                if self.clear_result.as_ref().is_some_and(Result::is_ok) {
+                    return self.sync_login(None, ctx.ui.run_elevated, false);
+                }
             }
         }
         Task::none()
@@ -546,8 +631,6 @@ impl State {
         reset_ui_config(ctx);
         ctx.config.flush();
         self.set_close_to_tray(false, ctx);
-        // The reset turns "always run as administrator" off, which retires the sign-in task.
-        self.sync_and_report(None, ctx);
         if let Some(cache) =
             crate::features::resources::storage::cache::StorageCache::for_current_user()
         {
@@ -649,7 +732,7 @@ impl State {
             action("Cancel", Some(Message::CancelClear), ButtonKind::Ghost, p),
             action(
                 "Reset preferences",
-                Some(Message::ConfirmClear),
+                (!self.autostart_pending).then_some(Message::ConfirmClear),
                 ButtonKind::Danger,
                 p
             ),
@@ -683,7 +766,7 @@ impl State {
             switch(
                 "Always run as administrator",
                 on,
-                Some(Message::RunElevated),
+                (!self.autostart_pending).then_some(Message::RunElevated),
                 p,
             ),
             hint(
@@ -860,13 +943,50 @@ pub fn backup_file(path: &Path, stamp: u64) -> std::io::Result<Option<PathBuf>> 
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-    use std::rc::Rc;
+    use std::sync::mpsc::{channel, Receiver};
+    use std::sync::Mutex;
+
+    use iced::futures::StreamExt;
+    use iced_runtime::{task::into_stream, Action};
 
     use super::*;
     use crate::features::settings::testing::ctx;
 
-    type Entries = Rc<Cell<LoginEntries>>;
+    #[derive(Clone)]
+    struct Entries(Arc<Mutex<LoginEntries>>);
+
+    impl Entries {
+        fn get(&self) -> LoginEntries {
+            *self.0.lock().unwrap()
+        }
+
+        fn set(&self, entries: LoginEntries) {
+            *self.0.lock().unwrap() = entries;
+        }
+    }
+
+    /// Runs `task` to its end, feeding what it yields back into `state`.
+    fn drive(state: &mut State, ctx: &mut AppCtx, task: Task<Message>) {
+        let Some(stream) = into_stream(task) else {
+            return;
+        };
+        let actions = ctx.runtime.clone().block_on(stream.collect::<Vec<_>>());
+        for action in actions {
+            if let Action::Output(message) = action {
+                send(state, ctx, message);
+            }
+        }
+    }
+
+    fn send(state: &mut State, ctx: &mut AppCtx, message: Message) {
+        let task = state.update(message, ctx);
+        drive(state, ctx, task);
+    }
+
+    fn start(state: &mut State, ctx: &mut AppCtx, run_elevated: bool) {
+        let task = state.start(run_elevated);
+        drive(state, ctx, task);
+    }
 
     /// Changing the task panics unless the process is elevated, the way Task Scheduler refuses.
     struct FakeLogin {
@@ -916,13 +1036,25 @@ mod tests {
         admin: AdminAccess,
         initial: LoginEntries,
     ) -> (State, Entries) {
-        let entries = Rc::new(Cell::new(initial));
+        let entries = Entries(Arc::new(Mutex::new(initial)));
         let login = FakeLogin {
             entries: entries.clone(),
             fail,
             elevated: admin == AdminAccess::Elevated,
         };
-        (State::with_login(Ok(Box::new(login)), admin, ctx), entries)
+        let mut state = State::with_login(Ok(Arc::new(login)), admin, ctx);
+        let read = ctx.runtime.block_on(async {
+            into_stream(state.refresh(ctx))
+                .expect("a read")
+                .collect::<Vec<_>>()
+                .await
+        });
+        for action in read {
+            if let Action::Output(Message::EntriesRead(_, entries)) = action {
+                state.show_entries(entries);
+            }
+        }
+        (state, entries)
     }
 
     fn entries(run_entry: bool, task: bool) -> LoginEntries {
@@ -936,19 +1068,19 @@ mod tests {
             state_with(&ctx, false, AdminAccess::Elevated, entries(true, false));
         assert_eq!(state.autostart, Some(true));
 
-        let _ = state.update(Message::RunElevated(true), &mut ctx);
+        send(&mut state, &mut ctx, Message::RunElevated(true));
         assert_eq!(live.get(), entries(false, true));
         assert_eq!(state.autostart, Some(true));
 
-        let _ = state.update(Message::RunElevated(false), &mut ctx);
+        send(&mut state, &mut ctx, Message::RunElevated(false));
         assert_eq!(live.get(), entries(true, false));
 
-        let _ = state.update(Message::RunElevated(true), &mut ctx);
-        let _ = state.update(Message::Autostart(false), &mut ctx);
+        send(&mut state, &mut ctx, Message::RunElevated(true));
+        send(&mut state, &mut ctx, Message::Autostart(false));
         assert_eq!(live.get(), entries(false, false));
         assert_eq!(state.autostart, Some(false));
 
-        let _ = state.update(Message::Autostart(true), &mut ctx);
+        send(&mut state, &mut ctx, Message::Autostart(true));
         assert_eq!(live.get(), entries(false, true));
         assert_eq!(ctx.toasts.options().count(), 0);
     }
@@ -963,7 +1095,7 @@ mod tests {
             AdminAccess::Administrator,
             entries(true, false),
         );
-        let _ = state.update(Message::RunElevated(true), &mut ctx);
+        send(&mut state, &mut ctx, Message::RunElevated(true));
         assert_eq!(live.get(), entries(true, false));
         assert_eq!(state.pending_task(true), Some(PendingTask::Create));
         let toasts: Vec<_> = ctx.toasts.options().cloned().collect();
@@ -981,7 +1113,7 @@ mod tests {
         let (_rt, mut ctx) = ctx();
         ctx.update_config(|c| c.run_elevated = true);
         let (mut state, live) = state(&ctx, false);
-        let _ = state.update(Message::Autostart(true), &mut ctx);
+        send(&mut state, &mut ctx, Message::Autostart(true));
         assert_eq!(live.get(), entries(true, false));
         assert_eq!(state.autostart, Some(true));
         let toasts: Vec<_> = ctx.toasts.options().collect();
@@ -999,7 +1131,7 @@ mod tests {
             AdminAccess::Administrator,
             entries(false, true),
         );
-        let _ = state.update(Message::Autostart(false), &mut ctx);
+        send(&mut state, &mut ctx, Message::Autostart(false));
         assert_eq!(live.get(), entries(false, true));
         assert_eq!(state.autostart, Some(true));
         let toasts: Vec<_> = ctx.toasts.options().collect();
@@ -1010,19 +1142,19 @@ mod tests {
 
     #[test]
     fn an_elevated_start_completes_the_change_an_unelevated_instance_left() {
-        let (_rt, ctx) = ctx();
+        let (_rt, mut ctx) = ctx();
         let (mut state, live) =
             state_with(&ctx, false, AdminAccess::Elevated, entries(true, false));
-        state.sync_at_start(true);
+        start(&mut state, &mut ctx, true);
         assert_eq!(live.get(), entries(false, true));
 
         let (mut off, live) = state_with(&ctx, false, AdminAccess::Elevated, entries(false, true));
-        off.sync_at_start(false);
+        start(&mut off, &mut ctx, false);
         assert_eq!(live.get(), entries(true, false));
 
         let (mut idle, live) =
             state_with(&ctx, false, AdminAccess::Elevated, entries(false, false));
-        idle.sync_at_start(true);
+        start(&mut idle, &mut ctx, true);
         assert_eq!(
             live.get(),
             entries(false, false),
@@ -1035,7 +1167,7 @@ mod tests {
         let (_rt, mut ctx) = ctx();
         ctx.update_config(|c| c.run_elevated = true);
         let (mut state, live) = state_with(&ctx, true, AdminAccess::Elevated, entries(true, false));
-        let _ = state.update(Message::Autostart(true), &mut ctx);
+        send(&mut state, &mut ctx, Message::Autostart(true));
         assert_eq!(live.get(), entries(true, false));
         assert_eq!(state.autostart, Some(true));
         let toasts: Vec<_> = ctx.toasts.options().collect();
@@ -1049,7 +1181,8 @@ mod tests {
         let (mut state, live) =
             state_with(&ctx, false, AdminAccess::Elevated, entries(false, true));
         reset_ui_config(&mut ctx);
-        state.sync_and_report(None, &mut ctx);
+        let task = state.sync_login(None, false, false);
+        drive(&mut state, &mut ctx, task);
         assert_eq!(live.get(), entries(true, false));
     }
 
@@ -1072,13 +1205,13 @@ mod tests {
         let (_rt, mut ctx) = ctx();
         for admin in [AdminAccess::Unsupported, AdminAccess::Standard] {
             let (mut hidden, _) = state_as(&ctx, false, admin);
-            let _ = hidden.update(Message::RunElevated(true), &mut ctx);
+            send(&mut hidden, &mut ctx, Message::RunElevated(true));
             assert!(!ctx.ui.run_elevated, "{admin:?}");
         }
         let (mut state, _) = state(&ctx, false);
-        let _ = state.update(Message::RunElevated(true), &mut ctx);
+        send(&mut state, &mut ctx, Message::RunElevated(true));
         assert!(ctx.ui.run_elevated);
-        let _ = state.update(Message::RunElevated(false), &mut ctx);
+        send(&mut state, &mut ctx, Message::RunElevated(false));
         assert!(!ctx.ui.run_elevated);
     }
 
@@ -1086,16 +1219,61 @@ mod tests {
     fn show_window_at_sign_in_is_saved_only_while_sign_in_start_is_on() {
         let (_rt, mut ctx) = ctx();
         let (mut state, _) = state(&ctx, false);
-        let _ = state.update(Message::ShowWindowAtSignIn(true), &mut ctx);
+        send(&mut state, &mut ctx, Message::ShowWindowAtSignIn(true));
         assert!(!state.starts_at_sign_in());
         assert!(!ctx.ui.show_window_at_sign_in);
 
-        let _ = state.update(Message::Autostart(true), &mut ctx);
+        send(&mut state, &mut ctx, Message::Autostart(true));
         assert!(state.starts_at_sign_in());
-        let _ = state.update(Message::ShowWindowAtSignIn(true), &mut ctx);
+        send(&mut state, &mut ctx, Message::ShowWindowAtSignIn(true));
         assert!(ctx.ui.show_window_at_sign_in);
-        let _ = state.update(Message::ShowWindowAtSignIn(false), &mut ctx);
+        send(&mut state, &mut ctx, Message::ShowWindowAtSignIn(false));
         assert!(!ctx.ui.show_window_at_sign_in);
+    }
+
+    /// Answers a read only when the test lets it, the way a hanging `schtasks` would not.
+    struct SlowLogin(Mutex<Receiver<()>>);
+
+    impl LoginItem for SlowLogin {
+        fn entries(&self) -> Result<LoginEntries, String> {
+            let gate = self.0.lock().unwrap();
+            let _ = gate.recv_timeout(std::time::Duration::from_secs(5));
+            Ok(LoginEntries::default())
+        }
+
+        fn set_run_entry(&self, _enabled: bool) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn set_task(&self, _enabled: bool) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_slow_sign_in_command_does_not_hold_up_an_update() {
+        let (_rt, mut ctx) = ctx();
+        let (release, gate) = channel();
+        let login = Arc::new(SlowLogin(Mutex::new(gate)));
+        let mut state = State::with_login(Ok(login), AdminAccess::Administrator, &ctx);
+
+        let started = std::time::Instant::now();
+        let read = state.refresh(&ctx);
+        let change = state.update(Message::Autostart(true), &mut ctx);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(state.autostart_pending && state.blocks_restart());
+        assert!(state.update(Message::Autostart(false), &mut ctx).units() == 0);
+
+        drop(release);
+        drive(&mut state, &mut ctx, change);
+        assert!(!state.autostart_pending);
+        assert_eq!(state.autostart, Some(true));
+        drive(&mut state, &mut ctx, read);
+        assert_eq!(
+            state.autostart,
+            Some(true),
+            "a read begun before the change is dropped"
+        );
     }
 
     #[test]
@@ -1108,7 +1286,7 @@ mod tests {
             ClickTarget::Overview,
             ClickTarget::Events,
         ] {
-            let _ = state.update(Message::ClickTarget(target), &mut ctx);
+            send(&mut state, &mut ctx, Message::ClickTarget(target));
             assert_eq!(ctx.ui.click_target, target);
         }
     }
@@ -1118,7 +1296,7 @@ mod tests {
         let (_rt, mut ctx) = ctx();
         let (mut state, _) = state(&ctx, false);
         state.tray_host = TrayHostState::GnomeWithHost;
-        let _ = state.update(Message::TrayVisibleConfirmed(true), &mut ctx);
+        send(&mut state, &mut ctx, Message::TrayVisibleConfirmed(true));
         assert!(ctx.ui.tray_visible_confirmed);
     }
 
@@ -1132,22 +1310,27 @@ mod tests {
     fn a_flatpak_waits_for_the_desktop_and_shows_what_it_answered() {
         let (_rt, mut ctx) = ctx();
         let mut state = flatpak_state(&ctx);
-        state.sync_at_start(false);
+        start(&mut state, &mut ctx, false);
         assert_eq!(state.autostart, Some(false));
 
         let _ = state.update(Message::Autostart(true), &mut ctx);
         assert!(state.autostart_pending && state.blocks_restart());
         assert_eq!(state.autostart, Some(false), "not on before the answer");
 
-        let _ = state.update(Message::AutostartAnswered(true, Ok(true)), &mut ctx);
+        send(
+            &mut state,
+            &mut ctx,
+            Message::AutostartAnswered(true, Ok(true)),
+        );
         assert!(!state.autostart_pending);
         assert_eq!(state.autostart, Some(true));
         assert_eq!(ctx.toasts.options().count(), 0);
         assert_eq!(flatpak_state(&ctx).autostart, Some(true), "remembered");
 
         reset_ui_config(&mut ctx);
-        state.sync_and_report(None, &mut ctx);
-        state.refresh(&ctx);
+        let task = state.sync_login(None, false, false);
+        drive(&mut state, &mut ctx, task);
+        let _ = state.refresh(&ctx);
         assert_eq!(state.autostart, Some(true), "kept through a reset");
     }
 
@@ -1161,7 +1344,11 @@ mod tests {
         ] {
             let (_rt, mut ctx) = ctx();
             let mut state = flatpak_state(&ctx);
-            let _ = state.update(Message::AutostartAnswered(true, answer), &mut ctx);
+            send(
+                &mut state,
+                &mut ctx,
+                Message::AutostartAnswered(true, answer),
+            );
             assert_eq!(state.autostart, Some(false));
             let messages: Vec<_> = ctx.toasts.options().map(|t| t.message.clone()).collect();
             assert_eq!(messages, [message]);
@@ -1175,7 +1362,7 @@ mod tests {
         state.tray_created = true;
         state.tray_host = TrayHostState::GnomeMissing;
         assert!(!state.offers_install() && state.asks_manual_install());
-        let _ = state.update(Message::InstallExtension, &mut ctx);
+        send(&mut state, &mut ctx, Message::InstallExtension);
         assert!(!state.installing);
     }
 
@@ -1184,7 +1371,7 @@ mod tests {
         let (_rt, mut ctx) = ctx();
         let (mut state, flag) = state(&ctx, false);
         assert_eq!(state.autostart, Some(false));
-        let _ = state.update(Message::Autostart(true), &mut ctx);
+        send(&mut state, &mut ctx, Message::Autostart(true));
         assert_eq!(flag.get(), entries(true, false));
         assert_eq!(state.autostart, Some(true));
     }
@@ -1194,11 +1381,11 @@ mod tests {
         let (_rt, mut ctx) = ctx();
         ctx.update_config(|c| c.run_elevated = true);
         let mut state = State::for_dev_build(AdminAccess::Elevated, &ctx);
-        state.sync_at_start(true);
+        start(&mut state, &mut ctx, true);
         assert_eq!(state.entries, Some(entries(false, false)));
         assert_eq!(ctx.toasts.options().count(), 0);
 
-        let _ = state.update(Message::Autostart(true), &mut ctx);
+        send(&mut state, &mut ctx, Message::Autostart(true));
         assert_eq!(state.autostart, Some(false));
         let messages: Vec<_> = ctx.toasts.options().map(|t| t.message.clone()).collect();
         assert_eq!(messages, [DEV_BUILD_SIGN_IN]);
@@ -1208,7 +1395,7 @@ mod tests {
     fn a_failed_autostart_change_toasts_the_error_and_keeps_the_state() {
         let (_rt, mut ctx) = ctx();
         let (mut state, flag) = state(&ctx, true);
-        let _ = state.update(Message::Autostart(true), &mut ctx);
+        send(&mut state, &mut ctx, Message::Autostart(true));
         assert!(!flag.get().enabled());
         assert_eq!(state.autostart, Some(false));
         assert_eq!(state.autostart_error, None);
@@ -1236,7 +1423,7 @@ mod tests {
         let (_rt, mut ctx, dir) = tray_ctx("no-tray");
         let (mut state, _) = state(&ctx, false);
         assert_eq!(state.tray_host, TrayHostState::NotGnome);
-        let _ = state.update(Message::CloseToTray(true), &mut ctx);
+        send(&mut state, &mut ctx, Message::CloseToTray(true));
         assert!(!state.close_to_tray);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1247,7 +1434,7 @@ mod tests {
         let (mut state, _) = state(&ctx, false);
         state.tray_created = true;
         assert!(!ctx.ui.tray_visible_confirmed);
-        let _ = state.update(Message::CloseToTray(true), &mut ctx);
+        send(&mut state, &mut ctx, Message::CloseToTray(true));
         assert!(state.close_to_tray);
         assert!(!state.asks_confirmation());
         let _ = std::fs::remove_dir_all(dir);
@@ -1260,14 +1447,14 @@ mod tests {
         state.tray_created = true;
         state.tray_host = TrayHostState::GnomeWithHost;
         assert!(state.asks_confirmation());
-        let _ = state.update(Message::CloseToTray(true), &mut ctx);
+        send(&mut state, &mut ctx, Message::CloseToTray(true));
         assert!(!state.close_to_tray, "an unconfirmed icon vetoes it");
 
-        let _ = state.update(Message::TrayVisibleConfirmed(true), &mut ctx);
-        let _ = state.update(Message::CloseToTray(true), &mut ctx);
+        send(&mut state, &mut ctx, Message::TrayVisibleConfirmed(true));
+        send(&mut state, &mut ctx, Message::CloseToTray(true));
         assert!(state.close_to_tray);
 
-        let _ = state.update(Message::TrayVisibleConfirmed(false), &mut ctx);
+        send(&mut state, &mut ctx, Message::TrayVisibleConfirmed(false));
         assert!(
             !state.close_to_tray,
             "withdrawing the confirmation turns it off"
@@ -1301,7 +1488,7 @@ mod tests {
         let (mut state, _) = state(&ctx, false);
         state.tray_created = true;
 
-        let _ = state.update(Message::InstallExtension, &mut ctx);
+        send(&mut state, &mut ctx, Message::InstallExtension);
         assert!(!state.installing, "not offered off GNOME");
 
         state.tray_host = TrayHostState::GnomeMissing;
@@ -1316,9 +1503,10 @@ mod tests {
         assert_eq!(state.install_result, Some(InstallOutcome::Cancelled));
         assert_eq!(state.tray_host, TrayHostState::GnomeMissing);
 
-        let _ = state.update(
-            Message::HostDetected(TrayHostState::GnomeWithHost),
+        send(
+            &mut state,
             &mut ctx,
+            Message::HostDetected(TrayHostState::GnomeWithHost),
         );
         assert!(!state.offers_install());
     }
