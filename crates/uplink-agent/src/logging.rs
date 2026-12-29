@@ -7,9 +7,10 @@
 //!   [`crate::secure_dir`]).
 //! - Linux daemon: `/var/log/arcane-uplink` (systemd `LogsDirectory=`).
 //! - Console/dev mode: stdout plus `%LOCALAPPDATA%\ArcaneUplink\logs` or
-//!   `$XDG_STATE_HOME/arcane-uplink/logs` (fallback `~/.local/state/...`);
-//!   development builds use the folders of their own
-//!   [`BuildIdentity`](uplink_core::build_identity::BuildIdentity).
+//!   `$XDG_STATE_HOME/arcane-uplink/logs` (fallback `~/.local/state/...`).
+//!
+//! Development builds use the folders of their own
+//! [`BuildIdentity`](uplink_core::build_identity::BuildIdentity) instead.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -103,14 +104,15 @@ pub fn init(config: &LoggingConfig) -> anyhow::Result<(LoggingGuard, Arc<dyn Log
 
 /// Log directory for the privileged service/daemon.
 pub fn service_log_dir() -> PathBuf {
+    let identity = BuildIdentity::current();
     if cfg!(windows) {
         let program_data =
             std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into());
         PathBuf::from(program_data)
-            .join("ArcaneUplink")
+            .join(identity.data_folder)
             .join("logs")
     } else {
-        PathBuf::from("/var/log/arcane-uplink")
+        PathBuf::from("/var/log").join(identity.linux_log_folder)
     }
 }
 

@@ -6,6 +6,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use uplink_core::build_identity::BuildIdentity;
+
 use crate::error::StoreError;
 
 /// Whether the store is being opened by the privileged agent (which owns a
@@ -14,8 +16,9 @@ use crate::error::StoreError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreMode {
     /// `ProgramData\ArcaneUplink` on Windows, `/var/lib/arcane-uplink` on
-    /// Linux. Requires the caller to already have write access to that
-    /// location (the agent runs elevated/as a service).
+    /// Linux; a development build has folders of its own, see
+    /// [`BuildIdentity`]. Requires the caller to already have write access to
+    /// that location (the agent runs elevated/as a service).
     Agent,
     /// An OS-appropriate per-user data directory (via the `directories`
     /// crate), used when no agent is reachable.
@@ -137,16 +140,20 @@ impl StoreConfig {
     fn agent_root() -> Result<PathBuf, StoreError> {
         let program_data =
             std::env::var_os("ProgramData").ok_or(StoreError::MissingEnv("ProgramData"))?;
-        Ok(PathBuf::from(program_data).join("ArcaneUplink"))
+        Ok(PathBuf::from(program_data).join(BuildIdentity::current().data_folder))
     }
 
     #[cfg(not(target_os = "windows"))]
     fn agent_root() -> Result<PathBuf, StoreError> {
-        Ok(PathBuf::from("/var/lib/arcane-uplink"))
+        Ok(PathBuf::from(BuildIdentity::current().linux_data_dir))
     }
 
     fn degraded_root() -> Result<PathBuf, StoreError> {
-        let dirs = directories::ProjectDirs::from("dev", "ArcaneUplink", "ArcaneUplink")
+        Self::user_root(BuildIdentity::current())
+    }
+
+    fn user_root(identity: &BuildIdentity) -> Result<PathBuf, StoreError> {
+        let dirs = directories::ProjectDirs::from("dev", "ArcaneUplink", identity.data_folder)
             .ok_or(StoreError::NoUserDataDirectory)?;
         Ok(dirs.data_dir().to_path_buf())
     }
@@ -163,6 +170,23 @@ mod tests {
         // Per-user directories always live under the current user's home /
         // profile, never under the shared agent roots.
         assert!(!config.db_path.starts_with("/var/lib/arcane-uplink"));
+    }
+
+    #[test]
+    fn only_an_installed_build_uses_the_installed_data_folders() {
+        let installed = BuildIdentity::INSTALLED;
+        let agent = StoreConfig::agent_root().expect("machine-wide folder");
+        let installed_agent = if cfg!(windows) {
+            agent.with_file_name(installed.data_folder)
+        } else {
+            PathBuf::from(installed.linux_data_dir)
+        };
+        let user = StoreConfig::degraded_root().expect("per-user folder");
+        let installed_user = StoreConfig::user_root(&installed).expect("per-user folder");
+
+        let is_dev = BuildIdentity::current().is_dev();
+        assert_eq!(agent != installed_agent, is_dev, "{}", agent.display());
+        assert_eq!(user != installed_user, is_dev, "{}", user.display());
     }
 
     /// Unix only: on Windows the directory ACL - not a mode - is the control,

@@ -41,6 +41,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use thiserror::Error;
+use uplink_core::build_identity::BuildIdentity;
 
 use super::channel_cipher::DATA_KEY_ENTRY;
 use crate::runtime::local_api::TOKEN_KEY;
@@ -102,7 +103,7 @@ impl ReservedIds {
     }
 }
 
-const KEYRING_SERVICE: &str = "arcane-uplink-alerts";
+pub(crate) const KEYRING_SERVICE: &str = BuildIdentity::current().keyring_service;
 
 /// OS keyring-backed store (`keyring` crate, `v1` API). See module docs for
 /// why this is not the Linux default.
@@ -238,12 +239,12 @@ impl SecretStore for FileSecretStore {
 fn agent_root() -> Result<PathBuf, SecretStoreError> {
     let program_data =
         std::env::var_os("ProgramData").ok_or(SecretStoreError::MissingEnv("ProgramData"))?;
-    Ok(PathBuf::from(program_data).join("ArcaneUplink"))
+    Ok(PathBuf::from(program_data).join(BuildIdentity::current().data_folder))
 }
 
 #[cfg(not(target_os = "windows"))]
 fn agent_root() -> Result<PathBuf, SecretStoreError> {
-    Ok(PathBuf::from("/var/lib/arcane-uplink"))
+    Ok(PathBuf::from(BuildIdentity::current().linux_data_dir))
 }
 
 /// Platform-appropriate default: the OS keyring everywhere except Linux,

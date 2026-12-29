@@ -2,6 +2,7 @@
 //! driven over the real in-process IPC transport.
 #![allow(clippy::unwrap_used)]
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -351,12 +352,7 @@ impl TestAgent {
 
     /// Starts on `dir`'s store, which may hold a previous run's data.
     async fn start_in(tag: &str, dir: TempDir, factories: PillarFactories) -> Self {
-        let mut store = StoreConfig::at_path(dir.path().join("store.db"));
-        store.writer_batch.flush_interval = Duration::from_millis(20);
-        let config =
-            RuntimeConfig::at_store(PrivilegeMode::Degraded, store).without_update_checks();
-        let secrets = Arc::new(FileSecretStore::new(dir.path().join("secrets.json")));
-        let runtime = Runtime::open(config, secrets).await.unwrap();
+        let runtime = Self::open(dir.path(), TIMEOUT).await.unwrap();
         let endpoint = Endpoint::unique(tag);
         let builder = AgentHost::builder().authorizer(Arc::new(ConfigureTier));
         let running = runtime
@@ -373,6 +369,16 @@ impl TestAgent {
             endpoint,
             _dir: dir,
         }
+    }
+
+    async fn open(dir: &Path, data_lock_wait: Duration) -> anyhow::Result<Runtime> {
+        let mut store = StoreConfig::at_path(dir.join("store.db"));
+        store.writer_batch.flush_interval = Duration::from_millis(20);
+        let mut config =
+            RuntimeConfig::at_store(PrivilegeMode::Degraded, store).without_update_checks();
+        config.data_lock_wait = data_lock_wait;
+        let secrets = Arc::new(FileSecretStore::new(dir.join("secrets.json")));
+        Runtime::open(config, secrets).await
     }
 
     /// Shuts down cleanly and hands back the store directory.
@@ -859,6 +865,23 @@ async fn recorded_app_usage_is_queryable_over_ipc_and_survives_a_minute_rollup()
         Some(ErrorCode::BadRequest)
     );
     agent.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_agent_is_refused_until_the_started_one_has_stopped() {
+    let agent = TestAgent::start("data-lock").await;
+    let folder = agent._dir.path().to_path_buf();
+
+    let refused = TestAgent::open(&folder, Duration::ZERO).await;
+    let message = format!("{:#}", refused.err().expect("the folder is in use"));
+    assert!(
+        message.contains(&folder.display().to_string()) && message.contains("--data-dir"),
+        "{message}"
+    );
+
+    let dir = agent.stop().await;
+    let reopened = TestAgent::open(dir.path(), Duration::ZERO).await;
+    reopened.expect("a stopped agent has let go of its folder");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

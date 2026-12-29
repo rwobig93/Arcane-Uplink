@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context};
 use tokio::sync::mpsc;
+use uplink_core::build_identity::BuildIdentity;
 use uplink_core::collector::PrivilegeMode;
 use uplink_proto::agent::LogLevel;
 use uplink_proto::transport::{PlatformTransport, TransportOptions};
@@ -28,6 +29,7 @@ use windows_service::{define_windows_service, service_dispatcher};
 use crate::alerts::secrets::default_secret_store;
 use crate::authz::platform_authorizer;
 use crate::cli::RunOptions;
+use crate::fatal_log;
 use crate::host::AgentHost;
 use crate::logging::{self, LoggingConfig};
 use crate::run::{endpoint, runtime};
@@ -36,8 +38,8 @@ use crate::secure_dir;
 use crate::shutdown::{ShutdownSignal, StopReason};
 use crate::updates::install_windows::{DetachedSpawner, LaunchPlan, ProcessSpawner};
 
-pub const SERVICE_NAME: &str = "ArcaneUplinkAgent";
-pub const SERVICE_DISPLAY_NAME: &str = "Arcane Uplink Agent";
+pub const SERVICE_NAME: &str = BuildIdentity::current().windows_service;
+pub const SERVICE_DISPLAY_NAME: &str = BuildIdentity::current().windows_service_display;
 const SERVICE_DESCRIPTION: &str =
     "Arcane Uplink privileged monitoring agent (resources, installs, network, reachability).";
 
@@ -249,13 +251,8 @@ fn secure_log_dir(options: &RunOptions) -> anyhow::Result<PathBuf> {
                 .with_context(|| format!("securing log directory {}", dir.display()))?;
             Ok(dir.clone())
         }
-        None => {
-            let program_data = PathBuf::from(
-                std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into()),
-            );
-            secure_dir::ensure_secure_directory_chain(&program_data, &["ArcaneUplink", "logs"])
-                .context("securing %ProgramData%\\ArcaneUplink\\logs")
-        }
+        None => secure_dir::ensure_secure_data_folder(&["logs"])
+            .context("securing the log folder in %ProgramData%"),
     }
 }
 
@@ -369,8 +366,12 @@ fn serve(
             })
         })
         // Logged here while the file logger is still alive; `service_main` runs
-        // after it is gone.
-        .inspect_err(|err| tracing::error!(error = %format!("{err:#}"), "agent service failed"))
+        // after it is gone. The error never reaches `main`, which writes the
+        // fatal log for the other hosts.
+        .inspect_err(|err| {
+            tracing::error!(error = %format!("{err:#}"), "agent service failed");
+            let _ = fatal_log::append(&log_dir, &format!("uplink-agent service failed: {err:#}"));
+        })
 }
 
 /// Whether the current process token has the Administrators group enabled.

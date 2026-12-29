@@ -2,6 +2,7 @@
 
 use super::tables::{self, find};
 use super::{OsFlavor, Verdict};
+use crate::build_identity::BuildIdentity;
 
 /// Longest path accepted, in bytes (the Windows extended-length limit).
 const MAX_PATH_BYTES: usize = 32_767;
@@ -339,6 +340,10 @@ impl PathEnv {
             ],
             swap_files: Vec::new(),
         }
+        .with_agent_dirs(vec![format!(
+            "{drive}\\ProgramData\\{}",
+            BuildIdentity::current().data_folder
+        )])
     }
 
     /// Linux defaults: the packaged agent folders and `/home`.
@@ -357,6 +362,7 @@ impl PathEnv {
             ],
             swap_files: Vec::new(),
         }
+        .with_agent_dirs(vec![BuildIdentity::current().linux_data_dir.to_string()])
     }
 
     pub fn for_os(os: OsFlavor) -> Self {
@@ -749,6 +755,8 @@ mod tests {
         assert!(win("C:\\Users\\bob\\Downloads\\x").needs_acknowledgement());
         assert!(win("C:\\Program Files\\Arcane Uplink\\uplink-agent.exe").is_denied());
         assert!(win("C:\\ProgramData\\ArcaneUplink\\logs").is_denied());
+        let own = BuildIdentity::current().data_folder;
+        assert!(win(&format!("C:\\ProgramData\\{own}\\logs")).is_denied());
         assert_eq!(win("D:\\Games\\old"), Verdict::Allowed);
     }
 

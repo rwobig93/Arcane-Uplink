@@ -1,6 +1,8 @@
 //! Data tables behind the entity policy. Names compare case-insensitively on
 //! Windows and exactly on Linux.
 
+use crate::build_identity::BuildIdentity;
+
 /// A name (or a `prefix*` pattern) with the reason shown when it matches.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Rule {
@@ -291,7 +293,8 @@ pub(crate) const WIN_DENIED_SERVICES: &[Rule] = &[
     rule("WinDefend", WIN_SECURITY_SERVICE),
     rule("EventLog", WIN_CORE_SERVICE),
     rule("Schedule", WIN_CORE_SERVICE),
-    rule("ArcaneUplinkAgent", AGENT_SERVICE),
+    rule(BuildIdentity::INSTALLED.windows_service, AGENT_SERVICE),
+    rule(BuildIdentity::current().windows_service, AGENT_SERVICE),
 ];
 
 pub(crate) const WIN_WARN_SERVICES: &[Rule] = &[

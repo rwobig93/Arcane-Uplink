@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use uplink_core::build_identity::BuildIdentity;
 use uplink_core::collector::PrivilegeMode;
 use uplink_proto::agent::LogLevel;
 use uplink_proto::transport::{Endpoint, PlatformTransport, TransportOptions};
@@ -42,22 +41,14 @@ pub fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 /// reachability probing and Linux SMART are attempted from a developer
 /// console rather than only from an installed service. The request is
 /// refused - never silently downgraded - unless the process is genuinely
-/// elevated; see `elevation::require_privileged_elevation`. Because
-/// `RuntimeConfig::resolve_with_override` gives `Privileged` the same
-/// machine-wide data root a service uses, a privileged console run shares
-/// that root with an installed service. A release build also shares the default
-/// pipe name, so the pipe bind's `FILE_FLAG_FIRST_PIPE_INSTANCE` check
-/// (`uplink_proto::transport`) makes the second process to start fail loudly; a
-/// development build has its own pipe and is stopped by
-/// `elevation::require_unused_data_root` instead.
+/// elevated; see `elevation::require_privileged_elevation`. Without
+/// `--data-dir` a privileged console uses the machine-wide data folder of a
+/// service of the same build, and [`Runtime::open`] refuses the second agent
+/// to start on it. A development build has a folder and an endpoint of its own,
+/// so it can run beside an installed service.
 pub fn console(options: RunOptions) -> anyhow::Result<StopReason> {
     let privilege_mode = if options.privileged {
         elevation::require_privileged_elevation(elevation::is_process_elevated)?;
-        elevation::require_unused_data_root(
-            BuildIdentity::current(),
-            options.data_dir.is_some(),
-            elevation::installed_agent_is_serving,
-        )?;
         PrivilegeMode::Privileged
     } else {
         PrivilegeMode::Degraded
@@ -84,10 +75,18 @@ pub fn console(options: RunOptions) -> anyhow::Result<StopReason> {
     if privilege_mode == PrivilegeMode::Privileged {
         tracing::warn!(
             "console mode running PRIVILEGED (--privileged, elevated process confirmed) - \
-             this is a developer console, not the installed service, but without --data-dir it \
-             uses the same machine-wide data root; do not run alongside an installed service \
-             instance"
+             this is a developer console, not a service, but without --data-dir it uses the \
+             machine-wide data folder of a service of the same build"
         );
+        // The installer secures the installed folder; nothing else creates
+        // the development one before a console does.
+        #[cfg(windows)]
+        if options.data_dir.is_none()
+            && uplink_core::build_identity::BuildIdentity::current().is_dev()
+        {
+            crate::secure_dir::ensure_secure_data_folder(&[])
+                .context("securing the development data folder in %ProgramData%")?;
+        }
     }
 
     runtime()?.block_on(async {
@@ -228,5 +227,61 @@ pub fn uninstall() -> anyhow::Result<()> {
     #[cfg(not(windows))]
     {
         anyhow::bail!("`uninstall` is Windows-only; on Linux remove the packaged systemd unit")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::alerts::secrets::KEYRING_SERVICE;
+    use uplink_core::build_identity::BuildIdentity;
+
+    /// Whether `path` is the installed service's folder or inside it.
+    fn is_installed_folder(path: &Path) -> bool {
+        let installed = BuildIdentity::INSTALLED;
+        path.starts_with(installed.linux_data_dir)
+            || path.starts_with("/var/log/arcane-uplink")
+            || path
+                .components()
+                .any(|part| part.as_os_str().eq_ignore_ascii_case(installed.data_folder))
+    }
+
+    #[test]
+    fn only_an_installed_build_resolves_the_installed_names() {
+        let is_dev = BuildIdentity::current().is_dev();
+        let installed = BuildIdentity::INSTALLED;
+        assert_eq!(KEYRING_SERVICE != installed.keyring_service, is_dev);
+        assert_eq!(is_installed_folder(&logging::service_log_dir()), !is_dev);
+
+        #[cfg(windows)]
+        {
+            use crate::service_windows::{SERVICE_DISPLAY_NAME, SERVICE_NAME};
+            use crate::updates::install_windows::{LaunchPlan, StagingDir};
+
+            assert_eq!(SERVICE_NAME != installed.windows_service, is_dev);
+            assert_eq!(
+                SERVICE_DISPLAY_NAME != installed.windows_service_display,
+                is_dev
+            );
+            let updates = StagingDir::production().path();
+            assert_eq!(is_installed_folder(&updates), !is_dev);
+            let data = RuntimeConfig::resolve(PrivilegeMode::Privileged)
+                .unwrap()
+                .store
+                .db_path;
+            assert_eq!(is_installed_folder(&data), !is_dev);
+
+            let quoted = format!("'{}'", installed.windows_service);
+            let root = Path::new(r"C:\Windows");
+            for plan in [
+                LaunchPlan::service_watchdog(1, root),
+                LaunchPlan::service_restart(root, root),
+            ] {
+                let script = plan.args.last().unwrap().to_string_lossy().into_owned();
+                assert_eq!(script.contains(&quoted), !is_dev, "{script}");
+            }
+        }
     }
 }
