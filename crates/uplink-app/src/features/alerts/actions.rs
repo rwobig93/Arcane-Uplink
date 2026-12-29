@@ -129,18 +129,18 @@ impl State {
         let Some(form) = &mut self.channel_form else {
             return Task::none();
         };
-        let was_new = form.is_new();
+        let secret_follows = form.is_new() || form.mail_password_outdated();
         form.finish_save(result.clone());
         match result {
             Ok(()) => {
                 let reload = Task::perform(self.client.clone().channels(), Message::ChannelsLoaded);
-                let Some(command) = form.secret_command().filter(|_| was_new) else {
+                let Some(command) = form.secret_command().filter(|_| secret_follows) else {
                     self.channel_form = None;
                     ctx.toast(ToastOptions::success("Channel saved"));
                     return reload;
                 };
-                // The agent only accepts a secret for a channel that exists, so it follows the
-                // create; the dialog closes once both have succeeded.
+                // The secret belongs to the channel as just stored, so it follows the save; the
+                // dialog closes once both have succeeded.
                 form.mark_created();
                 form.completing_create = true;
                 form.secret_saving = true;

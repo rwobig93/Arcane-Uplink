@@ -131,6 +131,8 @@ pub struct SmtpNotifier {
     to: Vec<String>,
     /// The channel has a password to send and no encryption.
     exposes_password: bool,
+    /// The channel signs in and has no password to do it with.
+    password_missing: bool,
     problem: Mutex<Option<String>>,
 }
 
@@ -148,6 +150,8 @@ impl SmtpNotifier {
         to: Vec<String>,
         allow_private_networks: bool,
     ) -> Result<Self, NotifierError> {
+        let password_missing = login.password.is_none()
+            && login.username.as_ref().is_some_and(|name| !name.is_empty());
         let credentials = match (login.username, login.password) {
             (Some(username), Some(password)) => Some(Credentials::new(username, password)),
             _ => None,
@@ -158,6 +162,7 @@ impl SmtpNotifier {
         }
         Ok(Self {
             exposes_password: tls == SmtpTls::None && credentials.is_some(),
+            password_missing,
             transport: Arc::new(SmtpClient::new(host, tls, credentials)?),
             guard: guard.with_policy(policy),
             host: host.to_string(),
@@ -185,6 +190,7 @@ impl SmtpNotifier {
             from,
             to,
             exposes_password: false,
+            password_missing: false,
             problem: Mutex::new(None),
         }
     }
@@ -205,6 +211,7 @@ impl SmtpNotifier {
             Err(GuardError::BlockedAddress { class }) if class.is_private_network() => {
                 Err(NotifierError::MailServerOnLocalNetwork)
             }
+            Ok(_) if self.password_missing => Err(NotifierError::PasswordMissing),
             other => other.map_err(NotifierError::from),
         };
         match &checked {

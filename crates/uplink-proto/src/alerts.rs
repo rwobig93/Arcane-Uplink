@@ -473,6 +473,44 @@ pub enum ChannelKind {
     },
 }
 
+impl ChannelKind {
+    /// Whether the mail password saved for `saved` still belongs to this
+    /// channel: the same server, port and user name, and encryption not turned
+    /// off. `false` when either is not a mail channel. Both sides must give
+    /// the user name the same way (the value, or kept by `username_set`).
+    pub fn keeps_mail_password(&self, saved: &ChannelKind) -> bool {
+        let (
+            Self::Smtp {
+                host,
+                port,
+                tls,
+                username,
+                username_set,
+                ..
+            },
+            Self::Smtp {
+                host: saved_host,
+                port: saved_port,
+                tls: saved_tls,
+                username: saved_username,
+                username_set: saved_username_set,
+                ..
+            },
+        ) = (self, saved)
+        else {
+            return false;
+        };
+        let name = |host: &str| {
+            let host = host.trim().trim_matches(['[', ']']);
+            host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
+        };
+        name(host) == name(saved_host)
+            && port == saved_port
+            && (*tls != SmtpTls::None || *saved_tls == SmtpTls::None)
+            && (username, username_set) == (saved_username, saved_username_set)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelConfig {
     pub id: String,

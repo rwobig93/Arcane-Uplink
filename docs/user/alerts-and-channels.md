@@ -125,6 +125,14 @@ An Email channel from an earlier version that has a password and no encryption s
 2. If your mail server needs no sign-in, clear the username instead
 3. Save the channel, then choose **Send test notification**
 
+### Changing the mail server or account
+
+A saved password belongs to the server and account you entered it for. It is removed when you save a channel after changing the mail server, the port or the username, or after setting **Encryption** to None. Capital letters and a final dot in the server name make no difference, and changes to the name, sender or recipients keep the password.
+
+The dialog tells you before you save. Type the password again there and choose **Save channel**, then **Send test notification**, which is unavailable while such a change is unsaved. A channel with a username and no password does not send: the Channels tab shows the credential as **Missing** and the channel as **Failing**.
+
+An app that is older than the service gives no warning before saving. Enter the password again after you save the channel.
+
 ### Mail server on your local network
 
 A mail server at a local network address, such as 192.168.x.x or 10.x.x.x, is refused unless you switch on **Allow a mail server on my local network** in the channel. It is off by default. A mail server on this computer does not need it.

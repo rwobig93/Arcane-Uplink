@@ -157,6 +157,11 @@ password without TLS is refused unless every checked address is loopback; loopba
 mail only; the local network needs the channel's `allow_private_networks`. A failure at a loopback
 or local address is reported with one fixed text, so it is no oracle. 6to4, Teredo and IPv4-translated
 addresses are refused for every caller, and `fec0::/10` counts as the local network.
+A saved mail password is bound to the host (case and a final dot aside), port and user name it was
+entered for (`ChannelKind::keeps_mail_password`). `UpsertChannel` deletes it before storing a
+configuration that changes one of them, turns encryption off or changes the channel type to or from
+mail, and a new channel never takes over a secret left under its id. A mail channel with a user name
+and no password does not connect. ntfy and Gotify access tokens are not bound to their server URL.
 Per-caller differences are `GuardPolicy` values rather than weaker code paths - alert channels
 use `GuardPolicy::strict` (`https` only, redirect cap 0, 5 s connect / 15 s total; a guard with a
 non-zero cap is refused at `HttpSender` construction) and service checks

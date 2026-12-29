@@ -16,9 +16,9 @@ use uplink_collectors::error::PersistError;
 use uplink_collectors::service::{settings_key, LagCounter, SettingsStore};
 use uplink_proto::alerts::{
     AlertFilter, AlertInput, AlertRecord, AlertState, BulkAlertFailure, BulkAlertResult,
-    ChannelConfig, ChannelView, Command, ConfigureCommand, Event, ExclusionField, ExclusionPattern,
-    QuietHours, ReadCommand, Response, Rule, RuleKind, SeriesName, Severity, ToastNotification,
-    Topic, MAX_BULK_ALERT_IDS, PILLAR,
+    ChannelConfig, ChannelKind, ChannelView, Command, ConfigureCommand, Event, ExclusionField,
+    ExclusionPattern, QuietHours, ReadCommand, Response, Rule, RuleKind, SeriesName, Severity,
+    SmtpTls, ToastNotification, Topic, MAX_BULK_ALERT_IDS, PILLAR,
 };
 use uplink_proto::error::{ErrorCode, RemoteError};
 use uplink_proto::query::{TimeRange, UnixMs};
@@ -727,35 +727,38 @@ impl AlertsHub {
             .cloned()
     }
 
-    /// Builds `config`'s notifier. `secret_override` is the secret being set
-    /// by the command in flight, so a new value is validated before it is
-    /// stored rather than after.
-    async fn notifier_for(
-        &self,
-        config: &ChannelConfig,
-        secret_override: Option<String>,
-    ) -> Result<Arc<dyn Notifier>, NotifierError> {
-        let secret = match secret_override {
-            Some(secret) => Some(secret),
-            None => self
-                .secrets
-                .get(&config.id)
-                .map_err(|err| NotifierError::Config(err.to_string()))?,
+    /// Whether the secret stored under `config`'s id must not be used with
+    /// it: the id has no channel yet, or a mail password would reach another
+    /// server or account, or lose its encryption.
+    fn secret_is_stale(&self, config: &ChannelConfig) -> bool {
+        let previous = self.channel_config(&config.id).or_else(|| {
+            self.unreadable
+                .read()
+                .iter()
+                .find(|channel| channel.sealed.id == config.id)
+                .map(|channel| channel.sealed.clone())
+        });
+        let Some(previous) = previous else {
+            return true;
         };
-        build_notifier(config, secret, self.sender.clone(), self.toasts.clone()).await
+        let mail = |kind: &ChannelKind| matches!(kind, ChannelKind::Smtp { .. });
+        (mail(&previous.kind) || mail(&config.kind))
+            && !config.kind.keeps_mail_password(&previous.kind)
     }
 
     /// Save-time check (F2): refuses to persist a channel the agent must not
-    /// send to, or must not send its password to. Any other build failure -
-    /// notably "no secret set yet" - is not a reason to reject the
-    /// configuration. A channel that would expose its password can still be
-    /// saved turned off, because it sends nothing.
+    /// send to, or must not send its password to. `secret` is the one the
+    /// channel would use, so a new value is validated before it is stored. Any
+    /// other build failure - notably "no secret set yet" - is not a reason to
+    /// reject the configuration. A channel that would expose its password can
+    /// still be saved turned off, because it sends nothing.
     async fn check_destination(
         &self,
         config: &ChannelConfig,
-        secret_override: Option<String>,
+        secret: Option<String>,
     ) -> Result<(), RemoteError> {
-        match self.notifier_for(config, secret_override).await {
+        let (sender, toasts) = (self.sender.clone(), self.toasts.clone());
+        match build_notifier(config, secret, sender, toasts).await {
             Err(NotifierError::Destination(rejection)) => Err(RemoteError::new(
                 ErrorCode::BadRequest,
                 rejection.to_string(),
@@ -861,7 +864,21 @@ impl AlertsHub {
                     .kind
                     .keep_stored_fields(stored.as_ref().map(|stored| &stored.kind))
                     .map_err(|err| RemoteError::new(ErrorCode::BadRequest, err.to_string()))?;
-                self.check_destination(&config, None).await?;
+                let stale_secret = self.secret_is_stale(&config);
+                // Turning encryption off is refused as long as a password
+                // is saved, even one this save would remove.
+                let plaintext = matches!(
+                    config.kind,
+                    ChannelKind::Smtp {
+                        tls: SmtpTls::None,
+                        ..
+                    }
+                );
+                let secret = match stale_secret && !plaintext {
+                    true => None,
+                    false => self.secrets.get(&channel_id).ok().flatten(),
+                };
+                self.check_destination(&config, secret).await?;
                 let mut configs = self.channel_configs.read().clone();
                 match configs
                     .iter_mut()
@@ -869,6 +886,16 @@ impl AlertsHub {
                 {
                     Some(existing) => *existing = config,
                     None => configs.push(config),
+                }
+                // Before the new settings are stored, so that no interruption
+                // leaves the old password with them.
+                if stale_secret {
+                    self.secrets.delete(&channel_id).map_err(|err| {
+                        RemoteError::new(
+                            ErrorCode::Internal,
+                            format!("removing secret for channel '{channel_id}': {err}"),
+                        )
+                    })?;
                 }
                 self.save_channels(configs, &channel_id).await?;
                 self.rebuild_channel(&channel_id).await;

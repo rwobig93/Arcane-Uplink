@@ -4,7 +4,8 @@
 //! username) are write-only. They start blank, are never filled from what the agent returned,
 //! and are only sent when the user deliberately replaces them; an untouched field is kept by its
 //! `*_set` flag on save. A secret travels as its own command: right after a new channel is created,
-//! or through its own save action for an existing one.
+//! or through its own save action for an existing one. A mail password belongs to the server and
+//! account it was entered for, so after changing those it is typed again and saved with the channel.
 
 /// Shown when the mail server port is outside 1-65535.
 pub const PORT_INVALID: &str = "Port must be a number from 1 to 65535.";
@@ -51,6 +52,8 @@ pub struct ChannelForm {
     problem: Option<String>,
     secret_set: bool,
     is_new: bool,
+    /// The configuration the service holds, as this form would send it.
+    saved_kind: ChannelKind,
     port_text: String,
     username_text: String,
     to_text: String,
@@ -106,7 +109,8 @@ impl ChannelForm {
             ),
             _ => ("587".to_owned(), String::new(), String::new()),
         };
-        Self {
+        let mut form = Self {
+            saved_kind: channel.kind.clone(),
             channel: FormDraft::new(channel),
             stored,
             problem: None,
@@ -122,7 +126,9 @@ impl ChannelForm {
             testing: false,
             secret_error: None,
             refresh_pending: false,
-        }
+        };
+        form.saved_kind = form.to_config().kind;
+        form
     }
 
     pub fn is_new(&self) -> bool {
@@ -155,12 +161,16 @@ impl ChannelForm {
     /// show.
     pub fn finish_save(&mut self, result: Result<(), Failure>) {
         match result {
-            Ok(()) => self.channel.on_saved(self.channel.draft().clone()),
+            Ok(()) => {
+                self.saved_kind = self.to_config().kind;
+                self.channel.on_saved(self.channel.draft().clone());
+            }
             Err(failure) => self.channel.on_failed(failure),
         }
     }
 
-    /// The new channel now exists on the agent, so its secret can be set and it can be tested.
+    /// The channel is now stored on the agent as edited, so its secret can be set and it can be
+    /// tested.
     pub fn mark_created(&mut self) {
         self.is_new = false;
         self.refresh_pending = true;
@@ -177,6 +187,14 @@ impl ChannelForm {
 
     pub fn secret_stored(&self) -> bool {
         self.secret_set
+    }
+
+    /// Whether the unsaved edits leave the saved mail password behind: the service removes it
+    /// when they are saved.
+    pub fn mail_password_outdated(&self) -> bool {
+        !self.is_new
+            && self.tag() == ChannelKindTag::Smtp
+            && !self.to_config().kind.keeps_mail_password(&self.saved_kind)
     }
 
     pub fn port_is_valid(&self) -> bool {

@@ -16,6 +16,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 mod continuity;
 mod mail;
+mod mail_password;
 mod reserved_ids;
 
 /// An interactive Windows caller; `elevated` is the token's elevation.

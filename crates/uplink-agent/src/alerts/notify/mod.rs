@@ -62,6 +62,8 @@ pub enum NotifierError {
     Destination(#[from] GuardError),
     #[error("Email passwords are only sent over an encrypted connection. Set Encryption to STARTTLS or SSL/TLS, or clear the username if the mail server needs no sign-in.")]
     PasswordWithoutEncryption,
+    #[error("The password for this mail channel is not saved. Enter it, or clear the username if the mail server needs no sign-in.")]
+    PasswordMissing,
     #[error("The mail server is on the local network. Turn on \"Allow a mail server on my local network\" in the channel, or use another server.")]
     MailServerOnLocalNetwork,
     /// Fixed text: what a server on this computer or the local network

@@ -9,8 +9,8 @@ use uplink_core::net_guard::{GuardError, HostResolver, NetGuard};
 
 use super::*;
 
-const PASSWORD: &str = "hunter2";
-const PUBLIC: &str = "8.8.8.8";
+pub(super) const PASSWORD: &str = "hunter2";
+pub(super) const PUBLIC: &str = "8.8.8.8";
 
 /// Answers every lookup with the same addresses.
 struct Resolves(Vec<IpAddr>);
@@ -27,13 +27,13 @@ impl HostResolver for Resolves {
 
 /// A mail server that takes every message, or refuses each session with
 /// `refusal`, and keeps the commands it was sent.
-struct FakeMailServer {
-    address: SocketAddr,
-    commands: Arc<parking_lot::Mutex<Vec<String>>>,
+pub(super) struct FakeMailServer {
+    pub(super) address: SocketAddr,
+    pub(super) commands: Arc<parking_lot::Mutex<Vec<String>>>,
 }
 
 impl FakeMailServer {
-    async fn start(ip: &str) -> Self {
+    pub(super) async fn start(ip: &str) -> Self {
         Self::answering(ip, None).await
     }
 
@@ -87,7 +87,7 @@ impl FakeMailServer {
         }
     }
 
-    fn saw(&self, start: &str) -> bool {
+    pub(super) fn saw(&self, start: &str) -> bool {
         self.commands
             .lock()
             .iter()
@@ -96,7 +96,7 @@ impl FakeMailServer {
 }
 
 /// A channel with a user name, so its password is used once one is stored.
-fn mail(host: &str, port: u16, tls: SmtpTls) -> ChannelConfig {
+pub(super) fn mail(host: &str, port: u16, tls: SmtpTls) -> ChannelConfig {
     ChannelConfig {
         id: "mail".into(),
         name: "Mail".into(),
@@ -128,7 +128,7 @@ fn on_local_network(mut config: ChannelConfig) -> ChannelConfig {
 
 /// A hub under the policy the agent ships with, where every name resolves to
 /// `answer`.
-async fn strict_hub(
+pub(super) async fn strict_hub(
     temp: &TempStore,
     settings: Arc<dyn SettingsStore>,
     answer: &[&str],
@@ -143,7 +143,7 @@ async fn strict_hub(
 
 /// A hub that finds `config` and its password already stored, as an earlier
 /// version left them.
-async fn hub_with_stored(
+pub(super) async fn hub_with_stored(
     temp: &TempStore,
     config: ChannelConfig,
     answer: &[&str],
@@ -160,12 +160,12 @@ async fn hub_with_stored(
     strict_hub(temp, settings, answer).await
 }
 
-async fn save(hub: &AlertsHub, config: ChannelConfig) -> Result<(), RemoteError> {
+pub(super) async fn save(hub: &AlertsHub, config: ChannelConfig) -> Result<(), RemoteError> {
     hub.configure(ConfigureCommand::UpsertChannel(config), None)
         .await
 }
 
-async fn save_password(hub: &AlertsHub) -> Result<(), RemoteError> {
+pub(super) async fn save_password(hub: &AlertsHub) -> Result<(), RemoteError> {
     let command = ConfigureCommand::SetChannelSecret {
         channel_id: "mail".into(),
         secret: Secret(PASSWORD.into()),
@@ -173,7 +173,7 @@ async fn save_password(hub: &AlertsHub) -> Result<(), RemoteError> {
     hub.configure(command, None).await
 }
 
-async fn test_send(hub: &AlertsHub) -> Result<(), RemoteError> {
+pub(super) async fn test_send(hub: &AlertsHub) -> Result<(), RemoteError> {
     let command = ConfigureCommand::TestChannel {
         channel_id: "mail".into(),
     };

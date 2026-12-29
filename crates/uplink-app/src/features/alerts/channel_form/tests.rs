@@ -279,3 +279,31 @@ fn a_failing_mail_channel_shows_the_reason_and_stays_editable() {
     form.refresh_from(&stored_smtp());
     assert_eq!(form.problem, None);
 }
+
+#[test]
+fn a_changed_server_or_account_asks_for_the_mail_password_again() {
+    for (edit, outdated) in [
+        (ChannelEdit::SmtpHost("mail.example.org".into()), true),
+        (ChannelEdit::SmtpHost("SMTP.example.com.".into()), false),
+        (ChannelEdit::SmtpPort("465".into()), true),
+        (ChannelEdit::SmtpPort("587".into()), false),
+        (ChannelEdit::SmtpTls(SmtpTls::None), true),
+        (ChannelEdit::SmtpTls(SmtpTls::Implicit), false),
+        (ChannelEdit::SmtpUsernameKept(false), true),
+        (ChannelEdit::SmtpTo("c@example.com".into()), false),
+        (ChannelEdit::Name("Other".into()), false),
+    ] {
+        let mut form = ChannelForm::edit(&stored_smtp());
+        form.apply(edit.clone());
+        assert_eq!(form.mail_password_outdated(), outdated, "{edit:?}");
+    }
+}
+
+#[test]
+fn a_saved_server_change_needs_no_second_password() {
+    let mut form = ChannelForm::edit(&stored_smtp());
+    form.apply(ChannelEdit::SmtpHost("mail.example.org".into()));
+    form.begin_save();
+    form.finish_save(Ok(()));
+    assert!(!form.mail_password_outdated());
+}
