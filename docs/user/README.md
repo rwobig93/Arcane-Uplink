@@ -19,7 +19,7 @@ On Linux, Arcane Uplink needs glibc 2.39 or newer, such as Ubuntu 24.04, Debian 
 | Page | What it covers |
 |---|---|
 | [Install on Windows](install-windows.md) | Installer, the SmartScreen warning, verifying the download |
-| [Install on Linux](install-linux.md) | deb, rpm, AppImage and the agent tarball, verifying downloads |
+| [Install on Linux](install-linux.md) | deb, rpm, AppImage, Flatpak and the agent tarball, verifying downloads |
 | [First run](first-run.md) | What you see when the app opens and how to connect it to the service |
 | [Screens](screens.md) | One section per page of the app |
 | [Themes](themes.md) | Switching, duplicating, editing, importing and exporting themes |

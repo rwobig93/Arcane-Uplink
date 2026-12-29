@@ -41,7 +41,7 @@ sudo dnf remove arcane-uplink
 
 This also deletes `/var/lib/arcane-uplink` and `/var/log/arcane-uplink`.
 
-Agent tarball (used with the AppImage). Run from the extracted tarball folder:
+Agent tarball (used with the AppImage or the Flatpak). Run from the extracted tarball folder:
 
 ```bash
 sudo ./uninstall.sh
@@ -51,7 +51,21 @@ Add `--purge` to delete `/var/lib/arcane-uplink` and `/var/log/arcane-uplink` to
 
 AppImage: delete the `.AppImage` file.
 
-To remove your per-user files as well, delete these folders:
+Flatpak:
+
+```bash
+flatpak uninstall dev.arcaneuplink.app
+```
+
+To delete its preferences, themes and app log in `~/.var/app/dev.arcaneuplink.app` too, run this instead:
+
+```bash
+flatpak uninstall --delete-data dev.arcaneuplink.app
+```
+
+This leaves the service installed. Remove it with the steps above for how you installed it.
+
+To remove your per-user files as well (deb, rpm and AppImage), delete these folders:
 
 - `~/.config/dev.arcaneuplink.app`
 - `~/.local/state/arcane-uplink` (or `$XDG_STATE_HOME/arcane-uplink`)

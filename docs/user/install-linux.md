@@ -2,11 +2,11 @@
 
 Audience: Linux users installing Arcane Uplink.
 
-Arcane Uplink has two parts: the desktop app and the Arcane Uplink service, a background program that collects the data the app shows. The deb and rpm packages install both. The AppImage contains only the app, so it needs the separate service tarball for full data.
+Arcane Uplink has two parts: the desktop app and the Arcane Uplink service, a background program that collects the data the app shows. The deb and rpm packages install both. The AppImage contains only the app, so it needs the separate service tarball for full data. The [Flatpak](#install-the-flatpak) also contains only the app: you install the service separately, and you install each new version of the app by hand.
 
 ## Requirements
 
-- 64-bit Linux (x86_64) with systemd and glibc 2.39 or newer, such as Ubuntu 24.04, Debian 13, or Fedora 40 or newer. This applies to every release file, the AppImage and the service tarball included. Ubuntu 22.04 and Debian 12 are too old
+- 64-bit Linux (x86_64) with systemd and glibc 2.39 or newer, such as Ubuntu 24.04, Debian 13, or Fedora 40 or newer. This applies to every release file, the AppImage and the service tarball included. The Flatpak brings its own glibc, but the service it needs does not. Ubuntu 22.04 and Debian 12 are too old
 - A desktop session. The tray icon needs a host for StatusNotifierItem icons. GNOME needs the "AppIndicator and KStatusNotifierItem Support" extension, otherwise leave closing to the tray off (see [Tray icon](tray.md))
 - `ca-certificates`, so update checks and HTTPS notification channels work. Both packages depend on it
 - Download everything from the project's [releases page](https://github.com/rwobig93/Arcane-Uplink/releases)
@@ -18,7 +18,8 @@ Release files:
 | `arcane-uplink_<version>_linux_amd64.deb` | Debian, Ubuntu and derivatives |
 | `arcane-uplink_<version>_linux_x86_64.rpm` | Fedora and other rpm distributions |
 | `arcane-uplink_<version>_linux_x86_64.AppImage` | Other distributions, app only |
-| `arcane-uplink-agent-<version>-linux-x86_64.tar.gz` | The service for AppImage users |
+| `arcane-uplink_<version>_linux_x86_64.flatpak` | Other distributions with Flatpak, app only |
+| `arcane-uplink-agent-<version>-linux-x86_64.tar.gz` | The service for AppImage and Flatpak users |
 | `RPM-GPG-KEY-arcane-uplink.asc` | Public key for checking the rpm |
 
 Every file also has a `.sha256` and a `.sig`.
@@ -97,6 +98,51 @@ Log out and back in for the group change. The tarball's `install.sh` runs as roo
 To update, run `sudo ./install.sh` from the newer tarball. A running service is restarted on the new version; a stopped or disabled one stays so.
 
 The AppImage and the tarball cannot install Arcane Uplink updates for you. The app tells you when a new version exists and links to the release page.
+
+## Install the Flatpak
+
+The Flatpak holds only the app. The service is installed separately, and new versions of the app are installed by hand: there is no repository that updates it.
+
+You need Flatpak ([set it up](https://flathub.org/setup) if your distribution does not include it) and the service in the same version as the app or newer.
+
+1. Install the service with the [deb](#install-the-deb), the [rpm](#install-the-rpm) or the tarball commands under [Install the AppImage](#install-the-appimage). The deb and rpm also install their own copy of the app, so your application menu then has two entries
+2. Make sure your user is in the `arcane-uplink` group. The deb and rpm add the account that installed them. For any other account run this:
+
+   ```bash
+   sudo usermod -aG arcane-uplink "$USER"
+   ```
+
+   Then log out and back in, so the new membership applies
+3. [Verify the download](#verify-a-download)
+4. Install the app. Flatpak gets the runtime `org.freedesktop.Platform` 26.08 from Flathub, about 2 GB of downloads with its extensions, and asks before it does:
+
+   ```bash
+   flatpak install ./arcane-uplink_<version>_linux_x86_64.flatpak
+   ```
+
+5. Open Arcane Uplink from your application menu, or run:
+
+   ```bash
+   flatpak run dev.arcaneuplink.app
+   ```
+
+   The app shows this computer's data. If it shows "Not connected", see [Troubleshooting](troubleshooting.md#the-app-says-it-is-not-connected-or-shows-limited-mode)
+
+If you installed the service while the app was running, quit the app from the tray and open it again.
+
+To update the app, download the bundle of the new release, install it the same way, then quit the app and open it again.
+
+### How the Flatpak differs
+
+- Without the service the app shows no data. It has no limited mode
+- The Storage tab is not available
+- **Install update** updates only the service. The app says when it is older than the service and links the release page
+- There is no **Restart the app after an update** setting
+- Start at sign-in goes through your desktop, which may ask you to allow it. A change you make in your system settings is not shown in the app
+- The app cannot install the GNOME tray extension. Install "AppIndicator and KStatusNotifierItem Support" with Extension Manager or from [extensions.gnome.org](https://extensions.gnome.org)
+- If **End process** is unavailable on the Network page, end the process from Resources
+
+Flatpak setups whose `bwrap` is setuid are not supported, and the app says so. Use the deb, rpm or AppImage instead. The agent tarball writes to `/usr/lib` and has not been tested on distributions with a read-only `/usr`.
 
 ## Verify a download
 

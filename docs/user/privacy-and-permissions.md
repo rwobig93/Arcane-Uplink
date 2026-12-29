@@ -119,6 +119,25 @@ To avoid this step, an administrator can turn on **Settings > OS > Always run as
 - Protected settings ask an administrator to authorize the change through polkit: how long history is kept and how often readings are taken, compacting the database, the local API, the Network settings, and, in the event settings, changing watched paths and turning System file changed off or lowering its criticality
 - Installing an update through the app starts a root helper, allowed by a polkit rule that covers only that one unit
 
+### Flatpak permissions
+
+The Flatpak app runs in a sandbox. These permissions are its access to your computer:
+
+| Permission | Why |
+|---|---|
+| `--socket=wayland`, `--socket=x11`, `--share=ipc`, `--device=dri` | Windows and graphics. X11 also covers XWayland |
+| `--filesystem=/run/arcane-uplink` | The connection to the Arcane Uplink service |
+| `--talk-name=org.kde.StatusNotifierWatcher` | Tray icon |
+| `--talk-name=org.freedesktop.Notifications` | Desktop notifications |
+| `--talk-name=org.freedesktop.FileManager1` | **Show in folder** |
+| `--system-talk-name=org.freedesktop.GeoClue2` | "Use my current location" |
+
+It has no network access, no access to your home folder and no access to GNOME Shell. File dialogs, opening links, start at sign-in and reading desktop settings go through your desktop's portals, which need no permission. To see the permissions of the installed app:
+
+```bash
+flatpak info --show-permissions dev.arcaneuplink.app
+```
+
 ### Actions that change the machine
 
 Ending a process, stopping, starting or restarting a service, deleting files and folders, force delete, finding what uses a file, measuring a folder and the Windows fast scan on the Storage tab run through the Arcane Uplink service. Each action is confirmed first, and the service records it as an "Arcane Uplink action" event ([Events and criticality levels](events-and-criticality.md)), including who approved it.

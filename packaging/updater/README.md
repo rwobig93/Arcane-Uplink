@@ -93,8 +93,8 @@ supports minisign's prehashed signature format
 The release child pipeline (`.gitlab/ci/release-pipeline.yml`) signs in one
 dedicated job, so the key never reaches a job that builds or runs repo code:
 
-1. `build:windows` / `build:linux` build the installers and the standalone
-   agent tarball into a flat `dist/` (asset names: `ci_release_signed` in
+1. `build:windows` / `build:linux` build the installers, the Flatpak bundle
+   and the standalone agent tarball into a flat `dist/` (asset names: `ci_release_signed` in
    `scripts/ci/lib.sh`) and write the `.sha256` files. They are always
    **unsigned** - they run `build.rs` and cargo-packager, the Windows one on
    the persistent shell host MR jobs share
@@ -213,7 +213,7 @@ it, so the isolation is only as strong as the inputs of that job:
 
 ## Verifying a download by hand
 
-Every installer and the agent tarball
+Every installer, the Flatpak bundle and the agent tarball
 (`arcane-uplink-agent-<V>-linux-x86_64.tar.gz`, whose `install.sh` runs as
 root) has a `.sha256` and a `.sig`. The `.sig` and `updater.pub` are
 base64-wrapped minisign files, so decode them first:

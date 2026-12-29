@@ -19,7 +19,7 @@ Open **Settings > Service**. When the app is connected it shows a "Connected" ba
 
 ## Limited mode
 
-If the service is not running, the app still starts but shows a banner that the service is not running and only basic data is available. Select the banner's button ("How to fix this") for steps for your system.
+If the service is not running, the app still starts but shows a banner that the service is not running and only basic data is available. The Flatpak app shows no data until the service is connected. Select the banner's button ("How to fix this") for steps for your system.
 
 ![The limited mode banner](images/degraded-banner.png)
 

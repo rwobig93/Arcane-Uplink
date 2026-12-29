@@ -39,6 +39,9 @@ Every download is checked before anything runs: its SHA-256 hash must match the 
 | Linux deb | The service hands the package to a small root helper that installs it with `apt-get`, then restarts the service |
 | Linux rpm | The same, using `dnf` (or `rpm -U` without dnf) |
 | AppImage and agent tarball | Notify only: the app shows that a new version exists and links to the release page. Download the new file yourself |
+| Flatpak app | Install the bundle of the new release [by hand](install-linux.md#install-the-flatpak). The service updates as its own install type does, in the rows above |
+
+In the Flatpak app, **Install update** installs only the service. When the app is older than the service, it says so and links the release page.
 
 On Linux the helper is started through polkit, which grants the `arcane-uplink` service account the right to start only that one update unit. If polkit refuses that, the app tells you to install the new package yourself.
 
@@ -54,7 +57,7 @@ To restart the app yourself instead, turn off **Restart the app after an update*
 
 The update to the first version that can do this does not restart the app, because the older app is still the one running. Quit it and open it again once.
 
-The app does not restart itself for an AppImage or the agent tarball, or after going back to an older version. On Windows the installer closes and reopens the app.
+The app does not restart itself for an AppImage, a Flatpak or the agent tarball, or after going back to an older version. On Windows the installer closes and reopens the app.
 
 ### If an install takes long on Linux
 
