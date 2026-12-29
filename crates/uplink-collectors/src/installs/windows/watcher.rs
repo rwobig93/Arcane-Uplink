@@ -173,12 +173,13 @@ mod tests {
     }
 
     /// Inventories arm on pool threads, which exit when idle.
+    /// The machine root, as a fresh account has no Uninstall key of its own.
     #[tokio::test]
     async fn the_arming_thread_ending_is_not_a_change() {
         let signal = Arc::new(Notify::new());
         let arming = signal.clone();
         let watcher =
-            std::thread::spawn(move || RegistryWatcher::arm(&RegistryRoot::CurrentUser, arming))
+            std::thread::spawn(move || RegistryWatcher::arm(&RegistryRoot::LocalMachine, arming))
                 .join()
                 .unwrap()
                 .unwrap();
