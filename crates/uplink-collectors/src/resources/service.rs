@@ -11,7 +11,7 @@
 //! stays frozen.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -65,6 +65,9 @@ struct ResourceRuntime {
     settings: Arc<dyn SettingsStore>,
     /// Wakes the sampling loop from its wait when the settings are saved.
     settings_changed: Notify,
+    /// The sample interval of the settings as last loaded, shared with the
+    /// subscription forwarders.
+    sample_interval_ms: Arc<AtomicU32>,
     latest: watch::Sender<Option<Arc<ResourceSnapshot>>>,
     /// When `latest` was sampled and whether it carries `top_processes`.
     latest_meta: Mutex<Option<LatestMeta>>,
@@ -104,6 +107,77 @@ impl SeriesNames {
             self.0.insert(key.clone(), key.series_name().into());
         }
         &self.0[key]
+    }
+}
+
+/// A sample slower than this can visibly delay an update.
+const SLOW_SAMPLE: Duration = Duration::from_millis(250);
+
+/// Slow samples are logged at most this often.
+const SLOW_SAMPLE_LOG_GAP: Duration = Duration::from_secs(60);
+
+/// The deadline one `interval` after `previous`. Deadlines already missed (an
+/// overrun or a suspend) are skipped, keeping the phase, so none are made up.
+fn next_deadline(
+    previous: tokio::time::Instant,
+    interval: Duration,
+    now: tokio::time::Instant,
+) -> tokio::time::Instant {
+    let due = previous + interval;
+    if due >= now {
+        return due;
+    }
+    let into_period = (now - previous).as_nanos() % interval.as_nanos().max(1);
+    now + interval - Duration::from_nanos(u64::try_from(into_period).unwrap_or(0))
+}
+
+/// Chooses which samples one subscriber receives.
+struct Pacer {
+    interval: Duration,
+    /// When the next push is due; `None` before the first.
+    due: Option<tokio::time::Instant>,
+    /// The sample interval `due` was set against, once it follows a fresh
+    /// sample's arrival rather than the time of subscribing.
+    phase_of: Option<Duration>,
+}
+
+impl Pacer {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            due: None,
+            phase_of: None,
+        }
+    }
+
+    /// Notes the push of an already cached snapshot.
+    fn sent_cached(&mut self, now: tokio::time::Instant) {
+        self.due = Some(now + self.interval);
+    }
+
+    /// Whether the sample arriving at `now` is pushed.
+    fn admit(&mut self, now: tokio::time::Instant, sample_interval: Duration) -> bool {
+        if self.interval <= sample_interval {
+            self.phase_of = None;
+            return true;
+        }
+        // Half a sample of slack, so a slightly early sample is not dropped.
+        let slack = sample_interval / 2;
+        if self.due.is_some_and(|due| now + slack < due) {
+            return false;
+        }
+        // Counting from the previous deadline keeps the average rate; after a
+        // gap or a new sample interval the schedule restarts from this sample.
+        self.due = Some(match self.due {
+            Some(due)
+                if self.phase_of == Some(sample_interval) && now + slack < due + self.interval =>
+            {
+                due + self.interval
+            }
+            _ => now + self.interval,
+        });
+        self.phase_of = Some(sample_interval);
+        true
     }
 }
 
@@ -184,6 +258,9 @@ impl ResourceRuntime {
             alerts: ctx.alerts.for_source(),
             settings: ctx.settings.clone(),
             settings_changed: Notify::new(),
+            sample_interval_ms: Arc::new(AtomicU32::new(
+                ResourceSettings::default().sample_interval_ms,
+            )),
             latest: watch::channel(None).0,
             latest_meta: Mutex::new(None),
             health: RwLock::new(CollectorHealth::Unavailable {
@@ -208,24 +285,36 @@ impl ResourceRuntime {
     }
 
     async fn load_settings(&self) -> ResourceSettings {
-        self.settings
+        let settings = self
+            .settings
             .load_or_default::<ResourceSettings>(&self.settings_key())
             .await
             .unwrap_or_default()
-            .clamped()
+            .clamped();
+        self.sample_interval_ms
+            .store(settings.sample_interval_ms, Ordering::Relaxed);
+        settings
     }
 
-    /// Waits one sampling interval after the last sample. A settings change
-    /// moves that deadline, so a shorter interval applies at once while
-    /// repeated saves never sample more often than the interval.
-    async fn wait_for_next_sample(&self, mut interval_ms: u32) {
-        let sampled = tokio::time::Instant::now();
+    /// Waits until one sampling interval after `previous`, the deadline of the
+    /// last sample, and returns the deadline reached. A settings change moves
+    /// that deadline, so a shorter interval applies at once while repeated
+    /// saves never sample more often than the interval.
+    async fn wait_for_next_sample(
+        &self,
+        previous: tokio::time::Instant,
+        interval_ms: u32,
+    ) -> tokio::time::Instant {
+        let interval = Duration::from_millis(u64::from(interval_ms));
+        let mut due = next_deadline(previous, interval, tokio::time::Instant::now());
         loop {
-            let due = sampled + Duration::from_millis(u64::from(interval_ms));
             tokio::select! {
-                () = tokio::time::sleep_until(due) => return,
+                () = tokio::time::sleep_until(due) => return due,
                 () = self.settings_changed.notified() => {
-                    interval_ms = self.load_settings().await.sample_interval_ms;
+                    let interval_ms = self.load_settings().await.sample_interval_ms;
+                    // Already past means now, so later deadlines count from now.
+                    due = (previous + Duration::from_millis(u64::from(interval_ms)))
+                        .max(tokio::time::Instant::now());
                 }
             }
         }
@@ -238,7 +327,8 @@ impl ResourceRuntime {
     }
 
     /// Runs one blocking sample on the sampler's owning thread, records it,
-    /// feeds the alert engine and updates health/latest.
+    /// feeds the alert engine and updates health/latest. Subscribers are not
+    /// woken; the sampling loop does that, so a one-off read pushes nothing.
     ///
     /// Health is set exactly once per tick, from that tick's own outcome
     /// (sampled, panicked, or sampled-but-not-persisted). Setting it once is
@@ -296,7 +386,10 @@ impl ResourceRuntime {
             sampled_at: Instant::now(),
             with_processes: gather_processes,
         });
-        let _ = self.latest.send_replace(Some(snapshot.clone()));
+        self.latest.send_if_modified(|latest| {
+            *latest = Some(snapshot.clone());
+            false
+        });
         Some(snapshot)
     }
 
@@ -492,12 +585,28 @@ impl ResourceRuntime {
         self.set_health(CollectorHealth::Starting);
         let usage_runtime = runtime.clone();
         *task = Some(tokio::spawn(async move {
+            let mut deadline = tokio::time::Instant::now();
+            let mut slow_logged: Option<tokio::time::Instant> = None;
             loop {
                 let settings = runtime.load_settings().await;
                 let gather_processes = runtime.wants_processes();
                 let interval_ms = settings.sample_interval_ms;
-                runtime.sample_once(settings, gather_processes).await;
-                runtime.wait_for_next_sample(interval_ms).await;
+                let started = tokio::time::Instant::now();
+                if runtime
+                    .sample_once(settings, gather_processes)
+                    .await
+                    .is_some()
+                {
+                    runtime.latest.send_modify(|_| {});
+                }
+                let took = started.elapsed();
+                if took > SLOW_SAMPLE
+                    && slow_logged.is_none_or(|at| at.elapsed() >= SLOW_SAMPLE_LOG_GAP)
+                {
+                    tracing::debug!(collector = runtime.name, ?took, "slow resource sample");
+                    slow_logged = Some(tokio::time::Instant::now());
+                }
+                deadline = runtime.wait_for_next_sample(deadline, interval_ms).await;
             }
         }));
         *self.usage_task.lock() = Some(tokio::spawn(usage_runtime.run_usage_loop()));
@@ -674,16 +783,28 @@ impl PillarBackend for RuntimeBackend {
             ProcessDemandGuard(self.0.clone())
         });
 
-        // Immediate first push if a snapshot already exists, then one push
-        // per `interval_ms` tick for as long as the receiver stays open.
-        if let Some(snapshot) = latest_rx.borrow().clone() {
+        // Immediate first push if a snapshot already exists, then the samples
+        // the pacer admits for as long as the receiver stays open.
+        let mut pacer = Pacer::new(Duration::from_millis(interval_ms));
+        if let Some(snapshot) = latest_rx.borrow_and_update().clone() {
             let _ = tx.try_send(Event::Snapshot(Box::new((*snapshot).clone())));
+            pacer.sent_cached(tokio::time::Instant::now());
         }
+        let sample_interval_ms = self.0.sample_interval_ms.clone();
         tokio::spawn(async move {
             let _process_demand = process_demand;
-            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    () = tx.closed() => break,
+                    changed = latest_rx.changed() => if changed.is_err() {
+                        break;
+                    },
+                }
+                let sample_interval =
+                    Duration::from_millis(u64::from(sample_interval_ms.load(Ordering::Relaxed)));
+                if !pacer.admit(tokio::time::Instant::now(), sample_interval) {
+                    continue;
+                }
                 let Some(snapshot) = latest_rx.borrow_and_update().clone() else {
                     continue;
                 };
@@ -1045,7 +1166,7 @@ mod tests {
         save(&runtime, MAX_SAMPLE_INTERVAL_MS).await.unwrap();
         runtime.start().await.unwrap();
         settle(&samples, 1).await;
-        // The interval runs from the end of the reading, not from its start.
+        // Let the loop reach its wait before the clock moves.
         wait_for_first_sample(&runtime).await;
 
         tokio::time::advance(Duration::from_secs(5)).await;
@@ -1061,6 +1182,212 @@ mod tests {
         }
         assert_eq!(samples.load(Ordering::SeqCst), 2);
         runtime.stop().await.unwrap();
+    }
+
+    /// Numbers every reading in `ts_unix_ms`, so a repeated or skipped snapshot shows.
+    struct NumberingSampler(i64);
+
+    impl ResourceSampler for NumberingSampler {
+        fn capabilities(&self) -> ResourceCapabilities {
+            ResourceCapabilities::default()
+        }
+
+        fn sample(
+            &mut self,
+            settings: &ResourceSettings,
+            gather_processes: bool,
+        ) -> Result<ResourceSnapshot, SourceError> {
+            let mut snapshot =
+                CountingSampler(Arc::default()).sample(settings, gather_processes)?;
+            self.0 += 1;
+            snapshot.ts_unix_ms = self.0;
+            Ok(snapshot)
+        }
+
+        fn processes(
+            &mut self,
+            _sort: ProcessSort,
+            _limit: u32,
+        ) -> Result<Vec<ProcessStats>, SourceError> {
+            Ok(vec![])
+        }
+    }
+
+    /// Takes the next of its delays to store each tick, standing in for the work of a sample.
+    struct SlowSink {
+        delays_ms: &'static [u64],
+        ticks: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl MetricSink for SlowSink {
+        async fn record(&self, _samples: Vec<MetricSample>) -> Result<(), PersistError> {
+            let tick = self.ticks.fetch_add(1, Ordering::SeqCst);
+            let delay = self.delays_ms[tick % self.delays_ms.len()];
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            Ok(())
+        }
+
+        async fn list_series(&self) -> Result<Vec<SeriesDescriptor>, PersistError> {
+            Ok(vec![])
+        }
+
+        async fn history(
+            &self,
+            _key: &SeriesKey,
+            _query: HistoryQuery,
+        ) -> Result<Vec<SeriesPoint>, PersistError> {
+            Ok(vec![])
+        }
+    }
+
+    async fn numbering_runtime(
+        sample_interval_ms: u32,
+        delays_ms: &'static [u64],
+    ) -> Arc<ResourceRuntime> {
+        let ctx = PillarBuildContext::in_memory(PrivilegeMode::Degraded);
+        let sink = SlowSink {
+            delays_ms,
+            ticks: AtomicUsize::new(0),
+        };
+        let runtime =
+            ResourceRuntime::new(&ctx, Arc::new(sink), Box::new(NumberingSampler(0)), "test");
+        let settings = ResourceSettings {
+            sample_interval_ms,
+            ..ResourceSettings::default()
+        };
+        ctx.settings
+            .save_typed(&runtime.settings_key(), &settings)
+            .await
+            .unwrap();
+        runtime
+    }
+
+    async fn subscribe(
+        runtime: &Arc<ResourceRuntime>,
+        interval_ms: u32,
+        include_processes: bool,
+    ) -> mpsc::Receiver<Event> {
+        let topic = Topic::Snapshot {
+            interval_ms,
+            include_processes,
+        };
+        RuntimeBackend(runtime.clone())
+            .subscribe(topic, &BackendContext::in_process())
+            .await
+            .expect("subscribed")
+    }
+
+    /// The next snapshot's sample number and when it arrived.
+    async fn next_snapshot(rx: &mut mpsc::Receiver<Event>) -> (i64, tokio::time::Instant) {
+        let Some(Event::Snapshot(snapshot)) = rx.recv().await else {
+            panic!("expected a snapshot");
+        };
+        (snapshot.ts_unix_ms, tokio::time::Instant::now())
+    }
+
+    /// Asserts that `count` pushes are `step` samples apart and arrive
+    /// `interval_ms` apart, give or take `tolerance_ms`.
+    async fn assert_steady(
+        rx: &mut mpsc::Receiver<Event>,
+        count: usize,
+        step: i64,
+        interval_ms: u64,
+        tolerance_ms: u64,
+    ) {
+        let (mut number, mut at) = next_snapshot(rx).await;
+        for push in 1..count {
+            let (next_number, next_at) = next_snapshot(rx).await;
+            assert_eq!(next_number - number, step, "samples at push {push}");
+            let gap = (next_at - at).as_millis() as u64;
+            assert!(
+                gap.abs_diff(interval_ms) <= tolerance_ms,
+                "push {push} came after {gap} ms"
+            );
+            (number, at) = (next_number, next_at);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_sample_reaches_a_subscriber_at_the_sample_interval() {
+        let runtime = numbering_runtime(1_000, &[25]).await;
+        let mut rx = subscribe(&runtime, 1_000, false).await;
+        assert_steady(&mut rx, 200, 1, 1_000, 5).await;
+        runtime.stop().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slower_subscriber_is_spaced_at_its_own_interval() {
+        // Sampler and subscriber intervals, with uneven work that jitters each arrival.
+        for (sample_ms, interval_ms) in [250, 500, 1_000]
+            .into_iter()
+            .flat_map(|sample| [1_000, 2_000, 5_000].map(|interval| (sample, interval)))
+        {
+            let runtime = numbering_runtime(sample_ms, &[5, 90, 25, 60]).await;
+            let mut rx = subscribe(&runtime, interval_ms, false).await;
+            let step = i64::from(interval_ms / sample_ms);
+            assert_steady(&mut rx, 40, step, u64::from(interval_ms), 90).await;
+            runtime.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_one_off_read_is_not_pushed_and_the_cached_snapshot_is_pushed_once() {
+        let runtime = numbering_runtime(MAX_SAMPLE_INTERVAL_MS, &[0]).await;
+        runtime.start().await.unwrap();
+        wait_for_first_sample(&runtime).await;
+        let mut equal = subscribe(&runtime, MAX_SAMPLE_INTERVAL_MS, false).await;
+        let mut faster = subscribe(&runtime, 1_000, false).await;
+        assert_eq!(next_snapshot(&mut equal).await.0, 1);
+        assert_eq!(next_snapshot(&mut faster).await.0, 1);
+
+        let settings = runtime.load_settings().await;
+        let read = runtime.sample_once(settings, true).await.expect("sampled");
+        assert_eq!(read.ts_unix_ms, 2);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(equal.try_recv().is_err());
+        assert!(faster.try_recv().is_err());
+
+        assert_eq!(next_snapshot(&mut equal).await.0, 3);
+        assert_eq!(next_snapshot(&mut faster).await.0, 3);
+        runtime.stop().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_a_subscription_releases_its_demand_while_nothing_is_sampled() {
+        let runtime = numbering_runtime(1_000, &[0]).await;
+        let rx = subscribe(&runtime, 60_000, true).await;
+        runtime.stop().await.unwrap();
+        drop(rx);
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(runtime.process_subscribers.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn missed_sample_deadlines_are_skipped_without_a_burst() {
+        let start = tokio::time::Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let next = |now| next_deadline(start, Duration::from_millis(1_000), at(now));
+        assert_eq!(next(25), at(1_000));
+        assert_eq!(next(1_000), at(1_000));
+        assert_eq!(next(1_100), at(2_000));
+        assert_eq!(next(3_600_300), at(3_601_000));
+    }
+
+    #[test]
+    fn a_stalled_subscriber_schedule_restarts_without_a_burst() {
+        let start = tokio::time::Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let sample = Duration::from_millis(1_000);
+        let mut pacer = Pacer::new(Duration::from_millis(2_000));
+        assert!(pacer.admit(at(0), sample));
+        assert!(!pacer.admit(at(1_000), sample));
+        assert!(pacer.admit(at(2_000), sample));
+        assert!(pacer.admit(at(60_000), sample));
+        assert!(!pacer.admit(at(61_000), sample));
+        assert!(pacer.admit(at(62_000), sample));
     }
 
     #[tokio::test]
