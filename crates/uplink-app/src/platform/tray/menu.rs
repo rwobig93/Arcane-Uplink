@@ -25,6 +25,8 @@ pub enum WidgetsState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MenuInputs {
     pub conn: ConnState,
+    /// Inside a Flatpak.
+    pub sandboxed: bool,
     pub collectors_total: usize,
     pub collectors_degraded: usize,
     pub unread: u32,
@@ -55,6 +57,7 @@ pub fn entries(inputs: &MenuInputs) -> Vec<MenuEntry<Message>> {
     let mut entries = vec![
         MenuEntry::Header(format_quick_stats(
             inputs.conn,
+            inputs.sandboxed,
             inputs.collectors_total,
             inputs.collectors_degraded,
         )),
@@ -158,6 +161,7 @@ mod tests {
     fn inputs(unread: u32, widgets: WidgetsState) -> MenuInputs {
         MenuInputs {
             conn: ConnState::Connected,
+            sandboxed: false,
             collectors_total: 3,
             collectors_degraded: 1,
             unread,

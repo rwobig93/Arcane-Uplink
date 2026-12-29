@@ -23,7 +23,7 @@ const RESTART_DETAIL: &str = "Restart the app to use the new version.";
 const QUIT_DETAIL: &str = "Quit the app and open it again to use the new version.";
 
 /// Whether the app on disk is newer than the running one, and what was already tried.
-pub(super) struct UpdateRestart {
+pub(crate) struct UpdateRestart {
     pub(super) replaced: fn() -> bool,
     pub(super) exit_ends_copy: fn() -> bool,
     /// A development build never restarts for an installed update.
@@ -69,7 +69,7 @@ impl UpdateRestart {
 
     /// Whether the service at the other end is newer than app version `own`; `None` when the
     /// status does not tell.
-    fn service_is_newer(own: &str, status: &ConnectionStatus) -> Option<bool> {
+    pub(crate) fn service_is_newer(own: &str, status: &ConnectionStatus) -> Option<bool> {
         match status {
             ConnectionStatus::Connected { agent_version, .. } => Some(matches!(
                 (Version::parse(agent_version), Version::parse(own)),

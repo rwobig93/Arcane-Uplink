@@ -51,7 +51,7 @@ use crate::widgets;
 use self::update_restart::UpdateRestart;
 
 mod elevation;
-mod update_restart;
+pub(crate) mod update_restart;
 mod view;
 mod windows;
 

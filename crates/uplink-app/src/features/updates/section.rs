@@ -58,6 +58,23 @@ pub fn section<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         versions =
             versions.push(text(format!("App version: {}", env!("CARGO_PKG_VERSION"))).size(13));
     }
+    if let Some(notice) = state.app_notice() {
+        versions = versions.push(text(notice).size(13).color(p.text_secondary));
+        // A newer release below already has this button.
+        let offered = state
+            .status
+            .as_ref()
+            .and_then(|s| s.latest.as_ref())
+            .is_some_and(|l| l.update_available && !l.release_page_url.is_empty());
+        if !offered {
+            versions = versions.push(action_button(
+                p,
+                "Open release page",
+                ButtonKind::Ghost,
+                Some(Message::OpenReleasePage(state.release_page())),
+            ));
+        }
+    }
     let mut body = column![
         versions,
         row![
