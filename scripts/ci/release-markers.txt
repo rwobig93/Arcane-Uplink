@@ -13,6 +13,10 @@ ARCANE_UPLINK_STORAGE_ROOT
 arcane-uplink-demo-data.marker
 # Names only a development build uses beside an installed app
 # (crates/uplink-core/src/build_identity.rs): the app id is in uplink-ui, the
-# endpoint in both binaries.
+# endpoint in both binaries, the service, data folder and keyring names in
+# uplink-agent.
 dev.arcaneuplink.app-dev
 arcane-uplink-dev
+ArcaneUplinkAgent-Dev
+ArcaneUplink-Dev
+arcane-uplink-alerts-dev

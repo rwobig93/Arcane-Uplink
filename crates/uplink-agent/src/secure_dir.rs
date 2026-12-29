@@ -22,6 +22,7 @@ use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use uplink_core::build_identity::BuildIdentity;
 use uplink_proto::transport::policy::{SID_BUILTIN_ADMINISTRATORS, SID_LOCAL_SYSTEM};
 use uplink_proto::transport::windows::{
     file_security, open_file_owner, set_open_file_protected_dacl, SecurityDescriptor,
@@ -149,6 +150,16 @@ pub fn ensure_secure_directory_chain(root: &Path, components: &[&str]) -> io::Re
         ensure_secure_directory(&path)?;
     }
     Ok(path)
+}
+
+/// Secures this build's data folder in `%ProgramData%` and `components` below
+/// it, component by component.
+pub fn ensure_secure_data_folder(components: &[&str]) -> io::Result<PathBuf> {
+    let program_data =
+        PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into()));
+    let folder =
+        ensure_secure_directory_chain(&program_data, &[BuildIdentity::current().data_folder])?;
+    ensure_secure_directory_chain(&folder, components)
 }
 
 fn move_aside(path: &Path) -> io::Result<PathBuf> {

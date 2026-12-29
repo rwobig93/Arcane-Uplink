@@ -53,6 +53,8 @@ pub enum RuntimeConfigError {
 pub struct RuntimeConfig {
     pub privilege_mode: PrivilegeMode,
     pub store: StoreConfig,
+    /// How long to wait for another agent to let go of the data folder.
+    pub data_lock_wait: Duration,
     /// Legacy `<key>.msgpack` settings files, imported into the store once
     /// and left in place.
     pub settings_dir: PathBuf,
@@ -74,6 +76,11 @@ pub struct RuntimeConfig {
 }
 
 impl RuntimeConfig {
+    /// Covers an agent that is just ending: Windows may release the locks of
+    /// an ended process with a delay. Short enough for a start under the
+    /// service manager to report a folder that stays in use.
+    const DATA_LOCK_WAIT: Duration = Duration::from_secs(5);
+
     /// Privileged agents use the machine-wide data root; degraded (console)
     /// agents use the per-user one. No `--data-dir`/env override.
     pub fn resolve(privilege_mode: PrivilegeMode) -> Result<Self, RuntimeConfigError> {
@@ -128,6 +135,7 @@ impl RuntimeConfig {
             settings_dir: root.join("settings"),
             geoip_dir: root.join("geoip"),
             store,
+            data_lock_wait: Self::DATA_LOCK_WAIT,
             alert_queue_capacity: 4096,
             clock_refresh_interval: Duration::from_secs(300),
             update_checks: true,

@@ -264,7 +264,9 @@ impl Xtask {
     }
 
     /// Dev only (Windows, elevated prompt): builds the agent and installs +
-    /// starts it as the `ArcaneUplinkAgent` LocalSystem service.
+    /// starts it as a LocalSystem service. The debug build registers itself
+    /// under the development name of `uplink_core::build_identity`, so an
+    /// installed service is never replaced or removed.
     fn agent_install(&self) -> Result<()> {
         self.agent_service_command(&["install", "--start"])
     }

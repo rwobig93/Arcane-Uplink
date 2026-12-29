@@ -1,6 +1,7 @@
-//! The names a build uses on the machine it runs on: folders, pipes, ids and
-//! trace sessions. A development build has its own set, so it can run beside
-//! an installed Arcane Uplink without reading, changing or stopping it.
+//! The names a build uses on the machine it runs on: folders, pipes, ids,
+//! trace sessions, the service and its stored secrets. A development build has
+//! its own set, so it can run beside an installed Arcane Uplink without
+//! reading, changing or stopping it.
 //!
 //! The choice is made at compile time only: development with
 //! `debug_assertions` or the `dev-identity` feature, installed otherwise.
@@ -29,6 +30,18 @@ pub struct BuildIdentity {
     /// ETW session of the network collector. Starting one stops a running
     /// session with the same name.
     pub etw_session: &'static str,
+    /// Name of the agent in the Service Control Manager.
+    pub windows_service: &'static str,
+    /// Its name in the Services console. Windows refuses a service whose
+    /// display name another service already has.
+    pub windows_service_display: &'static str,
+    /// Folder of the agent's machine-wide data in `%ProgramData%`, and the
+    /// application name of its per-user data folder on every OS.
+    pub data_folder: &'static str,
+    /// Folder of the agent's machine-wide data on Linux.
+    pub linux_data_dir: &'static str,
+    /// Service name of the agent's entries in the OS keyring.
+    pub keyring_service: &'static str,
 }
 
 impl BuildIdentity {
@@ -43,6 +56,11 @@ impl BuildIdentity {
         pipe_name: r"\\.\pipe\arcane-uplink",
         socket_path: "/run/arcane-uplink/agent.sock",
         etw_session: "ArcaneUplink-Net",
+        windows_service: "ArcaneUplinkAgent",
+        windows_service_display: "Arcane Uplink Agent",
+        data_folder: "ArcaneUplink",
+        linux_data_dir: "/var/lib/arcane-uplink",
+        keyring_service: "arcane-uplink-alerts",
     };
 
     #[cfg(any(debug_assertions, feature = "dev-identity", test))]
@@ -55,6 +73,11 @@ impl BuildIdentity {
         pipe_name: r"\\.\pipe\arcane-uplink-dev",
         socket_path: "/run/arcane-uplink-dev/agent.sock",
         etw_session: "ArcaneUplink-Net-Dev",
+        windows_service: "ArcaneUplinkAgent-Dev",
+        windows_service_display: "Arcane Uplink Agent (Dev)",
+        data_folder: "ArcaneUplink-Dev",
+        linux_data_dir: "/var/lib/arcane-uplink-dev",
+        keyring_service: "arcane-uplink-alerts-dev",
     };
 
     /// The identity of this build.
@@ -90,7 +113,7 @@ mod tests {
 
     const APP_MANIFEST: &str = include_str!("../../uplink-app/Cargo.toml");
 
-    fn names(identity: &BuildIdentity) -> [&'static str; 7] {
+    fn names(identity: &BuildIdentity) -> [&'static str; 12] {
         [
             identity.app_id,
             identity.shortcut_prefix,
@@ -99,6 +122,11 @@ mod tests {
             identity.pipe_name,
             identity.socket_path,
             identity.etw_session,
+            identity.windows_service,
+            identity.windows_service_display,
+            identity.data_folder,
+            identity.linux_data_dir,
+            identity.keyring_service,
         ]
     }
 
@@ -114,6 +142,11 @@ mod tests {
                 r"\\.\pipe\arcane-uplink",
                 "/run/arcane-uplink/agent.sock",
                 "ArcaneUplink-Net",
+                "ArcaneUplinkAgent",
+                "Arcane Uplink Agent",
+                "ArcaneUplink",
+                "/var/lib/arcane-uplink",
+                "arcane-uplink-alerts",
             ]
         );
         assert!(!BuildIdentity::INSTALLED.is_dev());
@@ -157,6 +190,9 @@ mod tests {
         for name in [
             BuildIdentity::DEV.app_id,
             BuildIdentity::DEV.linux_log_folder,
+            BuildIdentity::DEV.windows_service,
+            BuildIdentity::DEV.data_folder,
+            BuildIdentity::DEV.keyring_service,
         ] {
             assert!(markers.contains(&name), "{name}");
         }

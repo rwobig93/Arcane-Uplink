@@ -38,7 +38,6 @@ pub mod events;
 pub mod fatal_log;
 pub mod host;
 pub mod http_clients;
-#[cfg(target_os = "linux")]
 mod instance_lock;
 pub mod local_api;
 pub mod local_clock;

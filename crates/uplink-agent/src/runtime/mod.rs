@@ -31,6 +31,7 @@ pub use pillars::{PillarBackends, PillarFactories, PillarFactory};
 pub use read_source::PillarReadSource;
 pub use reports::IncidentReportBackend;
 
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -59,6 +60,7 @@ use crate::events::sink::DEFAULT_EVENT_QUEUE;
 use crate::events::{EventSink, EventsHub, EventsHubDeps, EventsService};
 use crate::host::{AgentHostBuilder, RunningAgent};
 use crate::http_clients::HttpClients;
+use crate::instance_lock::{InstanceLock, LockError};
 use crate::local_api::control::LocalApiControl;
 use crate::shutdown::StopReason;
 use crate::updates::{UpdatesDeps, UpdatesHub, UpdatesService};
@@ -86,15 +88,46 @@ pub struct Runtime {
     secrets: Arc<dyn SecretStore>,
     clock: Arc<LocalClock>,
     shutdown: CancellationToken,
+    /// Last, so the store closes before another agent may open it.
+    data_lock: Option<InstanceLock>,
 }
 
+/// Locked for as long as an agent uses the folder that holds the database.
+const DATA_LOCK_FILE: &str = "agent.lock";
+
 impl Runtime {
-    /// Opens the store, settings (importing legacy settings files once) and
-    /// enrichment. Call inside the tokio runtime.
+    /// Keeps a second agent out of the data folder. A folder that cannot be
+    /// locked, such as one on a file system without locks, is used without.
+    async fn lock_data_folder(config: &RuntimeConfig) -> anyhow::Result<Option<InstanceLock>> {
+        let db_path = &config.store.db_path;
+        let folder = db_path.parent().unwrap_or(Path::new(""));
+        std::fs::create_dir_all(folder)
+            .with_context(|| format!("creating the data folder {}", folder.display()))?;
+        let path = db_path.with_file_name(DATA_LOCK_FILE);
+        match InstanceLock::acquire_within(&path, config.data_lock_wait).await {
+            Ok(lock) => Ok(Some(lock)),
+            Err(err @ LockError::Held(_)) => Err(err).with_context(|| {
+                format!(
+                    "the data folder {} is in use by another agent; stop that agent, or start \
+                     this one with another --data-dir",
+                    folder.display()
+                )
+            }),
+            Err(err) => {
+                tracing::warn!("{err}; a second agent on this data folder will not be noticed");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Locks the data folder, then opens the store, settings (importing legacy
+    /// settings files once) and enrichment. Call inside the tokio runtime.
     pub async fn open(
         config: RuntimeConfig,
         secrets: Arc<dyn SecretStore>,
     ) -> anyhow::Result<Self> {
+        // First, because opening the store renames a damaged database.
+        let data_lock = Self::lock_data_folder(&config).await?;
         let (store, startup_compaction) = Store::open_or_recover(
             config.store.clone(),
             &Compactor::startup(compaction::system_free_space()),
@@ -118,6 +151,7 @@ impl Runtime {
             clock: Arc::new(LocalClock::system()),
             shutdown: CancellationToken::new(),
             config,
+            data_lock,
         })
     }
 
@@ -368,6 +402,7 @@ impl Runtime {
             events_hub,
             geoip,
             actions,
+            _data_lock: self.data_lock,
         })
     }
 
@@ -418,6 +453,8 @@ pub struct RunningRuntime {
     events_hub: Arc<EventsHub>,
     geoip: Arc<GeoIpProvisioner>,
     actions: ActionsHandle,
+    /// Last, so the store closes before another agent may open it.
+    _data_lock: Option<InstanceLock>,
 }
 
 impl RunningRuntime {
@@ -489,5 +526,35 @@ impl RunningRuntime {
         stopped?;
         anyhow::ensure!(failed == 0, "{failed} runtime background task(s) failed");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alerts::secrets::FileSecretStore;
+    use uplink_core::collector::PrivilegeMode;
+    use uplink_store::StoreConfig;
+
+    #[tokio::test]
+    async fn a_refused_agent_leaves_the_database_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("store.db");
+        std::fs::write(&db_path, "damaged, so opening it would set it aside").unwrap();
+        let _running = InstanceLock::acquire(&dir.path().join(DATA_LOCK_FILE)).unwrap();
+
+        let mut config =
+            RuntimeConfig::at_store(PrivilegeMode::Degraded, StoreConfig::at_path(&db_path));
+        config.data_lock_wait = std::time::Duration::ZERO;
+        let secrets = Arc::new(FileSecretStore::new(dir.path().join("secrets.json")));
+        let err = Runtime::open(config, secrets).await.err().expect("refused");
+
+        assert!(format!("{err:#}").contains("in use by another agent"));
+        let mut files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        files.sort();
+        assert_eq!(files, [DATA_LOCK_FILE, "store.db"]);
     }
 }

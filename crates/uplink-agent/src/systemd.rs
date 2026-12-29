@@ -4,11 +4,12 @@
 //! `Restart=on-failure` turns into a restart.
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use sd_notify::NotifyState;
+use uplink_core::build_identity::BuildIdentity;
 use uplink_core::collector::PrivilegeMode;
 use uplink_proto::agent::LogLevel;
 use uplink_proto::transport::policy::AGENT_SERVICE_ACCOUNT;
@@ -18,7 +19,7 @@ use crate::alerts::secrets::default_secret_store;
 use crate::authz::platform_authorizer;
 use crate::cli::RunOptions;
 use crate::host::AgentHost;
-use crate::instance_lock::{InstanceLock, LockError, SERVICE_LOCK_PATH};
+use crate::instance_lock::{InstanceLock, LockError};
 use crate::logging::{self, LoggingConfig};
 use crate::run::{endpoint, runtime, wait_for_stop};
 use crate::runtime::{PillarFactories, Runtime, RuntimeConfig};
@@ -63,6 +64,11 @@ async fn with_start_extension<T>(
     }
 }
 
+/// The single-instance lock of the service, beside its socket.
+fn service_lock_path(identity: &BuildIdentity) -> PathBuf {
+    Path::new(identity.socket_path).with_file_name("agent.lock")
+}
+
 pub fn run(options: RunOptions) -> anyhow::Result<StopReason> {
     let log_dir = options
         .log_dir
@@ -78,7 +84,8 @@ pub fn run(options: RunOptions) -> anyhow::Result<StopReason> {
 
     // A missing run directory (unit without RuntimeDirectory=) only disables
     // the guard; a held lock means a second service agent and is fatal.
-    let _instance_lock = match InstanceLock::acquire(Path::new(SERVICE_LOCK_PATH)) {
+    let lock_path = service_lock_path(BuildIdentity::current());
+    let _instance_lock = match InstanceLock::acquire(&lock_path) {
         Ok(lock) => Some(lock),
         Err(err @ LockError::Held(_)) => {
             tracing::error!("{err}; exiting");
@@ -158,6 +165,14 @@ pub fn run(options: RunOptions) -> anyhow::Result<StopReason> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_installed_service_keeps_its_lock_file() {
+        assert_eq!(
+            service_lock_path(&BuildIdentity::INSTALLED),
+            Path::new("/run/arcane-uplink/agent.lock")
+        );
+    }
 
     #[test]
     fn the_extension_message_carries_microseconds() {

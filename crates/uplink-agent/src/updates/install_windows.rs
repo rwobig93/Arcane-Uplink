@@ -41,6 +41,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use sha2::{Digest as _, Sha256};
+use uplink_core::build_identity::BuildIdentity;
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
 };
@@ -146,7 +147,7 @@ pub struct StagingDir {
 }
 
 impl StagingDir {
-    pub const COMPONENTS: [&'static str; 2] = ["ArcaneUplink", "updates"];
+    pub const COMPONENTS: [&'static str; 2] = [BuildIdentity::current().data_folder, "updates"];
 
     pub fn production() -> Self {
         Self::under(PathBuf::from(
@@ -882,7 +883,10 @@ mod tests {
         );
         let script = watchdog.args.last().unwrap().to_string_lossy().to_string();
         assert!(script.starts_with("Wait-Process -Id 4242 "), "{script}");
-        assert!(script.contains("-Name 'ArcaneUplinkAgent'"), "{script}");
+        assert!(
+            script.contains(&format!("-Name '{SERVICE_NAME}'")),
+            "{script}"
+        );
         assert!(
             script.contains("-eq 'Stopped'"),
             "only a stopped service is started: {script}"
@@ -902,7 +906,7 @@ mod tests {
         assert!(
             script.find("-ne 'Stopped'").unwrap()
                 < script
-                    .find("Start-Service -Name 'ArcaneUplinkAgent'")
+                    .find(&format!("Start-Service -Name '{SERVICE_NAME}'"))
                     .unwrap(),
             "start only after the wait: {script}"
         );
@@ -923,7 +927,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let staging = StagingDir::under(&base);
-        assert_eq!(staging.path(), base.join("ArcaneUplink").join("updates"));
+        let folder = base.join(BuildIdentity::current().data_folder);
+        assert_eq!(staging.path(), folder.join("updates"));
         let elevated = crate::service_windows::is_elevated().unwrap();
         let checked: Vec<PathBuf> = match staging.secure() {
             Ok(secured) => {
@@ -932,7 +937,7 @@ mod tests {
                     "a standard user must not get past the first level"
                 );
                 assert_eq!(secured, staging.path());
-                vec![base.join("ArcaneUplink"), secured]
+                vec![folder, secured]
             }
             Err(err) => {
                 assert!(
@@ -950,7 +955,7 @@ mod tests {
                      checked level 1 DACL and the lock-out; the full chain is checked when \
                      elevated (VM checklist)"
                 );
-                vec![base.join("ArcaneUplink")]
+                vec![folder]
             }
         };
         for dir in &checked {
