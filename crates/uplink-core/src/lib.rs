@@ -15,6 +15,7 @@ pub mod display_path;
 pub mod dll_search;
 pub mod entity_policy;
 pub mod export;
+pub mod flatpak;
 pub mod identity;
 pub mod lookup_providers;
 pub mod minisign;

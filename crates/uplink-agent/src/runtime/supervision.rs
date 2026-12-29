@@ -333,6 +333,30 @@ mod tests {
         assert_eq!(std::fs::metadata(&wal).map_or(0, |m| m.len()), 0);
     }
 
+    /// A Flatpak app holds the folder it started with, so the unit must keep
+    /// it, and only a removal of the package may delete it.
+    #[test]
+    fn the_socket_folder_outlives_restarts_and_goes_with_the_package() {
+        let unit = include_str!("../../dist/linux/arcane-uplink-agent.service");
+        assert!(unit.lines().any(|l| l == "RuntimeDirectoryPreserve=yes"));
+
+        const DELETE: &str = "rm -rf /run/arcane-uplink";
+        let deletes = |script: &str| script.lines().filter(|line| line.trim() == DELETE).count();
+        let postrm = include_str!("../../../../packaging/linux/agent/debian/postrm");
+        assert_eq!(deletes(postrm), 1);
+        assert!(postrm.contains(&format!(
+            "if [ \"$1\" = \"remove\" ]; then\n            {DELETE}\n"
+        )));
+        let postun = include_str!("../../../../packaging/linux/agent/rpm/post_remove.sh");
+        let (_, removal) = postun
+            .split_once("if [ \"$1\" = \"0\" ]; then\n")
+            .expect("the final removal branch");
+        let (removal, _) = removal.split_once("\nfi\n").expect("its end");
+        assert_eq!((deletes(removal), deletes(postun)), (1, 1));
+        let tarball = include_str!("../../../../packaging/linux/tarball/uninstall.sh");
+        assert_eq!(deletes(tarball), 1);
+    }
+
     #[test]
     fn service_manager_restart_settings_are_present() {
         let unit = include_str!("../../dist/linux/arcane-uplink-agent.service");

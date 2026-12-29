@@ -11,6 +11,8 @@
 //! - The copy gets the environment this process started with: start-up exports variables for
 //!   the graphics backend and the display server from the settings, and the copy must decide
 //!   those again from the settings it reads.
+//! - In a Flatpak the copy starts in the sandbox of this instance. `--replace-pid` relies on it:
+//!   a copy in a sandbox of its own could not see this process and would defer to it.
 
 use std::ffi::{OsStr, OsString};
 use std::io;

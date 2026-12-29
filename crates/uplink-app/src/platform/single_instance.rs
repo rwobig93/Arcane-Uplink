@@ -102,6 +102,30 @@ pub enum Message {
     Request(Request),
 }
 
+/// The process on the other end of a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerProcess {
+    Pid(u32),
+    /// Runs in a pid namespace this process cannot see into, so the kernel reports pid 0. Two
+    /// Flatpak sandboxes of the app see each other this way.
+    OtherNamespace,
+}
+
+impl PeerProcess {
+    fn from_pid(pid: u32) -> Self {
+        match pid {
+            0 => Self::OtherNamespace,
+            pid => Self::Pid(pid),
+        }
+    }
+
+    /// Whether this is a process other than `me`. A process always sees its own pid, so a hidden
+    /// one is never `me`.
+    fn is_other_than(self, me: u32) -> bool {
+        self != Self::Pid(me)
+    }
+}
+
 /// Per-user identity for the socket name, its access control and peer verification.
 #[cfg(unix)]
 mod os {
@@ -109,11 +133,11 @@ mod os {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     use std::path::PathBuf;
 
-    use interprocess::local_socket::traits::StreamCommon;
     use interprocess::local_socket::{GenericFilePath, ListenerOptions, Name, ToFsName};
     use interprocess::os::unix::local_socket::ListenerOptionsExt;
+    use tokio::net::unix::UCred;
 
-    use super::SOCKET_STEM;
+    use super::{PeerProcess, SOCKET_STEM};
 
     type Stream = interprocess::local_socket::tokio::Stream;
 
@@ -160,13 +184,17 @@ mod os {
         Ok(options.mode(0o600))
     }
 
+    /// Read through tokio, because `interprocess` reports an error for a peer with pid 0, which
+    /// is every peer in another Flatpak sandbox. Without credentials the kernel reports the uid
+    /// -1, which no user has.
+    fn peer_cred(stream: &Stream) -> io::Result<UCred> {
+        let Stream::UdSocket(socket) = stream;
+        socket.inner().peer_cred()
+    }
+
     /// Whether the peer runs as the same user.
     pub fn same_user(stream: &Stream, user: &str) -> bool {
-        stream
-            .peer_creds()
-            .ok()
-            .and_then(|creds| creds.euid())
-            .is_some_and(|euid| euid.to_string() == user)
+        peer_cred(stream).is_ok_and(|cred| cred.uid().to_string() == user)
     }
 
     /// The listener side relies on the 0600 socket permissions as well.
@@ -174,9 +202,9 @@ mod os {
         same_user(stream, user)
     }
 
-    pub fn peer_pid(stream: &Stream) -> Option<u32> {
-        let pid = stream.peer_creds().ok()?.pid()?;
-        u32::try_from(pid).ok()
+    pub fn peer_process(stream: &Stream) -> Option<PeerProcess> {
+        let pid = peer_cred(stream).ok()?.pid()?;
+        u32::try_from(pid).ok().map(PeerProcess::from_pid)
     }
 
     pub fn process_alive(pid: u32) -> bool {
@@ -198,7 +226,7 @@ mod os {
     use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
     use windows::Win32::System::Threading::OpenProcess;
 
-    use super::SOCKET_STEM;
+    use super::{PeerProcess, SOCKET_STEM};
     use crate::platform::elevation::{sid_string, Elevation};
 
     type Stream = interprocess::local_socket::tokio::Stream;
@@ -277,8 +305,8 @@ mod os {
         true
     }
 
-    pub fn peer_pid(stream: &Stream) -> Option<u32> {
-        stream.peer_creds().ok()?.pid()
+    pub fn peer_process(stream: &Stream) -> Option<PeerProcess> {
+        stream.peer_creds().ok()?.pid().map(PeerProcess::from_pid)
     }
 
     /// A process that cannot be opened for lack of access still exists.
@@ -495,13 +523,13 @@ async fn send_to(name: Name<'static>, request: Request) -> io::Result<()> {
         .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
 }
 
-/// Pid of the process of this user that listens on `name`, if one answers.
-async fn listener_pid(name: Name<'static>) -> Option<u32> {
+/// The process of this user that listens on `name`, if one answers.
+async fn listener_process(name: Name<'static>) -> Option<PeerProcess> {
     let probe = async {
         let user = os::user_key().ok()?;
         let stream = Stream::connect(name).await.ok()?;
         if os::same_user(&stream, &user) {
-            os::peer_pid(&stream)
+            os::peer_process(&stream)
         } else {
             None
         }
@@ -629,7 +657,9 @@ pub fn hand_over(
             .run(
                 || async move {
                     match socket_name() {
-                        Ok(name) => listener_pid(name).await.is_some_and(|pid| pid != me),
+                        Ok(name) => listener_process(name)
+                            .await
+                            .is_some_and(|process| process.is_other_than(me)),
                         Err(_) => false,
                     }
                 },
@@ -941,6 +971,15 @@ mod tests {
     }
 
     #[test]
+    fn a_listener_in_another_sandbox_counts_as_another_instance() {
+        let me = std::process::id();
+        assert!(!PeerProcess::from_pid(me).is_other_than(me));
+        assert!(PeerProcess::from_pid(me + 1).is_other_than(me));
+        assert_eq!(PeerProcess::from_pid(0), PeerProcess::OtherNamespace);
+        assert!(PeerProcess::from_pid(0).is_other_than(me));
+    }
+
+    #[test]
     fn this_process_is_alive() {
         assert!(os::process_alive(std::process::id()));
     }
@@ -955,8 +994,8 @@ mod tests {
         let (release, released) = oneshot::channel();
         tokio::spawn(accept_loop(listener, tx, released));
         assert_eq!(
-            listener_pid(name().expect("name")).await,
-            Some(std::process::id())
+            listener_process(name().expect("name")).await,
+            Some(PeerProcess::Pid(std::process::id()))
         );
 
         let (ack, closed) = oneshot::channel();
@@ -965,7 +1004,7 @@ mod tests {
             .await
             .expect("acknowledged in time")
             .expect("acknowledged");
-        assert_eq!(listener_pid(name().expect("name")).await, None);
+        assert_eq!(listener_process(name().expect("name")).await, None);
         let reclaimed = listen(name().expect("name"), false).expect("name is free");
         drop(reclaimed);
     }
@@ -991,7 +1030,10 @@ mod tests {
         let user = os::user_key().expect("user");
         assert_eq!(os::pipe_owner(&stream).expect("owner"), user);
         assert!(os::same_user(&stream, &user));
-        assert_eq!(os::peer_pid(&stream), Some(std::process::id()));
+        assert_eq!(
+            os::peer_process(&stream),
+            Some(PeerProcess::Pid(std::process::id()))
+        );
 
         let Stream::NamedPipe(pipe) = &stream;
         let handle = HANDLE(pipe.inner().as_handle().as_raw_handle());

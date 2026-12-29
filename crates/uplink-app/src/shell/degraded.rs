@@ -4,6 +4,7 @@ use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Color, Element, Length, Task};
 use uplink_proto::client::ConnectionStatus;
 use uplink_proto::handshake::OutdatedSide;
+use uplink_proto::transport::policy::EndpointProblem;
 
 use super::ctx::AppCtx;
 use super::Message;
@@ -63,6 +64,8 @@ impl DegradedMode {
     pub fn guidance_kind(&self) -> GuidanceKind {
         if self.access_denied {
             GuidanceKind::NoAccess
+        } else if let Some(problem) = self.problem() {
+            GuidanceKind::Problem(problem)
         } else if let Some(side) = self.outdated() {
             GuidanceKind::Outdated(side)
         } else {
@@ -76,6 +79,13 @@ impl DegradedMode {
             .as_deref()
             .and_then(OutdatedSide::from_error_text)
     }
+
+    /// Why the app itself left the service alone, when it did.
+    pub fn problem(&self) -> Option<EndpointProblem> {
+        self.last_error
+            .as_deref()
+            .and_then(EndpointProblem::from_error_text)
+    }
 }
 
 /// Why the app cannot use the service.
@@ -87,6 +97,34 @@ pub enum GuidanceKind {
     NoAccess,
     /// The app and the service are too many versions apart to talk.
     Outdated(OutdatedSide),
+    /// The app does not trust what answers, or its sandbox hides the service.
+    Problem(EndpointProblem),
+}
+
+/// Steps when the app itself left the service alone. `start` holds the commands that start the
+/// service on this platform.
+fn problem_guidance(problem: EndpointProblem, start: &'static [&'static str]) -> Guidance {
+    match problem {
+        EndpointProblem::Untrusted => Guidance {
+            prose:
+                "Another program answered in place of the Arcane Uplink service, so the app did \
+                    not connect to it. Restart the computer, then open Arcane Uplink again. If \
+                    this message stays, install the latest Arcane Uplink.",
+            commands: &[],
+        },
+        EndpointProblem::UnsupportedFlatpak => Guidance {
+            prose:
+                "The way Flatpak is set up on this computer hides which account runs the Arcane \
+                    Uplink service, so the app cannot verify it. Install Arcane Uplink from the \
+                    deb or rpm package, or use the AppImage.",
+            commands: &[],
+        },
+        EndpointProblem::FlatpakFolderMissing => Guidance {
+            prose: "Install or start the service, then restart the app. If the service is \
+                    installed, open a terminal and run the command below to start it.",
+            commands: start,
+        },
+    }
 }
 
 /// Steps when the app and the service have no protocol version in common.
@@ -173,6 +211,9 @@ impl Platform {
             GuidanceKind::NotRunning => self.agent_install_guidance(),
             GuidanceKind::NoAccess => self.agent_access_guidance(),
             GuidanceKind::Outdated(side) => outdated_guidance(side),
+            GuidanceKind::Problem(problem) => {
+                problem_guidance(problem, self.agent_install_guidance().commands)
+            }
         }
     }
 }
@@ -188,8 +229,9 @@ pub struct Guidance {
 /// A command block message tagged with the block's position in [`GuidanceBlocks`].
 pub type GuidanceMessage = (usize, command_block::Message);
 
-/// Copy-ready command blocks for both [`GuidanceKind`]s. The blocks sit in one list, the
-/// not-running commands first, so a [`GuidanceMessage`] index is unique across kinds.
+/// Copy-ready command blocks for every [`GuidanceKind`]. The blocks sit in one list, the
+/// not-running commands first. A missing Flatpak folder shows those same blocks; a
+/// [`GuidanceMessage`] index is otherwise unique across kinds.
 #[derive(Debug)]
 pub struct GuidanceBlocks {
     not_running: Guidance,
@@ -218,16 +260,18 @@ impl GuidanceBlocks {
             GuidanceKind::NotRunning => self.not_running,
             GuidanceKind::NoAccess => self.no_access,
             GuidanceKind::Outdated(side) => outdated_guidance(side),
+            GuidanceKind::Problem(problem) => problem_guidance(problem, self.not_running.commands),
         }
     }
 
-    /// Position of the first block of `kind` in the shared list. Outdated
-    /// guidance has no commands, so its position is past the end.
+    /// Position of the first block of `kind` in the shared list, past the end
+    /// for guidance without commands.
     fn first_block(&self, kind: GuidanceKind) -> usize {
         match kind {
-            GuidanceKind::NotRunning => 0,
+            GuidanceKind::NotRunning
+            | GuidanceKind::Problem(EndpointProblem::FlatpakFolderMissing) => 0,
             GuidanceKind::NoAccess => self.not_running.commands.len(),
-            GuidanceKind::Outdated(_) => self.blocks.len(),
+            GuidanceKind::Outdated(_) | GuidanceKind::Problem(_) => self.blocks.len(),
         }
     }
 
@@ -287,7 +331,7 @@ pub fn guidance_modal<'a>(
         GuidanceKind::NotRunning => {
             "The Arcane Uplink service is not running, so the app shows limited data."
         }
-        GuidanceKind::NoAccess => {
+        GuidanceKind::NoAccess | GuidanceKind::Problem(_) => {
             "The app cannot use the Arcane Uplink service, so it shows limited data."
         }
         GuidanceKind::Outdated(_) => {
@@ -363,6 +407,32 @@ fn banner_text(info: &DegradedMode, restarting: bool) -> Option<BannerText> {
             tone: Tone::Warning,
             fixable: true,
         }
+    } else if let Some(problem) = info.problem() {
+        BannerText {
+            headline: match problem {
+                EndpointProblem::Untrusted => "The Arcane Uplink service could not be verified",
+                EndpointProblem::UnsupportedFlatpak => "This Flatpak setup is not supported",
+                EndpointProblem::FlatpakFolderMissing => {
+                    "Not connected to the Arcane Uplink service"
+                }
+            },
+            detail: match problem {
+                EndpointProblem::Untrusted => {
+                    "Limited mode: another program answered in place of the service, so the app \
+                     did not connect to it."
+                }
+                EndpointProblem::UnsupportedFlatpak => {
+                    "Limited mode: the app cannot verify the service here. Use the deb, rpm or \
+                     AppImage version of Arcane Uplink instead."
+                }
+                EndpointProblem::FlatpakFolderMissing => {
+                    "Install or start the service, then restart the app."
+                }
+            },
+            badge: "Limited mode",
+            tone: Tone::Warning,
+            fixable: true,
+        }
     } else if let Some(side) = info.outdated() {
         BannerText {
             headline: match side {
@@ -409,11 +479,9 @@ pub fn banner<'a>(
     ]
     .spacing(2)
     .width(Length::Fill);
-    if let Some(error) = info
-        .last_error
-        .as_deref()
-        .filter(|_| text_of.fixable && !no_access && info.outdated().is_none())
-    {
+    if let Some(error) = info.last_error.as_deref().filter(|_| {
+        text_of.fixable && !no_access && info.outdated().is_none() && info.problem().is_none()
+    }) {
         body = body.push(text(plain_reason(error)).size(12).color(p.text_muted));
     }
 
@@ -581,6 +649,70 @@ mod tests {
         assert_eq!(refused.guidance_kind(), GuidanceKind::NotRunning);
     }
 
+    fn refused(problem: EndpointProblem) -> DegradedMode {
+        let error = uplink_proto::client::ClientError::from(
+            problem.into_error("refusing agent socket served by uid 1001"),
+        );
+        DegradedMode::derive(&ConnectionStatus::Disconnected {
+            last_error: Some(error.to_string()),
+            access_denied: error.is_access_denied(),
+            retry_in_ms: 500,
+        })
+    }
+
+    #[test]
+    fn a_refused_service_is_not_called_stopped_or_missing() {
+        for problem in [
+            EndpointProblem::Untrusted,
+            EndpointProblem::UnsupportedFlatpak,
+        ] {
+            let info = refused(problem);
+            assert_eq!(info.guidance_kind(), GuidanceKind::Problem(problem));
+            let text = banner_text(&info, false).unwrap();
+            let guidance = Platform::Linux.guidance(info.guidance_kind());
+            for shown in [text.headline, text.detail, guidance.prose] {
+                assert!(!shown.contains("not running"), "{shown}");
+                assert!(!shown.contains("not installed"), "{shown}");
+            }
+            assert!(text.fixable);
+            assert!(guidance.commands.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_unsupported_flatpak_names_the_other_packages() {
+        let info = refused(EndpointProblem::UnsupportedFlatpak);
+        let text = banner_text(&info, false).unwrap();
+        assert_eq!(text.headline, "This Flatpak setup is not supported");
+        let guidance = Platform::Linux.guidance(info.guidance_kind());
+        for package in ["deb", "rpm", "AppImage"] {
+            assert!(text.detail.contains(package), "{package}");
+            assert!(guidance.prose.contains(package), "{package}");
+        }
+    }
+
+    #[test]
+    fn a_folder_missing_from_the_sandbox_asks_for_an_app_restart() {
+        const STEPS: &str = "Install or start the service, then restart the app.";
+        let info = refused(EndpointProblem::FlatpakFolderMissing);
+        assert_eq!(banner_text(&info, false).unwrap().detail, STEPS);
+        let blocks = GuidanceBlocks::for_platform(Platform::Linux);
+        let kind = info.guidance_kind();
+        let guidance = blocks.guidance(kind);
+        assert!(guidance.prose.starts_with(STEPS));
+        assert_eq!(
+            blocks.blocks[blocks.first_block(kind)].command(),
+            guidance.commands[0]
+        );
+        // Outside Flatpak the same OS error keeps the plain wording.
+        let stopped = DegradedMode::derive(&ConnectionStatus::Disconnected {
+            last_error: Some("transport error: No such file or directory (os error 2)".into()),
+            access_denied: false,
+            retry_in_ms: 500,
+        });
+        assert_eq!(stopped.guidance_kind(), GuidanceKind::NotRunning);
+    }
+
     #[test]
     fn guidance_has_no_repo_paths_or_jargon() {
         for platform in [
@@ -592,6 +724,9 @@ mod tests {
             for guidance in [
                 platform.agent_install_guidance(),
                 platform.agent_access_guidance(),
+                platform.guidance(GuidanceKind::Problem(EndpointProblem::Untrusted)),
+                platform.guidance(GuidanceKind::Problem(EndpointProblem::UnsupportedFlatpak)),
+                platform.guidance(GuidanceKind::Problem(EndpointProblem::FlatpakFolderMissing)),
             ] {
                 let text =
                     format!("{} {}", guidance.prose, guidance.commands.join(" ")).to_lowercase();

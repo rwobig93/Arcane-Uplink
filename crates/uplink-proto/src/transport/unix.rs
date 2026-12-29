@@ -12,7 +12,7 @@
 //! [`TransportOptions::unix_socket_group`].
 
 use std::io;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -20,8 +20,9 @@ use std::task::{Context, Poll};
 use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{UnixListener, UnixStream};
+use uplink_core::flatpak::Flatpak;
 
-use super::policy::{self, AGENT_SERVICE_ACCOUNT};
+use super::policy::{self, EndpointProblem, FlatpakEndpoint, RunFolder, AGENT_SERVICE_ACCOUNT};
 use super::{
     Endpoint, Listener, PeerCredentials, ServerConnection, Transport, TransportOptions, UnixPeer,
 };
@@ -74,6 +75,37 @@ fn lookup_uid(user: &str) -> Option<u32> {
         .ok()
         .flatten()
         .map(|u| u.uid.as_raw())
+}
+
+/// What this process sees of the folder `socket` lies in. A link in its place
+/// is no folder: root makes the real one.
+fn run_folder(socket: &Path) -> Option<RunFolder> {
+    std::fs::symlink_metadata(socket.parent()?)
+        .ok()
+        .filter(std::fs::Metadata::is_dir)
+        .map(|meta| RunFolder {
+            uid: meta.uid(),
+            links: meta.nlink(),
+        })
+}
+
+/// The facts for the Flatpak rule, `None` when it does not cover `endpoint`.
+fn flatpak_endpoint(endpoint: &Endpoint) -> Option<FlatpakEndpoint> {
+    let socket = endpoint.as_os_str();
+    FlatpakEndpoint::for_client(Flatpak::is_active(), socket, || FlatpakEndpoint {
+        overflow_uid: std::fs::read_to_string("/proc/sys/kernel/overflowuid")
+            .ok()
+            .and_then(|text| policy::parse_overflow_uid(&text)),
+        folder: run_folder(Path::new(socket)),
+    })
+}
+
+/// Names the cause when the sandbox itself is why there is no socket.
+fn connect_error(err: io::Error, flatpak: Option<FlatpakEndpoint>) -> io::Error {
+    if err.kind() == io::ErrorKind::NotFound && flatpak.is_some_and(|seen| seen.folder_missing()) {
+        return EndpointProblem::FlatpakFolderMissing.into_error(err);
+    }
+    err
 }
 
 pub struct UnixSocketListener {
@@ -135,7 +167,7 @@ impl Listener for UnixSocketListener {
         let peer = stream
             .peer_cred()
             .map(|cred| {
-                let pid = cred.pid().and_then(|p| u32::try_from(p).ok());
+                let pid = policy::visible_pid(cred.pid());
                 UnixPeer {
                     pid,
                     uid: cred.uid(),
@@ -214,25 +246,26 @@ impl Transport for UnixSocketTransport {
     }
 
     async fn connect(&self, endpoint: &Endpoint) -> io::Result<Self::ClientStream> {
-        let stream = UnixStream::connect(Path::new(endpoint.as_os_str())).await?;
+        let stream = UnixStream::connect(Path::new(endpoint.as_os_str()))
+            .await
+            .map_err(|err| connect_error(err, flatpak_endpoint(endpoint)))?;
         let server = stream.peer_cred()?;
-        let current_uid = nix::unistd::geteuid().as_raw();
-        if !policy::unix_server_trusted(
+        policy::check_unix_server(
             server.uid(),
             lookup_uid(AGENT_SERVICE_ACCOUNT),
-            current_uid,
+            nix::unistd::geteuid().as_raw(),
             self.options.server_trust,
-        ) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "refusing agent socket served by uid {} (pid {:?}): not a trusted agent identity under {:?}",
-                    server.uid(),
-                    server.pid(),
-                    self.options.server_trust
-                ),
-            ));
-        }
+            flatpak_endpoint(endpoint),
+        )
+        .map_err(|problem| {
+            // The pid is for the log only: it is hidden inside a Flatpak.
+            problem.into_error(format_args!(
+                "refusing agent socket served by uid {} (pid {:?}) under {:?}",
+                server.uid(),
+                policy::visible_pid(server.pid()),
+                self.options.server_trust
+            ))
+        })?;
         Ok(stream)
     }
 }
@@ -284,6 +317,74 @@ mod tests {
             }
             other => panic!("unexpected peer {other:?}"),
         }
+    }
+
+    /// A shipped client refuses a server of its own user, in words the app
+    /// recognises and never as missing access.
+    #[tokio::test]
+    async fn an_agent_of_another_identity_is_refused_as_untrusted() {
+        if nix::unistd::geteuid().is_root() {
+            // Root is a trusted identity, so its own server is accepted.
+            return;
+        }
+        let endpoint = Endpoint::unique("unix-untrusted");
+        let _listener = dev_transport().bind(&endpoint).unwrap();
+        let err = UnixSocketTransport::default()
+            .connect(&endpoint)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            EndpointProblem::from_error_text(&err.to_string()),
+            Some(EndpointProblem::Untrusted)
+        );
+        assert!(!crate::client::ClientError::from(err).is_access_denied());
+    }
+
+    #[tokio::test]
+    async fn a_missing_socket_outside_flatpak_keeps_the_os_error() {
+        let endpoint = Endpoint::unique("unix-missing");
+        let err = dev_transport().connect(&endpoint).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.raw_os_error().is_some());
+        assert_eq!(flatpak_endpoint(&endpoint), None);
+    }
+
+    #[test]
+    fn only_a_missing_folder_in_a_flatpak_changes_the_connect_error() {
+        let problem = |code, folder| {
+            let flatpak = FlatpakEndpoint {
+                overflow_uid: Some(65534),
+                folder,
+            };
+            let err = connect_error(io::Error::from_raw_os_error(code), Some(flatpak));
+            EndpointProblem::from_error_text(&err.to_string())
+        };
+        let folder = |links| Some(RunFolder { uid: 65534, links });
+        let missing = Some(EndpointProblem::FlatpakFolderMissing);
+        assert_eq!(problem(nix::libc::ENOENT, None), missing);
+        assert_eq!(problem(nix::libc::ENOENT, folder(0)), missing);
+        assert_eq!(problem(nix::libc::ENOENT, folder(2)), None);
+        assert_eq!(problem(nix::libc::EACCES, None), None);
+        assert_eq!(problem(nix::libc::ECONNREFUSED, folder(2)), None);
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_folder_is_no_folder() {
+        let base = PathBuf::from(Endpoint::unique("unix-folder").as_os_str());
+        let link = base.with_extension("link");
+        std::fs::create_dir(&base).unwrap();
+        std::os::unix::fs::symlink(&base, &link).unwrap();
+        let real = run_folder(&base.join("agent.sock"));
+        let linked = run_folder(&link.join("agent.sock"));
+        let absent = run_folder(&base.join("absent/agent.sock"));
+        std::fs::remove_file(&link).unwrap();
+        std::fs::remove_dir(&base).unwrap();
+        assert_eq!(
+            real.map(|folder| folder.uid),
+            Some(nix::unistd::geteuid().as_raw())
+        );
+        assert_eq!((linked, absent), (None, None));
     }
 
     #[tokio::test]

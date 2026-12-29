@@ -188,6 +188,7 @@ One contract, implemented per format with that format's own idiom:
 | upgrade, admin had stopped it | still stopped | `try-restart` is a no-op on an inactive unit | same |
 | older over newer | allowed by the package manager (rpm only when asked), with a warning that names `store.db.pre-upgrade` if it exists | `postinst configure`, `dpkg --compare-versions` | `%post` compares the two installed versions |
 | remove | stopped and disabled | `prerm remove` | `%preun` when `$1 = 0` |
+| `/run/arcane-uplink` | the same folder across restart, stop and upgrade (a running Flatpak app holds the folder it started with), deleted on remove | `RuntimeDirectoryPreserve=yes` in the unit; `postrm remove` (also the first half of a purge) deletes it | same directive; `%postun` when `$1 = 0` deletes it |
 
 The root action helper's socket (`arcane-uplink-act.socket`, see "Root
 action helper" below) follows a simpler rule: `postinst configure` and
@@ -224,7 +225,7 @@ again `sg arcane-uplink -c uplink-ui` starts the UI with the group applied.
 The deb logic lives in `agent/scripts/common.sh`; the rpm `%post` mirrors it
 because rpm scriptlets cannot source shipped files.
 
-`scriptlet-upgrade-test.sh` proves all four rows above against real dpkg and
+`scriptlet-upgrade-test.sh` proves all five rows above against real dpkg and
 real rpm without needing any package build output: it assembles throwaway
 v1/v2/v3 packages around the byte-for-byte real maintainer scripts and a
 stub binary/unit, then upgrades between them inside a systemd container. It

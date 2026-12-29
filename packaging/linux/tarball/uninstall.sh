@@ -38,6 +38,9 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
 fi
 
+# Left behind by the unit's RuntimeDirectoryPreserve= when the service stopped.
+rm -rf /run/arcane-uplink
+
 if [ "${1:-}" = "--purge" ]; then
     rm -rf /var/lib/arcane-uplink
     rm -rf /var/log/arcane-uplink
