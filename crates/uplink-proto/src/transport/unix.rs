@@ -77,6 +77,13 @@ fn lookup_uid(user: &str) -> Option<u32> {
         .map(|u| u.uid.as_raw())
 }
 
+fn lookup_gid(group: &str) -> Option<u32> {
+    nix::unistd::Group::from_name(group)
+        .ok()
+        .flatten()
+        .map(|g| g.gid.as_raw())
+}
+
 /// What this process sees of the folder `socket` lies in. A link in its place
 /// is no folder: root makes the real one.
 fn run_folder(socket: &Path) -> Option<RunFolder> {
@@ -85,17 +92,25 @@ fn run_folder(socket: &Path) -> Option<RunFolder> {
         .filter(std::fs::Metadata::is_dir)
         .map(|meta| RunFolder {
             uid: meta.uid(),
+            gid: meta.gid(),
+            mode: meta.mode(),
             links: meta.nlink(),
         })
+}
+
+fn overflow_id(name: &str) -> Option<u32> {
+    std::fs::read_to_string(Path::new("/proc/sys/kernel").join(name))
+        .ok()
+        .and_then(|text| policy::parse_overflow_id(&text))
 }
 
 /// The facts for the Flatpak rule, `None` when it does not cover `endpoint`.
 fn flatpak_endpoint(endpoint: &Endpoint) -> Option<FlatpakEndpoint> {
     let socket = endpoint.as_os_str();
     FlatpakEndpoint::for_client(Flatpak::is_active(), socket, || FlatpakEndpoint {
-        overflow_uid: std::fs::read_to_string("/proc/sys/kernel/overflowuid")
-            .ok()
-            .and_then(|text| policy::parse_overflow_uid(&text)),
+        overflow_uid: overflow_id("overflowuid"),
+        overflow_gid: overflow_id("overflowgid"),
+        agent_gid: lookup_gid(AGENT_SERVICE_ACCOUNT),
         folder: run_folder(Path::new(socket)),
     })
 }
@@ -252,6 +267,7 @@ impl Transport for UnixSocketTransport {
         let server = stream.peer_cred()?;
         policy::check_unix_server(
             server.uid(),
+            server.gid(),
             lookup_uid(AGENT_SERVICE_ACCOUNT),
             nix::unistd::geteuid().as_raw(),
             self.options.server_trust,
@@ -355,12 +371,21 @@ mod tests {
         let problem = |code, folder| {
             let flatpak = FlatpakEndpoint {
                 overflow_uid: Some(65534),
+                overflow_gid: Some(65534),
+                agent_gid: None,
                 folder,
             };
             let err = connect_error(io::Error::from_raw_os_error(code), Some(flatpak));
             EndpointProblem::from_error_text(&err.to_string())
         };
-        let folder = |links| Some(RunFolder { uid: 65534, links });
+        let folder = |links| {
+            Some(RunFolder {
+                uid: 65534,
+                gid: 65534,
+                mode: 0o750,
+                links,
+            })
+        };
         let missing = Some(EndpointProblem::FlatpakFolderMissing);
         assert_eq!(problem(nix::libc::ENOENT, None), missing);
         assert_eq!(problem(nix::libc::ENOENT, folder(0)), missing);
@@ -374,16 +399,16 @@ mod tests {
         let base = PathBuf::from(Endpoint::unique("unix-folder").as_os_str());
         let link = base.with_extension("link");
         std::fs::create_dir(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o750)).unwrap();
         std::os::unix::fs::symlink(&base, &link).unwrap();
         let real = run_folder(&base.join("agent.sock"));
         let linked = run_folder(&link.join("agent.sock"));
         let absent = run_folder(&base.join("absent/agent.sock"));
         std::fs::remove_file(&link).unwrap();
         std::fs::remove_dir(&base).unwrap();
-        assert_eq!(
-            real.map(|folder| folder.uid),
-            Some(nix::unistd::geteuid().as_raw())
-        );
+        let real = real.unwrap();
+        assert_eq!(real.uid, nix::unistd::geteuid().as_raw());
+        assert_eq!(real.mode & 0o7777, 0o750);
         assert_eq!((linked, absent), (None, None));
     }
 

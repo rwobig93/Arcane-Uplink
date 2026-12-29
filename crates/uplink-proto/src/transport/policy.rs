@@ -154,6 +154,9 @@ impl EndpointProblem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunFolder {
     pub uid: u32,
+    pub gid: u32,
+    /// `st_mode`.
+    pub mode: u32,
     /// 0 once the folder was deleted on the host.
     pub links: u64,
 }
@@ -162,12 +165,17 @@ pub struct RunFolder {
 ///
 /// Inside the sandbox's user namespace the agent's account has no mapping, so
 /// the kernel reports it as the overflow uid, and there is no account entry to
-/// look up.
+/// look up. The one group with a mapping and a name is the primary group of
+/// the app's user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlatpakEndpoint {
     /// `None` when the kernel's value could not be read; nothing is accepted
     /// then.
     pub overflow_uid: Option<u32>,
+    pub overflow_gid: Option<u32>,
+    /// The group [`AGENT_SERVICE_ACCOUNT`]. Known only when it is the primary
+    /// group of the app's user, as after `sg` or `newgrp`.
+    pub agent_gid: Option<u32>,
     /// `None` when there is no such folder.
     pub folder: Option<RunFolder>,
 }
@@ -175,6 +183,10 @@ pub struct FlatpakEndpoint {
 impl FlatpakEndpoint {
     /// The one endpoint the Flatpak rule covers.
     pub const PATH: &str = BuildIdentity::INSTALLED.socket_path;
+
+    /// Folder access the agent's unit never gives: group write, and anything
+    /// for others.
+    const FOREIGN_ACCESS: u32 = 0o027;
 
     /// Calls `observe` only for a client that is `in_flatpak` and connects to
     /// exactly [`Self::PATH`]. `None` for everyone else, who keep the rule of
@@ -192,6 +204,18 @@ impl FlatpakEndpoint {
         self.folder.is_none_or(|folder| folder.links == 0)
     }
 
+    /// Every account of the host shows the same uid, so only its access and
+    /// group tell the agent's folder from one of another account. With no
+    /// access for others, reaching the socket also proves that the app's user
+    /// is in the folder's group.
+    fn set_up_for_agent(&self, server_gid: u32) -> bool {
+        let can_be_agents = |gid| self.overflow_gid == Some(gid) || self.agent_gid == Some(gid);
+        can_be_agents(server_gid)
+            && self.folder.is_some_and(|folder| {
+                folder.mode & Self::FOREIGN_ACCESS == 0 && can_be_agents(folder.gid)
+            })
+    }
+
     /// `/run` belongs to the app inside the sandbox, so a socket there can be
     /// the app user's own. That user is mapped and shows its own uid, on the
     /// socket's server as on the folder. A client whose own uid is the
@@ -199,13 +223,17 @@ impl FlatpakEndpoint {
     fn judge(
         &self,
         server_uid: u32,
+        server_gid: u32,
         service_account_uid: Option<u32>,
         current_uid: u32,
     ) -> Result<(), EndpointProblem> {
         let from_host =
             server_uid != current_uid && self.folder.is_some_and(|folder| folder.uid == server_uid);
         match self.overflow_uid {
-            Some(overflow) if from_host && server_uid == overflow => Ok(()),
+            Some(overflow) if from_host && server_uid == overflow => self
+                .set_up_for_agent(server_gid)
+                .then_some(())
+                .ok_or(EndpointProblem::Untrusted),
             Some(_) if from_host && service_account_uid.is_none() => {
                 Err(EndpointProblem::UnsupportedFlatpak)
             }
@@ -218,6 +246,7 @@ impl FlatpakEndpoint {
 /// client in a Flatpak the rule of [`FlatpakEndpoint`] after it.
 pub fn check_unix_server(
     server_uid: u32,
+    server_gid: u32,
     service_account_uid: Option<u32>,
     current_uid: u32,
     trust: ServerTrust,
@@ -227,13 +256,13 @@ pub fn check_unix_server(
         return Ok(());
     }
     flatpak.map_or(Err(EndpointProblem::Untrusted), |endpoint| {
-        endpoint.judge(server_uid, service_account_uid, current_uid)
+        endpoint.judge(server_uid, server_gid, service_account_uid, current_uid)
     })
 }
 
-/// The uid the kernel shows for users without a mapping, from the text of
-/// `/proc/sys/kernel/overflowuid`.
-pub fn parse_overflow_uid(text: &str) -> Option<u32> {
+/// The id the kernel shows for users or groups without a mapping, from the
+/// text of `/proc/sys/kernel/overflowuid` or `overflowgid`.
+pub fn parse_overflow_id(text: &str) -> Option<u32> {
     text.trim().parse().ok()
 }
 
@@ -349,12 +378,20 @@ mod tests {
     const APP_UID: u32 = 1000;
     const AGENT_UID: u32 = 995;
     const OVERFLOW_UID: u32 = 65534;
+    const APP_GID: u32 = 100;
+    const AGENT_GID: u32 = 994;
+    const OVERFLOW_GID: u32 = 65533;
 
+    /// The agent's folder in every respect but the given ones.
     fn endpoint(overflow_uid: Option<u32>, folder_uid: u32) -> Option<FlatpakEndpoint> {
         Some(FlatpakEndpoint {
             overflow_uid,
+            overflow_gid: Some(OVERFLOW_GID),
+            agent_gid: None,
             folder: Some(RunFolder {
                 uid: folder_uid,
+                gid: OVERFLOW_GID,
+                mode: 0o750,
                 links: 2,
             }),
         })
@@ -362,7 +399,122 @@ mod tests {
 
     /// The check of a shipped app, which has no account entry for the agent.
     fn check(server_uid: u32, flatpak: Option<FlatpakEndpoint>) -> Result<(), EndpointProblem> {
-        check_unix_server(server_uid, None, APP_UID, ServerTrust::Privileged, flatpak)
+        check_unix_server(
+            server_uid,
+            OVERFLOW_GID,
+            None,
+            APP_UID,
+            ServerTrust::Privileged,
+            flatpak,
+        )
+    }
+
+    /// The check of a server that shows the overflow uid, as does the folder.
+    fn check_unmapped(
+        server_gid: u32,
+        agent_gid: Option<u32>,
+        folder_gid: u32,
+        folder_mode: u32,
+    ) -> Result<(), EndpointProblem> {
+        let flatpak = FlatpakEndpoint {
+            overflow_uid: Some(OVERFLOW_UID),
+            overflow_gid: Some(OVERFLOW_GID),
+            agent_gid,
+            folder: Some(RunFolder {
+                uid: OVERFLOW_UID,
+                gid: folder_gid,
+                mode: folder_mode,
+                links: 2,
+            }),
+        };
+        check_unix_server(
+            OVERFLOW_UID,
+            server_gid,
+            None,
+            APP_UID,
+            ServerTrust::Privileged,
+            Some(flatpak),
+        )
+    }
+
+    /// The modes the unit and its tmpfiles.d fallback give the folder.
+    fn shipped_folder_modes() -> [u32; 2] {
+        let unit = include_str!("../../../uplink-agent/dist/linux/arcane-uplink-agent.service");
+        let tmpfiles =
+            include_str!("../../../../packaging/linux/agent/tmpfiles.d/arcane-uplink.conf");
+        let unit = unit
+            .lines()
+            .find_map(|line| line.strip_prefix("RuntimeDirectoryMode="));
+        let tmpfiles = tmpfiles
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .find(|fields| fields.get(1) == Some(&"/run/arcane-uplink"))
+            .map(|fields| fields[2]);
+        [unit, tmpfiles].map(|mode| u32::from_str_radix(mode.unwrap(), 8).unwrap())
+    }
+
+    #[test]
+    fn a_flatpak_accepts_the_folder_as_the_packages_make_it() {
+        for mode in shipped_folder_modes() {
+            // `st_mode` also holds the file type.
+            let mode = 0o040_000 | mode;
+            assert_eq!(
+                check_unmapped(OVERFLOW_GID, None, OVERFLOW_GID, mode),
+                Ok(())
+            );
+            // `arcane-uplink` is the primary group of the app's user.
+            assert_eq!(
+                check_unmapped(AGENT_GID, Some(AGENT_GID), AGENT_GID, mode),
+                Ok(())
+            );
+            // The same, for an agent that root started by hand.
+            assert_eq!(
+                check_unmapped(OVERFLOW_GID, Some(AGENT_GID), AGENT_GID, mode),
+                Ok(())
+            );
+        }
+    }
+
+    /// Another user's server in a 0755 folder. Whether that user or root owns
+    /// the folder makes no difference in the sandbox: both show the overflow
+    /// uid.
+    #[test]
+    fn another_users_server_in_a_folder_open_to_others_is_refused() {
+        assert_eq!(
+            check_unmapped(OVERFLOW_GID, None, OVERFLOW_GID, 0o755),
+            Err(EndpointProblem::Untrusted)
+        );
+    }
+
+    #[test]
+    fn a_folder_with_access_the_agent_never_gives_is_refused() {
+        for mode in [0o770, 0o720, 0o754, 0o752, 0o751, 0o777, 0o1777] {
+            assert_eq!(
+                check_unmapped(OVERFLOW_GID, None, OVERFLOW_GID, mode),
+                Err(EndpointProblem::Untrusted),
+                "{mode:o}"
+            );
+        }
+        // An administrator may take access away.
+        assert_eq!(
+            check_unmapped(OVERFLOW_GID, None, OVERFLOW_GID, 0o710),
+            Ok(())
+        );
+    }
+
+    /// Accounts often share one primary group, such as `users`.
+    #[test]
+    fn the_primary_group_of_the_apps_user_is_not_the_agents() {
+        for (server_gid, folder_gid) in [
+            (APP_GID, OVERFLOW_GID),
+            (OVERFLOW_GID, APP_GID),
+            (APP_GID, APP_GID),
+        ] {
+            assert_eq!(
+                check_unmapped(server_gid, None, folder_gid, 0o750),
+                Err(EndpointProblem::Untrusted)
+            );
+        }
     }
 
     #[test]
@@ -385,7 +537,7 @@ mod tests {
         ] {
             for account in [None, Some(AGENT_UID)] {
                 assert_eq!(
-                    check_unix_server(OVERFLOW_UID, account, APP_UID, trust, None),
+                    check_unix_server(OVERFLOW_UID, OVERFLOW_GID, account, APP_UID, trust, None),
                     Err(EndpointProblem::Untrusted)
                 );
             }
@@ -394,10 +546,7 @@ mod tests {
 
     #[test]
     fn the_flatpak_rule_covers_only_the_fixed_endpoint_in_a_flatpak() {
-        let seen = FlatpakEndpoint {
-            overflow_uid: Some(OVERFLOW_UID),
-            folder: None,
-        };
+        let seen = endpoint(Some(OVERFLOW_UID), OVERFLOW_UID).unwrap();
         let covered = |in_flatpak, path: &str| {
             FlatpakEndpoint::for_client(in_flatpak, OsStr::new(path), || seen).is_some()
         };
@@ -438,9 +587,9 @@ mod tests {
                 Err(EndpointProblem::Untrusted)
             );
         }
-        let no_folder = Some(FlatpakEndpoint {
-            overflow_uid: Some(OVERFLOW_UID),
+        let no_folder = endpoint(Some(OVERFLOW_UID), OVERFLOW_UID).map(|seen| FlatpakEndpoint {
             folder: None,
+            ..seen
         });
         assert_eq!(
             check(OVERFLOW_UID, no_folder),
@@ -453,6 +602,7 @@ mod tests {
         assert_eq!(
             check_unix_server(
                 OVERFLOW_UID,
+                OVERFLOW_GID,
                 None,
                 OVERFLOW_UID,
                 ServerTrust::Privileged,
@@ -483,6 +633,7 @@ mod tests {
         assert_eq!(
             check_unix_server(
                 AGENT_UID,
+                AGENT_GID,
                 Some(990),
                 APP_UID,
                 ServerTrust::Privileged,
@@ -504,6 +655,7 @@ mod tests {
         assert_eq!(
             check_unix_server(
                 AGENT_UID,
+                AGENT_GID,
                 Some(AGENT_UID),
                 APP_UID,
                 ServerTrust::Privileged,
@@ -527,7 +679,7 @@ mod tests {
                     ] {
                         let plain = unix_server_trusted(server, account, client, trust);
                         assert_eq!(
-                            check_unix_server(server, account, client, trust, None),
+                            check_unix_server(server, OVERFLOW_GID, account, client, trust, None),
                             plain.then_some(()).ok_or(EndpointProblem::Untrusted),
                             "{server} {client} {account:?} {trust:?}"
                         );
@@ -539,19 +691,12 @@ mod tests {
 
     #[test]
     fn a_missing_or_deleted_folder_is_recognised() {
-        let with = |folder| FlatpakEndpoint {
-            overflow_uid: Some(OVERFLOW_UID),
-            folder,
-        };
-        let folder = |links| {
-            Some(RunFolder {
-                uid: OVERFLOW_UID,
-                links,
-            })
-        };
-        assert!(with(None).folder_missing());
-        assert!(with(folder(0)).folder_missing());
-        assert!(!with(folder(2)).folder_missing());
+        let seen = endpoint(Some(OVERFLOW_UID), OVERFLOW_UID).unwrap();
+        let missing = |folder| FlatpakEndpoint { folder, ..seen }.folder_missing();
+        let folder = |links| seen.folder.map(|folder| RunFolder { links, ..folder });
+        assert!(missing(None));
+        assert!(missing(folder(0)));
+        assert!(!missing(folder(2)));
     }
 
     #[test]
@@ -573,11 +718,11 @@ mod tests {
     }
 
     #[test]
-    fn the_overflow_uid_is_parsed_from_the_kernels_text() {
-        assert_eq!(parse_overflow_uid("65534\n"), Some(65534));
-        assert_eq!(parse_overflow_uid("60000"), Some(60000));
+    fn an_overflow_id_is_parsed_from_the_kernels_text() {
+        assert_eq!(parse_overflow_id("65534\n"), Some(65534));
+        assert_eq!(parse_overflow_id("60000"), Some(60000));
         for bad in ["", "\n", "-1", "nobody", "65534 1"] {
-            assert_eq!(parse_overflow_uid(bad), None, "{bad:?}");
+            assert_eq!(parse_overflow_id(bad), None, "{bad:?}");
         }
     }
 
