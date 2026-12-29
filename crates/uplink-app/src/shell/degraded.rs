@@ -129,7 +129,7 @@ fn problem_guidance(problem: EndpointProblem, start: &'static [&'static str]) ->
 }
 
 /// Steps when the app and the service have no protocol version in common.
-/// The installer or package updates both halves, except that a Flatpak updates only the app.
+/// The installer or package updates both halves; a Flatpak and its service update separately.
 fn outdated_guidance(side: OutdatedSide, platform: Platform) -> Guidance {
     match side {
         OutdatedSide::Service if platform == Platform::Flatpak => Guidance {
@@ -141,6 +141,12 @@ fn outdated_guidance(side: OutdatedSide, platform: Platform) -> Guidance {
         OutdatedSide::Service => Guidance {
             prose: "The Arcane Uplink service is older than this app. Install the latest \
                     Arcane Uplink, which updates the service too, then reopen the app.",
+            commands: &[],
+        },
+        OutdatedSide::App if platform == Platform::Flatpak => Guidance {
+            prose: "This app is older than the Arcane Uplink service. Updating the service does \
+                    not update the Flatpak app. Install the latest Arcane Uplink Flatpak from \
+                    the release page, then reopen the app.",
             commands: &[],
         },
         OutdatedSide::App => Guidance {
@@ -340,17 +346,25 @@ impl GuidanceBlocks {
 /// Title of the dialog that explains how to start the service.
 pub const GUIDANCE_TITLE: &str = "How to fix this";
 
-/// Dialog over `base` with the steps in `blocks` for `kind`; `close` is sent when it is dismissed and
-/// `on_block` wraps the command block messages.
-pub fn guidance_modal<'a>(
-    base: Element<'a, Message>,
-    blocks: &'a GuidanceBlocks,
-    kind: GuidanceKind,
-    on_block: fn(GuidanceMessage) -> Message,
-    close: Message,
-    p: Palette,
-) -> Element<'a, Message> {
-    let summary = match kind {
+/// The dialog's first line: what the missing service means for what the app shows.
+fn guidance_summary(kind: GuidanceKind, platform: Platform) -> &'static str {
+    if platform == Platform::Flatpak {
+        return match kind {
+            GuidanceKind::NotRunning => {
+                "The Arcane Uplink service is not running. The Flatpak app needs it to show this \
+                 computer's data."
+            }
+            GuidanceKind::NoAccess | GuidanceKind::Problem(_) => {
+                "The app cannot use the Arcane Uplink service. The Flatpak app needs it to show \
+                 this computer's data."
+            }
+            GuidanceKind::Outdated(_) => {
+                "The app and the Arcane Uplink service are different versions, so the app cannot \
+                 show this computer's data."
+            }
+        };
+    }
+    match kind {
         GuidanceKind::NotRunning => {
             "The Arcane Uplink service is not running, so the app shows limited data."
         }
@@ -361,7 +375,20 @@ pub fn guidance_modal<'a>(
             "The app and the Arcane Uplink service are different versions, so the app shows \
              limited data."
         }
-    };
+    }
+}
+
+/// Dialog over `base` with the steps in `blocks` for `kind`; `close` is sent when it is dismissed and
+/// `on_block` wraps the command block messages.
+pub fn guidance_modal<'a>(
+    base: Element<'a, Message>,
+    blocks: &'a GuidanceBlocks,
+    kind: GuidanceKind,
+    on_block: fn(GuidanceMessage) -> Message,
+    close: Message,
+    p: Palette,
+) -> Element<'a, Message> {
+    let summary = guidance_summary(kind, blocks.platform);
     let body = column![
         text(summary).size(13).color(p.text),
         blocks.view(kind, p.text_secondary, p).map(on_block),
@@ -403,6 +430,38 @@ struct BannerText {
     fixable: bool,
 }
 
+/// The banner's detail in a Flatpak, which shows nothing of the computer without the service and
+/// so must not promise limited data. `None` keeps the usual detail.
+fn flatpak_detail(info: &DegradedMode) -> Option<&'static str> {
+    const NEEDS_SERVICE: &str =
+        "The Flatpak app needs the Arcane Uplink service to show this computer's data.";
+    if info.reason == Some(DegradedReason::Connecting) {
+        return Some("This computer's data appears once the connection is established.");
+    }
+    if info.access_denied {
+        return Some(NEEDS_SERVICE);
+    }
+    match (info.problem(), info.outdated()) {
+        (Some(EndpointProblem::Untrusted), _) => Some(
+            "Another program answered in place of the service, so the app did not connect to it.",
+        ),
+        (Some(EndpointProblem::UnsupportedFlatpak), _) => Some(
+            "The app cannot verify the service here. Use the deb, rpm or AppImage version of \
+             Arcane Uplink instead.",
+        ),
+        (Some(EndpointProblem::FlatpakFolderMissing), _) => None,
+        (None, Some(OutdatedSide::Service)) => Some(
+            "The service is older than this app. Install the latest Arcane Uplink deb or rpm \
+             package to update it.",
+        ),
+        (None, Some(OutdatedSide::App)) => Some(
+            "The service is newer than this app. Install the latest Arcane Uplink Flatpak from the \
+             release page.",
+        ),
+        (None, None) => Some(NEEDS_SERVICE),
+    }
+}
+
 fn banner_text(info: &DegradedMode, restarting: bool, platform: Platform) -> Option<BannerText> {
     let reason = info.reason?;
     if restarting {
@@ -414,7 +473,7 @@ fn banner_text(info: &DegradedMode, restarting: bool, platform: Platform) -> Opt
             fixable: false,
         });
     }
-    Some(if reason == DegradedReason::Connecting {
+    let mut shown = if reason == DegradedReason::Connecting {
         BannerText {
             headline: "Connecting to the Arcane Uplink service...",
             detail: "Showing limited data until the connection is established.",
@@ -463,10 +522,6 @@ fn banner_text(info: &DegradedMode, restarting: bool, platform: Platform) -> Opt
                 OutdatedSide::App => "This app needs an update",
             },
             detail: match side {
-                OutdatedSide::Service if platform == Platform::Flatpak => {
-                    "Limited mode: the service is older than this app. Install the latest \
-                     Arcane Uplink deb or rpm package to update it."
-                }
                 OutdatedSide::Service => {
                     "Limited mode: the service is older than this app. Install the latest \
                      Arcane Uplink to update it."
@@ -488,7 +543,14 @@ fn banner_text(info: &DegradedMode, restarting: bool, platform: Platform) -> Opt
             tone: Tone::Warning,
             fixable: true,
         }
-    })
+    };
+    if platform == Platform::Flatpak {
+        if shown.badge == "Limited mode" {
+            shown.badge = "Not connected";
+        }
+        shown.detail = flatpak_detail(info).unwrap_or(shown.detail);
+    }
+    Some(shown)
 }
 
 /// `None` while connected.
@@ -878,5 +940,56 @@ mod tests {
             assert!(shown.contains("deb or rpm"), "{shown}");
             assert!(!shown.contains("updates the service too"), "{shown}");
         }
+    }
+
+    #[test]
+    fn a_flatpak_older_than_the_service_is_told_to_install_the_new_flatpak() {
+        let info = version_mismatch(vec![uplink_proto::handshake::PROTOCOL_VERSION + 1]);
+        let detail = banner_text(&info, false, Platform::Flatpak).unwrap().detail;
+        let steps = Platform::Flatpak.guidance(info.guidance_kind()).prose;
+        for text in [detail, steps] {
+            assert!(text.contains("latest Arcane Uplink Flatpak"), "{text}");
+            assert!(!text.contains("Restart the app"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_flatpak_never_promises_limited_data() {
+        let disconnected = |error: &str, access_denied| {
+            DegradedMode::derive(&ConnectionStatus::Disconnected {
+                last_error: Some(error.into()),
+                access_denied,
+                retry_in_ms: 500,
+            })
+        };
+        let states = [
+            DegradedMode::derive(&ConnectionStatus::Connecting { attempt: 1 }),
+            disconnected("transport error", false),
+            disconnected("transport error", true),
+            version_mismatch(vec![0]),
+            version_mismatch(vec![u16::MAX]),
+            refused(EndpointProblem::Untrusted),
+            refused(EndpointProblem::UnsupportedFlatpak),
+            refused(EndpointProblem::FlatpakFolderMissing),
+        ];
+        let limited = |text: &str| text.contains("imited") || text.contains("basic data");
+        for info in states {
+            let banner = banner_text(&info, false, Platform::Flatpak).expect("banner");
+            assert!(!limited(banner.detail), "{}", banner.detail);
+            assert!(!limited(banner.badge), "{}", banner.badge);
+        }
+        for kind in [
+            GuidanceKind::NotRunning,
+            GuidanceKind::NoAccess,
+            GuidanceKind::Outdated(OutdatedSide::App),
+        ] {
+            assert!(!limited(guidance_summary(kind, Platform::Flatpak)));
+            assert!(limited(guidance_summary(kind, Platform::Linux)));
+        }
+        let stopped = disconnected("transport error", false);
+        assert!(banner_text(&stopped, false, Platform::Flatpak)
+            .is_some_and(|b| b.detail.contains("needs the Arcane Uplink service")));
+        assert!(banner_text(&stopped, false, Platform::Linux)
+            .is_some_and(|b| b.badge == "Limited mode"));
     }
 }

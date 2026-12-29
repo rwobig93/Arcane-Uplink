@@ -7,6 +7,9 @@
 //! (live, capabilities, settings, live topic), reachability (capabilities).
 //! Everything else answers `Degraded { reason }` - for `updates` that means
 //! "unknown while the agent is unreachable", never "up to date".
+//!
+//! Inside a Flatpak nothing is served: the collectors would read the sandbox's
+//! processes and its missing network, not the computer's.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -36,6 +39,7 @@ const NO_HISTORY: &str = "history is recorded by the agent";
 const NO_ACTIVITY: &str = "activity detection needs the agent's first-seen history";
 const NO_TARGETS: &str = "reachability targets are managed by the agent";
 const NO_UPDATES: &str = "update status is unknown while the agent is unreachable";
+const SANDBOXED: &str = "The Flatpak app needs the Arcane Uplink service to show this";
 
 /// Fallback persistence: writes are dropped, history reads are unavailable.
 struct NoPersistence;
@@ -307,11 +311,23 @@ async fn build_pillar(pillar: &str) -> Result<Arc<dyn FallbackPillar>, String> {
 /// [`PillarRoute`] over the in-process collectors.
 #[derive(Default)]
 pub struct FallbackRoute {
+    /// Inside a Flatpak.
+    sandboxed: bool,
     pillars: Mutex<HashMap<String, Arc<dyn FallbackPillar>>>,
 }
 
 impl FallbackRoute {
+    pub fn new(sandboxed: bool) -> Self {
+        Self {
+            sandboxed,
+            ..Self::default()
+        }
+    }
+
     async fn pillar(&self, name: &str) -> Result<Arc<dyn FallbackPillar>, String> {
+        if self.sandboxed {
+            return Err(SANDBOXED.into());
+        }
         let mut pillars = self.pillars.lock().await;
         if let Some(pillar) = pillars.get(name) {
             return Ok(Arc::clone(pillar));
@@ -394,6 +410,37 @@ mod tests {
                 _ => panic!("entity actions must be degraded in the fallback"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_flatpak_collects_nothing_itself() {
+        let route = FallbackRoute::new(true);
+        for (pillar, command) in [
+            (resources::PILLAR, json!({ "Read": "Snapshot" })),
+            (network::PILLAR, json!({ "Read": "Live" })),
+            (reachability::PILLAR, json!({ "Read": "Capabilities" })),
+        ] {
+            match route.request(pillar, command).await {
+                Ok(RouteOutcome::Degraded { reason }) => assert_eq!(reason, SANDBOXED),
+                _ => panic!("{pillar} must not be collected in a Flatpak"),
+            }
+        }
+        for (pillar, topic) in [
+            (
+                resources::PILLAR,
+                json!({ "Snapshot": { "interval_ms": 1000 } }),
+            ),
+            (network::PILLAR, json!({ "Live": { "interval_ms": 1000 } })),
+        ] {
+            match route.subscribe(pillar, topic).await {
+                Ok(RouteSubscription::Degraded { reason }) => assert_eq!(reason, SANDBOXED),
+                _ => panic!("{pillar} must not be streamed in a Flatpak"),
+            }
+        }
+        assert!(
+            route.pillars.lock().await.is_empty(),
+            "no collector started"
+        );
     }
 
     /// Without the agent nothing checked for releases, so the fallback must

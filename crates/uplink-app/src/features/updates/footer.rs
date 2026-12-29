@@ -130,6 +130,24 @@ fn app_page(status: Option<&UpdateStatus>, service_only: bool) -> Option<String>
     (!page.is_empty()).then(|| page.clone())
 }
 
+/// What the footer says about a Flatpak's own app, and the page it links: the app is behind the
+/// service, or the update offered here leaves it as it is. No link while the retry button
+/// already opens the release page.
+fn app_footer(state: &State) -> (Option<String>, Option<String>) {
+    let status = state.status.as_ref();
+    let notice = state.app_notice();
+    let page = if notice.is_some() && manual_install_page(status).is_none() {
+        Some(state.release_page())
+    } else {
+        app_page(status, state.sandboxed)
+    };
+    let line = notice.or_else(|| {
+        page.is_some()
+            .then(|| "The Flatpak app updates separately.".to_owned())
+    });
+    (line, page)
+}
+
 /// Wording for a failure whose kind the agent did not report (1.4.0 and older).
 fn plain_failure(reason: &str) -> &'static str {
     let reason = reason.to_ascii_lowercase();
@@ -177,10 +195,11 @@ pub fn plain_check_error(reason: &str) -> &'static str {
 pub fn view<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let p = ctx.palette;
     let footer = state.footer_state();
-    if footer == FooterState::Hidden {
+    let collapsed = ctx.config.sidebar_collapsed;
+    let (app_line, page) = app_footer(state);
+    if footer == FooterState::Hidden && (collapsed || app_line.is_none()) {
         return space().into();
     }
-    let collapsed = ctx.config.sidebar_collapsed;
     let label = footer.label(state.sandboxed).unwrap_or_default();
 
     let mut body = column![].spacing(6).width(Length::Fill);
@@ -257,20 +276,17 @@ pub fn view<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
             }
         }
     }
-    if let Some(page) = app_page(state.status.as_ref(), state.sandboxed).filter(|_| !collapsed) {
-        body = body
-            .push(
-                text("The Flatpak app updates separately.")
-                    .size(11)
-                    .color(p.text_secondary),
-            )
-            .push(
-                focus_button(p, text("Get the app").size(13).center())
-                    .width(Length::Fill)
-                    .padding([6, 10])
-                    .style(p.button(ButtonKind::Ghost))
-                    .on_press(Message::OpenReleasePage(page)),
-            );
+    if let Some(line) = app_line.filter(|_| !collapsed) {
+        body = body.push(text(line).size(11).color(p.text_secondary));
+    }
+    if let Some(page) = page.filter(|_| !collapsed) {
+        body = body.push(
+            focus_button(p, text("Get the app").size(13).center())
+                .width(Length::Fill)
+                .padding([6, 10])
+                .style(p.button(ButtonKind::Ghost))
+                .on_press(Message::OpenReleasePage(page)),
+        );
     }
     body.into()
 }
@@ -465,6 +481,20 @@ mod tests {
         );
         status.install_failure = InstallFailure::NotAllowed;
         assert_eq!(app_page(Some(&status), true), None, "one button is enough");
+    }
+
+    #[test]
+    fn a_current_service_still_tells_a_flatpak_that_its_app_is_old() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let ctx = crate::shell::ctx::AppCtx::detached(runtime.handle().clone());
+        let mut state = State::new(&ctx);
+        state.sandboxed = true;
+        assert_eq!(app_footer(&state), (None, None));
+        state.newer_service = Some("999.0.0".into());
+        state.status = Some(status(false, InstallState::Idle));
+        let (line, page) = app_footer(&state);
+        assert!(line.is_some_and(|line| line.contains("v999.0.0")));
+        assert!(page.is_some_and(|page| page.ends_with("/releases")));
     }
 
     #[test]

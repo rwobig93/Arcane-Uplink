@@ -15,6 +15,7 @@ mod stats;
 use std::time::Duration;
 
 use iced::{window, Subscription, Task};
+use uplink_core::flatpak::Flatpak;
 use uplink_host::hostlog::HostLog;
 use uplink_host::startup::{dispatch_tray_click, effective_close_to_tray, TrayClickAction};
 
@@ -235,6 +236,7 @@ fn menu_inputs(ctx: &AppCtx) -> MenuInputs {
     };
     MenuInputs {
         conn: ConnState::of(&ctx.connection),
+        sandboxed: Flatpak::is_active(),
         collectors_total: total,
         collectors_degraded: degraded,
         unread: unread(ctx),
@@ -327,6 +329,7 @@ mod tests {
 
         let inputs = MenuInputs {
             conn: ConnState::Connected,
+            sandboxed: false,
             collectors_total: 0,
             collectors_degraded: 0,
             unread: 0,

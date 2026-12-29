@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::watch;
+use uplink_core::flatpak::Flatpak;
 use uplink_core::tier::PermissionTier;
 use uplink_proto::client::{ClientError, Connection};
 use uplink_proto::error::RemoteError;
@@ -157,7 +158,7 @@ pub fn start(ipc: &Arc<IpcClient>, events: Arc<dyn HostEvents>) -> Arc<PillarRou
     let router = Arc::new(PillarRouter::new(
         catalog,
         agent,
-        Arc::new(FallbackRoute::default()),
+        Arc::new(FallbackRoute::new(Flatpak::is_active())),
         connected,
     ));
     tokio::spawn(Arc::clone(&router).watch_mode(move |mode| {

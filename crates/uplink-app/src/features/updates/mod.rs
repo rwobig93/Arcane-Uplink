@@ -22,9 +22,11 @@ use uplink_proto::updates::{Event, UpdateSettings, UpdateStatus};
 
 use self::client::{Failure, StreamMessage, UpdatesClient};
 pub use self::footer::FooterState;
+use crate::features::about::links::REPOSITORY_URL;
 use crate::format::quiet_hours::{minutes_to_time_input, time_input_to_minutes};
 use crate::kit::command_block::{self, CommandBlock};
 use crate::kit::toast::ToastOptions;
+use crate::shell::app::update_restart::UpdateRestart;
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::pillar::PillarEvent;
 
@@ -37,6 +39,8 @@ pub struct State {
     client: UpdatesClient,
     /// Inside a Flatpak, where an install updates the service and not this app.
     sandboxed: bool,
+    /// Inside a Flatpak: the version of the connected service when it is newer than this app.
+    newer_service: Option<String>,
     status: Option<UpdateStatus>,
     settings: Option<UpdateSettings>,
     /// Why the agent cannot serve updates right now; `None` while it can.
@@ -84,6 +88,7 @@ impl State {
         Self {
             client: UpdatesClient::new(ctx.host.clone()),
             sandboxed: Flatpak::is_active(),
+            newer_service: None,
             status: None,
             settings: None,
             unavailable: None,
@@ -103,8 +108,12 @@ impl State {
 
     pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
         let task = match message {
-            Message::Connection(true) => self.on_connected(ctx),
+            Message::Connection(true) => {
+                self.observe_service(&ctx.connection);
+                self.on_connected(ctx)
+            }
             Message::Connection(false) => {
+                self.newer_service = None;
                 self.subscription = None;
                 self.unavailable = Some(Failure::NotConnected.message());
                 Task::none()
@@ -249,6 +258,39 @@ impl State {
         FooterState::from_status(self.status.as_ref())
     }
 
+    /// Notes a service that has moved past a Flatpak's app, which no service update changes.
+    fn observe_service(&mut self, status: &ConnectionStatus) {
+        let newer = self.sandboxed
+            && UpdateRestart::service_is_newer(env!("CARGO_PKG_VERSION"), status) == Some(true);
+        self.newer_service = match status {
+            ConnectionStatus::Connected { agent_version, .. } if newer => {
+                Some(agent_version.clone())
+            }
+            _ => None,
+        };
+    }
+
+    /// Says that the app is behind the service, naming both versions.
+    fn app_notice(&self) -> Option<String> {
+        self.newer_service.as_ref().map(|service| {
+            format!(
+                "This app (v{}) is older than the service (v{service}). The Flatpak app updates \
+                 separately.",
+                env!("CARGO_PKG_VERSION")
+            )
+        })
+    }
+
+    /// The release page of the latest known release, else the list of releases.
+    fn release_page(&self) -> String {
+        self.status
+            .as_ref()
+            .and_then(|status| status.latest.as_ref())
+            .map(|latest| latest.release_page_url.clone())
+            .filter(|page| !page.is_empty())
+            .unwrap_or_else(|| format!("{REPOSITORY_URL}/-/releases"))
+    }
+
     fn on_connected(&mut self, ctx: &AppCtx) -> Task<Message> {
         let _guard = ctx.runtime.enter();
         if let Some(id) = self.subscription.take() {
@@ -372,4 +414,46 @@ impl State {
 /// change that was not confirmed.
 fn connection_changes(key: &(bool, u64)) -> impl Stream<Item = Message> + use<> {
     stream::once(std::future::ready(Message::Connection(key.0))).chain(stream::pending())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connected(version: &str) -> ConnectionStatus {
+        ConnectionStatus::Connected {
+            protocol_version: 2,
+            agent_version: version.into(),
+        }
+    }
+
+    #[test]
+    fn a_flatpak_behind_its_service_names_both_versions_and_links_the_release() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        let mut state = State::new(&ctx);
+        state.sandboxed = true;
+        ctx.connection = connected("999.0.0");
+        let _ = state.update(Message::Connection(true), &mut ctx);
+        let notice = state.app_notice().expect("notice");
+        assert!(notice.contains("v999.0.0"), "{notice}");
+        assert!(notice.contains(env!("CARGO_PKG_VERSION")), "{notice}");
+        assert_eq!(state.release_page(), format!("{REPOSITORY_URL}/-/releases"));
+        state.status = Some(UpdateStatus {
+            latest: Some(uplink_proto::updates::ReleaseInfo {
+                release_page_url: "https://example.test/999.0.0".into(),
+                ..Default::default()
+            }),
+            ..UpdateStatus::default()
+        });
+        assert_eq!(state.release_page(), "https://example.test/999.0.0");
+
+        let _ = state.update(Message::Connection(false), &mut ctx);
+        assert_eq!(state.app_notice(), None, "not connected");
+        state.observe_service(&connected(env!("CARGO_PKG_VERSION")));
+        assert_eq!(state.app_notice(), None, "current");
+        state.sandboxed = false;
+        state.observe_service(&connected("999.0.0"));
+        assert_eq!(state.app_notice(), None, "outside a Flatpak");
+    }
 }

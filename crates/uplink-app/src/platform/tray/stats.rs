@@ -45,14 +45,19 @@ pub fn widgets_toggle_text(hidden: bool) -> &'static str {
     }
 }
 
-/// Two-line quick stats: the service connection, then how many monitors run.
+/// Two-line quick stats: the service connection, then how many monitors run. `sandboxed`: a
+/// Flatpak, which shows nothing without the service and so has no limited mode.
 pub fn format_quick_stats(
     conn: ConnState,
+    sandboxed: bool,
     collectors_total: usize,
     collectors_degraded: usize,
 ) -> String {
     match conn {
         ConnState::Connecting => "Service: connecting...\nChecking monitors".to_string(),
+        ConnState::Disconnected if sandboxed => {
+            "Service: not connected\nNo data without it".to_string()
+        }
         ConnState::Disconnected => "Service: not connected\nLimited mode".to_string(),
         ConnState::Connected if collectors_total == 0 => {
             "Service: connected\nNo monitors running".to_string()
@@ -86,15 +91,19 @@ mod tests {
     #[test]
     fn quick_stats_text_reflects_connection_state() {
         assert_eq!(
-            format_quick_stats(ConnState::Connecting, 0, 0),
+            format_quick_stats(ConnState::Connecting, false, 0, 0),
             "Service: connecting...\nChecking monitors"
         );
         assert_eq!(
-            format_quick_stats(ConnState::Disconnected, 0, 0),
+            format_quick_stats(ConnState::Disconnected, false, 0, 0),
             "Service: not connected\nLimited mode"
         );
         assert_eq!(
-            format_quick_stats(ConnState::Connected, 0, 0),
+            format_quick_stats(ConnState::Disconnected, true, 0, 0),
+            "Service: not connected\nNo data without it"
+        );
+        assert_eq!(
+            format_quick_stats(ConnState::Connected, false, 0, 0),
             "Service: connected\nNo monitors running"
         );
     }
@@ -102,19 +111,19 @@ mod tests {
     #[test]
     fn quick_stats_text_counts_monitors_with_problems() {
         assert_eq!(
-            format_quick_stats(ConnState::Connected, 1, 0),
+            format_quick_stats(ConnState::Connected, false, 1, 0),
             "Service: connected\n1 monitor running"
         );
         assert_eq!(
-            format_quick_stats(ConnState::Connected, 3, 0),
+            format_quick_stats(ConnState::Connected, false, 3, 0),
             "Service: connected\n3 monitors running"
         );
         assert_eq!(
-            format_quick_stats(ConnState::Connected, 3, 1),
+            format_quick_stats(ConnState::Connected, false, 3, 1),
             "Service: connected\n1 of 3 monitors has a problem"
         );
         assert_eq!(
-            format_quick_stats(ConnState::Connected, 3, 2),
+            format_quick_stats(ConnState::Connected, false, 3, 2),
             "Service: connected\n2 of 3 monitors have a problem"
         );
     }
