@@ -18,6 +18,14 @@ case "$1" in
             arcane_uplink_enable_service install
             arcane_uplink_add_invoking_user
         else
+            # dpkg allows the downgrade itself; this only says what it can
+            # mean for the database.
+            if dpkg --compare-versions "$2" gt "$(dpkg-query -W -f='${Version}' arcane-uplink)"; then
+                echo "Arcane Uplink: warning: this version is older than $2 and may not be able to read the database; the service then does not start." >&2
+                if [ -f /var/lib/arcane-uplink/store.db.pre-upgrade ]; then
+                    echo "Arcane Uplink: a copy of the database from before its last upgrade is at /var/lib/arcane-uplink/store.db.pre-upgrade" >&2
+                fi
+            fi
             arcane_uplink_enable_service upgrade
             # The old version's prerm deliberately did NOT stop the service on
             # `upgrade` (see debian/prerm), so the unit still holds the admin's

@@ -67,8 +67,9 @@ AllowSkipFiles off
 ;
 ; Exit codes besides NSIS's own (0 success, 1 cancelled, 2 stopped by an error):
 ; 3 installed but the service setup failed, 4 install folder refused, 5 agent
-; or files still in use, 6 new agent or data folder check failed. After 2, 4, 5
-; and 6 the previous version is still installed.
+; or files still in use, 6 new agent or data folder check failed, 7 a newer
+; version is installed. After 2, 4, 5, 6 and 7 the previous version is still
+; installed.
 ;
 ; Hook results are compared as strings: nsExec reports "error" when PowerShell
 ; cannot be started, and IntCmp would read that as 0.
@@ -634,6 +635,53 @@ FunctionEnd
 !macroend
 
 Var PassiveMode
+
+; Arcane Uplink: an older version may not be able to read a database that a
+; newer one upgraded, so installing it needs an explicit yes. Called from
+; .onInit: before any page and before anything is stopped or removed. Versions
+; compare by SemVer precedence (a pre-release is older than its release, build
+; metadata does not count). An installed version that cannot be read counts as
+; possibly newer. Passive installs ask nobody, so they refuse like silent ones.
+!define UPLINK_UPGRADE_COPY "$COMMONPROGRAMDATA\ArcaneUplink\store.db.pre-upgrade"
+Function UplinkCheckDowngrade
+  ReadRegStr $0 SHCTX "${UNINSTKEY}" "UninstallString"
+  ReadRegStr $1 SHCTX "${UNINSTKEY}" "DisplayVersion"
+  ${If} "$0$1" == ""
+    Return
+  ${EndIf}
+
+  ${WordFind} "$1" "+" "+1{" $2
+  ; The plugin sorts what it cannot parse below every version.
+  nsis_tauri_utils::SemverCompare "$2" "0.0.0"
+  Pop $3
+  ${If} $3 == -1
+    StrCpy $4 "The version of the installed ${PRODUCTNAME} cannot be read ('$1'), so it may be newer than ${VERSION}."
+  ${Else}
+    ${WordFind} "${VERSION}" "+" "+1{" $3
+    nsis_tauri_utils::SemverCompare "$3" "$2"
+    Pop $3
+    ${If} $3 != -1
+      Return
+    ${EndIf}
+    StrCpy $4 "${PRODUCTNAME} $1 is installed. This installer has the older version ${VERSION}."
+  ${EndIf}
+
+  ${If} ${Silent}
+  ${OrIf} $PassiveMode == 1
+    SetErrorLevel 7
+    Quit
+  ${EndIf}
+
+  StrCpy $5 ""
+  ${If} ${FileExists} "${UPLINK_UPGRADE_COPY}"
+    StrCpy $5 "$\n$\nA copy of the database from before its last upgrade is kept at ${UPLINK_UPGRADE_COPY}"
+  ${EndIf}
+  MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "$4$\n$\nVersion ${VERSION} may not be able to read the database, and its service then does not start.$5$\n$\nChoose OK to install ${VERSION} anyway." /SD IDCANCEL IDOK uplink_downgrade_confirmed
+  SetErrorLevel 1
+  Quit
+  uplink_downgrade_confirmed:
+FunctionEnd
+
 Function .onInit
   StrCpy $UplinkStage 0
 
@@ -682,6 +730,9 @@ Function .onInit
   !if "${INSTALLMODE}" == "both"
     !insertmacro MULTIUSER_INIT
   !endif
+
+  ; Arcane Uplink: see UplinkCheckDowngrade.
+  Call UplinkCheckDowngrade
 FunctionEnd
 
 

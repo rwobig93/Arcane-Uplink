@@ -94,6 +94,9 @@ name for a deb that is not installed yet.
   cannot ship the daemon and points users at the standalone tarball.
 - `tarball/` - `build-agent-tarball.sh` (assembles the release artifact from
   already-built binaries) and the `install.sh`/`uninstall.sh` it bundles.
+  Running `install.sh` over an install restarts a running agent and fails
+  unless the new version then runs; a stopped or disabled agent stays so
+  (`tarball-upgrade-test.sh`).
 
 ## Signing
 
@@ -183,6 +186,7 @@ One contract, implemented per format with that format's own idiom:
 | fresh install | enabled and started when systemd is running (`/run/systemd/system`); the installing account is added to the `arcane-uplink` group | `postinst configure` runs `systemctl enable` + `start`, then adds the user | `%post` (`$1 = 1`) runs `systemctl enable` + `start`, then adds the user |
 | upgrade, was running | running, on the new files | `prerm` does **not** stop on `upgrade`; `postinst configure` runs `systemctl try-restart` | old `%preun` does **not** stop when `$1 >= 1`; old `%postun` runs `daemon-reload` + `try-restart` when `$1 >= 1` |
 | upgrade, admin had stopped it | still stopped | `try-restart` is a no-op on an inactive unit | same |
+| older over newer | allowed by the package manager (rpm only when asked), with a warning that names `store.db.pre-upgrade` if it exists | `postinst configure`, `dpkg --compare-versions` | `%post` compares the two installed versions |
 | remove | stopped and disabled | `prerm remove` | `%preun` when `$1 = 0` |
 
 The root action helper's socket (`arcane-uplink-act.socket`, see "Root

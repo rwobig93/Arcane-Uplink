@@ -80,6 +80,17 @@ the install folder. Only the uninstall hook runs from
 `$INSTDIR\resources\scripts`. The installer is a 32-bit program, so the hooks run
 in 32-bit PowerShell; there `Get-Process` shows no path for the 64-bit agent.
 
+### Older over newer
+
+A newer version may have upgraded the database, which an older agent cannot
+open. `UplinkCheckDowngrade` runs from `.onInit`, before any page and before
+anything is stopped. An interactive install names both versions, mentions
+`store.db.pre-upgrade` when it exists and continues only on OK (default
+Cancel, exit code 1). A silent or passive install exits with 7. Versions
+compare by SemVer precedence, build metadata ignored; an installed version
+that cannot be read counts as possibly newer. The same version installs as
+before.
+
 ### Failed installs and exit codes
 
 An install either finishes or goes back to the version that was there:
@@ -102,6 +113,7 @@ An install either finishes or goes back to the version that was there:
 | 4 | The install folder was refused (see "Install folder"); nothing was stopped or changed | Previous version |
 | 5 | The agent did not stop or a file is in use; nothing was replaced | Previous version |
 | 6 | The new agent does not run or has the wrong version, or the data folder could not be secured | Previous version |
+| 7 | A newer version is installed and this is a silent or passive install; nothing was stopped or changed | Previous version |
 
 The in-app updater only sees the exit code while the old agent is still
 running, which is the case for 4 and mostly for 5. It then reports "the

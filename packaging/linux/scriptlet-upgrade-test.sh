@@ -6,6 +6,7 @@
 #   upgrade while the unit is running  -> unit is running afterwards,
 #                                         on the NEW files (MainPID changes)
 #   upgrade while the unit is stopped  -> unit is still stopped afterwards
+#   downgrade                          -> allowed, with a warning
 #   remove                             -> unit stopped
 #
 # and, for the root action helper's socket (arcane-uplink-act.socket):
@@ -24,9 +25,8 @@
 # attempt got wrong:
 #   * deb: old prerm(upgrade) -> unpack -> new postinst(configure <oldver>)
 #   * rpm: new %pre -> unpack -> new %post -> old %preun -> old %postun
-# Versions only ever go up (1.0.0 -> 2.0.0 -> 3.0.0) so every transition is
-# a real upgrade; rpm refuses downgrades without --oldpackage and a
-# downgrade would not exercise the same code path anyway.
+# The upgrades only go up (1.0.0 -> 2.0.0 -> 3.0.0); one downgrade after
+# them (rpm needs --oldpackage) checks that it warns and still succeeds.
 #
 # WHAT THIS DOES NOT COVER (use test-matrix.sh with real bundles for these):
 #   * the real agent binary. The unit shipped here is the real one with
@@ -226,9 +226,11 @@ build_rpm() {
 
 # ------------------------------------------------------- the contract ----
 # run_upgrade_contract <container> <install-v1> <upgrade-v2> <upgrade-v3> <remove>
+#     <downgrade-to-v2> <log of the last upgrade>
 # Each command string is run verbatim inside the container.
 run_upgrade_contract() {
     local name="$1" install_v1="$2" upgrade_v2="$3" upgrade_v3="$4" remove_cmd="$5"
+    local downgrade_cmd="$6" upgrade_log="$7"
     local before after
 
     echo "--- 1. fresh install must enable and start ---"
@@ -276,6 +278,18 @@ run_upgrade_contract() {
     assert_state "$name" inactive "upgrade must not start a deliberately stopped service"
     assert_socket "$name" active "upgrade while stopped"
 
+    echo "--- 3b. an older version installs as before, with a warning ---"
+    local log="/tmp/downgrade.log" copy="/var/lib/arcane-uplink/store.db.pre-upgrade"
+    if docker exec "$name" grep -q "older than" "$upgrade_log"; then
+        fail "an upgrade warned about an older version"
+    fi
+    ok "an upgrade does not warn"
+    cexec "$name" "mkdir -p ${copy%/*} && touch $copy"
+    cexec "$name" "$downgrade_cmd >$log 2>&1 || { cat $log; exit 1; }"
+    cexec "$name" "grep -q 'older than 3.0.0' $log && grep -qF '$copy' $log || { cat $log; exit 1; }"
+    ok "downgrade succeeds, warns and names the database copy"
+    assert_state "$name" inactive "downgrade keeps a stopped service stopped"
+
     echo "--- 4. remove must stop the service ---"
     docker exec "$name" systemctl start "$UNIT"
     assert_state "$name" active "precondition: running before remove"
@@ -305,7 +319,8 @@ test_deb() {
         "dpkg -i /tmp/arcane-uplink_1.0.0_all.deb >/dev/null" \
         "${upgrade//@V@/2.0.0}" \
         "${upgrade//@V@/3.0.0}" \
-        "dpkg --purge arcane-uplink >/dev/null"
+        "dpkg --purge arcane-uplink >/dev/null" \
+        "dpkg -i /tmp/arcane-uplink_2.0.0_all.deb" /tmp/dpkg.log
     docker rm -f "$name" >/dev/null
     echo "=== deb: PASS ==="
 }
@@ -329,7 +344,8 @@ test_rpm() {
         "rpm -U --nosignature /tmp/arcane-uplink-1.0.0.rpm >/dev/null 2>&1" \
         "${upgrade//@V@/2.0.0}" \
         "${upgrade//@V@/3.0.0}" \
-        "rpm -e arcane-uplink"
+        "rpm -e arcane-uplink" \
+        "rpm -U --oldpackage --nosignature /tmp/arcane-uplink-2.0.0.rpm" /tmp/rpm.log
     docker rm -f "$name" >/dev/null
     echo "=== rpm: PASS ==="
 }

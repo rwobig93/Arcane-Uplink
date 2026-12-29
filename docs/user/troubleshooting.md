@@ -61,6 +61,8 @@ Fix:
 
 Cause: the service's data was already upgraded by a newer version, and an older version cannot read it. Going back to an older version is not supported. The service log says "the database was written by a newer version of Arcane Uplink", and the service stops instead of restarting over and over.
 
+The installers warn about this. On Windows the installer asks before it installs an older version, and a silent install refuses with exit code 7. The deb and rpm packages install it and print a warning.
+
 Fix: install the newer version again. To start over with no history instead, stop the service, move the service data folder (see [Where files are](#where-files-are)) somewhere else, and start the service.
 
 ## Settings and history are gone after a restart

@@ -94,6 +94,8 @@ sudo usermod -aG arcane-uplink "$USER"
 
 Log out and back in for the group change. The tarball's `install.sh` runs as root, so verify the tarball first. To remove it later run `sudo ./uninstall.sh` from the same folder (see [Uninstall](uninstall.md)).
 
+To update, run `sudo ./install.sh` from the newer tarball. A running service is restarted on the new version; a stopped or disabled one stays so.
+
 The AppImage and the tarball cannot install Arcane Uplink updates for you. The app tells you when a new version exists and links to the release page.
 
 ## Verify a download

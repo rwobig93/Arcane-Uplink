@@ -59,6 +59,20 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     esac
 fi
 
+# rpm and dnf allow a downgrade only when asked; this only says what it can
+# mean for the database. Both packages are still listed here, and the one with
+# the newer transaction id is the one being installed.
+if [ "$fresh_install" -eq 0 ]; then
+    installed="$(rpm -q --qf '%{INSTALLTID} %{VERSION}\n' arcane-uplink 2>/dev/null | sort -n | cut -d' ' -f2)" || installed=""
+    newest="$(echo "$installed" | sort -V | tail -n 1)"
+    if [ -n "$installed" ] && [ "$(echo "$installed" | tail -n 1)" != "$newest" ]; then
+        echo "Arcane Uplink: warning: this version is older than $newest and may not be able to read the database; the service then does not start." >&2
+        if [ -f /var/lib/arcane-uplink/store.db.pre-upgrade ]; then
+            echo "Arcane Uplink: a copy of the database from before its last upgrade is at /var/lib/arcane-uplink/store.db.pre-upgrade" >&2
+        fi
+    fi
+fi
+
 # NOTE: the upgrade restart is deliberately NOT here. On an rpm upgrade the
 # scriptlet order is
 #     new %pre -> unpack new files -> new %post -> old %preun -> old %postun

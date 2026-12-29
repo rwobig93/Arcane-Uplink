@@ -22,6 +22,18 @@ if ! "$script_dir/uplink-agent" version >/dev/null; then
     exit 1
 fi
 prefix="${PREFIX:-/usr/local}"
+unit=arcane-uplink-agent.service
+
+# What is there before anything is replaced: an update keeps a stopped or
+# disabled agent that way.
+upgrade=0
+running=0
+if [ -e "/etc/systemd/system/$unit" ]; then
+    upgrade=1
+    case "$(systemctl is-active "$unit" 2>/dev/null || true)" in
+        active | activating | reloading) running=1 ;;
+    esac
+fi
 
 install -Dm755 "$script_dir/uplink-agent" "$prefix/bin/uplink-agent"
 install -Dm644 "$script_dir/arcane-uplink-agent.service" \
@@ -72,10 +84,38 @@ if command -v systemd-tmpfiles >/dev/null 2>&1; then
 fi
 
 systemctl daemon-reload
-systemctl enable arcane-uplink-agent.service
+if [ "$upgrade" -eq 0 ]; then
+    systemctl enable "$unit"
+fi
 # The root action helper's socket (privileged entity actions); only the
-# agent account can connect to it.
-systemctl enable --now arcane-uplink-act.socket
+# agent account can connect to it. A masked socket is the administrator's
+# choice and must not end the script.
+case "$(systemctl is-enabled arcane-uplink-act.socket 2>/dev/null || true)" in
+    masked*) ;;
+    *) systemctl enable --now arcane-uplink-act.socket ;;
+esac
+
+if [ "$upgrade" -eq 1 ]; then
+    version="$("$prefix/bin/uplink-agent" version)"
+    echo ""
+    if [ "$running" -eq 0 ]; then
+        echo "Arcane Uplink agent updated to $version. It was not running, so it was not started."
+        exit 0
+    fi
+    # Asks the running process itself, so an old binary still in use or one a
+    # drop-in starts from elsewhere does not pass.
+    now=""
+    if systemctl try-restart "$unit" && systemctl is-active --quiet "$unit"; then
+        pid="$(systemctl show -p MainPID --value "$unit")"
+        now="$("/proc/$pid/exe" version 2>/dev/null || true)"
+    fi
+    if [ "$now" != "$version" ]; then
+        echo "install.sh: version $version is installed but not running; see 'systemctl status $unit'" >&2
+        exit 1
+    fi
+    echo "Arcane Uplink agent updated and restarted: version $version is running."
+    exit 0
+fi
 
 echo ""
 echo "Arcane Uplink agent installed and enabled (not started)."

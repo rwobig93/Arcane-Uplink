@@ -24,9 +24,12 @@ $scriptsDir = Join-Path (Split-Path -Parent $PSScriptRoot) "scripts"
 . (Join-Path $scriptsDir "common.ps1")
 
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$system = "S-1-5-18"
+# The CI runner may run as SYSTEM, which is trusted and already in the rules.
+# An account that owns nothing here stands for the untrusted owner.
+$stranger = "S-1-5-21-1-2-3-1001"
 # Lets the unelevated test user keep access to what it restricts.
-$testSddl = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$me)"
+$trustee = if ($me -eq "S-1-5-18") { "BA" } else { $me }
+$testSddl = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$trustee)"
 $root = Join-Path ([IO.Path]::GetTempPath()) ("uplink-installer-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 
 function New-CaseDirectory {
@@ -65,12 +68,16 @@ function Remove-CaseRoot {
 }
 
 function Protect-TestInstallDirectory {
-	param([string] $Path, [string] $Owner = $me, [string] $ServicePath = "")
+	param([string] $Path, [string] $Owner = $creator, [string] $ServicePath = "")
 	Protect-UplinkInstallDirectory -InstallDir $Path -Sddl $testSddl -TrustedOwner $Owner `
 		-ChildOwner "O:$me" -ServicePath $ServicePath
 }
 
 try {
+	# The owner this process gives what it creates.
+	[void][IO.Directory]::CreateDirectory($root)
+	$creator = (Get-Acl -LiteralPath $root).GetOwner([Security.Principal.SecurityIdentifier]).Value
+
 	Describe "Trusted owners" {
 		It "accepts what SYSTEM, Administrators and TrustedInstaller own" {
 			(Test-UplinkTrustedOwner -Path $env:ProgramData) | Should Be $true
@@ -90,7 +97,7 @@ try {
 			$data = Join-Path (New-CaseDirectory) "ArcaneUplink"
 			New-File (Join-Path $data "store.db") "history"
 			New-File (Join-Path $data "settings\alerts.msgpack") "settings"
-			Protect-UplinkDataDirectory -Path $data -Sddl $testSddl -TrustedOwner $me | Out-Null
+			Protect-UplinkDataDirectory -Path $data -Sddl $testSddl -TrustedOwner $creator | Out-Null
 			[IO.File]::ReadAllText((Join-Path $data "store.db")) | Should Be "history"
 			[IO.File]::ReadAllText((Join-Path $data "settings\alerts.msgpack")) | Should Be "settings"
 			@(Get-Aside $data).Count | Should Be 0
@@ -99,7 +106,7 @@ try {
 
 		It "creates a missing folder with only the given permissions" {
 			$data = Join-Path (New-CaseDirectory) "ArcaneUplink"
-			Protect-UplinkDataDirectory -Path $data -Sddl $testSddl -TrustedOwner $me | Out-Null
+			Protect-UplinkDataDirectory -Path $data -Sddl $testSddl -TrustedOwner $creator | Out-Null
 			$acl = Get-Acl -LiteralPath $data
 			$acl.AreAccessRulesProtected | Should Be $true
 			$acl.Access.Count | Should Be 2
@@ -110,7 +117,7 @@ try {
 			New-File (Join-Path $data "store.db") "planted"
 			# The replacement belongs to the test user as well, so the check
 			# after creating it stops here; nothing planted is left either way.
-			{ Protect-UplinkDataDirectory -Path $data -Sddl $testSddl -TrustedOwner $system 3>$null | Out-Null } | Should Throw
+			{ Protect-UplinkDataDirectory -Path $data -Sddl $testSddl -TrustedOwner $stranger 3>$null | Out-Null } | Should Throw
 			$aside = @(Get-Aside $data)
 			$aside.Count | Should Be 1
 			[IO.File]::ReadAllText((Join-Path $aside[0] "store.db")) | Should Be "planted"
@@ -124,7 +131,7 @@ try {
 			New-File (Join-Path $target "store.db") "planted"
 			New-Junction -Path $data -Target $target
 			$before = (Get-Acl -LiteralPath $target).Sddl
-			Protect-UplinkDataDirectory -Path $data -Sddl $testSddl -TrustedOwner $me 3>$null | Out-Null
+			Protect-UplinkDataDirectory -Path $data -Sddl $testSddl -TrustedOwner $creator 3>$null | Out-Null
 			(Test-UplinkLink -Path $data) | Should Be $false
 			[IO.Directory]::GetFileSystemEntries($data).Count | Should Be 0
 			(Test-UplinkLink -Path @(Get-Aside $data)[0]) | Should Be $true
@@ -142,7 +149,7 @@ try {
 			$file = Join-Path $case "file"
 			New-File $file
 			foreach ($data in $link, $file) {
-				Protect-UplinkDataDirectory -Path $data -Sddl $testSddl -TrustedOwner $me 3>$null | Out-Null
+				Protect-UplinkDataDirectory -Path $data -Sddl $testSddl -TrustedOwner $creator 3>$null | Out-Null
 				[IO.Directory]::Exists($data) | Should Be $true
 				(Test-UplinkLink -Path $data) | Should Be $false
 				@(Get-Aside $data).Count | Should Be 1
@@ -177,7 +184,7 @@ try {
 
 		It "accepts an empty folder an administrator made in Explorer" {
 			$install = New-CaseDirectory
-			Protect-TestInstallDirectory $install -Owner $system
+			Protect-TestInstallDirectory $install -Owner $stranger
 			(Get-Acl -LiteralPath $install).AreAccessRulesProtected | Should Be $true
 		}
 
@@ -185,7 +192,7 @@ try {
 			$install = New-CaseDirectory
 			New-File (Join-Path $install "resources\scripts\common.ps1") "planted"
 			$before = (Get-Acl -LiteralPath $install).Sddl
-			{ Protect-TestInstallDirectory $install -Owner $system } | Should Throw "not empty"
+			{ Protect-TestInstallDirectory $install -Owner $stranger } | Should Throw "not empty"
 			(Get-Acl -LiteralPath $install).Sddl | Should Be $before
 		}
 
