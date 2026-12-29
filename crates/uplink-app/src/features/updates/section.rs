@@ -14,6 +14,9 @@ use crate::kit::toggle::toggle;
 use crate::shell::ctx::ViewCtx;
 use crate::theme::ButtonKind;
 
+const SERVICE_ONLY: &str = "Updates installed here are for the Arcane Uplink service only. The \
+                            Flatpak app updates separately, from the release page.";
+
 pub fn section<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     let p = ctx.palette;
     if let Some(reason) = state
@@ -25,7 +28,7 @@ pub fn section<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
             .size(13)
             .color(p.text_secondary)]
         .spacing(12);
-        if let Some(restart) = restart_setting(ctx) {
+        if let Some(restart) = restart_setting(state, ctx) {
             body = body.push(restart);
         }
         return Panel::new(body).title("Updates").view(p);
@@ -50,8 +53,13 @@ pub fn section<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         (!state.check_pending).then_some(Message::CheckNow),
     );
 
+    let mut versions = column![text(version_text(current, state.sandboxed)).size(13)].spacing(8);
+    if state.sandboxed {
+        versions =
+            versions.push(text(format!("App version: {}", env!("CARGO_PKG_VERSION"))).size(13));
+    }
     let mut body = column![
-        text(format!("Current version: {current}")).size(13),
+        versions,
         row![
             text(format!("Last checked: {checked}"))
                 .size(13)
@@ -64,7 +72,7 @@ pub fn section<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     .spacing(8);
 
     if let Some(last) = state.status.as_ref().and_then(|s| s.last_install.as_ref()) {
-        body = body.push(text(last_install_text(last)).size(13));
+        body = body.push(text(last_install_text(last, state.sandboxed)).size(13));
     }
 
     if let Some(error) = state.status.as_ref().and_then(|s| s.error.as_ref()) {
@@ -91,23 +99,34 @@ pub fn section<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         );
     }
     body = body.push(form(state, ctx));
-    if let Some(restart) = restart_setting(ctx) {
+    if let Some(restart) = restart_setting(state, ctx) {
         body = body.push(restart);
     }
     Panel::new(body).title("Updates").view(p)
 }
 
+/// The version the service reports, which in a Flatpak is not the app's.
+fn version_text(current: &str, service_only: bool) -> String {
+    let what = if service_only { "Service" } else { "Current" };
+    format!("{what} version: {current}")
+}
+
 /// How the last update made by the service ended.
-fn last_install_text(last: &InstallOutcome) -> String {
+fn last_install_text(last: &InstallOutcome, service_only: bool) -> String {
+    let update = if service_only {
+        "Last service update"
+    } else {
+        "Last update"
+    };
     let when =
         u64::try_from(last.finished_at_unix_ms).map_or_else(|_| "-".to_owned(), format_absolute);
     if last.succeeded {
         format!(
-            "Last update: {} to {}, {when}",
+            "{update}: {} to {}, {when}",
             last.from_version, last.version
         )
     } else {
-        format!("Last update: {} was not installed, {when}", last.version)
+        format!("{update}: {} was not installed, {when}", last.version)
     }
 }
 
@@ -115,11 +134,16 @@ fn unavailable_text(reason: &str) -> String {
     format!("Update settings are unavailable. {reason}")
 }
 
-/// The app's own restart switch, which works without the service. Linux only: elsewhere the
-/// installer closes and reopens the app.
-fn restart_setting<'a>(ctx: &ViewCtx) -> Option<Element<'a, Message>> {
+/// Whether the app can find a new version of itself to restart into. Elsewhere than Linux the
+/// installer closes and reopens the app, and in a Flatpak a restart opens the same version.
+fn offers_restart(linux: bool, sandboxed: bool) -> bool {
+    linux && !sandboxed
+}
+
+/// The app's own restart switch, which works without the service.
+fn restart_setting<'a>(state: &State, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
     let p = ctx.palette;
-    cfg!(target_os = "linux").then(|| {
+    offers_restart(cfg!(target_os = "linux"), state.sandboxed).then(|| {
         column![
             toggle(p, ctx.config.restart_after_update)
                 .label("Restart the app after an update")
@@ -136,6 +160,15 @@ fn restart_setting<'a>(ctx: &ViewCtx) -> Option<Element<'a, Message>> {
         .spacing(4)
         .into()
     })
+}
+
+fn install_label(failed: bool, service_only: bool) -> &'static str {
+    match (failed, service_only) {
+        (false, false) => "Install update",
+        (true, false) => "Retry install",
+        (false, true) => "Install service update",
+        (true, true) => "Retry service install",
+    }
 }
 
 /// The newer release, with its notes and the install or release-page action.
@@ -171,18 +204,17 @@ fn release_block<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         | FooterState::Installing { .. }
         | FooterState::Overdue { .. } => {
             actions = actions.push(
-                text(footer.label().unwrap_or_default())
+                text(footer.label(state.sandboxed).unwrap_or_default())
                     .size(12)
                     .color(p.text_secondary),
             );
         }
         _ if status.install_supported && latest.asset.is_some() => {
             let busy = state.install_pending || state.install_in_progress();
-            let label = if matches!(footer, FooterState::Failed { .. }) {
-                "Retry install"
-            } else {
-                "Install update"
-            };
+            let label = install_label(
+                matches!(footer, FooterState::Failed { .. }),
+                state.sandboxed,
+            );
             actions = actions.push(action_button(
                 p,
                 if state.install_pending {
@@ -199,12 +231,19 @@ fn release_block<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
     if !latest.release_page_url.is_empty() {
         actions = actions.push(action_button(
             p,
-            "What's new",
+            if state.sandboxed {
+                "Open release page"
+            } else {
+                "What's new"
+            },
             ButtonKind::Ghost,
             Some(Message::OpenReleasePage(latest.release_page_url.clone())),
         ));
     }
     block = block.push(actions);
+    if state.sandboxed {
+        block = block.push(text(SERVICE_ONLY).size(12).color(p.text_secondary));
+    }
     if let FooterState::Failed { advice, .. } = &footer {
         block = block.push(failure_line(advice, p));
     }
@@ -226,7 +265,11 @@ pub fn form<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         .text_size(13)
         .on_toggle_maybe(editable.then_some(Message::SetCheckEnabled));
     let auto = toggle(p, settings.auto_update)
-        .label("Install updates automatically")
+        .label(if state.sandboxed {
+            "Install service updates automatically"
+        } else {
+            "Install updates automatically"
+        })
         .size(18)
         .text_size(13)
         .on_toggle_maybe(editable.then_some(Message::SetAutoUpdate));
@@ -289,9 +332,13 @@ pub fn form<'a>(state: &'a State, ctx: &ViewCtx) -> Element<'a, Message> {
         .spacing(8)
         .align_y(Alignment::Center),
         auto,
-        text("Installing may restart Arcane Uplink.")
-            .size(12)
-            .color(p.text_secondary),
+        text(if state.sandboxed {
+            "Installing may restart the Arcane Uplink service."
+        } else {
+            "Installing may restart Arcane Uplink."
+        })
+        .size(12)
+        .color(p.text_secondary),
         text("Install updates only between")
             .size(13)
             .color(p.text_secondary),
@@ -352,9 +399,28 @@ mod tests {
             started_at_unix_ms: 1,
             finished_at_unix_ms: 1_700_000_000_000,
         };
-        assert!(last_install_text(&last).starts_with("Last update: 1.0.0 to 1.1.0, "));
+        assert!(last_install_text(&last, false).starts_with("Last update: 1.0.0 to 1.1.0, "));
+        assert!(last_install_text(&last, true).starts_with("Last service update: 1.0.0 to 1.1.0, "));
         last.succeeded = false;
-        assert!(last_install_text(&last).starts_with("Last update: 1.1.0 was not installed, "));
+        assert!(
+            last_install_text(&last, false).starts_with("Last update: 1.1.0 was not installed, ")
+        );
+    }
+
+    #[test]
+    fn an_update_that_leaves_the_app_is_named_for_the_service() {
+        assert_eq!(install_label(false, false), "Install update");
+        assert_eq!(install_label(false, true), "Install service update");
+        assert_eq!(install_label(true, true), "Retry service install");
+        assert_eq!(version_text("1.2.0", true), "Service version: 1.2.0");
+        assert_eq!(version_text("1.2.0", false), "Current version: 1.2.0");
+    }
+
+    #[test]
+    fn restarting_is_offered_only_where_a_new_version_can_appear() {
+        assert!(offers_restart(true, false));
+        assert!(!offers_restart(true, true));
+        assert!(!offers_restart(false, false));
     }
 
     #[test]

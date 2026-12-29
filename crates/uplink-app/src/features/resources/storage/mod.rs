@@ -28,6 +28,7 @@ use iced::event::{self, Event, Status as EventStatus};
 use iced::keyboard::{self, key::Named, Key};
 use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Element, Length, Subscription, Task};
+use uplink_core::flatpak::Flatpak;
 use uplink_osops::attribution::{KnownLocations, PackageOwners, ServiceLocations};
 use uplink_osops::scan::{DirId, ScanTree, SizeMode};
 use uplink_osops::volumes::{VolumeList, DEFAULT_PROBE_TIMEOUT};
@@ -159,6 +160,9 @@ struct ActiveRun {
 }
 
 pub struct State {
+    /// Inside a Flatpak a scan would list the sandbox's files, and deleting one through the
+    /// service would delete the computer's file at the same path, so nothing is scanned.
+    sandboxed: bool,
     model: StorageModel,
     bars: HashMap<String, BarState>,
     cache: Option<StorageCache>,
@@ -220,6 +224,7 @@ impl State {
             .and_then(|slug| View::from_slug(&slug))
             .unwrap_or(View::Folders);
         Self {
+            sandboxed: Flatpak::is_active(),
             model: StorageModel::new(env, size_mode, fast_scan, selected),
             bars: HashMap::new(),
             cache: if uses_demo_source() {
@@ -414,6 +419,14 @@ impl State {
 
     pub fn view<'a>(&'a self, ctx: &ViewCtx) -> Element<'a, Message> {
         let p = ctx.palette;
+        if self.sandboxed {
+            return EmptyState::new("Storage is not available in the Flatpak app")
+                .description(
+                    "The Flatpak app can only see its own files. To see what uses disk space, \
+                     install the Arcane Uplink deb or rpm package, or use the AppImage.",
+                )
+                .view(p);
+        }
         let mut page = column![volumes::view(
             &self.model,
             &self.bars,
@@ -654,6 +667,9 @@ impl State {
     }
 
     fn request_scan(&mut self, id: &str) -> Task<Message> {
+        if self.sandboxed {
+            return Task::none();
+        }
         match self.model.request_scan(id) {
             ScanDecision::Start(plan) => {
                 self.pending = None;
@@ -1137,6 +1153,10 @@ mod tests {
     }
 
     fn first_listing(autoscan: bool) -> (State, AppCtx, String) {
+        listing_in(autoscan, false)
+    }
+
+    fn listing_in(autoscan: bool, sandboxed: bool) -> (State, AppCtx, String) {
         let runtime = Box::leak(Box::new(
             tokio::runtime::Builder::new_current_thread()
                 .build()
@@ -1158,6 +1178,7 @@ mod tests {
         .unwrap();
         let mut state = State::new(&ctx);
         state.cache = None;
+        state.sandboxed = sandboxed;
         state.generation = 1;
         let list = VolumeList {
             volumes: vec![volume],
@@ -1178,6 +1199,15 @@ mod tests {
     fn a_volume_is_not_scanned_unasked() {
         let (state, _ctx, id) = first_listing(false);
         assert!(!state.model.get(&id).unwrap().slot.is_busy());
+    }
+
+    #[test]
+    fn a_sandbox_never_scans_its_own_files() {
+        let (mut state, _ctx, id) = listing_in(true, true);
+        assert!(!state.model.get(&id).unwrap().slot.is_busy());
+        let _ = state.request_scan(&id);
+        assert!(!state.model.get(&id).unwrap().slot.is_busy());
+        assert!(state.run.is_none());
     }
 
     #[cfg(not(debug_assertions))]

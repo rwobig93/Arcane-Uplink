@@ -1,6 +1,26 @@
+use uplink_core::flatpak::Flatpak;
+use uplink_host::portal::Portal;
+
 /// Operating system reduced-motion preference; `None` when it cannot be read.
 pub fn system_prefers_reduced_motion() -> Option<bool> {
-    imp::query()
+    query_for(
+        Flatpak::is_active(),
+        Portal::prefers_reduced_motion,
+        imp::query,
+    )
+}
+
+/// A sandbox has settings of its own, so only the desktop portal knows the user's.
+fn query_for(
+    sandboxed: bool,
+    portal: impl FnOnce() -> Option<bool>,
+    host: impl FnOnce() -> Option<bool>,
+) -> Option<bool> {
+    if sandboxed {
+        portal()
+    } else {
+        host()
+    }
 }
 
 #[cfg(windows)]
@@ -49,5 +69,19 @@ mod imp {
 mod imp {
     pub fn query() -> Option<bool> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sandbox_asks_the_portal_and_a_host_its_own_settings() {
+        let portal = || Some(true);
+        let host = || Some(false);
+        assert_eq!(query_for(true, portal, host), Some(true));
+        assert_eq!(query_for(false, portal, host), Some(false));
+        assert_eq!(query_for(true, || None, host), None);
     }
 }

@@ -7,6 +7,9 @@ use super::model::UiConfig;
 
 /// Dotted keys for persisted UI state; keep every key here so features do not collide.
 pub mod keys {
+    /// Whether the desktop last allowed the Flatpak app to start at sign-in; the portal cannot be
+    /// asked.
+    pub const STARTUP_PORTAL_AUTOSTART: &str = "startup.portal_autostart";
     /// Whether the per-core CPU section on the live resources view is expanded.
     pub const RESOURCES_LIVE_CORES_OPEN: &str = "resources.live.cores_open";
     /// Prefix of the per-section open flags on the History tab; the section id follows.

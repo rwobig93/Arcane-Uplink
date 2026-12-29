@@ -7,11 +7,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use iced::widget::{column, row, text};
 use iced::{Alignment, Element, Task};
 use uplink_core::build_identity::BuildIdentity;
+use uplink_core::flatpak::Flatpak;
 use uplink_host::hostlog::HostLog;
+use uplink_host::portal::{Portal, PortalError};
 use uplink_host::tray_extension::{InstallOutcome, TrayHost, TrayHostState};
 
 use super::form::{action, choices, error_line, hint, panel, scroll_page, setting_row, switch};
-use crate::config::{ClickTarget, ConfigStore, UiConfig};
+use crate::config::{keys, ClickTarget, ConfigStore, UiConfig};
 use crate::kit::badge::{Badge, Tone};
 use crate::kit::modal::Modal;
 use crate::kit::toast::{ToastActionKind, ToastOptions};
@@ -20,6 +22,7 @@ use crate::platform::autostart::{
 };
 use crate::platform::elevation::AdminAccess;
 use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::shell::startup::AUTOSTART_ARG;
 use crate::theme::ButtonKind;
 
 const AUTOSTART_FAILED: &str = "Could not change launch at sign-in";
@@ -35,10 +38,27 @@ const DELETE_WAITS: &str = "Arcane Uplink keeps starting as administrator at sig
 const DEV_BUILD_SIGN_IN: &str =
     "This is a development build, so it never starts at sign-in and leaves \
                                  the installed app's setting alone.";
+const PORTAL_REASON: &str = "Start Arcane Uplink in the tray when you sign in.";
+/// The command of the app inside its sandbox; the desktop wraps it in `flatpak run`.
+const PORTAL_COMMAND: &str = "uplink-ui";
+const PORTAL_DENIED: &str = "The system did not allow Arcane Uplink to start at sign-in. Allow it \
+                             in your system settings, then try again.";
+const PORTAL_MISSING: &str =
+    "This system cannot set up start at sign-in for a Flatpak. Add Arcane \
+                              Uplink in your system's startup settings.";
+const PORTAL_SILENT: &str = "The system did not answer. Try again.";
+const PORTAL_NOTE: &str = "A change made to this in your system settings is not shown here.";
+const MANUAL_EXTENSION: &str =
+    "GNOME needs the \"AppIndicator and KStatusNotifierItem Support\" extension to show the tray \
+     icon. The Flatpak app cannot install it. Install it with Extension Manager or from \
+     extensions.gnome.org.";
 
 #[derive(Debug, Clone)]
 pub enum Message {
     Autostart(bool),
+    /// The desktop's answer to a Flatpak's request: what was asked, then whether the app now
+    /// starts at sign-in.
+    AutostartAnswered(bool, Result<bool, PortalError>),
     ShowWindowAtSignIn(bool),
     RunElevated(bool),
     TrayVisibleConfirmed(bool),
@@ -124,6 +144,11 @@ pub struct State {
     /// Launch at sign-in cannot be turned on because this is a development build.
     dev_build: bool,
     admin: AdminAccess,
+    /// Inside a Flatpak: sign-in start goes through the desktop portal and the tray extension
+    /// cannot be installed.
+    sandboxed: bool,
+    /// A portal request is waiting for the desktop.
+    autostart_pending: bool,
     entries: Option<LoginEntries>,
     autostart: Option<bool>,
     autostart_error: Option<String>,
@@ -148,9 +173,9 @@ impl std::fmt::Debug for State {
 }
 
 impl State {
-    /// A confirmation or an extension install.
+    /// A confirmation, an extension install or a sign-in request.
     pub fn blocks_restart(&self) -> bool {
-        self.confirm_clear || self.installing
+        self.confirm_clear || self.installing || self.autostart_pending
     }
 
     pub fn new(ctx: &AppCtx) -> Self {
@@ -158,7 +183,9 @@ impl State {
         if cfg!(test) {
             return Self::with_login(Ok(Box::new(Detached)), admin, ctx);
         }
-        let mut state = if BuildIdentity::current().is_dev() {
+        let mut state = if Flatpak::is_active() {
+            Self::for_flatpak(admin, ctx)
+        } else if BuildIdentity::current().is_dev() {
             Self::for_dev_build(admin, ctx)
         } else {
             let login = LaunchAtLogin::new(admin.offers_run_elevated())
@@ -180,6 +207,17 @@ impl State {
         }
     }
 
+    /// A login entry written in the sandbox never runs, so none is read or written.
+    fn for_flatpak(admin: AdminAccess, ctx: &AppCtx) -> Self {
+        let mut state = Self {
+            sandboxed: true,
+            dev_build: BuildIdentity::current().is_dev(),
+            ..Self::with_login(Ok(Box::new(Detached)), admin, ctx)
+        };
+        state.refresh(ctx);
+        state
+    }
+
     fn with_login(
         login: Result<Box<dyn LoginItem>, String>,
         admin: AdminAccess,
@@ -189,6 +227,8 @@ impl State {
             login,
             dev_build: false,
             admin,
+            sandboxed: false,
+            autostart_pending: false,
             entries: None,
             autostart: None,
             autostart_error: None,
@@ -211,7 +251,14 @@ impl State {
             .tray_settings
             .as_ref()
             .is_some_and(|store| store.requested());
-        self.refresh_login();
+        if self.sandboxed {
+            self.set_entries(LoginEntries {
+                run_entry: ctx.ui.ui_state_bool(keys::STARTUP_PORTAL_AUTOSTART, false),
+                task: false,
+            });
+        } else {
+            self.refresh_login();
+        }
     }
 
     /// Looks for a tray host on the session bus; GNOME is assumed to have one until it answers.
@@ -230,7 +277,12 @@ impl State {
 
     /// Whether the page offers to install the tray extension.
     fn offers_install(&self) -> bool {
-        self.tray_created && self.tray_host.extension_needed()
+        !self.sandboxed && self.tray_created && self.tray_host.extension_needed()
+    }
+
+    /// Whether the page tells the user to install the tray extension themselves.
+    fn asks_manual_install(&self) -> bool {
+        self.sandboxed && self.tray_created && self.tray_host.extension_needed()
     }
 
     /// Whether the tray icon is known to be visible: always, except on GNOME where the user
@@ -300,6 +352,9 @@ impl State {
 
     /// Completes a sign-in change an unelevated instance had to leave, once this one can.
     fn sync_at_start(&mut self, run_elevated: bool) {
+        if self.sandboxed {
+            return;
+        }
         let sync = self.sync_login(None, run_elevated);
         if let Some(error) = &sync.error {
             HostLog::record(format_args!(
@@ -314,6 +369,9 @@ impl State {
     }
 
     fn sync_and_report(&mut self, wanted: Option<bool>, ctx: &mut AppCtx) {
+        if self.sandboxed {
+            return;
+        }
         let sync = self.sync_login(wanted, ctx.ui.run_elevated);
         if let Some(error) = sync.error {
             tracing::warn!(%error, "could not update the launch at sign-in entries");
@@ -349,7 +407,13 @@ impl State {
                     ctx.toast(ToastOptions::info(DEV_BUILD_SIGN_IN).title(AUTOSTART_FAILED));
                     return Task::none();
                 }
+                if self.sandboxed {
+                    return self.request_autostart(enabled);
+                }
                 self.sync_and_report(Some(enabled), ctx);
+            }
+            Message::AutostartAnswered(wanted, answer) => {
+                self.autostart_answered(wanted, answer, ctx);
             }
             Message::ShowWindowAtSignIn(show) => {
                 if self.starts_at_sign_in() {
@@ -405,6 +469,57 @@ impl State {
         Task::none()
     }
 
+    fn request_autostart(&mut self, enabled: bool) -> Task<Message> {
+        if self.autostart_pending {
+            return Task::none();
+        }
+        self.autostart_pending = true;
+        Task::perform(
+            async move {
+                let command = [PORTAL_COMMAND, AUTOSTART_ARG];
+                Portal::request_autostart(enabled, &command, PORTAL_REASON).await
+            },
+            move |answer| Message::AutostartAnswered(enabled, answer),
+        )
+    }
+
+    /// Records what the desktop did; an error leaves the switch as it was.
+    fn autostart_answered(
+        &mut self,
+        wanted: bool,
+        answer: Result<bool, PortalError>,
+        ctx: &mut AppCtx,
+    ) {
+        self.autostart_pending = false;
+        let message = match answer {
+            Ok(starts) => {
+                ctx.update_config(|c| {
+                    c.set_ui_state_bool(keys::STARTUP_PORTAL_AUTOSTART, starts, false);
+                });
+                self.set_entries(LoginEntries {
+                    run_entry: starts,
+                    task: false,
+                });
+                if starts || !wanted {
+                    return;
+                }
+                PORTAL_DENIED
+            }
+            Err(error) => {
+                HostLog::record(format_args!(
+                    "autostart: the portal request failed ({error})"
+                ));
+                match error {
+                    PortalError::Denied => PORTAL_DENIED,
+                    PortalError::NoPortal => PORTAL_MISSING,
+                    PortalError::Timeout => PORTAL_SILENT,
+                    PortalError::Failed(_) => AUTOSTART_UPDATE_FAILED,
+                }
+            }
+        };
+        ctx.toast(ToastOptions::error(message).title(AUTOSTART_FAILED));
+    }
+
     fn starts_at_sign_in(&self) -> bool {
         self.autostart == Some(true)
     }
@@ -449,7 +564,7 @@ impl State {
             switch(
                 "Start Arcane Uplink when I sign in",
                 self.autostart.unwrap_or(false),
-                self.autostart.is_some().then_some(Message::Autostart),
+                (self.autostart.is_some() && !self.autostart_pending).then_some(Message::Autostart),
                 p,
             ),
             switch(
@@ -461,6 +576,9 @@ impl State {
             ),
         ]
         .spacing(6);
+        if self.sandboxed {
+            login = login.push(hint(PORTAL_NOTE, p));
+        }
         if let Some(error) = &self.autostart_error {
             login = login.push(Badge::new(error.clone()).tone(Tone::Danger).view(p));
         }
@@ -621,6 +739,14 @@ impl State {
         if self.asks_confirmation() {
             if self.offers_install() {
                 body = body.push(self.install_controls(p));
+            } else if self.asks_manual_install() {
+                body = body
+                    .push(
+                        Badge::new("Tray extension not found")
+                            .tone(Tone::Warning)
+                            .view(p),
+                    )
+                    .push(hint(MANUAL_EXTENSION, p));
             }
             body = body
                 .push(switch(
@@ -704,7 +830,12 @@ impl State {
 
 /// Puts every UI preference back to its default and applies it live.
 pub fn reset_ui_config(ctx: &mut AppCtx) {
-    ctx.update_config(|c| *c = UiConfig::default());
+    ctx.update_config(|c| {
+        // The desktop still starts the app after a reset, so the record of it stays.
+        let autostart = c.ui_state_bool(keys::STARTUP_PORTAL_AUTOSTART, false);
+        *c = UiConfig::default();
+        c.set_ui_state_bool(keys::STARTUP_PORTAL_AUTOSTART, autostart, false);
+    });
     let _ = crate::format::time::TimeZoneSetting::apply(None);
     crate::format::time::ClockStyle::apply(crate::format::time::ClockStyle::default());
 }
@@ -989,6 +1120,63 @@ mod tests {
         state.tray_host = TrayHostState::GnomeWithHost;
         let _ = state.update(Message::TrayVisibleConfirmed(true), &mut ctx);
         assert!(ctx.ui.tray_visible_confirmed);
+    }
+
+    fn flatpak_state(ctx: &AppCtx) -> State {
+        let mut state = State::for_flatpak(AdminAccess::Unsupported, ctx);
+        state.dev_build = false;
+        state
+    }
+
+    #[test]
+    fn a_flatpak_waits_for_the_desktop_and_shows_what_it_answered() {
+        let (_rt, mut ctx) = ctx();
+        let mut state = flatpak_state(&ctx);
+        state.sync_at_start(false);
+        assert_eq!(state.autostart, Some(false));
+
+        let _ = state.update(Message::Autostart(true), &mut ctx);
+        assert!(state.autostart_pending && state.blocks_restart());
+        assert_eq!(state.autostart, Some(false), "not on before the answer");
+
+        let _ = state.update(Message::AutostartAnswered(true, Ok(true)), &mut ctx);
+        assert!(!state.autostart_pending);
+        assert_eq!(state.autostart, Some(true));
+        assert_eq!(ctx.toasts.options().count(), 0);
+        assert_eq!(flatpak_state(&ctx).autostart, Some(true), "remembered");
+
+        reset_ui_config(&mut ctx);
+        state.sync_and_report(None, &mut ctx);
+        state.refresh(&ctx);
+        assert_eq!(state.autostart, Some(true), "kept through a reset");
+    }
+
+    #[test]
+    fn a_flatpak_says_why_it_cannot_start_at_sign_in() {
+        for (answer, message) in [
+            (Ok(false), PORTAL_DENIED),
+            (Err(PortalError::Denied), PORTAL_DENIED),
+            (Err(PortalError::NoPortal), PORTAL_MISSING),
+            (Err(PortalError::Timeout), PORTAL_SILENT),
+        ] {
+            let (_rt, mut ctx) = ctx();
+            let mut state = flatpak_state(&ctx);
+            let _ = state.update(Message::AutostartAnswered(true, answer), &mut ctx);
+            assert_eq!(state.autostart, Some(false));
+            let messages: Vec<_> = ctx.toasts.options().map(|t| t.message.clone()).collect();
+            assert_eq!(messages, [message]);
+        }
+    }
+
+    #[test]
+    fn a_flatpak_never_offers_to_install_the_tray_extension() {
+        let (_rt, mut ctx) = ctx();
+        let mut state = flatpak_state(&ctx);
+        state.tray_created = true;
+        state.tray_host = TrayHostState::GnomeMissing;
+        assert!(!state.offers_install() && state.asks_manual_install());
+        let _ = state.update(Message::InstallExtension, &mut ctx);
+        assert!(!state.installing);
     }
 
     #[test]

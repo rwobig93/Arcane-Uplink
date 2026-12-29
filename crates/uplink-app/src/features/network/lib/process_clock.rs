@@ -6,6 +6,16 @@ use uplink_proto::actions::ProcessStart;
 pub struct ProcessClock;
 
 impl ProcessClock {
+    /// [`Self::start_of`] for a process the service reported. In a Flatpak its pid belongs to
+    /// the computer, and looking it up here would read some process of the sandbox.
+    pub fn start_of_reported(pid: u32, sandboxed: bool) -> Option<ProcessStart> {
+        if sandboxed {
+            None
+        } else {
+            Self::start_of(pid)
+        }
+    }
+
     /// The start time of `pid` in the operating system's own unit (Windows creation time,
     /// Linux `/proc/<pid>/stat` ticks since boot), or `None` when the process is gone or cannot
     /// be inspected.
@@ -52,6 +62,13 @@ mod tests {
             ProcessClock::start_of(std::process::id()),
             Some(ProcessStart::NativeTicks(ticks)) if ticks > 0
         ));
+    }
+
+    #[test]
+    fn a_sandbox_never_looks_up_a_reported_pid() {
+        let own = std::process::id();
+        assert!(ProcessClock::start_of_reported(own, false).is_some());
+        assert_eq!(ProcessClock::start_of_reported(own, true), None);
     }
 
     #[test]

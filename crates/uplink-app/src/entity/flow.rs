@@ -1032,6 +1032,7 @@ mod tests {
             helper_available: true,
             paths: PathEnv::for_os(os),
             own_pid: 1,
+            sandboxed: false,
         };
         let runner = JobRunner {
             api: Arc::new(FakeApi::default()),

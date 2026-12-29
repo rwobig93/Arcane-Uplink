@@ -7,7 +7,7 @@
 # `usermod -aG arcane-uplink $USER`, re-login required).
 [Unit]
 Description=Arcane Uplink privileged monitoring agent
-Documentation=https://github.com/arcane-uplink/arcane-uplink
+Documentation=https://gitlab.wobig.tech/applications/arcane-uplink
 After=network.target dbus.service polkit.service
 
 [Service]

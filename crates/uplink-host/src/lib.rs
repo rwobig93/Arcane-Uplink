@@ -7,6 +7,7 @@ pub mod geolocation;
 pub mod hostlog;
 pub mod ipc;
 pub mod paths;
+pub mod portal;
 pub mod shell_actions;
 pub mod startup;
 pub mod tray_extension;
