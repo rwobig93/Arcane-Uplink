@@ -87,7 +87,7 @@ For full data, install the service from the tarball:
 
 ```bash
 tar xzf arcane-uplink-agent-<version>-linux-x86_64.tar.gz
-cd arcane-uplink-agent-<version>/
+cd arcane-uplink-agent-<version>-linux-x86_64/
 sudo ./install.sh
 sudo systemctl start arcane-uplink-agent
 sudo usermod -aG arcane-uplink "$USER"
@@ -105,7 +105,7 @@ The Flatpak holds only the app. The service is installed separately, and new ver
 
 You need Flatpak ([set it up](https://flathub.org/setup) if your distribution does not include it) and the service in the same version as the app or newer.
 
-1. Install the service with the [deb](#install-the-deb), the [rpm](#install-the-rpm) or the tarball commands under [Install the AppImage](#install-the-appimage). The deb and rpm also install their own copy of the app, so your application menu then has two entries
+1. Install the service with the [deb](#install-the-deb), the [rpm](#install-the-rpm) or the tarball commands under [Install the AppImage](#install-the-appimage). The deb and rpm also install their own copy of the app, so your application menu then has two entries. Run only one of the two apps: with both running there are two tray icons and each notification arrives twice
 2. Make sure your user is in the `arcane-uplink` group. The deb and rpm add the account that installed them. For any other account run this:
 
    ```bash
@@ -114,7 +114,7 @@ You need Flatpak ([set it up](https://flathub.org/setup) if your distribution do
 
    Then log out and back in, so the new membership applies
 3. [Verify the download](#verify-a-download)
-4. Install the app. Flatpak gets the runtime `org.freedesktop.Platform` 26.08 from Flathub, about 2 GB of downloads with its extensions, and asks before it does:
+4. Install the app. Flatpak gets the runtime `org.freedesktop.Platform` 26.08 from Flathub, at most about 1 GB of downloads with its extensions, and asks before it does:
 
    ```bash
    flatpak install ./arcane-uplink_<version>_linux_x86_64.flatpak

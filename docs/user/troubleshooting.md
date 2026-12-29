@@ -64,7 +64,7 @@ Fix:
 
 - "This app needs an update": close Arcane Uplink completely (also from the tray) and open it again. An app left running during an upgrade is the usual cause. If the message stays, install the latest version
 - "The Arcane Uplink service needs an update": install the latest version ([Windows](install-windows.md), [Linux](install-linux.md)), which updates the service too
-- Flatpak: updating the app does not update the service, and updating the service does not update the app. Install the latest deb, rpm or agent tarball for the service (after the tarball, run `sudo systemctl restart arcane-uplink-agent`), or the latest [bundle](install-linux.md#install-the-flatpak) for the app
+- Flatpak: updating the app does not update the service, and updating the service does not update the app. Install the latest deb, rpm or agent tarball for the service, or the latest [bundle](install-linux.md#install-the-flatpak) for the app
 
 ## The service does not start after installing an older version
 
