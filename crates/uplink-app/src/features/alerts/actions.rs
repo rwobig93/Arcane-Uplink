@@ -131,7 +131,7 @@ impl State {
         let Some(form) = &mut self.channel_form else {
             return Task::none();
         };
-        let secret_follows = form.is_new() || form.mail_password_outdated();
+        let secret_follows = form.is_new() || form.secret_outdated();
         form.finish_save(result.clone());
         match result {
             Ok(()) => {

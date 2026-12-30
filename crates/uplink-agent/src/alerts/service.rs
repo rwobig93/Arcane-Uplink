@@ -730,8 +730,8 @@ impl AlertsHub {
     }
 
     /// Whether the secret stored under `config`'s id must not be used with
-    /// it: the id has no channel yet, or a mail password would reach another
-    /// server or account, or lose its encryption.
+    /// it: the id has no channel yet, or the secret would reach another server
+    /// or account, or lose its encryption.
     fn secret_is_stale(&self, config: &ChannelConfig) -> bool {
         let previous = self.channel_config(&config.id).or_else(|| {
             self.unreadable
@@ -743,9 +743,7 @@ impl AlertsHub {
         let Some(previous) = previous else {
             return true;
         };
-        let mail = |kind: &ChannelKind| matches!(kind, ChannelKind::Smtp { .. });
-        (mail(&previous.kind) || mail(&config.kind))
-            && !config.kind.keeps_mail_password(&previous.kind)
+        !config.kind.keeps_secret(&previous.kind)
     }
 
     /// Save-time check (F2): refuses to persist a channel the agent must not
@@ -890,7 +888,7 @@ impl AlertsHub {
                     None => configs.push(config),
                 }
                 // Before the new settings are stored, so that no interruption
-                // leaves the old password with them.
+                // leaves the old secret with them.
                 if stale_secret {
                     self.secrets.delete(&channel_id).map_err(|err| {
                         RemoteError::new(

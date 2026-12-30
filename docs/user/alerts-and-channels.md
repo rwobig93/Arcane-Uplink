@@ -135,6 +135,14 @@ The dialog tells you before you save. Type the password again there and choose *
 
 An app that is older than the service gives no warning before saving. Enter the password again after you save the channel.
 
+### Changing the ntfy or Gotify server
+
+A saved access token belongs to the server you entered it for. It is removed when you save a channel after changing the host name or the port in **Server address**. Capital letters and a final dot in the host name make no difference, and changes to the path, topic or channel name keep the token.
+
+The dialog tells you before you save. If the new server needs a token, type it there and choose **Save channel**, then **Send test notification**, which is unavailable while such a change is unsaved. Without a token, a Gotify channel does not send and an ntfy channel sends without signing in.
+
+An app that is older than the service gives no warning before saving. Enter the token again after you save the channel.
+
 ### Mail server on your local network
 
 A mail server at a local network address, such as 192.168.x.x or 10.x.x.x, is refused unless you switch on **Allow a mail server on my local network** in the channel. It is off by default. A mail server on this computer does not need it.

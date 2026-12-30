@@ -4,8 +4,9 @@
 //! username) are write-only. They start blank, are never filled from what the agent returned,
 //! and are only sent when the user deliberately replaces them; an untouched field is kept by its
 //! `*_set` flag on save. A secret travels as its own command: right after a new channel is created,
-//! or through its own save action for an existing one. A mail password belongs to the server and
-//! account it was entered for, so after changing those it is typed again and saved with the channel.
+//! or through its own save action for an existing one. A mail password or access token belongs to
+//! the server (for mail also the account) it was entered for, so after changing those it is typed
+//! again and saved with the channel.
 
 /// Shown when the mail server port is outside 1-65535.
 pub const PORT_INVALID: &str = "Port must be a number from 1 to 65535.";
@@ -189,12 +190,24 @@ impl ChannelForm {
         self.secret_set
     }
 
-    /// Whether the unsaved edits leave the saved mail password behind: the service removes it
-    /// when they are saved.
-    pub fn mail_password_outdated(&self) -> bool {
-        !self.is_new
-            && self.tag() == ChannelKindTag::Smtp
-            && !self.to_config().kind.keeps_mail_password(&self.saved_kind)
+    /// Whether the unsaved edits leave the saved password or access token behind: the service
+    /// removes it when they are saved.
+    pub fn secret_outdated(&self) -> bool {
+        // A kept server address is blank here; its origin is what the service showed.
+        let mut saved = self.saved_kind.clone();
+        if let ChannelKind::Ntfy {
+            server_url,
+            server_url_set: true,
+            ..
+        }
+        | ChannelKind::Gotify {
+            server_url,
+            server_url_set: true,
+        } = &mut saved
+        {
+            *server_url = self.stored.server_url.clone().unwrap_or_default();
+        }
+        !self.is_new && !self.to_config().kind.keeps_secret(&saved)
     }
 
     pub fn port_is_valid(&self) -> bool {

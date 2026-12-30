@@ -18,6 +18,7 @@ use crate::theme::{ButtonKind, Palette};
 
 const LOCAL_MAIL_SERVER: &str = "Allow a mail server on my local network";
 const PASSWORD_REMOVED: &str = "Saving removes the saved password, because the server, port, encryption or username changed. Type it again here if the server needs a sign-in, and save before sending a test.";
+const TOKEN_REMOVED: &str = "Saving removes the saved access token, because the server address changed. If the new server needs a token, type it here and save before sending a test.";
 const LOCAL_MAIL_SERVER_HELP: &str = "For a server at an address such as 192.168.x.x or 10.x.x.x. A server on this computer always works. Default: off.";
 
 impl ChannelForm {
@@ -214,18 +215,20 @@ impl ChannelForm {
         wrap: fn(ChannelEdit) -> super::super::Message,
     ) -> Element<'a, super::super::Message> {
         let label = self.tag().secret_label();
-        let outdated = self.mail_password_outdated();
+        let outdated = self.secret_outdated();
         let control: Element<'a, super::super::Message> = if self.is_new || outdated {
-            // No save button of its own here: it would store the password for
+            // No save button of its own here: it would store the secret for
             // the server still saved.
             let entry = input(p, label, &self.secret_input, move |v| {
                 wrap(ChannelEdit::SecretInput(v))
             })
             .secure(true);
             if outdated && self.secret_set {
-                column![warning_text(p, PASSWORD_REMOVED), entry]
-                    .spacing(4)
-                    .into()
+                let removed = match self.tag() {
+                    ChannelKindTag::Smtp => PASSWORD_REMOVED,
+                    _ => TOKEN_REMOVED,
+                };
+                column![warning_text(p, removed), entry].spacing(4).into()
             } else {
                 entry.into()
             }
@@ -308,7 +311,7 @@ impl ChannelForm {
                 p,
                 test_label,
                 ButtonKind::Ghost,
-                (!self.testing && !self.mail_password_outdated())
+                (!self.testing && !self.secret_outdated())
                     .then_some(super::super::Message::TestChannel),
             ));
         }

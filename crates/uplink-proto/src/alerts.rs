@@ -20,6 +20,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use uplink_core::action::{Action, ActionOutcome};
 use uplink_core::collector::CollectorHealth;
+use uplink_core::net_guard::{GuardPolicy, NetGuard};
 use uplink_core::tier::PermissionTier;
 
 use crate::host_changes::HostChange;
@@ -474,40 +475,83 @@ pub enum ChannelKind {
 }
 
 impl ChannelKind {
-    /// Whether the mail password saved for `saved` still belongs to this
-    /// channel: the same server, port and user name, and encryption not turned
-    /// off. `false` when either is not a mail channel. Both sides must give
-    /// the user name the same way (the value, or kept by `username_set`).
-    pub fn keeps_mail_password(&self, saved: &ChannelKind) -> bool {
-        let (
-            Self::Smtp {
-                host,
-                port,
-                tls,
-                username,
-                username_set,
-                ..
-            },
-            Self::Smtp {
-                host: saved_host,
-                port: saved_port,
-                tls: saved_tls,
-                username: saved_username,
-                username_set: saved_username_set,
-                ..
-            },
-        ) = (self, saved)
-        else {
-            return false;
-        };
-        let name = |host: &str| {
+    /// Whether the secret saved for `saved` may still be used with this
+    /// channel. A mail password belongs to a server, port and user name, with
+    /// encryption not turned off. An ntfy or Gotify token belongs to the scheme,
+    /// host and port of the server URL. Where the secret is itself the address
+    /// there is nothing to compare. A secret never moves to or from a type that
+    /// has a server. Both sides must give the user name the same way (the value,
+    /// or kept by `username_set`); `server_url_set` on this side means the
+    /// server is unchanged.
+    pub fn keeps_secret(&self, saved: &ChannelKind) -> bool {
+        let host_name = |host: &str| {
             let host = host.trim().trim_matches(['[', ']']);
             host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
         };
-        name(host) == name(saved_host)
-            && port == saved_port
-            && (*tls != SmtpTls::None || *saved_tls == SmtpTls::None)
-            && (username, username_set) == (saved_username, saved_username_set)
+        // Parsed as the sender parses it; an address this rejects matches nothing.
+        let guard = NetGuard::new(
+            GuardPolicy::strict()
+                .with_plaintext_http()
+                .with_private_networks(),
+        );
+        let origin = |url: &str| {
+            let url = guard.validate_url(url).ok()?;
+            Some((url.scheme().to_owned(), host_name(url.host()), url.port()))
+        };
+        let same_server = |url: &str, saved: &str| {
+            origin(url).is_some_and(|server| origin(saved) == Some(server))
+        };
+        match (self, saved) {
+            (
+                Self::Smtp {
+                    host,
+                    port,
+                    tls,
+                    username,
+                    username_set,
+                    ..
+                },
+                Self::Smtp {
+                    host: saved_host,
+                    port: saved_port,
+                    tls: saved_tls,
+                    username: saved_username,
+                    username_set: saved_username_set,
+                    ..
+                },
+            ) => {
+                host_name(host) == host_name(saved_host)
+                    && port == saved_port
+                    && (*tls != SmtpTls::None || *saved_tls == SmtpTls::None)
+                    && (username, username_set) == (saved_username, saved_username_set)
+            }
+            (
+                Self::Ntfy {
+                    server_url,
+                    server_url_set,
+                    ..
+                },
+                Self::Ntfy {
+                    server_url: saved_url,
+                    ..
+                },
+            )
+            | (
+                Self::Gotify {
+                    server_url,
+                    server_url_set,
+                },
+                Self::Gotify {
+                    server_url: saved_url,
+                    ..
+                },
+            ) => *server_url_set || same_server(server_url, saved_url),
+            (
+                Self::DesktopToast | Self::Webhook | Self::Discord | Self::Slack,
+                Self::DesktopToast | Self::Webhook | Self::Discord | Self::Slack,
+            ) => true,
+            _ => false,
+        }
     }
 }
 

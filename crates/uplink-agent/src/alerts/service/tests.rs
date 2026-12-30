@@ -19,6 +19,7 @@ mod mail;
 mod mail_password;
 mod proxy;
 mod reserved_ids;
+mod server_token;
 
 /// An interactive Windows caller; `elevated` is the token's elevation.
 /// Any interactive caller may make the agent send.

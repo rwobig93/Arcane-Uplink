@@ -295,7 +295,7 @@ fn a_changed_server_or_account_asks_for_the_mail_password_again() {
     ] {
         let mut form = ChannelForm::edit(&stored_smtp());
         form.apply(edit.clone());
-        assert_eq!(form.mail_password_outdated(), outdated, "{edit:?}");
+        assert_eq!(form.secret_outdated(), outdated, "{edit:?}");
     }
 }
 
@@ -305,5 +305,51 @@ fn a_saved_server_change_needs_no_second_password() {
     form.apply(ChannelEdit::SmtpHost("mail.example.org".into()));
     form.begin_save();
     form.finish_save(Ok(()));
-    assert!(!form.mail_password_outdated());
+    assert!(!form.secret_outdated());
+}
+
+#[test]
+fn a_changed_server_asks_for_the_access_token_again() {
+    let gotify = ChannelView {
+        config: ChannelConfig {
+            kind: ChannelKind::Gotify {
+                server_url: "https://ntfy.example.com".into(),
+                server_url_set: true,
+            },
+            ..stored_ntfy().config
+        },
+        ..stored_ntfy()
+    };
+    for (server_url, outdated) in [
+        ("https://other.example.com", true),
+        ("https://ntfy.example.com:8443", true),
+        ("http://ntfy.example.com", true),
+        ("https://NTFY.example.com./relay", false),
+    ] {
+        for (view, kept, typed) in [
+            (
+                stored_ntfy(),
+                ChannelEdit::NtfyServerKept(false),
+                ChannelEdit::NtfyServer(server_url.into()),
+            ),
+            (
+                gotify.clone(),
+                ChannelEdit::GotifyServerKept(false),
+                ChannelEdit::GotifyServer(server_url.into()),
+            ),
+        ] {
+            let mut form = ChannelForm::edit(&view);
+            form.apply(kept);
+            form.apply(typed);
+            assert_eq!(form.secret_outdated(), outdated, "{server_url}");
+            form.begin_save();
+            form.finish_save(Ok(()));
+            assert!(!form.secret_outdated(), "asked once: {server_url}");
+        }
+    }
+
+    let mut form = ChannelForm::edit(&stored_ntfy());
+    form.apply(ChannelEdit::NtfyTopicKept(false));
+    form.apply(ChannelEdit::NtfyTopic("other".into()));
+    assert!(!form.secret_outdated(), "the topic is not the server");
 }
