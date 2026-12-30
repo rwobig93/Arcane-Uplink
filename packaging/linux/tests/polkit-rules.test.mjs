@@ -24,7 +24,7 @@ const PKLA = fileURLToPath(
 );
 const AUTHZ = fileURLToPath(new URL('../../../crates/uplink-agent/src/authz.rs', import.meta.url));
 const MANAGE_UNITS = 'org.freedesktop.systemd1.manage-units';
-const UPDATE_UNIT = 'arcane-uplink-update.service';
+const HELPER_UNITS = ['arcane-uplink-update.service', 'arcane-uplink-disk-setup.service'];
 const AGENT = 'arcane-uplink';
 const GROUP = 'arcane-uplink';
 const CONFIGURE_EGRESS = 'dev.arcaneuplink.configure-egress';
@@ -70,12 +70,14 @@ test('the rules file compiles as a plain script', () => {
   assert.doesNotThrow(() => new vm.Script(readFileSync(RULES, 'utf8'), { filename: RULES }));
 });
 
-test('the agent account may start the update helper', () => {
+test('the agent account may start the root helpers', () => {
   const decide = loadRules();
-  assert.equal(decide(MANAGE_UNITS, { unit: UPDATE_UNIT, verb: 'start' }, AGENT), 'yes');
+  for (const unit of HELPER_UNITS) {
+    assert.equal(decide(MANAGE_UNITS, { unit, verb: 'start' }, AGENT), 'yes', unit);
+  }
 });
 
-test('no other verb on the update helper is granted', () => {
+test('no other verb on the root helpers is granted', () => {
   const decide = loadRules();
   for (const verb of [
     'stop',
@@ -88,7 +90,9 @@ test('no other verb on the update helper is granted', () => {
     'set-property',
     undefined,
   ]) {
-    assert.equal(decide(MANAGE_UNITS, { unit: UPDATE_UNIT, verb }, AGENT), undefined, String(verb));
+    for (const unit of HELPER_UNITS) {
+      assert.equal(decide(MANAGE_UNITS, { unit, verb }, AGENT), undefined, `${unit} ${verb}`);
+    }
   }
 });
 
@@ -99,6 +103,10 @@ test('no other unit is granted', () => {
     'ssh.service',
     'arcane-uplink-update.service.d',
     'arcane-uplink-update@x.service',
+    'arcane-uplink-disk-setup@x.service',
+    'arcane-uplink-disk-setup.service.d',
+    'arcane-uplink-smart.socket',
+    'smartd.service',
     undefined,
   ]) {
     assert.equal(decide(MANAGE_UNITS, { unit, verb: 'start' }, AGENT), undefined, String(unit));
@@ -108,11 +116,13 @@ test('no other unit is granted', () => {
 test('no other user is granted', () => {
   const decide = loadRules();
   for (const user of ['root', 'alice', 'arcane-uplink2', undefined]) {
-    assert.equal(
-      decide(MANAGE_UNITS, { unit: UPDATE_UNIT, verb: 'start' }, user),
-      undefined,
-      String(user),
-    );
+    for (const unit of HELPER_UNITS) {
+      assert.equal(
+        decide(MANAGE_UNITS, { unit, verb: 'start' }, user),
+        undefined,
+        `${unit} ${user}`,
+      );
+    }
   }
 });
 
@@ -123,7 +133,9 @@ test('other systemd actions are not granted', () => {
     'org.freedesktop.systemd1.reload-daemon',
     'org.freedesktop.systemd1.set-environment',
   ]) {
-    assert.equal(decide(id, { unit: UPDATE_UNIT, verb: 'start' }, AGENT), undefined, id);
+    for (const unit of HELPER_UNITS) {
+      assert.equal(decide(id, { unit, verb: 'start' }, AGENT), undefined, id);
+    }
   }
 });
 
@@ -168,7 +180,7 @@ test('group members get nothing beyond everyday changes', () => {
     MANAGE_UNITS,
   ]) {
     assert.equal(
-      decide(id, { unit: UPDATE_UNIT, verb: 'start' }, 'alice', [GROUP]),
+      decide(id, { unit: HELPER_UNITS[0], verb: 'start' }, 'alice', [GROUP]),
       undefined,
       id,
     );

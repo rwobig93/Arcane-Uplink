@@ -310,6 +310,9 @@ impl Runtime {
             store_maintenance.health(),
             self.startup_compaction.clone(),
         );
+        #[cfg(target_os = "linux")]
+        let builder =
+            builder.disk_health_setup(crate::disk_setup::control::DiskHealthSetup::production());
         let host = builder
             .local_api(Arc::clone(&local_api) as Arc<dyn LocalApiControl>)
             .storage(Arc::clone(&storage) as Arc<dyn StorageControl>)

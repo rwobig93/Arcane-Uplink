@@ -28,9 +28,9 @@ use uplink_core::collector::{
 use uplink_proto::transport::{Endpoint, Transport};
 
 use crate::agent_pillar::{
-    AgentPillarService, AgentState, CompactionControl, GeoIpControl, LogControl, NoLogControl,
-    ProxyControl, StorageControl, UnavailableCompaction, UnavailableGeoIp, UnavailableProxy,
-    UnavailableStorage,
+    AgentPillarService, AgentState, CompactionControl, DiskHealthSetupControl, GeoIpControl,
+    LogControl, NoLogControl, ProxyControl, StorageControl, UnavailableCompaction,
+    UnavailableDiskHealthSetup, UnavailableGeoIp, UnavailableProxy, UnavailableStorage,
 };
 use crate::authz::{platform_authorizer, Authorizer};
 use crate::dispatch::{Dispatcher, PillarService, RegistrationError};
@@ -51,6 +51,7 @@ pub struct AgentHostBuilder {
     geoip: Arc<dyn GeoIpControl>,
     compaction: Arc<dyn CompactionControl>,
     proxy: Arc<dyn ProxyControl>,
+    disk_health_setup: Arc<dyn DiskHealthSetupControl>,
     shutdown: Option<Arc<dyn ShutdownControl>>,
     session: SessionConfig,
     pillars: Vec<PillarRegistration>,
@@ -118,6 +119,13 @@ impl AgentHostBuilder {
         self
     }
 
+    /// Wires the disk health setup into the `agent` pillar. Left unset,
+    /// reading and starting it are refused.
+    pub fn disk_health_setup(mut self, setup: Arc<dyn DiskHealthSetupControl>) -> Self {
+        self.disk_health_setup = setup;
+        self
+    }
+
     /// Lets the `agent` pillar's `Restart` ask the host to stop. Left unset,
     /// `Restart` is refused.
     pub fn shutdown(mut self, shutdown: Arc<dyn ShutdownControl>) -> Self {
@@ -147,7 +155,8 @@ impl AgentHostBuilder {
             .with_storage(self.storage)
             .with_geoip(self.geoip)
             .with_compaction(self.compaction)
-            .with_proxy(self.proxy);
+            .with_proxy(self.proxy)
+            .with_disk_health_setup(self.disk_health_setup);
         if let Some(shutdown) = self.shutdown {
             agent_pillar = agent_pillar.with_shutdown(shutdown);
         }
@@ -181,6 +190,7 @@ impl AgentHost {
             geoip: Arc::new(UnavailableGeoIp),
             compaction: Arc::new(UnavailableCompaction),
             proxy: Arc::new(UnavailableProxy),
+            disk_health_setup: Arc::new(UnavailableDiskHealthSetup),
             shutdown: None,
             session: SessionConfig::default(),
             pillars: Vec::new(),

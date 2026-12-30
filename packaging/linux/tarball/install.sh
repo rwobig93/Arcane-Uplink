@@ -46,6 +46,8 @@ install -Dm644 "$script_dir/arcane-uplink-smart.socket" \
     /etc/systemd/system/arcane-uplink-smart.socket
 install -Dm644 "$script_dir/arcane-uplink-smart@.service" \
     "/etc/systemd/system/arcane-uplink-smart@.service"
+install -Dm644 "$script_dir/arcane-uplink-disk-setup.service" \
+    /etc/systemd/system/arcane-uplink-disk-setup.service
 install -Dm644 "$script_dir/sysusers.d/arcane-uplink.conf" \
     /usr/lib/sysusers.d/arcane-uplink.conf
 install -Dm644 "$script_dir/tmpfiles.d/arcane-uplink.conf" \
@@ -70,6 +72,8 @@ if [ "$prefix" != "/usr" ]; then
         "/etc/systemd/system/arcane-uplink-act@.service"
     sed -i "s#^ExecStart=.*#ExecStart=$prefix/bin/uplink-agent smart-helper#" \
         "/etc/systemd/system/arcane-uplink-smart@.service"
+    sed -i "s#^ExecStart=.*#ExecStart=$prefix/bin/uplink-agent disk-setup-helper#" \
+        /etc/systemd/system/arcane-uplink-disk-setup.service
 fi
 
 if command -v systemd-sysusers >/dev/null 2>&1; then

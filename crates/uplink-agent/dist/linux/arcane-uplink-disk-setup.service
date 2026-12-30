@@ -1,0 +1,43 @@
+# Root disk health setup for Arcane Uplink. Installed to
+# /usr/lib/systemd/system/arcane-uplink-disk-setup.service by the deb/rpm (see
+# the packager metadata in crates/uplink-app/Cargo.toml) and to
+# /etc/systemd/system by the agent tarball's install.sh. Static: never enabled,
+# only started - by the unprivileged agent over the systemd D-Bus API, which
+# polkit allows for user `arcane-uplink` for exactly this unit and the `start`
+# verb (50-arcane-uplink.rules), or by an administrator.
+#
+# The start is all the agent can choose. The helper takes no arguments and
+# reads nothing the agent can write; it works out itself what is missing:
+# - without /usr/sbin/smartctl it installs the package smartmontools with
+#   apt-get or dnf from the package sources this system already has, and gives
+#   up instead of removing or upgrading another package;
+# - with arcane-uplink-smart.socket stopped or disabled it enables and starts
+#   it, but never one an administrator masked.
+# See crates/uplink-agent/src/disk_setup/ and B23 in
+# docs/security/privilege-boundary-review.md.
+#
+# To keep the app from doing this on this machine:
+#     systemctl mask arcane-uplink-disk-setup.service
+[Unit]
+Description=Arcane Uplink disk health setup (root helper)
+Documentation=https://gitlab.wobig.tech/applications/arcane-uplink
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/uplink-agent disk-setup-helper
+# Runs as root and with only the hardening a package installation survives;
+# arcane-uplink-update.service lists what is missing here and why.
+PrivateTmp=yes
+KeyringMode=private
+LockPersonality=yes
+RestrictRealtime=yes
+ProtectKernelLogs=yes
+UMask=0022
+# Without NEEDRESTART_SUSPEND, Ubuntu's needrestart restarts unrelated services
+# after every installation.
+Environment=DEBIAN_FRONTEND=noninteractive LC_ALL=C NEEDRESTART_SUSPEND=1
+# As in arcane-uplink-update.service: nothing ends a running package manager,
+# and a shutdown waits for it, but not forever.
+TimeoutStartSec=infinity
+KillSignal=SIGCONT
+TimeoutStopSec=15min

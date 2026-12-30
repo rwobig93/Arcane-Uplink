@@ -1,7 +1,7 @@
 //! Built-in `agent` pillar: status + collector health (Read), log level,
 //! local REST API configuration, storage, database compaction, GeoIP
-//! downloads, the proxy, restart and app connection loss reports (Configure)
-//! and periodic status pushes.
+//! downloads, the proxy, the disk health setup, restart and app connection
+//! loss reports (Configure) and periodic status pushes.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -11,9 +11,9 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 use uplink_core::collector::{CollectorRegistry, PrivilegeMode};
 use uplink_proto::agent::{
-    AgentStatus, CollectorStatus, Command, CompactionView, ConfigureCommand, Event, GeoIpView,
-    LocalApiToken, LogLevel, ProxyChange, ProxyTest, ProxyView, ReadCommand, Response,
-    StorageSettings, Topic, MIN_STATUS_INTERVAL_MS,
+    AgentStatus, CollectorStatus, Command, CompactionView, ConfigureCommand, DiskHealthSetupView,
+    Event, GeoIpView, LocalApiToken, LogLevel, ProxyChange, ProxyTest, ProxyView, ReadCommand,
+    Response, StorageSettings, Topic, MIN_STATUS_INTERVAL_MS,
 };
 use uplink_proto::error::{ErrorCode, RemoteError};
 
@@ -103,6 +103,42 @@ impl CompactionControl for UnavailableCompaction {
     }
 
     async fn start(&self) -> Result<CompactionView, RemoteError> {
+        Err(Self::refused())
+    }
+}
+
+/// The pillar's handle on the disk health setup (implemented by
+/// `disk_setup::control::DiskHealthSetup`).
+#[async_trait]
+pub trait DiskHealthSetupControl: Send + Sync + 'static {
+    async fn view(&self) -> Result<DiskHealthSetupView, RemoteError>;
+
+    /// Starts the setup in the background when something is missing and
+    /// nothing blocks it, and returns at once.
+    async fn start(&self) -> Result<DiskHealthSetupView, RemoteError>;
+}
+
+/// Default for hosts without disk health: every command is refused as
+/// unimplemented.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnavailableDiskHealthSetup;
+
+impl UnavailableDiskHealthSetup {
+    fn refused() -> RemoteError {
+        RemoteError::new(
+            ErrorCode::Unimplemented,
+            "this agent host does not set up disk health",
+        )
+    }
+}
+
+#[async_trait]
+impl DiskHealthSetupControl for UnavailableDiskHealthSetup {
+    async fn view(&self) -> Result<DiskHealthSetupView, RemoteError> {
+        Err(Self::refused())
+    }
+
+    async fn start(&self) -> Result<DiskHealthSetupView, RemoteError> {
         Err(Self::refused())
     }
 }
@@ -274,6 +310,7 @@ pub struct AgentPillarService {
     connection_loss: ConnectionLossGate,
     compaction: Arc<dyn CompactionControl>,
     proxy: Arc<dyn ProxyControl>,
+    disk_health_setup: Arc<dyn DiskHealthSetupControl>,
 }
 
 impl AgentPillarService {
@@ -291,7 +328,13 @@ impl AgentPillarService {
             connection_loss: ConnectionLossGate::new(),
             compaction: Arc::new(UnavailableCompaction),
             proxy: Arc::new(UnavailableProxy),
+            disk_health_setup: Arc::new(UnavailableDiskHealthSetup),
         }
+    }
+
+    pub fn with_disk_health_setup(mut self, setup: Arc<dyn DiskHealthSetupControl>) -> Self {
+        self.disk_health_setup = setup;
+        self
     }
 
     pub fn with_proxy(mut self, proxy: Arc<dyn ProxyControl>) -> Self {
@@ -455,6 +498,11 @@ impl AgentPillarService {
                 tracing::info!(peer = %ctx.peer, ?test, "proxy tested over ipc");
                 Ok(Response::ProxyTest(test))
             }
+            ConfigureCommand::SetUpDiskHealth => {
+                let view = self.disk_health_setup.start().await?;
+                tracing::info!(peer = %ctx.peer, ?view, "disk health setup requested over ipc");
+                Ok(Response::DiskHealthSetup(view))
+            }
         }
     }
 }
@@ -484,6 +532,9 @@ impl PillarService for AgentPillarService {
                 Ok(Response::Compaction(self.compaction.view().await?))
             }
             Command::Read(ReadCommand::Proxy) => Ok(Response::Proxy(self.proxy.view().await?)),
+            Command::Read(ReadCommand::DiskHealthSetup) => Ok(Response::DiskHealthSetup(
+                self.disk_health_setup.view().await?,
+            )),
             Command::Configure(command) => {
                 // Second, narrower gate than the tier check: on Windows the
                 // commands that make the LocalSystem agent listen (the local
@@ -745,6 +796,56 @@ mod tests {
         for command in [
             Command::Read(ReadCommand::Compaction),
             Command::Configure(ConfigureCommand::CompactStore),
+        ] {
+            let err = pillar().handle(command, &elevated_ctx()).await.unwrap_err();
+            assert_eq!(err.code, ErrorCode::Unimplemented);
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeDiskHealthSetup {
+        starts: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl DiskHealthSetupControl for FakeDiskHealthSetup {
+        async fn view(&self) -> Result<DiskHealthSetupView, RemoteError> {
+            Ok(DiskHealthSetupView {
+                install_tool: true,
+                running: self.starts.load(Ordering::SeqCst) > 0,
+                ..DiskHealthSetupView::default()
+            })
+        }
+
+        async fn start(&self) -> Result<DiskHealthSetupView, RemoteError> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            self.view().await
+        }
+    }
+
+    #[tokio::test]
+    async fn the_disk_health_setup_starts_only_with_elevation() {
+        let setup = Arc::new(FakeDiskHealthSetup::default());
+        let pillar = pillar().with_disk_health_setup(setup.clone());
+        let start = || Command::Configure(ConfigureCommand::SetUpDiskHealth);
+
+        let read = Command::Read(ReadCommand::DiskHealthSetup);
+        let read = pillar.handle(read, &unelevated_ctx()).await.unwrap();
+        assert!(matches!(read, Response::DiskHealthSetup(view) if !view.running));
+
+        let refused = pillar.handle(start(), &unelevated_ctx()).await;
+        assert_eq!(refused.unwrap_err().code, ErrorCode::PermissionDenied);
+        assert_eq!(setup.starts.load(Ordering::SeqCst), 0);
+
+        let started = pillar.handle(start(), &elevated_ctx()).await.unwrap();
+        assert!(matches!(started, Response::DiskHealthSetup(view) if view.running));
+    }
+
+    #[tokio::test]
+    async fn a_host_without_disk_health_has_no_setup() {
+        for command in [
+            Command::Read(ReadCommand::DiskHealthSetup),
+            Command::Configure(ConfigureCommand::SetUpDiskHealth),
         ] {
             let err = pillar().handle(command, &elevated_ctx()).await.unwrap_err();
             assert_eq!(err.code, ErrorCode::Unimplemented);

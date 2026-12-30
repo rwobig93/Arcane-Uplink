@@ -3,9 +3,10 @@
 # crates/uplink-agent/dist/linux/ in three steps:
 #   1. polkit rules - behaviour test with node (packaging/linux/tests/
 #      polkit-rules.test.mjs): the agent account may start exactly
-#      arcane-uplink-update.service and nothing else.
+#      arcane-uplink-update.service and arcane-uplink-disk-setup.service and
+#      nothing else.
 #   2. systemd units - `systemd-analyze verify` for arcane-uplink-agent.service,
-#      arcane-uplink-update.service, the sockets of the root helpers
+#      arcane-uplink-update.service, arcane-uplink-disk-setup.service, the sockets of the root helpers
 #      (arcane-uplink-act, arcane-uplink-smart) and an instance of each
 #      helper's service inside a throwaway Debian container (systemd is not in docker/ui-build; a stub /usr/bin/uplink-agent and
 #      the service account satisfy verify's ExecStart/User checks).
@@ -51,7 +52,7 @@ docker run --rm -e DEBIAN_FRONTEND=noninteractive -v "${REPO_ROOT}:/workspace:ro
     for helper in act smart; do
         cp "/tmp/units/arcane-uplink-$helper@.service" "/tmp/units/arcane-uplink-$helper@verify.service"
     done
-    out="$(systemd-analyze verify /tmp/units/arcane-uplink-agent.service /tmp/units/arcane-uplink-update.service /tmp/units/arcane-uplink-act.socket "/tmp/units/arcane-uplink-act@verify.service" /tmp/units/arcane-uplink-smart.socket "/tmp/units/arcane-uplink-smart@verify.service" 2>&1)" || { echo "$out"; exit 1; }
+    out="$(systemd-analyze verify /tmp/units/arcane-uplink-agent.service /tmp/units/arcane-uplink-update.service /tmp/units/arcane-uplink-disk-setup.service /tmp/units/arcane-uplink-act.socket "/tmp/units/arcane-uplink-act@verify.service" /tmp/units/arcane-uplink-smart.socket "/tmp/units/arcane-uplink-smart@verify.service" 2>&1)" || { echo "$out"; exit 1; }
     echo "${out:-no findings}"
     if grep -Ei "unknown|invalid|failed" <<<"$out"; then
         echo "systemd-analyze reported problems" >&2

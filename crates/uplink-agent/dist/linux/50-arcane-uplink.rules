@@ -14,17 +14,19 @@ polkit.addRule(function (action, subject) {
   }
 });
 
-// The agent may *start* the root update helper and nothing else -
-// no other unit, no stop/restart/kill/set-property, no other user. systemd
-// passes the resolved unit name and the verb as action details (systemd 226+).
-// The helper re-verifies everything it installs, so starting it is all the
-// agent account can do. polkit 0.105 (Ubuntu 22.04) ignores .rules files:
-// there the start is refused and the update fails closed.
+// The agent may *start* two root helpers, the updater and the disk health
+// setup, and nothing else - no other unit, no stop/restart/kill/set-property,
+// no other user. systemd passes the resolved unit name and the verb as action
+// details (systemd 226+). The updater re-verifies everything it installs and
+// the setup takes no input, so starting them is all the agent account can do.
+// polkit 0.105 (Ubuntu 22.04) ignores .rules files: there the start is refused
+// and both fail closed.
 // Behaviour test: packaging/linux/tests/polkit-rules.test.mjs.
 polkit.addRule(function (action, subject) {
   if (action.id == "org.freedesktop.systemd1.manage-units" &&
       subject.user == "arcane-uplink" &&
-      action.lookup("unit") == "arcane-uplink-update.service" &&
+      (action.lookup("unit") == "arcane-uplink-update.service" ||
+       action.lookup("unit") == "arcane-uplink-disk-setup.service") &&
       action.lookup("verb") == "start") {
     return polkit.Result.YES;
   }

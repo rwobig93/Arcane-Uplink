@@ -11,6 +11,9 @@
 //!   through `arcane-uplink-act.socket` to perform those actions.
 //! - [`smart_helper`] - `smart-helper`, the Linux root helper that reads
 //!   disk health for the agent through `arcane-uplink-smart.socket`.
+//! - [`disk_setup`] - installs and repairs what disk health needs through
+//!   `arcane-uplink-disk-setup.service`, the Linux root helper
+//!   `disk-setup-helper`.
 //! - [`authz`] - peer identity -> permission tier (Windows token groups,
 //!   Linux socket group + polkit).
 //! - [`session`] / [`server`] - handshake and envelope loop per connection.
@@ -33,6 +36,7 @@ pub mod alerts;
 pub mod authz;
 pub mod cli;
 pub mod connection_loss;
+pub mod disk_setup;
 pub mod dispatch;
 pub mod elevated;
 pub mod elevation;

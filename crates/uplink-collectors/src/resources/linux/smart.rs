@@ -77,7 +77,8 @@ impl Checks {
                 tracing::debug!(%err, "no answer from the disk health helper");
                 self.failures = self.failures.saturating_add(1);
                 self.turned_off = err.kind() == std::io::ErrorKind::ConnectionRefused;
-                let wait = if self.failures < MAX_FAILURES {
+                // Asking a closed socket costs nothing, and it may be opened.
+                let wait = if self.turned_off || self.failures < MAX_FAILURES {
                     RETRY_AFTER
                 } else {
                     CHECK_EVERY
@@ -384,9 +385,14 @@ mod tests {
         let sys = FakeSys::new();
         sys.sata("sda");
         let mut monitor = monitor(&sys, refused);
-        monitor.refresh(Instant::now());
-        wait(&monitor);
-        assert_eq!(monitor.problem(), Some(SmartProblem::HelperMissing));
+        let mut now = Instant::now();
+        for _ in 0..=MAX_FAILURES {
+            monitor.refresh(now);
+            wait(&monitor);
+            assert_eq!(monitor.problem(), Some(SmartProblem::HelperMissing));
+            now += RETRY_AFTER;
+            assert_eq!(monitor.checks.lock().due, Some(now), "found soon again");
+        }
         let answer = report(&[("sda", DiskHealth::Passed)]);
         monitor.checks.lock().finish(answer, Instant::now());
         assert_eq!(monitor.problem(), None);

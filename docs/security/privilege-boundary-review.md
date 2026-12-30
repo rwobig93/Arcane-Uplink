@@ -16,10 +16,10 @@ host (`ui/src-tauri` and a React frontend) no longer exists; the findings that m
 and M4) describe what was reviewed at the time. Where a boundary changed,
 the section carries a status line.
 
-Reading order: [Trust boundaries](#trust-boundaries) is the index (B1 to B22), [Findings](#findings)
+Reading order: [Trust boundaries](#trust-boundaries) is the index (B1 to B23), [Findings](#findings)
 holds the numbered findings with their status, [Known limitations](#known-limitations) lists what
 is open and why, and the per-feature sections after "Verified clean" cover boundaries added later
-(updates, GeoIP, PawnIO, journal access, entity actions, the two Linux root helpers, the two
+(updates, GeoIP, PawnIO, journal access, entity actions, the Linux root helpers, the two
 Windows elevated helpers and the Flatpak app). To report a vulnerability, see [README.md](README.md).
 
 ## Trust boundaries
@@ -48,6 +48,7 @@ Windows elevated helpers and the Flatpak app). To report a vulnerability, see [R
 | B20 | Windows: unelevated app -> elevated MFT scan helper (`uplink-agent elevated-scan`) | any process running as the interactive user can write a scan request and raise the prompt; only an approved prompt starts the helper, which then reads one internal NTFS volume raw | the B19 request checks with `kind` `volume_scan`, exact pipe name, volume GUID path and app pid shapes before any pipe or volume is opened, eligibility re-checked inside the elevated process, output-only pipe created first by the app (first instance, local clients only, DACL for the user and Administrators), both pid checks, identification-level SQOS on the helper side, untrusted-input frame reader in the app, 10 minute lifetime (`crates/uplink-agent/src/elevated/scan.rs`, `crates/uplink-osops/src/scan/ntfs/frame.rs`, `crates/uplink-app/src/features/resources/storage/fast_scan.rs`) | added 2026-12-13, see "Elevated MFT scan helper (Windows)" |
 | B21 | Linux: whatever serves the agent socket -> app in a Flatpak | any program that could stand in for the agent | the ordinary server check (root or the `arcane-uplink` account); in a Flatpak also the overflow uid, only on `/run/arcane-uplink/agent.sock` in a folder that shows the same uid, gives others no access and its group no write access, and with a server and folder group that can be the agent's (`crates/uplink-proto/src/transport/policy.rs` `check_unix_server`, `crates/uplink-core/src/flatpak.rs`) | added 2026-12-29, see "Flatpak desktop app (Linux, 2026-12-29)" |
 | B22 | Linux: agent account -> disk health helper (`uplink-agent smart-helper`) | the `arcane-uplink` service account only | socket `/run/arcane-uplink-smart.sock` mode 0600 owned by the account, `SO_PEERCRED` re-check, no input at all, disks found by the helper in `/sys`, only `/usr/sbin/smartctl` started, systemd sandbox with two capabilities and read-only opens of `sd` and `blkext` devices (`crates/uplink-agent/src/smart_helper/`, `crates/uplink-collectors/src/resources/linux/smart/`, `dist/linux/arcane-uplink-smart.socket`, `dist/linux/arcane-uplink-smart@.service`) | added 2026-12-29, see "Disk health helper (Linux)" |
+| B23 | Linux: agent account -> disk health setup (`uplink-agent disk-setup-helper`, installs a package as root) | the `arcane-uplink` service account; through the agent an app user who passes `ConsentClass::Privileged` | polkit rule scoped to start of one unit, no input at all, constant package, units and commands, distribution and missing parts worked out by the helper, nothing removed or upgraded, a masked unit left alone (`crates/uplink-agent/src/disk_setup/`, `dist/linux/arcane-uplink-disk-setup.service`, `dist/linux/50-arcane-uplink.rules`) | added 2026-12-29, see "Disk health setup (Linux)" |
 
 ## Findings
 
@@ -159,11 +160,7 @@ password without TLS is refused unless every checked address is loopback; loopba
 mail only; the local network needs the channel's `allow_private_networks`. A failure at a loopback
 or local address is reported with one fixed text, so it is no oracle. 6to4, Teredo and IPv4-translated
 addresses are refused for every caller, and `fec0::/10` counts as the local network.
-A saved mail password is bound to the host (case and a final dot aside), port and user name it was
-entered for (`ChannelKind::keeps_mail_password`). `UpsertChannel` deletes it before storing a
-configuration that changes one of them, turns encryption off or changes the channel type to or from
-mail, and a new channel never takes over a secret left under its id. A mail channel with a user name
-and no password does not connect. ntfy and Gotify access tokens are not bound to their server URL.
+A saved secret is bound to the server it was entered for (`ChannelKind::keeps_secret`): for mail the host (case and a final dot aside), port and user name; for ntfy and Gotify the scheme, host (same comparison) and port of the server URL, while path and topic may change. `UpsertChannel` deletes the secret before storing a configuration that changes one of them, turns mail encryption off or changes the channel type to or from mail, ntfy or Gotify, and a new channel never takes over a secret left under its id. `TestChannel` takes only a channel id, so it uses the stored settings and never an unsaved draft. HTTP channels follow no redirect (`Route::configure`), so a server cannot have a token forwarded to another host. For webhook, Discord and Slack channels the address is itself the secret, so there is nothing to bind it to. A mail channel with a user name and no password does not connect.
 Per-caller differences are `GuardPolicy` values rather than weaker code paths - alert channels
 use `GuardPolicy::strict` (`https` only, redirect cap 0, 5 s connect / 15 s total; a guard with a
 non-zero cap is refused at `HttpSender` construction) and service checks
@@ -272,7 +269,7 @@ which reads the command's `ConsentClass`:
 |---|---|---|
 | `LocalSetting` | any caller the tier check admitted | rules, quiet hours, acknowledge/snooze, delete channel/target, toast `UpsertChannel`/`TestChannel`, log level, updates `CheckNow`/`Install`/`SetSettings` (enabling auto-update included since 2026-12-03), agent `SetGeoipDownload`/`RefreshGeoip` (since 2026-12-03), agent `ReportConnectionLoss` (clamped, rate limited and deduplicated in `crates/uplink-agent/src/connection_loss.rs`), agent `Restart` (changes no setting, and updates `Install` already restarts the agent), resources, network and installs `SetSettings`, installs `Rescan` (they choose what the agent reads and how often, within upper bounds, and `Rescan` takes no input; decided 2026-12-25; Linux differs, see below) |
 | `Egress` | an interactive token, an elevated administrator or SYSTEM; refused for a non-interactive token (service, network or batch logon) and for an unidentified caller | reachability `UpsertTarget`, `RunNow`; alerts `UpsertChannel` (remote kinds), `SetChannelSecret`, `TestChannel` (remote kinds, and an id with no stored channel) |
-| `Privileged` | an elevated administrator or SYSTEM only | `SetLocalApi`, `RotateLocalApiToken`, `SetStorage`, `CompactStore` (rewrites the machine-wide database and holds history writes), `SetProxy`, `TestProxy` (see "Requests through a proxy"), events `SetWatchPaths`; **the default for any unclassified command** |
+| `Privileged` | an elevated administrator or SYSTEM only | `SetLocalApi`, `RotateLocalApiToken`, `SetStorage`, `CompactStore` (rewrites the machine-wide database and holds history writes), `SetProxy`, `TestProxy` (see "Requests through a proxy"), `SetUpDiskHealth` (see "Disk health setup (Linux)"), events `SetWatchPaths`; **the default for any unclassified command** |
 
 The class and the platform rule are defined once, in
 `crates/uplink-collectors/src/reachability/consent.rs` (`ConsentClass::windows_decision`), with
@@ -868,8 +865,8 @@ setup".
   `install-request.json` in `/var/lib/arcane-uplink/updates` (0700) and starts
   `arcane-uplink-update.service`.
 - `dist/linux/50-arcane-uplink.rules` now has a second rule: `org.freedesktop.systemd1.manage-units`
-  for `subject.user == "arcane-uplink"`, unit `arcane-uplink-update.service`, verb `start` only. The
-  agent account cannot stop, restart or start any other unit (behaviour test
+  for `subject.user == "arcane-uplink"`, unit `arcane-uplink-update.service`, verb `start` only (since
+  2026-12-29 also `arcane-uplink-disk-setup.service`, B23). The agent account cannot stop, restart or start any other unit (behaviour test
   `packaging/linux/tests/polkit-rules.test.mjs`). The earlier statement under "Verified clean" that
   the rule grants only `org.freedesktop.policykit.check` is superseded by this.
 - The root helper (`uplink-agent update-helper`) trusts nothing the agent wrote: it validates the
@@ -1004,8 +1001,8 @@ Each item below was reviewed and holds as designed.
   (`crates/uplink-agent/dist/linux/arcane-uplink-agent.service`). The polkit rule grants the agent
   account only `org.freedesktop.policykit.check` (`dist/linux/50-arcane-uplink.rules`; removed on
   2026-12-13 as a no-op, see the owner annotation under the root action helper). Since
-  the updater was added it also lets that account start `arcane-uplink-update.service` and nothing else - see "In-app
-  updates", B12.
+  the updater was added it also lets that account start `arcane-uplink-update.service` (B12), since 2026-12-29
+  `arcane-uplink-disk-setup.service` (B23), and nothing else.
 - **Supply chain.** `deny.toml` denies unknown registries/git sources, yanked crates and
   copyleft licences, with each exception annotated; `uplink-ebpf`'s dual MIT/GPL-2.0 is isolated
   outside the workspace (`deny.toml`). No committed signing key material: `packaging/windows/dev-keys`
@@ -1328,6 +1325,35 @@ SMART data of a SATA disk is read with an ATA command, which the kernel allows o
 To turn it off for a machine: `systemctl mask --now arcane-uplink-smart.socket`; the maintainer scripts leave a masked socket alone. Units of the agent tarball are files in `/etc/systemd/system`, which systemd cannot mask; there, leave the switch in the app off.
 
 Tests: `smart_helper::linux::tests` (another account, root included, gets nothing and no disk is read; what the peer sends changes nothing; a failed check sends nothing), `smart_helper::shipped` (socket owner and mode, two capabilities, devices, every protection of the action helper, no access for the agent's own unit), `act_helper::shipped` (all helper units in the deb, rpm and tarball), `resources::linux::smart` in `uplink-collectors` (device mapping, disks that are never asked, standby, failed open and unsupported, fixed path and arguments, a changed `smartctl` refused), `packaging/linux/verify-units.sh`. Checked live in an Ubuntu 24.04 container with the built agent (systemd 255, smartctl 7.4, virtual disks): another account cannot open the socket, root gets an empty answer, a second connection is closed at once; in the sandbox a disk opens for reading and not for writing, an ATA command is refused without `CAP_SYS_RAWIO`, and mounting fails. Not checked: a real SATA or NVMe disk, and SELinux on Fedora.
+
+## Disk health setup (Linux)
+
+The packages only suggest `smartmontools`, because it starts its own service `smartd`. The app can install it on request and turn a stopped or disabled `arcane-uplink-smart.socket` on again. Both need root, so a oneshot of its own does it: `arcane-uplink-disk-setup.service`, running `uplink-agent disk-setup-helper`. This adds boundary B23.
+
+**Who may ask.** `SetUpDiskHealth` is `ConsentClass::Privileged`, on Linux polkit `dev.arcaneuplink.configure` (`auth_admin`), so an administrator authenticates every time. The command carries no data. Reading the state is a plain `Read` and names only what is missing.
+
+**What the agent account gains: the start of this unit.** The polkit rule matches the account, the unit name and the verb `start`, as for the updater. The helper takes no arguments, and reads no file, environment or socket the agent could write. It learns what is missing from `/etc/os-release`, `/usr` and systemd, and answers with its exit status, which the agent reads from systemd.
+
+**What root does.**
+
+- Install `smartmontools`, a constant, with `apt-get` on Debian and Ubuntu relatives and `dnf` on Fedora and RHEL relatives. `ID` and `ID_LIKE` decide, not the tool that is present. Every other distribution, a system started by ostree and a read-only `/usr` are refused; the app shows the command instead
+- Never remove or upgrade another package. apt: `--no-remove`, and `--simulate` must not list an installed package. dnf: every installed name is passed to `--exclude`, so the solver has no newer version to choose
+- Never add a package source, key or file. Signature checks stay as the system configures them
+- `systemctl enable --now arcane-uplink-smart.socket`, only when it is not masked. systemd refuses the command for a masked unit as well
+
+**Package manager in use.** The helper waits up to 2 minutes while another program holds a lock of dpkg, apt, dnf or rpm, then ends without a change. It and the updater hold `/run/arcane-uplink-packages.lock` (root only) while they install, so they never run together, and the agent refuses the setup while an update runs. As for the updater, nothing ends a running package manager (`TimeoutStartSec=infinity`, `KillSignal=SIGCONT`).
+
+**Residual risk, accepted.**
+
+- A compromised agent account can start the setup without an administrator: polkit sees only the account. It then gets an authentic `smartmontools` from the sources of this system, a download of the package lists, and the disk health helper (B22) turned on again after someone disabled it without masking it
+- "The sources of this system" includes third-party ones an administrator added. Neither apt nor dnf can tell them from the distribution's own across distributions, so a source that offers its own `smartmontools` can win, as with a manual install
+- The unit has the same few protections as the updater, because maintainer scripts run in it
+
+To turn it off for a machine: `systemctl mask arcane-uplink-disk-setup.service` (deb and rpm; the tarball's units cannot be masked).
+
+Tests: `disk_setup::plan` (distributions, image based, masked, stopped and disabled), `disk_setup::helper` (fixed commands, package lists only when needed, no other package changed, waiting for a lock), `disk_setup::control` (nothing starts while blocked or not needed, a restarted agent finds the running and the failed setup), `disk_setup::shipped` (unit content and packaging), `agent_pillar` and `authz` (elevation), `packaging/linux/tests/polkit-rules.test.mjs`, `packaging/linux/verify-units.sh`.
+
+Checked on 2026-12-29 with a debug build in systemd containers (Debian 13 with apt 3.0, Fedora 45 with dnf5, AlmaLinux 10 with dnf 4): package missing, package missing with the socket off, a held package manager lock that is released and one that is not. On Debian and Fedora also: only the socket stopped or disabled, masked socket (also when the agent account starts the unit itself), no network, a dependency that would upgrade an installed package (nothing changed), an update that runs or holds the package lock, a restart of the agent meanwhile, other units and verbs refused to the agent account, and a group member without administrator rights refused. On Debian: `systemctl stop` during the installation waits for its end. Not checked: SELinux enforcing, Ubuntu, real disks.
 
 ## Per-action UAC helper (Windows)
 

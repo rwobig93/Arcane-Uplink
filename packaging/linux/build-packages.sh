@@ -76,8 +76,8 @@ complete_deb() {
 		[[ -f "packaging/linux/agent/debian/$script" ]] || die "missing debian/$script"
 		install -m 0755 "packaging/linux/agent/debian/$script" "$work/pkg/DEBIAN/$script"
 	done
-	sed -i '/^Depends: /a Recommends: smartmontools' "$work/pkg/DEBIAN/control"
-	grep -qx 'Recommends: smartmontools' "$work/pkg/DEBIAN/control" || die "the deb has no Depends line to add the recommendation after"
+	sed -i '/^Depends: /a Suggests: smartmontools' "$work/pkg/DEBIAN/control"
+	grep -qx 'Suggests: smartmontools' "$work/pkg/DEBIAN/control" || die "the deb has no Depends line to add the suggestion after"
 	dpkg-deb --root-owner-group --build "$work/pkg" "$deb" >/dev/null
 	rm -rf "$work"
 }

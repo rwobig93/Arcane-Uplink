@@ -43,6 +43,9 @@ pub enum ReadCommand {
     /// The proxy setting and the proxy in use ([`Response::Proxy`]). Never
     /// carries the user name or password.
     Proxy,
+    /// What disk health is missing and how its setup stands
+    /// ([`Response::DiskHealthSetup`]). Linux only.
+    DiskHealthSetup,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +96,13 @@ pub enum ConfigureCommand {
     /// Replies [`Response::ProxyTest`], or `ResourceExhausted` when the last
     /// test was only seconds ago.
     TestProxy,
+    /// Installs `smartctl` and turns the disk health helper on, whichever is
+    /// missing. Carries nothing on purpose: the root helper that does it takes
+    /// no input. Replies [`Response::DiskHealthSetup`] at once; progress and
+    /// outcome are read with [`ReadCommand::DiskHealthSetup`]. Starts nothing
+    /// while a setup runs, when nothing is missing or when
+    /// [`DiskHealthSetupView::blocked`] is set.
+    SetUpDiskHealth,
 }
 
 /// An app's account of one lost connection to the agent. Carries no free text.
@@ -136,6 +146,65 @@ pub enum Response {
     Compaction(CompactionView),
     Proxy(ProxyView),
     ProxyTest(ProxyTest),
+    DiskHealthSetup(DiskHealthSetupView),
+}
+
+/// What disk health is missing on this machine and how its setup stands.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiskHealthSetupView {
+    /// `smartctl` is missing: the setup installs the package `smartmontools`,
+    /// which starts its own service `smartd`.
+    pub install_tool: bool,
+    /// The helper is stopped or disabled: the setup turns it on.
+    pub repair_helper: bool,
+    /// Why the setup cannot do that now; `None` when it can and when nothing
+    /// is missing.
+    pub blocked: Option<DiskHealthSetupBlock>,
+    /// What an administrator can run for the same result, one command each.
+    /// Empty when nothing is missing or no command is known.
+    pub commands: Vec<String>,
+    pub running: bool,
+    /// How the latest setup ended. A failure is kept only while something is
+    /// missing.
+    pub last: Option<DiskHealthSetupOutcome>,
+}
+
+/// Why the disk health setup cannot run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiskHealthSetupBlock {
+    /// An administrator masked the helper or the setup. That is never undone.
+    HelperMasked,
+    /// The system image is read-only, e.g. Fedora Silverblue.
+    ImageBased,
+    /// No package manager the setup knows.
+    UnknownDistribution,
+    /// An app update uses the package manager.
+    UpdateRunning,
+    /// The agent is not the installed service, or its units are not there.
+    /// Also stands for reasons this build does not know.
+    #[serde(other)]
+    NotInstalled,
+}
+
+/// How a disk health setup ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiskHealthSetupOutcome {
+    Done,
+    /// The system refused to let the service start the setup.
+    NotAllowed,
+    /// Another program kept the package manager busy.
+    PackageManagerBusy,
+    /// No network, or no reachable package source offers the package.
+    DownloadFailed,
+    /// Installing would have removed or changed other packages.
+    WouldChangeOthers,
+    /// The system's programs cannot be written.
+    ReadOnlySystem,
+    /// See `journalctl -u arcane-uplink-disk-setup`. Also stands for outcomes
+    /// this build does not know.
+    #[serde(other)]
+    Failed,
 }
 
 /// Database compaction: the one running, the last outcome and whether the
@@ -1065,6 +1134,27 @@ mod tests {
         let change: ProxyChange = FrameCodec::decode(&encoded).unwrap();
         assert_eq!(change.login, ProxyLoginChange::Keep);
         assert_eq!(change.config.mode, ProxyMode::System);
+    }
+
+    #[test]
+    fn disk_health_setup_values_of_a_newer_agent_decode() {
+        #[derive(Serialize)]
+        enum Newer {
+            SomethingNew,
+        }
+        #[derive(Serialize)]
+        struct NewerView {
+            blocked: Newer,
+            last: Newer,
+        }
+        let encoded = FrameCodec::encode(&NewerView {
+            blocked: Newer::SomethingNew,
+            last: Newer::SomethingNew,
+        })
+        .unwrap();
+        let view: DiskHealthSetupView = FrameCodec::decode(&encoded).unwrap();
+        assert_eq!(view.blocked, Some(DiskHealthSetupBlock::NotInstalled));
+        assert_eq!(view.last, Some(DiskHealthSetupOutcome::Failed));
     }
 
     #[test]

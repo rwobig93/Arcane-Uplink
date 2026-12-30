@@ -163,9 +163,9 @@ impl Authorizer for WindowsAuthorizer {
 /// alert channels, channel secrets, test-sends) to any *interactive* user,
 /// and kept elevation only for standing machine-wide changes to the
 /// LocalSystem agent ([`ConsentClass::Privileged`] - the local REST API, its
-/// token, storage retention, the proxy, the system-file watch). Enabling auto-update
-/// shared that class
-/// until 2026-12-03, when it became a local setting like a manual install.
+/// token, storage retention, the proxy, the disk health setup, the system-file
+/// watch). Enabling auto-update shared that class until 2026-12-03, when it
+/// became a local setting like a manual install.
 /// Linux follows the same split through polkit
 /// (2026-12-02): `LocalSetting` and `Egress` use
 /// [`POLKIT_ACTION_CONFIGURE_EGRESS`] (no prompt for an active session of a
@@ -207,6 +207,8 @@ impl ConsentPolicy {
         // signs in there with the stored password.
         ("agent", "SetProxy", ConsentClass::Privileged),
         ("agent", "TestProxy", ConsentClass::Privileged),
+        // Installs a system package as root.
+        ("agent", "SetUpDiskHealth", ConsentClass::Privileged),
         // An orderly stop that the service manager turns into a restart. It
         // changes no setting, and `updates` `Install` already lets any
         // interactive user restart the agent.
@@ -497,6 +499,7 @@ impl ConsentClassified for uplink_proto::agent::ConfigureCommand {
             C::CompactStore => "CompactStore",
             C::SetProxy(_) => "SetProxy",
             C::TestProxy => "TestProxy",
+            C::SetUpDiskHealth => "SetUpDiskHealth",
         }
     }
 }
@@ -1065,6 +1068,10 @@ mod tests {
                 ConsentClass::Privileged,
             ),
             (ag::ConfigureCommand::TestProxy, ConsentClass::Privileged),
+            (
+                ag::ConfigureCommand::SetUpDiskHealth,
+                ConsentClass::Privileged,
+            ),
         ];
 
         let rule = a::Rule {
@@ -1582,6 +1589,7 @@ mod tests {
                 ("agent", "CompactStore"),
                 ("agent", "SetProxy"),
                 ("agent", "TestProxy"),
+                ("agent", "SetUpDiskHealth"),
                 ("events", "SetWatchPaths"),
             ]
         );
@@ -2587,6 +2595,9 @@ mod tests {
                 ag::ProxyChange::default(),
             ))),
             class_of(&ag::Command::Configure(ag::ConfigureCommand::TestProxy)),
+            class_of(&ag::Command::Configure(
+                ag::ConfigureCommand::SetUpDiskHealth,
+            )),
             class_of(&ev::Command::Configure(
                 ev::ConfigureCommand::SetWatchPaths(ev::WatchGuard::default()),
             )),

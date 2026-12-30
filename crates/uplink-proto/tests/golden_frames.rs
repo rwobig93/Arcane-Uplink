@@ -32,7 +32,7 @@ use uplink_proto::updates::{self, InstallState, UpdateStatus};
 
 /// The frames the current version's fixtures hold: the six the previous
 /// version's fixtures hold, then frames appended since.
-const FRAMES: [&str; 18] = [
+const FRAMES: [&str; 20] = [
     "client_hello",
     "server_hello",
     "read_request",
@@ -51,6 +51,8 @@ const FRAMES: [&str; 18] = [
     "test_proxy_request",
     "proxy_test_reply",
     "disk_health_push",
+    "set_up_disk_health_request",
+    "disk_health_setup_reply",
 ];
 
 fn fixture_dir(version: u16) -> PathBuf {
@@ -290,6 +292,18 @@ fn disk_health() -> resources::ResourceSnapshot {
     }
 }
 
+/// A machine without the tool, after a setup without a network.
+fn disk_health_setup() -> agent::DiskHealthSetupView {
+    agent::DiskHealthSetupView {
+        install_tool: true,
+        repair_helper: false,
+        blocked: Some(agent::DiskHealthSetupBlock::UpdateRunning),
+        commands: vec!["sudo apt install smartmontools".into()],
+        running: false,
+        last: Some(agent::DiskHealthSetupOutcome::DownloadFailed),
+    }
+}
+
 fn reply_body(envelope: &Envelope) -> &[u8] {
     match &envelope.message {
         Message::Response(Response::Ok { body }) => body,
@@ -324,6 +338,7 @@ fn current_frames() -> Vec<Vec<u8>> {
     let memory = resources::Command::Read(resources::ReadCommand::MemoryBreakdown);
     let mail = alerts::Command::Configure(ConfigureCommand::UpsertChannel(mail_channel()));
     let test_proxy = agent::Command::Configure(agent::ConfigureCommand::TestProxy);
+    let set_up_disk_health = agent::Command::Configure(agent::ConfigureCommand::SetUpDiskHealth);
     vec![
         encode(&ClientHello::new("uplink-ui")),
         encode(&ServerHello::Accepted {
@@ -416,6 +431,16 @@ fn current_frames() -> Vec<Vec<u8>> {
             Message::Event(EventPush {
                 subscription: SubscriptionId(4),
                 body: encode(&resources::Event::Snapshot(Box::new(disk_health()))),
+            }),
+        )),
+        encode(&Envelope::new(
+            9,
+            Message::Request(Request::from_command(&set_up_disk_health).unwrap()),
+        )),
+        encode(&Envelope::new(
+            9,
+            Message::Response(Response::Ok {
+                body: encode(&agent::Response::DiskHealthSetup(disk_health_setup())),
             }),
         )),
     ]
@@ -515,12 +540,14 @@ fn previous_version_frames_decode_with_the_current_types() {
 }
 
 #[test]
-fn proxy_frames_decode_to_the_appended_types() {
+fn agent_frames_decode_to_the_appended_types() {
     let frame = |name| FrameCodec::decode::<Envelope>(&fixture(PROTOCOL_VERSION, name)).unwrap();
     let test_proxy = agent::Command::Configure(agent::ConfigureCommand::TestProxy);
+    let set_up_disk_health = agent::Command::Configure(agent::ConfigureCommand::SetUpDiskHealth);
     for (name, command) in [
         ("set_proxy_request", set_proxy()),
         ("test_proxy_request", test_proxy),
+        ("set_up_disk_health_request", set_up_disk_health),
     ] {
         let Message::Request(request) = frame(name).message else {
             panic!("expected a request");
@@ -534,6 +561,10 @@ fn proxy_frames_decode_to_the_appended_types() {
     for (name, response) in [
         ("proxy_reply", agent::Response::Proxy(proxy_view())),
         ("proxy_test_reply", agent::Response::ProxyTest(proxy_test())),
+        (
+            "disk_health_setup_reply",
+            agent::Response::DiskHealthSetup(disk_health_setup()),
+        ),
     ] {
         assert_eq!(
             FrameCodec::decode::<agent::Response>(reply_body(&frame(name))).unwrap(),

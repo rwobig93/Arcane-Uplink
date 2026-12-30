@@ -8,8 +8,6 @@ const SOCKET: &str = include_str!("../../dist/linux/arcane-uplink-smart.socket")
 const SERVICE: &str = include_str!("../../dist/linux/arcane-uplink-smart@.service");
 const ACT_SERVICE: &str = include_str!("../../dist/linux/arcane-uplink-act@.service");
 const AGENT_SERVICE: &str = include_str!("../../dist/linux/arcane-uplink-agent.service");
-const APP_MANIFEST: &str = include_str!("../../../uplink-app/Cargo.toml");
-const BUILD_PACKAGES: &str = include_str!("../../../../packaging/linux/build-packages.sh");
 const TARBALL_INSTALL: &str = include_str!("../../../../packaging/linux/tarball/install.sh");
 
 #[test]
@@ -101,16 +99,8 @@ fn the_agent_itself_gets_no_access_to_disks() {
 }
 
 #[test]
-fn both_packages_recommend_smartctl() {
-    let manifest: toml::Table = toml::from_str(APP_MANIFEST).unwrap();
-    let rpm = &manifest["package"]["metadata"]["generate-rpm"];
-    assert_eq!(rpm["recommends"]["smartmontools"].as_str(), Some("*"));
-    assert!(BUILD_PACKAGES.contains("/^Depends: /a Recommends: smartmontools"));
-}
-
-#[test]
 fn the_tarball_points_each_helper_at_the_installed_binary() {
-    for helper in ["act", "smart"] {
+    for helper in ["act", "smart", "disk-setup"] {
         assert!(
             TARBALL_INSTALL.contains(&format!("$prefix/bin/uplink-agent {helper}-helper")),
             "{helper}"

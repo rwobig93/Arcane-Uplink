@@ -13,11 +13,12 @@ const TARBALL: &str = include_str!("../../../../packaging/linux/tarball/build-ag
 const TARBALL_INSTALL: &str = include_str!("../../../../packaging/linux/tarball/install.sh");
 const TARBALL_UNINSTALL: &str = include_str!("../../../../packaging/linux/tarball/uninstall.sh");
 
-const UNITS: [&str; 4] = [
+const UNITS: [&str; 5] = [
     "arcane-uplink-act.socket",
     "arcane-uplink-act@.service",
     "arcane-uplink-smart.socket",
     "arcane-uplink-smart@.service",
+    crate::disk_setup::SETUP_UNIT,
 ];
 
 pub(crate) fn values<'a>(unit: &'a str, key: &str) -> Vec<&'a str> {

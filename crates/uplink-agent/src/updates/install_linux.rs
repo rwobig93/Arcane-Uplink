@@ -58,6 +58,7 @@ use super::checker::{asset_file_name, ReleaseChecker};
 use super::download::{VerifiedPackage, MAX_PACKAGE_BYTES};
 use super::installer::{InstallError, PlatformInstaller};
 use super::verify::{ExpectedPackage, UpdateVerifier, VerifyError};
+use crate::instance_lock::{InstanceLock, LockError};
 
 /// The root oneshot the agent starts (`dist/linux/arcane-uplink-update.service`).
 pub const UPDATE_UNIT: &str = "arcane-uplink-update.service";
@@ -83,6 +84,10 @@ pub const MAX_SIGNATURE_CHARS: usize = 4096;
 /// When a helper that still runs is reported as overdue. Beyond the 5 minutes
 /// apt waits for the package manager lock ([`install_command`]).
 pub const OVERDUE_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// Held by each root helper while it installs packages, so an app update and a
+/// disk health setup never do at the same time. Only root can open it.
+const PACKAGE_LOCK: &str = "/run/arcane-uplink-packages.lock";
 
 const REQUEST_TMP: &str = ".install-request.json.tmp";
 const TOOL_DIRS: &[&str] = &["/usr/bin", "/usr/sbin", "/bin", "/sbin"];
@@ -344,18 +349,44 @@ pub enum UnitState {
     /// Waiting to start, running or being stopped.
     Active,
     /// Not running; the systemd `Result` of its last run (`success` when there
-    /// was none since boot).
-    Ended { result: String },
+    /// was none since boot) and the exit status of its main process.
+    Ended { result: String, status: i32 },
 }
 
 impl UnitState {
     /// A unit that waits for its dependencies is `inactive` with a job.
-    fn new(active_state: &str, has_job: bool, result: String) -> Self {
+    fn new(active_state: &str, has_job: bool, result: String, status: i32) -> Self {
         if has_job || !matches!(active_state, "inactive" | "failed") {
             Self::Active
         } else {
-            Self::Ended { result }
+            Self::Ended { result, status }
         }
+    }
+}
+
+/// How a unit is installed and whether it runs, in systemd's own words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitFile {
+    /// `LoadState`.
+    pub load: String,
+    /// `ActiveState`.
+    pub active: String,
+    /// `UnitFileState`; empty without a unit file.
+    pub file: String,
+}
+
+impl UnitFile {
+    pub fn is_installed(&self) -> bool {
+        self.load != "not-found"
+    }
+
+    pub fn is_masked(&self) -> bool {
+        self.load == "masked" || self.file.starts_with("masked")
+    }
+
+    /// Runs now and after the next start of the computer.
+    pub fn is_turned_on(&self) -> bool {
+        self.active == "active" && self.file.starts_with("enabled")
     }
 }
 
@@ -367,6 +398,8 @@ pub trait UnitStarter: Send + Sync + 'static {
     async fn start_unit(&self, unit: &str) -> Result<(), InstallError>;
 
     async fn unit_state(&self, unit: &str) -> Result<UnitState, InstallError>;
+
+    async fn unit_file(&self, unit: &str) -> Result<UnitFile, InstallError>;
 }
 
 const SYSTEMD_BUS_NAME: &str = "org.freedesktop.systemd1";
@@ -444,24 +477,28 @@ where
     T::try_from(value).map_err(Into::into)
 }
 
+/// The object path of `unit`. LoadUnit, not GetUnit: an inactive, successful
+/// oneshot may already be garbage-collected (failed units are kept), and a
+/// freshly loaded unit reports `success`.
+async fn load_unit(connection: &zbus::Connection, unit: &str) -> zbus::Result<OwnedObjectPath> {
+    connection
+        .call_method(
+            Some(SYSTEMD_BUS_NAME),
+            SYSTEMD_PATH,
+            Some(SYSTEMD_MANAGER),
+            "LoadUnit",
+            &(unit,),
+        )
+        .await?
+        .body()
+        .deserialize()
+}
+
 impl SystemdUnitStarter {
     async fn read_state(unit: &str) -> Result<UnitState, InstallError> {
         let connection = system_bus().await?;
         let read = async {
-            // LoadUnit, not GetUnit: an inactive, successful oneshot may already
-            // be garbage-collected (failed units are kept), and a freshly loaded
-            // unit reports `success`.
-            let path: OwnedObjectPath = connection
-                .call_method(
-                    Some(SYSTEMD_BUS_NAME),
-                    SYSTEMD_PATH,
-                    Some(SYSTEMD_MANAGER),
-                    "LoadUnit",
-                    &(unit,),
-                )
-                .await?
-                .body()
-                .deserialize()?;
+            let path = load_unit(&connection, unit).await?;
             let path = path.as_str();
             // ActiveState first: a start in between then shows as a job.
             let active: String =
@@ -469,7 +506,24 @@ impl SystemdUnitStarter {
             let (job, _): (u32, OwnedObjectPath) =
                 get_property(&connection, path, SYSTEMD_UNIT, "Job").await?;
             let result: String = get_property(&connection, path, SYSTEMD_SERVICE, "Result").await?;
-            Ok::<_, zbus::Error>(UnitState::new(&active, job != 0, result))
+            let status: i32 =
+                get_property(&connection, path, SYSTEMD_SERVICE, "ExecMainStatus").await?;
+            Ok::<_, zbus::Error>(UnitState::new(&active, job != 0, result, status))
+        };
+        read.await
+            .map_err(|err| failed(format!("reading {unit} failed: {err}")))
+    }
+
+    async fn read_file(unit: &str) -> Result<UnitFile, InstallError> {
+        let connection = system_bus().await?;
+        let read = async {
+            let path = load_unit(&connection, unit).await?;
+            let property = |name| get_property(&connection, path.as_str(), SYSTEMD_UNIT, name);
+            Ok::<_, zbus::Error>(UnitFile {
+                load: property("LoadState").await?,
+                active: property("ActiveState").await?,
+                file: property("UnitFileState").await?,
+            })
         };
         read.await
             .map_err(|err| failed(format!("reading {unit} failed: {err}")))
@@ -495,6 +549,12 @@ impl UnitStarter for SystemdUnitStarter {
 
     async fn unit_state(&self, unit: &str) -> Result<UnitState, InstallError> {
         tokio::time::timeout(STATE_TIMEOUT, Self::read_state(unit))
+            .await
+            .map_err(|_| failed(format!("reading {unit} timed out")))?
+    }
+
+    async fn unit_file(&self, unit: &str) -> Result<UnitFile, InstallError> {
+        tokio::time::timeout(STATE_TIMEOUT, Self::read_file(unit))
             .await
             .map_err(|_| failed(format!("reading {unit} timed out")))?
     }
@@ -640,8 +700,8 @@ impl PlatformInstaller for LinuxPackageInstaller {
     async fn ended(&self) -> Option<Result<(), InstallError>> {
         match self.starter.unit_state(UPDATE_UNIT).await {
             Ok(UnitState::Active) => None,
-            Ok(UnitState::Ended { result }) if result == "success" => Some(Ok(())),
-            Ok(UnitState::Ended { result }) => Some(Err(failed(format!(
+            Ok(UnitState::Ended { result, .. }) if result == "success" => Some(Ok(())),
+            Ok(UnitState::Ended { result, .. }) => Some(Err(failed(format!(
                 "the update helper failed ({result}); see `journalctl -u {UPDATE_UNIT}`"
             )))),
             Err(err) => {
@@ -1151,6 +1211,21 @@ pub fn install_command(
     }
 }
 
+/// Waits until no other root helper installs packages. Without a lock file the
+/// package manager's own lock still keeps the two apart.
+pub(crate) fn wait_for_package_lock() -> Option<InstanceLock> {
+    loop {
+        match InstanceLock::acquire(Path::new(PACKAGE_LOCK)) {
+            Ok(lock) => return Some(lock),
+            Err(LockError::Held(_)) => std::thread::sleep(Duration::from_secs(1)),
+            Err(err) => {
+                tracing::warn!(%err, "installing without the package lock");
+                return None;
+            }
+        }
+    }
+}
+
 /// `uplink-agent update-helper`: logs to stdout (the journal) and runs once.
 pub fn run_helper_main() -> anyhow::Result<()> {
     let (_guard, _control) = crate::logging::init(&crate::logging::LoggingConfig {
@@ -1159,6 +1234,7 @@ pub fn run_helper_main() -> anyhow::Result<()> {
         level: uplink_proto::agent::LogLevel::Info,
     })?;
     let helper = UpdateHelper::production()?;
+    let _lock = wait_for_package_lock();
     match helper.run() {
         Ok(outcome) => {
             tracing::info!(version = %outcome.version, package = outcome.format.manifest_key(), "update installed");
@@ -1967,6 +2043,7 @@ mod tests {
     fn unit_ended(result: &str) -> Result<UnitState, InstallError> {
         Ok(UnitState::Ended {
             result: result.into(),
+            status: 0,
         })
     }
 
@@ -1990,6 +2067,10 @@ mod tests {
             } else {
                 states[0].clone()
             }
+        }
+
+        async fn unit_file(&self, unit: &str) -> Result<UnitFile, InstallError> {
+            panic!("{unit}")
         }
     }
 
@@ -2112,7 +2193,7 @@ mod tests {
 
     #[test]
     fn a_unit_with_a_job_or_a_running_process_is_active() {
-        let state = |active, job| UnitState::new(active, job, "success".into());
+        let state = |active, job| UnitState::new(active, job, "success".into(), 0);
         assert_eq!(state("inactive", true), UnitState::Active, "queued");
         for active in ["activating", "deactivating", "active", "reloading"] {
             assert_eq!(state(active, false), UnitState::Active, "{active}");

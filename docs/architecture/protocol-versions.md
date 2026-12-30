@@ -47,6 +47,7 @@ Every change inside a protocol version is additive, as the append-only rules in 
   - The user name and password only travel towards the service, in `ProxyLoginChange::Set`. `ProxyView` says whether they are stored.
   - `ProxyLoginChange::Keep`, also the meaning of an absent `login`, keeps them only while the address stays the same.
 - `resources` `ResourceCapabilities.smart_problem` and `ResourceCapabilities.smart_details`, serde-defaulted and absent when empty. They say why disk health cannot be read and which disk decided each volume's `DiskStats.smart`. An older app ignores them and still gets `Passed`, `Failing` or `Unknown`. `SmartProblem` and `SmartUnknownReason` decode a value they do not know as `HelperFailed` and `Unsupported`, so a new reason needs no filter. Golden frame `disk_health_push` pins the bytes.
+- `agent` `ReadCommand::DiskHealthSetup`, `ConfigureCommand::SetUpDiskHealth` and `Response::DiskHealthSetup(DiskHealthSetupView)`, appended last. The reply only reaches a peer that sent one of the commands. An older service answers them with `BadRequest`, a service on Windows with `Unimplemented`. `DiskHealthSetupBlock` and `DiskHealthSetupOutcome` decode a value they do not know as `NotInstalled` and `Failed`. Golden frames `set_up_disk_health_request` and `disk_health_setup_reply` pin the bytes.
 
 ## Settings an older app does not know
 

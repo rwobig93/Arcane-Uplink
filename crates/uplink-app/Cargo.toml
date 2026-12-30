@@ -130,7 +130,7 @@ installerIcon = "resources/icon.ico"
 # `files` maps source (relative to this file) -> install path. cargo-packager
 # 0.11.8 cannot attach maintainer scripts, so packaging/linux/build-packages.sh
 # adds packaging/linux/agent/debian/{postinst,prerm,postrm} to the built deb,
-# and `Recommends: smartmontools` (disk health), which it cannot write either.
+# and `Suggests: smartmontools` (disk health), which it cannot write either.
 # Nothing generates shlibs dependencies, so `depends` lists glibc/libgcc, the
 # CA store the agent's HTTPS client refuses to start without and the
 # libraries the UI dlopens at runtime (winit, wgpu, rfd file dialogs). The
@@ -160,6 +160,7 @@ depends = [
 [package.metadata.packager.deb.files]
 "../../crates/uplink-agent/dist/linux/arcane-uplink-agent.service" = "/usr/lib/systemd/system/arcane-uplink-agent.service"
 "../../crates/uplink-agent/dist/linux/arcane-uplink-update.service" = "/usr/lib/systemd/system/arcane-uplink-update.service"
+"../../crates/uplink-agent/dist/linux/arcane-uplink-disk-setup.service" = "/usr/lib/systemd/system/arcane-uplink-disk-setup.service"
 "../../crates/uplink-agent/dist/linux/arcane-uplink-act.socket" = "/usr/lib/systemd/system/arcane-uplink-act.socket"
 "../../crates/uplink-agent/dist/linux/arcane-uplink-act@.service" = "/usr/lib/systemd/system/arcane-uplink-act@.service"
 "../../crates/uplink-agent/dist/linux/arcane-uplink-smart.socket" = "/usr/lib/systemd/system/arcane-uplink-smart.socket"
@@ -200,6 +201,7 @@ assets = [
   { source = "target/release/uplink-agent", dest = "/usr/bin/uplink-agent", mode = "755" },
   { source = "../../crates/uplink-agent/dist/linux/arcane-uplink-agent.service", dest = "/usr/lib/systemd/system/arcane-uplink-agent.service", mode = "644" },
   { source = "../../crates/uplink-agent/dist/linux/arcane-uplink-update.service", dest = "/usr/lib/systemd/system/arcane-uplink-update.service", mode = "644" },
+  { source = "../../crates/uplink-agent/dist/linux/arcane-uplink-disk-setup.service", dest = "/usr/lib/systemd/system/arcane-uplink-disk-setup.service", mode = "644" },
   { source = "../../crates/uplink-agent/dist/linux/arcane-uplink-act.socket", dest = "/usr/lib/systemd/system/arcane-uplink-act.socket", mode = "644" },
   { source = "../../crates/uplink-agent/dist/linux/arcane-uplink-act@.service", dest = "/usr/lib/systemd/system/arcane-uplink-act@.service", mode = "644" },
   { source = "../../crates/uplink-agent/dist/linux/arcane-uplink-smart.socket", dest = "/usr/lib/systemd/system/arcane-uplink-smart.socket", mode = "644" },
@@ -236,6 +238,7 @@ libXcursor = "*"
 libXi = "*"
 "(vulkan-loader or libglvnd-egl)" = "*"
 
-# `smartctl` for disk health.
-[package.metadata.generate-rpm.recommends]
+# `smartctl` for disk health. Only suggested, because it starts its own service;
+# the app installs it on request.
+[package.metadata.generate-rpm.suggests]
 smartmontools = "*"

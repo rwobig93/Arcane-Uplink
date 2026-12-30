@@ -29,6 +29,7 @@ rm -f /etc/systemd/system/arcane-uplink-act.socket
 rm -f "/etc/systemd/system/arcane-uplink-act@.service"
 rm -f /etc/systemd/system/arcane-uplink-smart.socket
 rm -f "/etc/systemd/system/arcane-uplink-smart@.service"
+rm -f /etc/systemd/system/arcane-uplink-disk-setup.service
 rm -f /usr/lib/sysusers.d/arcane-uplink.conf
 rm -f /usr/lib/tmpfiles.d/arcane-uplink.conf
 rm -f /usr/share/polkit-1/actions/dev.arcaneuplink.policy

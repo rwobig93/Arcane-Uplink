@@ -23,6 +23,8 @@ Commands:
                by arcane-uplink-act.socket, connection on stdin)
   smart-helper  Linux: report disk health to the agent (root; run only by
                arcane-uplink-smart.socket, connection on stdin)
+  disk-setup-helper  Linux: install and turn on what disk health needs (root;
+               run only by arcane-uplink-disk-setup.service)
   version      Print the version (the Windows installer checks it)
   help         Show this help
 
@@ -88,6 +90,8 @@ pub enum CliCommand {
     ActHelper,
     /// Linux root disk health helper (`arcane-uplink-smart@.service`).
     SmartHelper,
+    /// Linux root disk health setup (`arcane-uplink-disk-setup.service`).
+    DiskSetupHelper,
     Version,
     Help,
 }
@@ -182,6 +186,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Stri
         },
         Some("smart-helper") => match args.next() {
             None => Ok(CliCommand::SmartHelper),
+            Some(other) => Err(format!("unknown option '{other}'")),
+        },
+        Some("disk-setup-helper") => match args.next() {
+            None => Ok(CliCommand::DiskSetupHelper),
             Some(other) => Err(format!("unknown option '{other}'")),
         },
         Some("version") => match args.next() {
@@ -360,6 +368,15 @@ mod tests {
             CliCommand::SmartHelper
         );
         assert!(parse(args(&["smart-helper", "/dev/sda"])).is_err());
+    }
+
+    #[test]
+    fn disk_setup_helper_takes_no_arguments() {
+        assert_eq!(
+            parse(args(&["disk-setup-helper"])).unwrap(),
+            CliCommand::DiskSetupHelper
+        );
+        assert!(parse(args(&["disk-setup-helper", "bash"])).is_err());
     }
 
     #[test]

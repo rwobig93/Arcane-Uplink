@@ -10,7 +10,7 @@ Arcane Uplink is two cooperating programs that talk over a local IPC channel:
 |---|---|---|---|
 | Agent | `uplink-agent` | A Windows service (LocalSystem) or a systemd unit (account `arcane-uplink`); `console` mode in development | Runs the collectors, owns the SQLite store, evaluates alert rules, serves IPC |
 | App | `uplink-ui` (package `uplink-app`) | The signed-in user | The iced desktop UI, tray icon and widgets; connects to the agent |
-| Helpers | `uplink-agent` subcommands | Elevated or root, short lived | `elevated-action` and `elevated-scan` (Windows, one UAC prompt each), `act-helper` and `smart-helper` (Linux root, socket activated), `update-helper` (Linux root, started by polkit rule) |
+| Helpers | `uplink-agent` subcommands | Elevated or root, short lived | `elevated-action` and `elevated-scan` (Windows, one UAC prompt each), `act-helper` and `smart-helper` (Linux root, socket activated), `update-helper` and `disk-setup-helper` (Linux root, started by polkit rule) |
 
 The agent is the only component that holds privilege and the only owner of stored data. The app never trusts itself for authorisation: the agent re-derives the caller's tier on every request. When no agent is reachable the app starts in a degraded mode that runs unprivileged collectors in-process and serves reads only.
 

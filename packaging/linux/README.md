@@ -319,7 +319,7 @@ rpm and agent tarball (removed again on uninstall):
 | File | Installed to | Purpose |
 |---|---|---|
 | `dev.arcaneuplink.policy` | `/usr/share/polkit-1/actions/` | the four actions and their defaults; each names `unix-user:arcane-uplink` in `org.freedesktop.policykit.owner` |
-| `50-arcane-uplink.rules` | `/usr/share/polkit-1/rules.d/` | polkit 0.106+: `configure-egress` is `YES` for `subject.isInGroup("arcane-uplink")`; the update-helper start rule |
+| `50-arcane-uplink.rules` | `/usr/share/polkit-1/rules.d/` | polkit 0.106+: `configure-egress` is `YES` for `subject.isInGroup("arcane-uplink")`; the start rule for the update helper and the disk health setup |
 | `dev.arcaneuplink.pkla` | `/var/lib/polkit-1/localauthority/10-vendor.d/` | polkit 0.105, which ignores `.rules`: the same group grant |
 
 Why each piece exists:
@@ -434,17 +434,41 @@ access to disks and asks a root helper every 10 minutes:
   USB disks and disks behind a RAID controller are not asked, and a sleeping
   disk is not woken. Details: B22 in
   `docs/security/privilege-boundary-review.md`.
-- `smartctl` comes from `smartmontools`, which the deb and rpm recommend.
-  In-app updates do not install recommended packages.
+- `smartctl` comes from `smartmontools`, which the deb and rpm only suggest,
+  because it starts its own service `smartd`. The app installs it on request,
+  see "Disk health setup".
 - Logs, one line per check: `journalctl -u 'arcane-uplink-smart@*'`.
 - To turn it off for the machine:
   `sudo systemctl mask --now arcane-uplink-smart.socket` (survives upgrades).
   Deb and rpm only: systemd cannot mask the tarball's units in
   `/etc/systemd/system`.
 
+## Disk health setup
+
+`arcane-uplink-disk-setup.service` installs `smartmontools` and turns
+`arcane-uplink-smart.socket` on, whichever is missing. The agent may only
+start it (same polkit rule as the updater), after an administrator confirmed
+the action in the app:
+
+- It takes no input. apt-get or dnf is chosen by `ID` and `ID_LIKE` in
+  `/etc/os-release`; other distributions and image based systems are refused
+  and the app shows the command to run.
+- The package comes from the sources the system already has. When installing
+  would remove or upgrade another package, nothing is installed.
+- `apt-get update` runs only when the package cannot be found or downloaded
+  with the lists that are there.
+- It waits up to 2 minutes for another package manager, and never runs
+  together with an app update (`/run/arcane-uplink-packages.lock`).
+- A masked `arcane-uplink-smart.socket` is left alone.
+- Logs: `journalctl -u arcane-uplink-disk-setup`. Exit statuses: 10 package
+  manager busy, 11 package not available or no network, 12 other packages
+  would change, 13 read-only system, 1 anything else.
+- To turn it off for the machine:
+  `sudo systemctl mask arcane-uplink-disk-setup.service` (deb and rpm only).
+
 `verify-units.sh` checks the shipped files: the polkit rules behaviour test
 (`tests/polkit-rules.test.mjs`, node) and `systemd-analyze verify` of the
-agent, update and helper units in a throwaway Debian container, then
+agent, update, disk setup and helper units in a throwaway Debian container, then
 `scriptlet-upgrade-test.sh`.
 `test-matrix.sh` does not run a real cross-version upgrade of the shipped
 package - that needs two releases signed with the production key (item

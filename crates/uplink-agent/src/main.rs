@@ -36,6 +36,7 @@ fn main() -> ExitCode {
         CliCommand::ElevatedScan(args) => Ok(uplink_agent::elevated::run_scan(&args)),
         CliCommand::ActHelper => Ok(uplink_agent::act_helper::run_main()),
         CliCommand::SmartHelper => Ok(uplink_agent::smart_helper::run_main()),
+        CliCommand::DiskSetupHelper => Ok(uplink_agent::disk_setup::run_main()),
         CliCommand::Version => {
             println!("{}", env!("CARGO_PKG_VERSION"));
             Ok(0)
@@ -88,6 +89,7 @@ fn fatal_log_dir(command: &CliCommand) -> Option<PathBuf> {
         | CliCommand::ElevatedScan(_)
         | CliCommand::ActHelper
         | CliCommand::SmartHelper
+        | CliCommand::DiskSetupHelper
         | CliCommand::Version
         | CliCommand::Help => None,
     }
