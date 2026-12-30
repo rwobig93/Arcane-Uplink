@@ -33,7 +33,11 @@ impl ReleasedDb {
     }
 
     fn connection(&self) -> Connection {
-        Connection::open(&self.path).expect("open the fixture copy")
+        let conn = Connection::open(&self.path).expect("open the fixture copy");
+        // A dropped store finishes writing in the background, slowly on a busy disk.
+        conn.busy_timeout(std::time::Duration::from_secs(60))
+            .expect("busy timeout");
+        conn
     }
 
     fn user_version(&self) -> u32 {

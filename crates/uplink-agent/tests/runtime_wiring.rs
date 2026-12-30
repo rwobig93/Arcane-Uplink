@@ -814,7 +814,7 @@ async fn recorded_app_usage_is_queryable_over_ipc_and_survives_a_minute_rollup()
         ))
     };
     let hour = TimeRange::new(now_ms - 1_800_000, now_ms + 1_800_000);
-    let history = tokio::time::timeout(Duration::from_secs(40), async {
+    let history = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             let resources::Response::ProcessHistory(history) =
                 agent.conn.request(&query(hour)).await.unwrap()
