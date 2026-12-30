@@ -125,6 +125,7 @@ To avoid this step, an administrator can turn on **Settings > OS > Always run as
 - To use the app without limited mode, your user must be in the `arcane-uplink` group. The deb and rpm add the account that installed them; for any other account use `sudo usermod -aG arcane-uplink "$USER"` and sign in again. Signing in again is needed only so the app can connect to the service
 - Members of the `arcane-uplink` group can change targets, alert rules, channels, quiet hours and event types, mark events read or unread, check for updates and install the offered update without a prompt. This works from any session, including a remote one such as SSH, so add only accounts you trust with these changes
 - Protected settings ask an administrator to authorize the change through polkit: how long history is kept and how often readings are taken, compacting the database, the local API, the proxy, the Network settings, and, in the event settings, changing watched paths and turning System file changed off or lowering its criticality
+- Installing the disk health tool or turning its socket back on ([Disk health](settings.md#disk-health)) also asks an administrator through polkit
 - Installing an update through the app starts a root helper, allowed by a polkit rule that covers only that one unit
 
 ### Flatpak permissions

@@ -1,5 +1,6 @@
 //! Data storage tab: how long history is kept, the database size cap, the reading interval,
-//! whether per-app usage is recorded and whether disk health is read.
+//! whether per-app usage is recorded and whether disk health is read. What disk health is missing
+//! and its setup are in [`super::disk_setup`].
 //!
 //! The retention windows live in the agent's storage settings and the reading interval and the
 //! two switches in its resources settings, so one Save writes whichever of the two changed.
@@ -7,22 +8,24 @@
 use std::ops::RangeInclusive;
 
 use iced::widget::{column, row, text};
-use iced::{Alignment, Element, Task};
+use iced::{Alignment, Element, Subscription, Task};
 use uplink_proto::agent::{
     StorageSettings, DETAILED_HISTORY_HOURS, EVENT_LOG_DAYS, HOURLY_HISTORY_DAYS, MAX_DATABASE_GB,
     MINUTE_HISTORY_DAYS, NETWORK_HISTORY_DAYS, PATH_HISTORY_DAYS, PROBE_DETAIL_DAYS,
 };
+use uplink_proto::client::ConnectionStatus;
 use uplink_proto::resources::{
     ResourceCapabilities, ResourceSettings, SmartProblem, MAX_SAMPLE_INTERVAL_MS,
     MIN_SAMPLE_INTERVAL_MS,
 };
 
+use super::agent::disk_health_supported;
 use super::client::{Failure, SettingsClient};
 use super::compact;
+use super::disk_setup;
 use super::form::{action, error_line, field, hint, panel, scroll_page, text_field, Save};
 use super::validation::{parse_number, seconds_text, validate_sampling_seconds, validate_whole_in};
 use crate::kit::checkbox;
-use crate::kit::command_block::{self, CommandBlock};
 use crate::kit::modal::{self, Modal};
 use crate::kit::toast::ToastOptions;
 use crate::shell::ctx::{AppCtx, ViewCtx};
@@ -38,7 +41,6 @@ const READINGS_FAILED: &str = "Could not save the reading settings";
 const READINGS_SAVED: &str = "Reading settings saved";
 const ORDER: &str = "Detailed readings cannot be kept longer than minute history, and minute \
                      history cannot be kept longer than hourly history.";
-const HELPER_LOG: &str = "journalctl -u 'arcane-uplink-smart@*'";
 
 type Loaded = Box<(StorageSettings, ResourceSettings)>;
 
@@ -65,7 +67,7 @@ pub enum Message {
     ProcessHistory(bool),
     DiskHealth(bool),
     Capabilities(Option<Box<ResourceCapabilities>>),
-    HelperLog(command_block::Message),
+    DiskSetup(disk_setup::Message),
     Save,
     ConfirmSave,
     CancelSave,
@@ -210,7 +212,7 @@ pub struct State {
     compact: compact::State,
     /// From the service's latest reading; `None` until one arrived.
     capabilities: Option<Box<ResourceCapabilities>>,
-    helper_log: CommandBlock,
+    disk_setup: disk_setup::State,
 }
 
 impl Default for State {
@@ -228,7 +230,7 @@ impl Default for State {
             save: Save::Idle,
             compact: compact::State::default(),
             capabilities: None,
-            helper_log: CommandBlock::new(HELPER_LOG),
+            disk_setup: disk_setup::State::default(),
         }
     }
 }
@@ -237,6 +239,7 @@ impl State {
     /// A confirmation, a running save or values not saved.
     pub fn blocks_restart(&self) -> bool {
         self.confirming
+            || self.disk_setup.blocks_restart()
             || self.save.is_pending()
             || self
                 .loaded
@@ -247,10 +250,9 @@ impl State {
     pub fn load(&mut self, client: &SettingsClient) -> Task<Message> {
         self.loading = true;
         let compaction = self.compact.load(client).map(Message::Compact);
+        let setup = self.disk_setup.load(client).map(Message::DiskSetup);
+        let capabilities = read_capabilities(client);
         let client = client.clone();
-        let capabilities = Task::perform(client.clone().hardware(), |result| {
-            Message::Capabilities(result.ok().map(|view| Box::new(view.capabilities)))
-        });
         let settings = Task::perform(
             async move {
                 let storage = client.clone().storage().await?;
@@ -259,7 +261,7 @@ impl State {
             },
             Message::Loaded,
         );
-        Task::batch([settings, capabilities, compaction])
+        Task::batch([settings, capabilities, setup, compaction])
     }
 
     pub fn update(
@@ -297,12 +299,22 @@ impl State {
             Message::Sampling(text) => self.edit(|i| i.sampling = text),
             Message::ProcessHistory(on) => self.edit(|i| i.process_history = on),
             Message::DiskHealth(on) => self.edit(|i| i.disk_health = on),
-            Message::Capabilities(capabilities) => self.capabilities = capabilities,
-            Message::HelperLog(message) => {
-                if let Some(copied) = self.helper_log.update(message) {
-                    ctx.toast(copied.toast());
-                    return copied.write();
-                }
+            // A failed re-read keeps what was known.
+            Message::Capabilities(capabilities) => {
+                self.capabilities = capabilities.or_else(|| self.capabilities.take());
+            }
+            Message::DiskSetup(message) => {
+                // The disk health problem is read along with the setup it follows.
+                let capabilities = if matches!(message, disk_setup::Message::Tick) {
+                    read_capabilities(client)
+                } else {
+                    Task::none()
+                };
+                let setup = self
+                    .disk_setup
+                    .update(message, client, ctx)
+                    .map(Message::DiskSetup);
+                return Task::batch([setup, capabilities]);
             }
             Message::Save => {
                 let Some((storage, _)) = self.pending_change() else {
@@ -320,7 +332,13 @@ impl State {
                 return self.start_save(client);
             }
             Message::CancelSave => self.confirming = false,
-            Message::Saved(report) => self.saved(*report, ctx),
+            Message::Saved(report) => {
+                let resources_saved = matches!(report.resources, Some(Ok(_)));
+                self.saved(*report, ctx);
+                if resources_saved {
+                    return read_capabilities(client);
+                }
+            }
             Message::Compact(message) => {
                 return self
                     .compact
@@ -422,10 +440,13 @@ impl State {
         (new != *old).then_some(new)
     }
 
-    /// `None` hides the switch: a system without disk health, or a service that does not say.
-    /// The problem is only reported while the switch is on.
-    fn disk_health_switch(&self) -> Option<Option<SmartProblem>> {
-        let capabilities = self.capabilities.as_deref()?;
+    /// `None` hides the switch: a system without disk health, or a service that does not say or
+    /// is too old to read it. The problem is only reported while the switch is on.
+    fn disk_health_switch(&self, connection: &ConnectionStatus) -> Option<Option<SmartProblem>> {
+        let capabilities = self
+            .capabilities
+            .as_deref()
+            .filter(|_| disk_health_supported(connection))?;
         let problem = capabilities.smart_problem;
         (capabilities.smart_available || problem.is_some())
             .then(|| problem.filter(|_| self.inputs.disk_health))
@@ -609,7 +630,7 @@ impl State {
                 ]
                 .spacing(4)
             });
-        if let Some(problem) = self.disk_health_switch() {
+        if let Some(problem) = self.disk_health_switch(ctx.connection) {
             let label = "Read disk health";
             let toggle = if editable {
                 checkbox::labelled(&p, label, self.inputs.disk_health, Message::DiskHealth)
@@ -624,11 +645,8 @@ impl State {
                 ),
             ]
             .spacing(4);
-            if let Some(problem) = problem {
-                section = section.push(text(problem_text(problem)).size(12).color(p.warning));
-                if problem == SmartProblem::HelperFailed {
-                    section = section.push(self.helper_log.view(p).map(Message::HelperLog));
-                }
+            if self.inputs.disk_health {
+                section = section.push(self.disk_setup.view(problem, editable, p));
             }
             body = body.push(section);
         }
@@ -662,12 +680,29 @@ impl State {
         scroll_page(panels, p)
     }
 
-    /// The confirmation that a shorter history deletes readings.
+    fn disk_health_problem(&self) -> bool {
+        self.capabilities
+            .as_ref()
+            .is_some_and(|capabilities| capabilities.smart_problem.is_some())
+    }
+
+    pub fn wants_disk_setup_poll(&self) -> bool {
+        self.disk_setup.wants_poll(self.disk_health_problem())
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        self.disk_setup
+            .subscription(self.disk_health_problem())
+            .map(Message::DiskSetup)
+    }
+
+    /// The confirmation of the disk health setup, or that a shorter history deletes readings.
     pub fn dialog<'a>(&'a self, ctx: &ViewCtx) -> Option<Element<'a, Message>> {
-        if !self.confirming {
-            return None;
-        }
         let p = ctx.palette;
+        if !self.confirming {
+            let setup = self.disk_setup.dialog(p)?;
+            return Some(setup.map(Message::DiskSetup));
+        }
         let footer = row![
             action("Cancel", Some(Message::CancelSave), ButtonKind::Ghost, p),
             action(
@@ -692,15 +727,10 @@ impl State {
     }
 }
 
-const fn problem_text(problem: SmartProblem) -> &'static str {
-    match problem {
-        SmartProblem::HelperMissing => {
-            "Disk health needs the Arcane Uplink service from its package, on a system with \
-             systemd, and its disk health socket turned on."
-        }
-        SmartProblem::ToolMissing => "Install the package smartmontools to read disk health.",
-        SmartProblem::HelperFailed => "The disk health helper gave no answer. See its log:",
-    }
+fn read_capabilities(client: &SettingsClient) -> Task<Message> {
+    Task::perform(client.clone().hardware(), |result| {
+        Message::Capabilities(result.ok().map(|view| Box::new(view.capabilities)))
+    })
 }
 
 /// Why the tab is read-only after a failed load. A connected service that cannot answer is
@@ -869,12 +899,12 @@ mod tests {
     fn the_disk_health_switch_is_hidden_where_there_is_no_disk_health() {
         let (_rt, client, mut ctx) = fixture();
         let mut state = ready(&client, &mut ctx);
-        assert_eq!(state.disk_health_switch(), None);
+        assert_eq!(state.disk_health_switch(&ctx.connection), None);
         // Windows, and a service too old to say.
         let _ = state.update(capabilities(false, None), &client, &mut ctx);
-        assert_eq!(state.disk_health_switch(), None);
+        assert_eq!(state.disk_health_switch(&ctx.connection), None);
         let _ = state.update(capabilities(true, None), &client, &mut ctx);
-        assert_eq!(state.disk_health_switch(), Some(None));
+        assert_eq!(state.disk_health_switch(&ctx.connection), Some(None));
     }
 
     #[test]
@@ -883,9 +913,58 @@ mod tests {
         let mut state = ready(&client, &mut ctx);
         let missing = Some(SmartProblem::ToolMissing);
         let _ = state.update(capabilities(false, missing), &client, &mut ctx);
-        assert_eq!(state.disk_health_switch(), Some(None));
+        assert_eq!(state.disk_health_switch(&ctx.connection), Some(None));
         let _ = state.update(Message::DiskHealth(true), &client, &mut ctx);
-        assert_eq!(state.disk_health_switch(), Some(missing));
+        assert_eq!(state.disk_health_switch(&ctx.connection), Some(missing));
+    }
+
+    #[test]
+    fn the_disk_health_switch_is_hidden_for_a_service_too_old_for_it() {
+        let (_rt, client, mut ctx) = fixture();
+        let mut state = ready(&client, &mut ctx);
+        let _ = state.update(capabilities(true, None), &client, &mut ctx);
+        for (version, shown) in [("1.8.0", None), ("1.9.0", Some(None))] {
+            ctx.connection = ConnectionStatus::Connected {
+                protocol_version: 1,
+                agent_version: version.into(),
+            };
+            assert_eq!(
+                state.disk_health_switch(&ctx.connection),
+                shown,
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn capabilities_are_read_again_after_a_save_and_while_a_setup_is_followed() {
+        let (_rt, client, mut ctx) = fixture();
+        let mut state = ready(&client, &mut ctx);
+        let saved = |resources| {
+            Message::Saved(Box::new(SaveReport {
+                storage: None,
+                resources,
+            }))
+        };
+        let ok = Some(Ok(ResourceSettings::default()));
+        assert_eq!(state.update(saved(ok), &client, &mut ctx).units(), 1);
+        let failed = Some(Err(Failure::Denied));
+        assert_eq!(state.update(saved(failed), &client, &mut ctx).units(), 0);
+        let tick = Message::DiskSetup(disk_setup::Message::Tick);
+        assert_eq!(
+            state.update(tick, &client, &mut ctx).units(),
+            2,
+            "the setup and the capabilities"
+        );
+    }
+
+    #[test]
+    fn a_failed_re_read_keeps_the_capabilities() {
+        let (_rt, client, mut ctx) = fixture();
+        let mut state = ready(&client, &mut ctx);
+        let _ = state.update(capabilities(true, None), &client, &mut ctx);
+        let _ = state.update(Message::Capabilities(None), &client, &mut ctx);
+        assert_eq!(state.disk_health_switch(&ctx.connection), Some(None));
     }
 
     #[test]
@@ -895,7 +974,7 @@ mod tests {
             SmartProblem::ToolMissing,
             SmartProblem::HelperFailed,
         ]
-        .map(problem_text);
+        .map(disk_setup::problem_text);
         assert!(texts.iter().all(|text| !text.is_empty()));
         assert!(texts[0] != texts[1] && texts[1] != texts[2] && texts[0] != texts[2]);
     }

@@ -9,6 +9,7 @@ pub mod appearance;
 mod client;
 mod compact;
 mod data;
+mod disk_setup;
 mod excluded;
 mod form;
 mod general;
@@ -23,7 +24,8 @@ mod startup;
 mod testing;
 pub mod validation;
 
-pub(crate) use agent::exclusion_patterns_supported;
+pub(crate) use agent::{disk_health_supported, exclusion_patterns_supported};
+pub(crate) use disk_setup::problem_text as disk_health_problem_text;
 
 use iced::futures::{stream, Stream, StreamExt};
 use iced::widget::{column, container, text};
@@ -336,7 +338,19 @@ impl State {
         if shown && self.agent.confirm_dialog() {
             subscriptions.push(iced::event::listen_with(restart_escape));
         }
+        if self.follows_disk_setup(ctx) {
+            subscriptions.push(self.data.subscription().map(Message::Data));
+        }
         Subscription::batch(subscriptions)
+    }
+
+    /// A disk health setup is only followed while its tab is shown and the service is there.
+    fn follows_disk_setup(&self, ctx: &AppCtx) -> bool {
+        ctx.route == Route::Settings
+            && ctx.main_visible
+            && self.tab == Tab::Data
+            && matches!(ctx.connection, ConnectionStatus::Connected { .. })
+            && self.data.wants_disk_setup_poll()
     }
 
     /// The theme directory watch reloaded the registry.
@@ -520,6 +534,41 @@ mod tests {
         assert_eq!(state.tab(), Tab::Network);
         assert!(ctx.ui.home_location.is_some());
         assert!(Tab::ALL.iter().all(|t| t.label() != "Location"));
+    }
+
+    #[test]
+    fn a_disk_health_setup_is_not_followed_off_its_page_or_disconnected() {
+        let (rt, mut ctx, mut state) = fixture();
+        let _guard = rt.enter();
+        let running = uplink_proto::agent::DiskHealthSetupView {
+            running: true,
+            ..Default::default()
+        };
+        let running = disk_setup::Message::Loaded(Ok(running));
+        let _ = state.update(Message::Data(data::Message::DiskSetup(running)), &mut ctx);
+        let connected = ConnectionStatus::Connected {
+            protocol_version: 1,
+            agent_version: "1.9.0".into(),
+        };
+        ctx.connection = connected.clone();
+        ctx.route = Route::Settings;
+        ctx.main_visible = true;
+        state.tab = Tab::Data;
+        assert!(state.follows_disk_setup(&ctx));
+
+        state.tab = Tab::Service;
+        assert!(!state.follows_disk_setup(&ctx), "another tab");
+        state.tab = Tab::Data;
+        ctx.route = Route::Resources;
+        assert!(!state.follows_disk_setup(&ctx), "another page");
+        ctx.route = Route::Settings;
+        ctx.main_visible = false;
+        assert!(!state.follows_disk_setup(&ctx), "hidden window");
+        ctx.main_visible = true;
+        ctx.connection = ConnectionStatus::Connecting { attempt: 1 };
+        assert!(!state.follows_disk_setup(&ctx), "disconnected");
+        ctx.connection = connected;
+        assert!(state.follows_disk_setup(&ctx));
     }
 
     #[test]

@@ -68,14 +68,32 @@ Route changes list the hop host names, networks (ASN) and countries as they were
 
 On Linux, Arcane Uplink can ask your disks every 10 minutes whether they report that they are failing (SMART). The switch does not appear on Windows. It needs the service from the deb, the rpm or the agent tarball, on a system with systemd.
 
-1. Install `smartmontools`. The deb and rpm recommend it, so it is often installed already. In-app updates do not add it:
+1. Turn on **Read disk health** and choose **Save**. Like the other settings on this tab, it needs administrator rights.
+2. If something is missing, a line under the switch says what. Choose **Install** or **Repair** beside it, read what the dialog says and confirm. An administrator must approve.
 
-   ```bash
-   sudo apt install smartmontools   # Debian, Ubuntu
-   sudo dnf install smartmontools   # Fedora
-   ```
+**Install** appears when `smartmontools` is missing. The deb and rpm only suggest that package, so installing Arcane Uplink does not add it. The button installs it, and the packages it needs, from your system's own package sources. The package starts its own service, `smartd`. **Repair** appears when the disk health socket is stopped or disabled, and turns it on again.
 
-2. Turn on **Read disk health** and choose **Save**. Like the other settings on this tab, it needs administrator rights.
+The setup can take several minutes, and it carries on if you leave the page or close the app. Disk health can take up to half a minute to appear afterwards. While something is missing, the **Disk health** panel on the Resources Overview tab says so and links to this tab.
+
+The button is missing where the setup cannot work. The line under the switch then says why, with commands to copy where the app knows them:
+
+| Reason | What to do |
+|---|---|
+| An administrator turned disk health off on this computer | Nothing. The app does not undo this |
+| The system image is read-only, for example Fedora Silverblue | Run the command shown, then restart the computer |
+| The app cannot install software on this system | Install `smartmontools` with the system's own tools |
+| An app update is running | Open the page again after it has finished |
+| The running service is not the installed one, or parts of it are missing | Install the service from the deb, the rpm or the agent tarball |
+
+If a setup fails, the page says why. It can be that another program is installing software, that there is no network or package source for `smartmontools`, or that other packages would change (install the system updates first). For anything else, run `journalctl -u arcane-uplink-disk-setup`.
+
+To do the same by hand:
+
+```bash
+sudo apt install smartmontools   # Debian, Ubuntu
+sudo dnf install smartmontools   # Fedora
+sudo systemctl enable --now arcane-uplink-smart.socket
+```
 
 The results are listed per volume in the **Disk health** panel on the Resources Overview tab. A volume that spans several disks shows the worst of them.
 
@@ -104,7 +122,15 @@ Reading disk health is done by a small helper that runs as root, started by `arc
 sudo systemctl mask --now arcane-uplink-smart.socket
 ```
 
-This stays in place across updates. `sudo systemctl unmask arcane-uplink-smart.socket` followed by `sudo systemctl enable --now arcane-uplink-smart.socket` turns it back on. The units of the agent tarball cannot be masked.
+This stays in place across updates. `sudo systemctl unmask arcane-uplink-smart.socket` followed by `sudo systemctl enable --now arcane-uplink-smart.socket` turns it back on.
+
+To keep the app from installing or turning on anything for disk health, on a deb or rpm install:
+
+```bash
+sudo systemctl mask arcane-uplink-disk-setup.service
+```
+
+The units of the agent tarball cannot be masked.
 
 ### When the computer's clock is wrong
 

@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use uplink_host::ipc::HostHandle;
 use uplink_proto::agent::{
-    self, CompactionView, LocalApiConfig, LocalApiToken, LocalApiView, LogLevel, ProxyChange,
-    ProxyTest, ProxyView, StorageSettings,
+    self, CompactionView, DiskHealthSetupView, LocalApiConfig, LocalApiToken, LocalApiView,
+    LogLevel, ProxyChange, ProxyTest, ProxyView, StorageSettings,
 };
 use uplink_proto::network::{self, NetworkSettings};
 use uplink_proto::resources::{
@@ -133,6 +133,17 @@ impl SettingsClient {
         }
     }
 
+    pub async fn disk_health_setup(self) -> Result<DiskHealthSetupView, Failure> {
+        let command = agent::Command::Read(agent::ReadCommand::DiskHealthSetup);
+        disk_health_setup_view(self.pillar.request(command).await?)
+    }
+
+    /// Starts the setup; the reply arrives at once with it running.
+    pub async fn set_up_disk_health(self) -> Result<DiskHealthSetupView, Failure> {
+        let command = agent::Command::Configure(agent::ConfigureCommand::SetUpDiskHealth);
+        disk_health_setup_view(self.pillar.request(command).await?)
+    }
+
     /// Asks the service to restart; the reply arrives just before the connection drops.
     pub async fn restart_agent(self) -> Result<(), Failure> {
         let command = agent::Command::Configure(agent::ConfigureCommand::Restart);
@@ -201,6 +212,13 @@ fn local_api_view(response: agent::Response) -> Result<LocalApiView, Failure> {
 fn proxy_view(response: agent::Response) -> Result<ProxyView, Failure> {
     match response {
         agent::Response::Proxy(view) => Ok(view),
+        other => Err(Failure::unexpected(agent::PILLAR, &other)),
+    }
+}
+
+fn disk_health_setup_view(response: agent::Response) -> Result<DiskHealthSetupView, Failure> {
+    match response {
+        agent::Response::DiskHealthSetup(view) => Ok(view),
         other => Err(Failure::unexpected(agent::PILLAR, &other)),
     }
 }

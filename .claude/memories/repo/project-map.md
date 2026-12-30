@@ -96,6 +96,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-proto/src/client.rs` - reconnecting IPC client, `ConnectionStatus` (incl. `access_denied`), `ClientError::is_access_denied`
 - `crates/uplink-store/` - SQLite store: migrations, batched single writer, rollup/retention jobs, LTTB queries, per-pillar repos in `src/repos/` (settings, metrics, installs, network, probes, alerts); `src/repos/network.rs` also `top_apps_history` (top-N apps per bucket, bytes/s) for Network by app.
 - `crates/uplink-store/src/compact.rs` - `Compactor` (full VACUUM to incremental auto-vacuum: at open via `Store::open_with_compaction`, on request via the writer's exclusive job); agent side `crates/uplink-agent/src/runtime/compaction.rs`, UI `crates/uplink-app/src/features/settings/compact.rs` (Data storage > Database), timing bench `crates/uplink-store/tests/bench_compact.rs`.
+- `crates/uplink-app/src/features/settings/disk_setup.rs` - disk health problem texts, Install/Repair button, confirmation and setup polling.
 - `crates/uplink-store/src/retention/history.rs` - pruning of alerts, installs, reliability records and the action log; `recovery.rs` - setting a damaged database aside (`crates/uplink-agent/src/runtime/store_recovery.rs` reports it).
 - `crates/uplink-agent/src/alerts/target_watch.rs` - closes alerts of removed targets; alerts held back by a cooldown live in `alerts/lifecycle.rs`.
 - `crates/uplink-store/src/upgrade_copy.rs` - `store.db.pre-upgrade`, the copy made before migrations.

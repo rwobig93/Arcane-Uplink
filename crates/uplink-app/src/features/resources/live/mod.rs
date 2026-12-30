@@ -17,19 +17,22 @@ use iced::widget::{column, Row};
 use iced::{Element, Task};
 use uplink_proto::query::TimeRange;
 use uplink_proto::resources::{
-    Command, CpuSensorStatus, Event, ReadCommand, ResourceCapabilities, ResourceSnapshot, Response,
-    SeriesHistory, SeriesKey, PILLAR,
+    Command, CpuSensorStatus, Event, ReadCommand, ResourceCapabilities, ResourceSettings,
+    ResourceSnapshot, Response, SeriesHistory, SeriesKey, PILLAR,
 };
 
 use self::client::{Failure, ResourcesClient, StreamMessage};
 use self::hud::{Reading, Ring, RingKind};
 use crate::config::keys::RESOURCES_LIVE_CORES_OPEN;
+use crate::features::settings::disk_health_supported;
+use crate::features::Route;
 use crate::kit::collapsible::UiStateToggle;
 use crate::kit::empty_state::EmptyState;
 use crate::kit::heatgrid::HeatGridState;
 use crate::kit::last_updated::now_ms;
 use crate::motion::{Animate, MotionClock};
 use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::shell::destination::Destination;
 use crate::shell::pillar::PillarEvent;
 use crate::theme::Palette;
 use uplink_core::time::now_unix_ms;
@@ -63,12 +66,22 @@ pub enum Message {
     Rechecked(Result<Box<CpuSensorStatus>, Failure>),
     SnapshotRechecked(Result<Box<ResourceSnapshot>, Failure>),
     Pressure(pressure::Message),
+    /// The resources settings, which say whether disk health is on.
+    Settings(Result<ResourceSettings, Failure>),
+    OpenDiskHealthSettings,
 }
 
 /// One-off snapshot read; its capabilities say whether the agent can read temperatures now.
 async fn read_snapshot(client: ResourcesClient) -> Result<Box<ResourceSnapshot>, Failure> {
     match client.call(Command::Read(ReadCommand::Snapshot)).await? {
         Response::Snapshot(snapshot) => Ok(snapshot),
+        other => Err(Failure::unexpected(PILLAR, &other)),
+    }
+}
+
+async fn read_settings(client: ResourcesClient) -> Result<ResourceSettings, Failure> {
+    match client.call(Command::Read(ReadCommand::Settings)).await? {
+        Response::Settings(settings) => Ok(settings),
         other => Err(Failure::unexpected(PILLAR, &other)),
     }
 }
@@ -87,6 +100,7 @@ pub struct State {
     check: cpu_sensor_repair::CheckPhase,
     details: cpu_sensor_details::CpuSensorDetails,
     how_to_enable: temperatures::HowToEnable,
+    disk_health_on: bool,
 }
 
 impl State {
@@ -109,6 +123,7 @@ impl State {
             check: Default::default(),
             details: Default::default(),
             how_to_enable: Default::default(),
+            disk_health_on: false,
         }
     }
 
@@ -158,6 +173,11 @@ impl State {
     /// Loads the pressure history charts; called when the Pressure tab opens.
     pub fn load_pressure(&mut self) -> Task<Message> {
         self.pressure.load(&self.client).map(Message::Pressure)
+    }
+
+    /// Reads whether disk health is on; called when the screen is shown, after a change there.
+    pub fn load_settings(&self) -> Task<Message> {
+        Task::perform(read_settings(self.client.clone()), Message::Settings)
     }
 
     pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
@@ -213,6 +233,17 @@ impl State {
                 .pressure
                 .update(message, &self.client, &ctx.clock)
                 .map(Message::Pressure),
+            Message::Settings(result) => {
+                if let Ok(settings) = result {
+                    self.disk_health_on = settings.smart_enabled;
+                }
+                Task::none()
+            }
+            Message::OpenDiskHealthSettings => {
+                let settings = Destination::with_tab(Route::Settings, "data");
+                ctx.navigate_destination(settings);
+                Task::none()
+            }
         }
     }
 
@@ -380,6 +411,8 @@ impl State {
             .spacing(GAUGE_SPACING)
             .wrap()
             .vertical_spacing(GAUGE_SPACING);
+        let disk_problem = disk_health::problem(snapshot, self.disk_health_on)
+            .filter(|_| disk_health_supported(ctx.connection));
         column![
             hud,
             heatmap::view(
@@ -391,7 +424,12 @@ impl State {
                 clock,
             ),
         ]
-        .extend(disk_health::view(snapshot, p))
+        .extend(disk_health::view(
+            snapshot,
+            disk_problem,
+            Message::OpenDiskHealthSettings,
+            p,
+        ))
         .spacing(16)
         .into()
     }
@@ -465,6 +503,25 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let ctx = AppCtx::detached(runtime.handle().clone());
         (runtime, ctx)
+    }
+
+    #[test]
+    fn the_disk_health_problem_follows_the_setting_and_leads_to_it() {
+        let (runtime, mut ctx) = ctx();
+        let _guard = runtime.enter();
+        let mut state = State::new(&ctx);
+        let settings = ResourceSettings {
+            smart_enabled: true,
+            ..ResourceSettings::default()
+        };
+        let _ = state.update(Message::Settings(Ok(settings)), &mut ctx);
+        assert!(state.disk_health_on);
+        let _ = state.update(Message::Settings(Err(Failure::NotConnected)), &mut ctx);
+        assert!(state.disk_health_on, "a failed read keeps what was known");
+
+        let _ = state.update(Message::OpenDiskHealthSettings, &mut ctx);
+        assert_eq!(ctx.take_route_request(), Some(Route::Settings));
+        assert_eq!(ctx.take_tab_request().and_then(|to| to.tab), Some("data"));
     }
 
     #[test]

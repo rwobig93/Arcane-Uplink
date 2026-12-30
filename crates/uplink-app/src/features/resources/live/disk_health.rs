@@ -1,13 +1,17 @@
-//! Disk health per volume on the Overview tab, while the service reads it.
+//! Disk health per volume on the Overview tab, or why the service cannot read it.
 
 use iced::widget::{column, row, text};
 use iced::{Alignment, Element};
-use uplink_proto::resources::{ResourceSnapshot, SmartDetail, SmartHealth, SmartUnknownReason};
+use uplink_proto::resources::{
+    ResourceSnapshot, SmartDetail, SmartHealth, SmartProblem, SmartUnknownReason,
+};
 
+use crate::features::settings::disk_health_problem_text;
 use crate::kit::badge::{Badge, Tone};
+use crate::kit::focus_button::focus_button;
 use crate::kit::key_stop::{KeyResponse, KeyStop};
 use crate::kit::panel::Panel;
-use crate::theme::Palette;
+use crate::theme::{ButtonKind, Palette};
 
 #[derive(Debug, PartialEq, Eq)]
 struct Volume {
@@ -73,8 +77,29 @@ const fn unknown_text(reason: SmartUnknownReason) -> &'static str {
     }
 }
 
+/// The problem to show, which there is only while disk health is on.
+pub fn problem(snapshot: &ResourceSnapshot, on: bool) -> Option<SmartProblem> {
+    snapshot.capabilities.smart_problem.filter(|_| on)
+}
+
 /// `None` while there is nothing to show, which includes disk health being off.
-pub fn view<'a, M: 'a>(snapshot: &ResourceSnapshot, p: Palette) -> Option<Element<'a, M>> {
+pub fn view<'a, M: Clone + 'a>(
+    snapshot: &ResourceSnapshot,
+    problem: Option<SmartProblem>,
+    open_settings: M,
+    p: Palette,
+) -> Option<Element<'a, M>> {
+    let panel = |body| Panel::new(body).title("Disk health").view(p);
+    if let Some(problem) = problem {
+        let open = focus_button(p, text("Open Settings > Data storage").size(13))
+            .padding([6, 14])
+            .style(p.button(ButtonKind::Ghost))
+            .on_press(open_settings);
+        let line = text(disk_health_problem_text(problem))
+            .size(12)
+            .color(p.warning);
+        return Some(panel(column![line, open].spacing(8)));
+    }
     let volumes = volumes(snapshot);
     if volumes.is_empty() {
         return None;
@@ -99,11 +124,7 @@ pub fn view<'a, M: 'a>(snapshot: &ResourceSnapshot, p: Palette) -> Option<Elemen
             .on_key(|_| KeyResponse::Ignored)
             .into()
     });
-    Some(
-        Panel::new(column(rows).spacing(8))
-            .title("Disk health")
-            .view(p),
-    )
+    Some(panel(column(rows).spacing(8)))
 }
 
 #[cfg(test)]
@@ -136,7 +157,17 @@ mod tests {
     fn nothing_is_shown_while_off_or_without_details() {
         assert!(volumes(&with(None, None)).is_empty());
         assert!(volumes(&with(Some(SmartHealth::Unknown), None)).is_empty());
-        assert!(view::<()>(&with(None, None), Palette::default()).is_none());
+        assert!(view(&with(None, None), None, (), Palette::default()).is_none());
+    }
+
+    #[test]
+    fn a_problem_keeps_the_panel_only_while_disk_health_is_on() {
+        let mut s = with(None, None);
+        s.capabilities.smart_problem = Some(SmartProblem::ToolMissing);
+        assert_eq!(problem(&s, false), None);
+        let shown = problem(&s, true);
+        assert_eq!(shown, Some(SmartProblem::ToolMissing));
+        assert!(view(&s, shown, (), Palette::default()).is_some());
     }
 
     #[test]

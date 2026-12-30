@@ -140,7 +140,12 @@ impl State {
                 } else {
                     Task::none()
                 };
-                Task::batch([pressure, self.sync_visibility(ctx)])
+                let settings = if active {
+                    self.live.load_settings().map(Message::Live)
+                } else {
+                    Task::none()
+                };
+                Task::batch([pressure, settings, self.sync_visibility(ctx)])
             }
             Message::Tick(_) => Task::none(),
             Message::Tab(index) => {

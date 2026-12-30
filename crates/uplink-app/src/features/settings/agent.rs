@@ -40,6 +40,9 @@ const FAILED_PROBE_SECS: u64 = 5;
 const RESTART_MIN_VERSION: ServiceVersion = ServiceVersion::new(0, 1, 0);
 /// First service version that understands exclusion patterns and the excluded mode.
 pub const EXCLUSION_PATTERNS_MIN_VERSION: ServiceVersion = ServiceVersion::new(1, 3, 0);
+/// First service version that reads disk health through its root helper. An older one can claim
+/// it is available without ever reading it.
+pub const DISK_HEALTH_MIN_VERSION: ServiceVersion = ServiceVersion::new(1, 9, 0);
 
 /// The release version a service reports, for feature gates that are independent of the
 /// protocol version.
@@ -86,6 +89,16 @@ impl ServiceVersion {
 /// Whether the service offers exclusion patterns and the excluded events mode.
 pub fn exclusion_patterns_supported(agent_version: &str) -> bool {
     ServiceVersion::supports(agent_version, EXCLUSION_PATTERNS_MIN_VERSION)
+}
+
+/// False only while connected to a service known to be too old for disk health.
+pub fn disk_health_supported(connection: &ConnectionStatus) -> bool {
+    match connection {
+        ConnectionStatus::Connected { agent_version, .. } => {
+            ServiceVersion::supports(agent_version, DISK_HEALTH_MIN_VERSION)
+        }
+        _ => true,
+    }
 }
 
 /// What the app currently sees of the restarting service.
