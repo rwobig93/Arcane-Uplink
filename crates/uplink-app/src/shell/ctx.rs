@@ -248,6 +248,8 @@ impl AppCtx {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        // An earlier run can have had the same process id.
+        let _ = std::fs::remove_dir_all(&dir);
         let config = ConfigHandle::with_store(
             ConfigStore::new(dir.join(crate::config::FILE_NAME)),
             std::time::Duration::from_millis(50),

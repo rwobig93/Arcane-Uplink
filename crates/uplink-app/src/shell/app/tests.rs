@@ -1144,11 +1144,14 @@ mod update_restart {
 
     fn scratch() -> PathBuf {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        std::env::temp_dir().join(format!(
+        let dir = std::env::temp_dir().join(format!(
             "uplink-app-update-restart-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
-        ))
+        ));
+        // An earlier run can have had the same process id.
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
     }
 
     /// A shell whose file was replaced, with its own tray settings.
