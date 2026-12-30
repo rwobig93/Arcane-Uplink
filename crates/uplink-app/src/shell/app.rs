@@ -417,8 +417,9 @@ fn init_tracing() {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
+    // iced_winit logs every pixel of the window icon at info.
     let mut filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,iced_winit=warn"));
     if let Ok(directive) = SurfaceAlphaProbe::DIRECTIVE.parse() {
         filter = filter.add_directive(directive);
     }
