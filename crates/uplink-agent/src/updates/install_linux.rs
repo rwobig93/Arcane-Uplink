@@ -52,7 +52,7 @@ use nix::sys::stat::Mode;
 use nix::unistd::{geteuid, unlinkat, Uid, UnlinkatFlags, User};
 use serde::{Deserialize, Serialize};
 use uplink_proto::transport::policy::AGENT_SERVICE_ACCOUNT;
-use zbus::{OwnedObjectPath, OwnedVariant};
+use zbus::{DBusError, OwnedObjectPath, OwnedVariant};
 
 use super::checker::{asset_file_name, ReleaseChecker};
 use super::download::{VerifiedPackage, MAX_PACKAGE_BYTES};
@@ -386,6 +386,16 @@ const AUTHORIZATION_ERRORS: [&str; 2] = [
 
 /// The error for a `StartUnit` call that failed with the D-Bus error `name`
 /// (`None` = no answer from systemd).
+/// The D-Bus name of an error reply. zbus reports the standard names, such as
+/// `AccessDenied`, as `FDO` and only the others as `MethodError`.
+fn error_name(err: &zbus::Error) -> Option<String> {
+    match err {
+        zbus::Error::MethodError(name, _, _) => Some(name.to_string()),
+        zbus::Error::FDO(standard) => Some(standard.name().to_string()),
+        _ => None,
+    }
+}
+
 fn start_error(unit: &str, name: Option<&str>, detail: &str) -> InstallError {
     if name.is_some_and(|name| AUTHORIZATION_ERRORS.contains(&name)) {
         InstallError::NotAllowed(format!(
@@ -480,13 +490,7 @@ impl UnitStarter for SystemdUnitStarter {
             )
             .await
             .map(drop)
-            .map_err(|err| {
-                let name = match &err {
-                    zbus::Error::MethodError(name, _, _) => Some(name.as_str()),
-                    _ => None,
-                };
-                start_error(unit, name, &err.to_string())
-            })
+            .map_err(|err| start_error(unit, error_name(&err).as_deref(), &err.to_string()))
     }
 
     async fn unit_state(&self, unit: &str) -> Result<UnitState, InstallError> {
@@ -2107,6 +2111,18 @@ mod tests {
         }
         for ended in ["inactive", "failed"] {
             assert!(matches!(state(ended, false), UnitState::Ended { .. }));
+        }
+    }
+
+    #[test]
+    fn a_standard_refusal_keeps_its_name() {
+        use zbus::fdo::Error::{AccessDenied, InteractiveAuthorizationRequired};
+        for refusal in [
+            AccessDenied("no".into()),
+            InteractiveAuthorizationRequired("no".into()),
+        ] {
+            let name = error_name(&refusal.into());
+            assert!(AUTHORIZATION_ERRORS.contains(&name.as_deref().unwrap()));
         }
     }
 

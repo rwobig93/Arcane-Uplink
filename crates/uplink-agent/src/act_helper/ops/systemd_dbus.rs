@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use tokio::sync::OnceCell;
 use uplink_proto::actions::ServiceVerb;
 use zbus::export::futures_core::Stream;
-use zbus::{MatchRule, MessageStream, OwnedObjectPath, OwnedVariant};
+use zbus::{DBusError, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant};
 
 use super::units::{SystemdApi, SystemdError, UnitInfo};
 
@@ -31,6 +31,11 @@ fn bus_error(err: zbus::Error) -> SystemdError {
         zbus::Error::MethodError(name, message, _) => SystemdError::Method {
             name: name.to_string(),
             message: message.unwrap_or_default(),
+        },
+        // zbus reports the standard D-Bus errors, such as a refusal, apart.
+        zbus::Error::FDO(standard) => SystemdError::Method {
+            name: standard.name().to_string(),
+            message: standard.description().unwrap_or_default().to_owned(),
         },
         other => SystemdError::Bus(other.to_string()),
     }
@@ -189,5 +194,20 @@ impl SystemdApi for ZbusSystemd {
         tokio::time::timeout(timeout, wait)
             .await
             .map_err(|_| SystemdError::Timeout)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_standard_refusal_from_systemd_keeps_its_name_and_text() {
+        let refusal = zbus::fdo::Error::AccessDenied("Permission denied".into());
+        let SystemdError::Method { name, message } = bus_error(refusal.into()) else {
+            panic!("the refusal lost its name");
+        };
+        assert_eq!(name, "org.freedesktop.DBus.Error.AccessDenied");
+        assert_eq!(message, "Permission denied");
     }
 }
