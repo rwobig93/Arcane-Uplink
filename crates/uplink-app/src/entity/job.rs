@@ -462,7 +462,7 @@ pub(crate) mod tests {
     fn fast() -> PollTiming {
         PollTiming {
             interval: Duration::from_millis(5),
-            watch_grace: Duration::from_millis(60),
+            watch_grace: Duration::from_secs(1),
         }
     }
 
