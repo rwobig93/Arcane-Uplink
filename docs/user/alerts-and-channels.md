@@ -115,7 +115,7 @@ Each channel has a name and a "Channel is on" switch. Enter the password, access
 
 Email, Discord, Slack, ntfy, Gotify and webhook channels send from the service. If the service has no system certificate store (a Linux system without `ca-certificates`), those channels report an error asking you to install the `ca-certificates` package and restart the service. Other features keep running.
 
-Discord, Slack, ntfy, Gotify and webhook channels use the [proxy setting](settings.md#use-a-proxy); a server on your local network is reached directly. Email is never sent through a proxy.
+Discord, Slack, ntfy, Gotify and webhook channels use the [proxy setting](settings.md#use-a-proxy). They send only to servers on the internet: an address on this computer or your local network is refused. Email is never sent through a proxy.
 
 ### Email and encryption
 
