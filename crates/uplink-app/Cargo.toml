@@ -211,6 +211,7 @@ assets = [
   { source = "../../crates/uplink-agent/dist/linux/dev.arcaneuplink.pkla", dest = "/var/lib/polkit-1/localauthority/10-vendor.d/dev.arcaneuplink.pkla", mode = "644" },
   { source = "../../packaging/linux/agent/sysusers.d/arcane-uplink.conf", dest = "/usr/lib/sysusers.d/arcane-uplink.conf", mode = "644" },
   { source = "../../packaging/linux/agent/tmpfiles.d/arcane-uplink.conf", dest = "/usr/lib/tmpfiles.d/arcane-uplink.conf", mode = "644" },
+  { source = "../../packaging/linux/agent/tmpfiles.d/arcane-uplink-sudoers.conf", dest = "/usr/lib/tmpfiles.d/arcane-uplink-sudoers.conf", mode = "644" },
   { source = "../../packaging/linux/agent/generated/uplink-ebpf.bpf.o", dest = "/usr/lib/arcane-uplink/uplink-ebpf.bpf.o", mode = "644" },
   { source = "../../packaging/linux/app/uplink-ui.desktop", dest = "/usr/share/applications/uplink-ui.desktop", mode = "644" },
   { source = "../../packaging/linux/app/generated/dev.arcaneuplink.app.metainfo.xml", dest = "/usr/share/metainfo/dev.arcaneuplink.app.metainfo.xml", mode = "644" },

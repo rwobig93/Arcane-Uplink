@@ -11,6 +11,13 @@
 #   restart, stop and upgrade          -> /run/arcane-uplink is the same folder
 #   remove                             -> /run/arcane-uplink is gone
 #
+# for the rpm's read access to /etc/sudoers.d:
+#
+#   fresh install and every upgrade    -> exactly one entry for the account
+#   remove                             -> entry gone, the folder as before
+#   remove, administrator's own entry  -> that entry stays
+#   systemd-tmpfiles fails for it      -> warning, install goes on
+#
 # and, for the sockets of the root helpers (arcane-uplink-act.socket,
 # arcane-uplink-smart.socket):
 #
@@ -98,6 +105,32 @@ assert_run_folder() {
     fi
 }
 
+SUDOERS_DIR=/etc/sudoers.d
+# Set by the rpm leg only: the deb ships no access entry.
+CHECK_SUDOERS=0
+# assert_sudoers <container> <number of entries for the account> <what>
+assert_sudoers() {
+    [[ "$CHECK_SUDOERS" == 1 ]] || return 0
+    local found
+    found="$(docker exec "$1" getfacl -cp "$SUDOERS_DIR" | grep -c '^user:arcane-uplink:r-x' || true)"
+    if [[ "$found" == "$2" ]]; then
+        ok "$3: $found access entry on $SUDOERS_DIR"
+    else
+        fail "$3: $found access entries on $SUDOERS_DIR, expected $2"
+    fi
+}
+# assert_sudoers_untouched <container> <what>: no access list left, the mode and
+# the package verification of the folder as before.
+assert_sudoers_untouched() {
+    # One && chain: set -e ignores a failing `!`. rpm -V exits non-zero
+    # whenever it reports something, so its output is taken first.
+    cexec "$1" "verify=\$(rpm -V sudo || true)
+        [[ \$(stat -c %a:%U:%G $SUDOERS_DIR) == 750:root:root ]] &&
+        ! getfacl -cp $SUDOERS_DIR | grep -qE '^(mask|default)|^(user|group):[^:]+:' &&
+        ! grep -q ' $SUDOERS_DIR\$' <<<\"\$verify\"" || fail "$2: $SUDOERS_DIR is not as before"
+    ok "$2 leaves $SUDOERS_DIR as before"
+}
+
 # --- static check: the scripts are wired into the slots we reason about ---
 # Everything below assumes postinst/prerm/postrm land in the deb's control
 # slots of the same name (packaging/linux/build-packages.sh adds them, since
@@ -130,6 +163,13 @@ assert_bundler_wiring() {
             missing=1
         fi
     done
+    path="packaging/linux/agent/tmpfiles.d/arcane-uplink-sudoers.conf"
+    if grep -qF "{ source = \"../../$path\", dest = \"/usr/lib/tmpfiles.d/arcane-uplink-sudoers.conf\"" "$manifest"; then
+        ok "rpm ships $path"
+    else
+        echo "  FAIL - the rpm assets do not ship $path" >&2
+        missing=1
+    fi
     [[ $missing -eq 0 ]] || return 1
 }
 
@@ -203,6 +243,7 @@ build_rpm() {
              "$root/usr/lib/sysusers.d" "$root/usr/lib/tmpfiles.d"
     install -m644 "$S/sysusers.d/arcane-uplink.conf" "$root/usr/lib/sysusers.d/arcane-uplink.conf"
     install -m644 "$S/tmpfiles.d/arcane-uplink.conf" "$root/usr/lib/tmpfiles.d/arcane-uplink.conf"
+    install -m644 "$S/tmpfiles.d/arcane-uplink-sudoers.conf" "$root/usr/lib/tmpfiles.d/arcane-uplink-sudoers.conf"
     stub_unit  "$root/usr/lib/systemd/system/arcane-uplink-agent.service"
     helper_units  "$root/usr/lib/systemd/system"
     stub_agent "$root/usr/bin/uplink-agent" "$v"
@@ -232,6 +273,7 @@ build_rpm() {
         echo "/usr/lib/systemd/system/arcane-uplink-smart@.service"
         echo "/usr/lib/sysusers.d/arcane-uplink.conf"
         echo "/usr/lib/tmpfiles.d/arcane-uplink.conf"
+        echo "/usr/lib/tmpfiles.d/arcane-uplink-sudoers.conf"
         echo "%post"
         sed "s/%/%%/g" "$S/rpm/post_install.sh"
         echo "%preun"
@@ -266,6 +308,7 @@ run_upgrade_contract() {
         fail "fresh install did not enable the unit"
     fi
     assert_socket "$name" active "fresh install"
+    assert_sudoers "$name" 1 "fresh install"
 
     echo "--- 2. upgrade while RUNNING must stay running (regression) ---"
     docker exec "$name" systemctl start "$UNIT"
@@ -294,6 +337,7 @@ run_upgrade_contract() {
     ok "upgrade keeps a disabled unit disabled"
     assert_run_folder "$name" "$folder" "upgrade while running"
     assert_socket "$name" active "upgrade while running"
+    assert_sudoers "$name" 1 "upgrade while running"
     # Independent confirmation of which build is live: the stub logs its own
     # version at startup.
     docker exec "$name" bash -lc "journalctl -u $UNIT --no-pager | grep -o 'stub uplink-agent [0-9.]* starting' | tail -1" \
@@ -306,6 +350,7 @@ run_upgrade_contract() {
     cexec "$name" "$upgrade_v3"
     assert_state "$name" inactive "upgrade must not start a deliberately stopped service"
     assert_socket "$name" active "upgrade while stopped"
+    assert_sudoers "$name" 1 "upgrade while stopped"
     assert_run_folder "$name" "$folder" "upgrade while stopped"
 
     echo "--- 3b. an older version installs as before, with a warning ---"
@@ -333,6 +378,38 @@ run_upgrade_contract() {
     fi
     ok "remove deletes $RUN_FOLDER"
     assert_socket "$name" inactive "remove"
+    assert_sudoers "$name" 0 "remove"
+}
+
+# run_sudoers_contract <container>: the cases the upgrade contract does not
+# reach. Needs the package removed and leaves it removed.
+run_sudoers_contract() {
+    local name="$1" rpm="/tmp/arcane-uplink-1.0.0.rpm" log=/tmp/sudoers.log
+
+    echo "--- 5. remove keeps the administrator's own entry ---"
+    assert_sudoers_untouched "$name" "remove"
+    cexec "$name" "rpm -U --nosignature $rpm >/dev/null 2>&1; setfacl -m u:daemon:r-x $SUDOERS_DIR"
+    assert_sudoers "$name" 1 "install beside another entry"
+    cexec "$name" "rpm -e arcane-uplink"
+    assert_sudoers "$name" 0 "remove beside another entry"
+    cexec "$name" "getfacl -cp $SUDOERS_DIR | grep -qx 'user:daemon:r-x'" ||
+        fail "remove took the administrator's entry"
+    ok "remove keeps the administrator's entry"
+    cexec "$name" "setfacl -b $SUDOERS_DIR"
+
+    echo "--- 6. a failing systemd-tmpfiles does not stop the install ---"
+    cexec "$name" 'real="$(command -v systemd-tmpfiles)"
+        mv "$real" "$real.real"
+        printf "#!/bin/sh\ncase \"\$*\" in *sudoers*) exit 1 ;; esac\nexec %s.real \"\$@\"\n" "$real" >"$real"
+        chmod 755 "$real"'
+    cexec "$name" "rpm -U --nosignature $rpm >$log 2>&1 || { cat $log; exit 1; }"
+    cexec "$name" "grep -q 'could not give the service read access' $log || { cat $log; exit 1; }"
+    ok "the failure is a warning"
+    assert_state "$name" active "the install goes on to start the service"
+    # No count here: systemd's own file trigger runs `systemd-tmpfiles --create`
+    # after the transaction, which the stub lets through.
+    cexec "$name" 'real="$(command -v systemd-tmpfiles)"; mv "$real.real" "$real"; rpm -e arcane-uplink'
+    assert_sudoers_untouched "$name" "remove"
 }
 
 test_deb() {
@@ -364,12 +441,13 @@ test_rpm() {
     echo "=== rpm ($RPM_IMAGE) ==="
     docker rm -f "$name" >/dev/null 2>&1 || true
     docker_systemd_start "$name" "$RPM_IMAGE" "$RPM_BOOTSTRAP"
-    cexec "$name" "dnf install -y -q rpm-build >/tmp/dnf.log 2>&1 || { cat /tmp/dnf.log; exit 1; }
+    cexec "$name" "dnf install -y -q rpm-build sudo acl >/tmp/dnf.log 2>&1 || { cat /tmp/dnf.log; exit 1; }
         $STUBS$RPM_BUILD
         # rpmbuild warns about a missing %%changelog on every build; keep the
         # log and only surface it on a real failure.
         { build_rpm 1.0.0; build_rpm 2.0.0; build_rpm 3.0.0; } >/tmp/rpmbuild.log 2>&1 || { cat /tmp/rpmbuild.log; exit 1; }
         ls -l /tmp/*.rpm"
+    CHECK_SUDOERS=1
     # `rpm -Uvv` prints "running %post/%preun/%postun scriptlet" in
     # execution order - direct evidence for the ordering claim.
     local upgrade='rpm -Uvv --nosignature /tmp/arcane-uplink-@V@.rpm >/tmp/rpm.log 2>&1 || { cat /tmp/rpm.log; exit 1; }
@@ -380,6 +458,7 @@ test_rpm() {
         "${upgrade//@V@/3.0.0}" \
         "rpm -e arcane-uplink" \
         "rpm -U --oldpackage --nosignature /tmp/arcane-uplink-2.0.0.rpm" /tmp/rpm.log
+    run_sudoers_contract "$name"
     docker rm -f "$name" >/dev/null
     echo "=== rpm: PASS ==="
 }

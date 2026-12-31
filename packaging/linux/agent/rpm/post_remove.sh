@@ -23,6 +23,17 @@ if [ "$1" = "0" ]; then
     # Left behind by the unit's RuntimeDirectoryPreserve= when %preun stopped
     # the service.
     rm -rf /run/arcane-uplink
+
+    # Takes back the read access of arcane-uplink-sudoers.conf.
+    if command -v setfacl >/dev/null 2>&1 && [ -d /etc/sudoers.d ]; then
+        setfacl -x u:arcane-uplink /etc/sudoers.d >/dev/null 2>&1 || true
+        # -x leaves the list's mask behind. -b removes that too, but with every
+        # other entry, so only when the administrator has none.
+        if acl="$(getfacl -cp /etc/sudoers.d 2>/dev/null)" &&
+            ! printf '%s\n' "$acl" | grep -qE '^(default:|(user|group):[^:]+:)'; then
+            setfacl -b /etc/sudoers.d >/dev/null 2>&1 || true
+        fi
+    fi
 fi
 
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then

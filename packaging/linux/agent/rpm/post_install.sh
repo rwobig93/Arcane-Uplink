@@ -15,6 +15,8 @@ UNIT_NAME="arcane-uplink-agent.service"
 HELPERS="arcane-uplink-act arcane-uplink-smart"
 SYSUSERS_CONF="/usr/lib/sysusers.d/arcane-uplink.conf"
 TMPFILES_CONF="/usr/lib/tmpfiles.d/arcane-uplink.conf"
+# A bare name, so that a file of this name in /etc/tmpfiles.d/ replaces it.
+SUDOERS_CONF="arcane-uplink-sudoers.conf"
 
 if command -v systemd-sysusers >/dev/null 2>&1; then
     systemd-sysusers "$SYSUSERS_CONF"
@@ -31,6 +33,9 @@ fi
 
 if command -v systemd-tmpfiles >/dev/null 2>&1; then
     systemd-tmpfiles --create "$TMPFILES_CONF"
+    # In its own call: without this access the agent only misses changes in
+    # /etc/sudoers.d, so a failure must not end the script.
+    systemd-tmpfiles --create "$SUDOERS_CONF" || echo "Arcane Uplink: warning: could not give the service read access to /etc/sudoers.d; changes there are not reported." >&2
 fi
 
 fresh_install=0

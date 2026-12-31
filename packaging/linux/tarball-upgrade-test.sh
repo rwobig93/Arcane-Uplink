@@ -64,7 +64,8 @@ cp $D/arcane-uplink-act.socket "$D/arcane-uplink-act@.service" $D/arcane-uplink-
     "$D/arcane-uplink-smart@.service" $D/arcane-uplink-disk-setup.service $D/dev.arcaneuplink.policy \
     $D/50-arcane-uplink.rules $D/dev.arcaneuplink.pkla /opt/stage/
 cp $S/agent/sysusers.d/arcane-uplink.conf /opt/stage/sysusers.d/
-cp $S/agent/tmpfiles.d/arcane-uplink.conf /opt/stage/tmpfiles.d/
+cp $S/agent/tmpfiles.d/arcane-uplink.conf $S/agent/tmpfiles.d/arcane-uplink-sudoers.conf \
+    /opt/stage/tmpfiles.d/
 : > /opt/stage/uplink-ebpf.bpf.o
 chmod 755 /opt/stage/install.sh
 STAGE

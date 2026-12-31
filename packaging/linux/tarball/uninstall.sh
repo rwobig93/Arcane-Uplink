@@ -32,6 +32,19 @@ rm -f "/etc/systemd/system/arcane-uplink-smart@.service"
 rm -f /etc/systemd/system/arcane-uplink-disk-setup.service
 rm -f /usr/lib/sysusers.d/arcane-uplink.conf
 rm -f /usr/lib/tmpfiles.d/arcane-uplink.conf
+# The read access to /etc/sudoers.d, where install.sh added it.
+if [ -e /usr/lib/tmpfiles.d/arcane-uplink-sudoers.conf ]; then
+    if command -v setfacl >/dev/null 2>&1 && [ -d /etc/sudoers.d ]; then
+        setfacl -x u:arcane-uplink /etc/sudoers.d >/dev/null 2>&1 || true
+        # -x leaves the list's mask behind. -b removes that too, but with every
+        # other entry, so only when the administrator has none.
+        if acl="$(getfacl -cp /etc/sudoers.d 2>/dev/null)" &&
+            ! printf '%s\n' "$acl" | grep -qE '^(default:|(user|group):[^:]+:)'; then
+            setfacl -b /etc/sudoers.d >/dev/null 2>&1 || true
+        fi
+    fi
+    rm -f /usr/lib/tmpfiles.d/arcane-uplink-sudoers.conf
+fi
 rm -f /usr/share/polkit-1/actions/dev.arcaneuplink.policy
 rm -f /usr/share/polkit-1/rules.d/50-arcane-uplink.rules
 rm -f /var/lib/polkit-1/localauthority/10-vendor.d/dev.arcaneuplink.pkla

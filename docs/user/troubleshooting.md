@@ -132,6 +132,34 @@ The package installs these permission files. Check that all three exist:
 sudo ls -l /usr/share/polkit-1/actions/dev.arcaneuplink.policy /usr/share/polkit-1/rules.d/50-arcane-uplink.rules /var/lib/polkit-1/localauthority/10-vendor.d/dev.arcaneuplink.pkla
 ```
 
+## `rpm -V sudo` lists /etc/sudoers.d as changed
+
+Symptom: on Fedora or RHEL, `rpm -V sudo` shows `.M.......` for `/etc/sudoers.d`.
+
+Cause: Arcane Uplink gives its service account read access to this folder, so that new, changed and removed files in it are reported. The service sees file names, sizes and times. It cannot read files that only `root` can read, which is how sudo's files are normally set up. The folder's owner and permissions stay as they were.
+
+Fix: none is needed. Uninstalling Arcane Uplink removes the access.
+
+To switch the access off and keep Arcane Uplink, stop it from being applied again:
+
+```bash
+sudo touch /etc/tmpfiles.d/arcane-uplink-sudoers.conf
+```
+
+Then remove it from the folder:
+
+```bash
+sudo setfacl -x u:arcane-uplink /etc/sudoers.d
+```
+
+Changes in the folder are then no longer reported. `rpm -V` still lists the folder until the whole access list is removed. This command also removes any entries you added yourself:
+
+```bash
+sudo setfacl -b /etc/sudoers.d
+```
+
+`setfacl` is in the package `acl`. If it was not installed when you uninstalled Arcane Uplink, the access is still there: install `acl` and run the commands above.
+
 ## I cannot find the tray icon, or the window will not come back
 
 Cause: closing the window keeps the app in the tray, but your desktop does not show the icon.

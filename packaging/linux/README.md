@@ -106,6 +106,15 @@ without it; network, home and `org.gnome.Shell` access are deliberately absent.
   - `sysusers.d/arcane-uplink.conf`, `tmpfiles.d/arcane-uplink.conf` -
     declarative system user/group and directory creation, installed to
     `/usr/lib/{sysusers.d,tmpfiles.d}/`.
+  - `tmpfiles.d/arcane-uplink-sudoers.conf` - gives the agent account read
+    access to `/etc/sudoers.d`, which is 0750 `root:root` on Fedora and RHEL,
+    so that new, changed and removed files there are reported. In the rpm and
+    the agent tarball, not the deb (the folder is 0755 on Debian). The rpm
+    `%post` applies it and systemd applies it again at each boot;
+    `install.sh` installs it only where the account cannot read the folder.
+    `%postun` (`$1 = 0`) and `uninstall.sh` remove the entry when `setfacl`
+    exists. It is applied by bare name, so an empty file of the same name in
+    `/etc/tmpfiles.d/` switches it off.
   - The systemd unit and polkit policy/rules themselves live in
     `crates/uplink-agent/dist/linux/` (owned by the agent crate, packaged
     from here) rather than under `agent/` - see that directory.

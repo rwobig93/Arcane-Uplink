@@ -93,6 +93,20 @@ if command -v systemd-tmpfiles >/dev/null 2>&1; then
     systemd-tmpfiles --create /usr/lib/tmpfiles.d/arcane-uplink.conf
 fi
 
+# Read access to /etc/sudoers.d, only where the agent account lacks it (the
+# folder is 0750 on Fedora and RHEL). An installed file is applied again, so an
+# update keeps it current.
+sudoers_conf=/usr/lib/tmpfiles.d/arcane-uplink-sudoers.conf
+if command -v systemd-tmpfiles >/dev/null 2>&1 && [ -d /etc/sudoers.d ]; then
+    if [ -e "$sudoers_conf" ] ||
+        ! runuser -u arcane-uplink -- sh -c 'test -r /etc/sudoers.d && test -x /etc/sudoers.d' 2>/dev/null; then
+        install -Dm644 "$script_dir/tmpfiles.d/arcane-uplink-sudoers.conf" "$sudoers_conf"
+        # A bare name, so that a file of this name in /etc/tmpfiles.d/ replaces it.
+        systemd-tmpfiles --create arcane-uplink-sudoers.conf ||
+            echo "install.sh: warning: could not give the agent read access to /etc/sudoers.d; changes there are not reported" >&2
+    fi
+fi
+
 systemctl daemon-reload
 if [ "$upgrade" -eq 0 ]; then
     systemctl enable "$unit"

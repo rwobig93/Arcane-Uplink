@@ -56,6 +56,8 @@ install -m644 packaging/linux/agent/sysusers.d/arcane-uplink.conf \
     "$stage_dir/sysusers.d/arcane-uplink.conf"
 install -m644 packaging/linux/agent/tmpfiles.d/arcane-uplink.conf \
     "$stage_dir/tmpfiles.d/arcane-uplink.conf"
+install -m644 packaging/linux/agent/tmpfiles.d/arcane-uplink-sudoers.conf \
+    "$stage_dir/tmpfiles.d/arcane-uplink-sudoers.conf"
 ebpf_object="packaging/linux/agent/generated/uplink-ebpf.bpf.o"
 if [[ ! -f "$ebpf_object" ]]; then
     echo "build-agent-tarball.sh: $ebpf_object not found - run packaging/linux/build-ebpf.sh first" >&2
