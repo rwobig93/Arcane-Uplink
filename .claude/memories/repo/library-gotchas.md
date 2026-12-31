@@ -131,3 +131,6 @@ Hard-won facts about third-party libraries this repo uses, confirmed against the
 
 ## Paced canvases
 - `kit::Bar` supports `.paced(FramePace)` like `Gauge` and `Sparkline`; Overview `wants_frames` is always false because tile easing is driven by paced canvases.
+
+## Windows Installer events (`installs/windows/msi_log.rs`)
+- `MsiInstaller` 1033/1034 `<Data>` is `product, version, language, status, manufacturer, (NULL)` (status is index 3, never the last); 11707/11724 hold `Product: <name> -- <text>`; `<Binary>` is hex starting with the 38-byte braced product code.

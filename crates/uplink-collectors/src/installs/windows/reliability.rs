@@ -44,6 +44,7 @@ use super::eventlog::{
     self, extract_all_data, extract_event_id, extract_level, extract_named_data, extract_provider,
     extract_record_id, extract_time_created_unix_ms,
 };
+use super::msi_log::split_product_message;
 use crate::error::SourceError;
 
 /// Records read per call; a first read takes the newest ones.
@@ -482,11 +483,8 @@ impl Fields {
 
     fn msi_install_failed(xml: &str) -> Option<Self> {
         let text = extract_all_data(xml).into_iter().next()?.trim().to_string();
-        let rest = text.strip_prefix("Product: ")?;
-        let (product, error) = match rest.split_once(" -- ") {
-            Some((product, error)) => (product, Some(error.to_string())),
-            None => (rest, None),
-        };
+        let (product, error) = split_product_message(&text)?;
+        let error = error.map(str::to_string);
         let product = product.trim().to_string();
         Some(
             Self::new(ReliabilityKind::InstallFailure, product.clone())

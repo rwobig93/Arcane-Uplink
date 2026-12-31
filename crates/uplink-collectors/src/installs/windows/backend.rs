@@ -851,6 +851,55 @@ mod tests {
             commit_cycle(store, removals, events, vec![(kind, current)], now_ms).await
         }
 
+        /// MSI removes the old entry before the new one is registered; the
+        /// success status of the install must not stop it claiming the removal.
+        #[tokio::test]
+        async fn a_successful_msi_status_still_claims_the_held_removal() {
+            let store = MemoryPersistence::default();
+            let removals = removal_hold();
+            cycle(&store, &removals, vec![app("1.0")], T0).await;
+            store.events.lock().await.clear();
+            assert!(cycle(&store, &removals, Vec::new(), T0 + 5_000)
+                .await
+                .is_empty());
+
+            let kind = PackageSourceKind::WindowsRegistry;
+            let current = vec![app("2.0")];
+            let events = InventoryDiff::new().diff(
+                &[],
+                &current,
+                T0 + 40_000,
+                TimestampPrecision::Detected,
+                &kind,
+            );
+            let status = msi_log::MsiEvent {
+                event_id: 1033,
+                ts_unix_ms: T0 + 40_000,
+                data: ["Example 2.0", "2.0", "1033", "0", "Acme", "(NULL)"]
+                    .map(String::from)
+                    .to_vec(),
+                product_code: None,
+            };
+            let events = msi_log::correlate(events, &[status], MSI_CORRELATION_WINDOW_MS);
+            let back = commit_cycle(
+                &store,
+                &removals,
+                events,
+                vec![(kind, current)],
+                T0 + 40_000,
+            )
+            .await;
+
+            assert_eq!(back.len(), 1);
+            assert_eq!(
+                back[0].kind,
+                InstallEventKind::Updated {
+                    from_version: Some("1.0".into())
+                }
+            );
+            assert!(removals.release_due(&store, T0 + 200_000).await.is_empty());
+        }
+
         #[tokio::test]
         async fn an_updater_gap_becomes_one_update() {
             let store = MemoryPersistence::default();

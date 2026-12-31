@@ -36,6 +36,8 @@ New service on the network starts with the same on or off choice and criticality
 | System files | System file changed |
 | Reachability | Target unreachable |
 
+Install failed is recorded when a program was installed or updated and the installer reported an error. An installation that fails and changes nothing on the computer raises no event. Look for it on the **Reliability** tab of the Software page
+
 Arcane Uplink Service Change records what happens to the Arcane Uplink service itself:
 
 - The service started, including when it starts again after an unexpected stop
@@ -144,6 +146,7 @@ Extra options:
 - **Throughput thresholds (Mbps)** set when High network throughput is recorded. There is one threshold for Combined (an app's upload and download together), one for Inbound and one for Outbound, each with its own switch. The defaults are 1000 for Combined and 500 for Inbound and Outbound, from 1 to 100000. It needs full network monitoring, which requires the Arcane Uplink service or elevated access
 - **Excluded apps, services, packages, devices, targets, components, paths, releases, actions and sources** list the patterns that decide what a type does not record. Edit them there or add one with **Add pattern**. See [Excluded events](#excluded-events)
 - **System files**: the page lists the files and folders that are always watched. You can add more under "Extra files and folders to watch" and exclude some under "Files and folders to ignore". A path with `*` or `?` is a pattern
+  - A folder that the Arcane Uplink service has no permission to read is not watched, so new or changed files in it are not reported. The service log names each such folder
 
 ### Excluded events
 

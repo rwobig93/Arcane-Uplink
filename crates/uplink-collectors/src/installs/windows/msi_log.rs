@@ -7,17 +7,24 @@
 //! `MsiInstaller` uses the legacy (pre-manifest) Event Log API: its message
 //! template fills positional `%1`, `%2`, ... placeholders, so rendered events
 //! carry unnamed `<Data>` values (see [`super::eventlog::extract_all_data`])
-//! rather than the named fields modern manifested providers use. Product
-//! name/version extraction here is therefore a best-effort positional read,
-//! not a schema guarantee - correlation always falls back to no-op (leaving
-//! the registry-diff event alone) rather than guessing wrong.
+//! rather than the named fields modern manifested providers use:
+//!
+//! - 1033/1034 (install/removal status): `product, version, language, status,
+//!   manufacturer, (NULL)`
+//! - 11707/11724 (install/removal success): one message,
+//!   `Product: <name> -- <text>`, then `(NULL)` padding
+//!
+//! Each also carries `<Binary>` data that starts with the braced product code.
+//! Correlation always falls back to no-op (leaving the registry-diff event
+//! alone) rather than guessing wrong.
 
 use parking_lot::Mutex;
 
-use uplink_proto::installs::{InstallEventKind, PackageSourceKind, TimestampPrecision};
+use uplink_proto::installs::{InstallEventKind, PackageKey, PackageSourceKind, TimestampPrecision};
 use uplink_proto::query::UnixMs;
 
 use crate::error::SourceError;
+use crate::installs::common::identity::is_braced_guid;
 
 use super::eventlog::{self, EventSubscription, RenderedEvent};
 
@@ -31,34 +38,100 @@ const EVENT_REMOVE_SUCCESS: u32 = 11724;
 const EVENT_INSTALL_STATUS: u32 = 1033;
 const EVENT_REMOVE_STATUS: u32 = 1034;
 
+/// Position of the status among the values of a 1033/1034 event.
+const STATUS_INDEX: usize = 3;
+/// Windows Installer success: done, done with a restart started (1641), done
+/// with a restart needed (3010).
+const SUCCESS_CODES: [u32; 3] = [0, 1641, 3010];
+/// Length of a braced GUID.
+const PRODUCT_CODE_LEN: usize = 38;
+
+/// Splits the `Product: <name> -- <text>` message of the 117xx events.
+pub(super) fn split_product_message(message: &str) -> Option<(&str, Option<&str>)> {
+    let rest = message.trim().strip_prefix("Product: ")?;
+    Some(match rest.split_once(" -- ") {
+        Some((product, text)) => (product, Some(text)),
+        None => (rest, None),
+    })
+}
+
 /// One parsed `MsiInstaller` log entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MsiEvent {
     pub event_id: u32,
     pub ts_unix_ms: UnixMs,
-    /// Positional message data, best-effort (see module doc).
+    /// Positional message data (see module doc).
     pub data: Vec<String>,
+    /// Braced product code from the event's binary data.
+    pub product_code: Option<String>,
 }
 
 impl MsiEvent {
-    /// The product name, when the log line's first placeholder holds one
-    /// (true for all four event IDs this module watches).
+    /// The product name the log line holds, if it can be read. The 117xx
+    /// message is localised, so it has none on a non-English system.
     pub fn product_hint(&self) -> Option<&str> {
-        self.data.first().map(String::as_str)
+        let first = self.data.first()?;
+        let name = match self.event_id {
+            EVENT_INSTALL_SUCCESS | EVENT_REMOVE_SUCCESS => split_product_message(first)?.0,
+            _ => first,
+        };
+        Some(name.trim()).filter(|name| !name.is_empty())
     }
 
-    /// Whether this is a failure status. 1033/1034 report the MSI action's
-    /// numeric result as their last placeholder; `0`/`1` mean success (a
-    /// second attempt after a reboot prompt), anything else is a Windows
-    /// Installer error code (1603 = fatal error during installation, the
-    /// example).
-    pub fn failure_code(&self) -> Option<&str> {
+    /// The result of the action a status event (1033/1034) reports.
+    pub fn status(&self) -> Option<u32> {
         if self.event_id != EVENT_INSTALL_STATUS && self.event_id != EVENT_REMOVE_STATUS {
             return None;
         }
-        let code = self.data.last()?.trim();
-        (!code.is_empty() && code != "0" && code != "1").then_some(code)
+        self.data.get(STATUS_INDEX)?.trim().parse().ok()
     }
+
+    /// The Windows Installer error code of a failed install (1033 only).
+    pub fn failure_code(&self) -> Option<u32> {
+        self.status()
+            .filter(|code| self.event_id == EVENT_INSTALL_STATUS && !SUCCESS_CODES.contains(code))
+    }
+
+    /// Whether this entry reports an install that worked.
+    fn reports_install_success(&self) -> bool {
+        match self.event_id {
+            EVENT_INSTALL_SUCCESS => true,
+            EVENT_INSTALL_STATUS => self
+                .status()
+                .is_some_and(|code| SUCCESS_CODES.contains(&code)),
+            _ => false,
+        }
+    }
+
+    /// How well this entry fits a package, lowest best: the same product
+    /// code, the same name, an overlapping name. A different product code than
+    /// an MSI-keyed package is no match, whatever the names say.
+    fn match_rank(&self, key: &PackageKey, name: &str) -> Option<u8> {
+        if let Some(code) = &self.product_code {
+            if key.0.starts_with("msi:") {
+                return (PackageKey::product_code(code) == *key).then_some(0);
+            }
+        }
+        let hint = self.product_hint()?.to_ascii_lowercase();
+        if hint == name {
+            Some(1)
+        } else {
+            (hint.contains(name) || name.contains(&hint)).then_some(2)
+        }
+    }
+}
+
+/// The braced product code at the start of an event's hex `<Binary>` data.
+fn product_code_from_binary(hex: &str) -> Option<String> {
+    let bytes = hex
+        .get(..PRODUCT_CODE_LEN * 2)?
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|code| is_braced_guid(code))
 }
 
 /// Parses one rendered `MsiInstaller` event.
@@ -76,22 +149,26 @@ pub fn parse_msi_event(event: &RenderedEvent) -> Option<MsiEvent> {
     }
     let ts_unix_ms = eventlog::extract_time_created_unix_ms(&event.xml)?;
     let data = eventlog::extract_all_data(&event.xml);
+    let product_code = eventlog::extract_binary(&event.xml)
+        .as_deref()
+        .and_then(product_code_from_binary);
     Some(MsiEvent {
         event_id,
         ts_unix_ms,
         data,
+        product_code,
     })
 }
 
 /// Upgrades registry-diff `diff_events` with matching `msi_events` seen
 /// within `window_ms` of the diff event's timestamp: the exact log time and
-/// `PackageSourceKind::Msi` replace the detected/approximate timestamp, and a
-/// status event reporting a nonzero code turns the event into
-/// [`InstallEventKind::Failed`]. A log entry whose product name equals the
-/// package name wins over a closer one that only contains it (or is
-/// contained in it), so a sibling product's entry cannot claim the event.
-/// Events with no match are returned unchanged. Pure and side-effect free so
-/// it is unit-testable without a live log.
+/// `PackageSourceKind::Msi` replace the detected/approximate timestamp. An
+/// install or update whose product reports only a failed status becomes
+/// [`InstallEventKind::Failed`]; a success in the window wins over a failure,
+/// and a removal keeps its kind. Only the best-ranked entries count (see
+/// [`MsiEvent::match_rank`]), so a sibling product's entry cannot claim the
+/// event. Events with no match are returned unchanged. Pure and side-effect
+/// free so it is unit-testable without a live log.
 pub fn correlate(
     mut diff_events: Vec<uplink_proto::installs::InstallEvent>,
     msi_events: &[MsiEvent],
@@ -99,28 +176,43 @@ pub fn correlate(
 ) -> Vec<uplink_proto::installs::InstallEvent> {
     for diff_event in &mut diff_events {
         let name = diff_event.package.name.trim().to_ascii_lowercase();
-        let best = msi_events
+        let ranked: Vec<(u8, &MsiEvent)> = msi_events
             .iter()
             .filter(|msi| (msi.ts_unix_ms - diff_event.ts_unix_ms).abs() <= window_ms)
-            .filter_map(|msi| {
-                let hint = msi.product_hint()?.trim().to_ascii_lowercase();
-                let rank = if hint == name {
-                    0
-                } else if hint.contains(&name) || name.contains(&hint) {
-                    1
-                } else {
-                    return None;
-                };
-                Some((rank, msi))
-            })
-            .min_by_key(|(rank, msi)| (*rank, (msi.ts_unix_ms - diff_event.ts_unix_ms).abs()))
-            .map(|(_, msi)| msi);
+            .filter_map(|msi| Some((msi.match_rank(&diff_event.package.key, &name)?, msi)))
+            .collect();
+        let Some(best_rank) = ranked.iter().map(|(rank, _)| *rank).min() else {
+            continue;
+        };
+        let mut matches: Vec<&MsiEvent> = ranked
+            .into_iter()
+            .filter_map(|(rank, msi)| (rank == best_rank).then_some(msi))
+            .collect();
+        matches.sort_by_key(|msi| (msi.ts_unix_ms - diff_event.ts_unix_ms).abs());
 
-        let Some(msi) = best else { continue };
-        diff_event.ts_unix_ms = msi.ts_unix_ms;
+        let installing = matches!(
+            diff_event.kind,
+            InstallEventKind::Installed | InstallEventKind::Updated { .. }
+        );
+        let success = matches
+            .iter()
+            .find(|msi| installing && msi.reports_install_success());
+        let failure = matches
+            .iter()
+            .find_map(|msi| Some((*msi, msi.failure_code()?)))
+            .filter(|_| installing && success.is_none());
+
+        let Some(source) = failure
+            .map(|(msi, _)| msi)
+            .or_else(|| success.copied())
+            .or_else(|| matches.first().copied())
+        else {
+            continue;
+        };
+        diff_event.ts_unix_ms = source.ts_unix_ms;
         diff_event.precision = TimestampPrecision::Exact;
         diff_event.detected_by = PackageSourceKind::Msi;
-        if let Some(code) = msi.failure_code() {
+        if let Some((_, code)) = failure {
             diff_event.kind = InstallEventKind::Failed {
                 reason: format!("MSI installer error {code}"),
             };
@@ -171,134 +263,192 @@ impl MsiLogWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uplink_proto::installs::{InstallEvent, PackageKey, PackageRecord};
+    use uplink_proto::installs::{InstallEvent, PackageRecord};
 
-    fn xml(event_id: u32, time: &str, data: &[&str]) -> RenderedEvent {
-        let data_xml: String = data.iter().map(|d| format!("<Data>{d}</Data>")).collect();
-        RenderedEvent {
-            xml: format!(
-                r#"<Event><System><EventID>{event_id}</EventID><TimeCreated SystemTime="{time}"/></System><EventData>{data_xml}</EventData></Event>"#
-            ),
-        }
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_str!(concat!(
+                "../../../tests/fixtures/installs/windows/msi_",
+                $name,
+                ".xml"
+            ))
+        };
     }
 
-    fn diff_event(name: &str, ts_unix_ms: i64) -> InstallEvent {
+    const STATUS_SUCCESS: &str = fixture!("install_status_success");
+    const STATUS_1605: &str = fixture!("install_status_1605");
+    const REMOVE_SUCCESS: &str = fixture!("remove_status_success");
+    const SUCCESS_11707: &str = fixture!("install_success_11707");
+
+    const CODE: &str = "{11111111-2222-3333-4444-555555555555}";
+    /// The time every fixture carries.
+    const T: UnixMs = 1_789_114_530_500;
+
+    fn parse(xml: &str) -> MsiEvent {
+        parse_msi_event(&RenderedEvent { xml: xml.into() }).unwrap()
+    }
+
+    fn with_status(status: &str) -> MsiEvent {
+        parse(&STATUS_SUCCESS.replace("<Data>0</Data>", &format!("<Data>{status}</Data>")))
+    }
+
+    fn change(key: PackageKey, name: &str, kind: InstallEventKind) -> InstallEvent {
         InstallEvent {
-            package: PackageRecord::new(
-                PackageKey::name_publisher(name, None),
-                name,
-                PackageSourceKind::WindowsRegistry,
-            ),
-            kind: InstallEventKind::Installed,
-            ts_unix_ms,
+            package: PackageRecord::new(key, name, PackageSourceKind::WindowsRegistry),
+            kind,
+            ts_unix_ms: T - 200,
             precision: TimestampPrecision::Detected,
             detected_by: PackageSourceKind::WindowsRegistry,
         }
     }
 
-    #[test]
-    fn parses_install_success_event() {
-        let event = xml(11707, "2024-03-05T10:00:00.0000000Z", &["My App", "1.2.3"]);
-        let parsed = parse_msi_event(&event).unwrap();
-        assert_eq!(parsed.event_id, 11707);
-        assert_eq!(parsed.product_hint(), Some("My App"));
-        assert_eq!(parsed.failure_code(), None);
+    fn installed() -> InstallEvent {
+        change(
+            PackageKey::product_code(CODE),
+            "Contoso Tool",
+            InstallEventKind::Installed,
+        )
     }
 
-    #[test]
-    fn detects_failure_code_on_status_events() {
-        let event = xml(1033, "2024-03-05T10:00:00.0000000Z", &["My App", "1603"]);
-        let parsed = parse_msi_event(&event).unwrap();
-        assert_eq!(parsed.failure_code(), Some("1603"));
+    fn updated() -> InstallEvent {
+        change(
+            PackageKey::name_publisher("Contoso Tool", None),
+            "Contoso Tool",
+            InstallEventKind::Updated {
+                from_version: Some("1.0.0".into()),
+            },
+        )
     }
 
-    #[test]
-    fn success_status_codes_are_not_failures() {
-        for code in ["0", "1"] {
-            let event = xml(1033, "2024-03-05T10:00:00.0000000Z", &["My App", code]);
-            assert_eq!(parse_msi_event(&event).unwrap().failure_code(), None);
+    fn run(event: InstallEvent, msi: &[MsiEvent]) -> InstallEvent {
+        correlate(vec![event], msi, 5_000).remove(0)
+    }
+
+    fn failed(code: u32) -> InstallEventKind {
+        InstallEventKind::Failed {
+            reason: format!("MSI installer error {code}"),
         }
     }
 
     #[test]
+    fn parses_the_status_and_product_code_of_real_events() {
+        let status = parse(STATUS_1605);
+        assert_eq!(status.event_id, 1033);
+        assert_eq!(status.ts_unix_ms, T);
+        assert_eq!(status.product_hint(), Some("Contoso Tool"));
+        assert_eq!(status.product_code.as_deref(), Some(CODE));
+        assert_eq!(status.status(), Some(1605));
+
+        let success = parse(SUCCESS_11707);
+        assert_eq!(success.product_hint(), Some("Contoso Tool"));
+        assert_eq!(success.product_code.as_deref(), Some(CODE));
+        assert_eq!(success.status(), None);
+
+        assert_eq!(parse(REMOVE_SUCCESS).status(), Some(0));
+    }
+
+    #[test]
+    fn a_success_status_keeps_installs_and_updates() {
+        for event in [installed(), updated()] {
+            let result = run(event.clone(), &[parse(STATUS_SUCCESS)]);
+            assert_eq!(result.kind, event.kind);
+            assert_eq!(result.ts_unix_ms, T);
+            assert_eq!(result.precision, TimestampPrecision::Exact);
+            assert_eq!(result.detected_by, PackageSourceKind::Msi);
+        }
+    }
+
+    #[test]
+    fn an_error_status_marks_the_install_as_failed() {
+        assert_eq!(run(installed(), &[with_status("1603")]).kind, failed(1603));
+        assert_eq!(run(updated(), &[parse(STATUS_1605)]).kind, failed(1605));
+    }
+
+    #[test]
+    fn restart_codes_and_unreadable_statuses_are_no_failure() {
+        for status in ["1641", "3010", "(NULL)", "", "-1"] {
+            assert_eq!(
+                run(installed(), &[with_status(status)]).kind,
+                InstallEventKind::Installed,
+                "status {status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_removal_is_never_turned_into_a_failure() {
+        let mut removed = installed();
+        removed.kind = InstallEventKind::Uninstalled;
+        let failed_removal = parse(&REMOVE_SUCCESS.replace("<Data>0</Data>", "<Data>1603</Data>"));
+        for msi in [parse(REMOVE_SUCCESS), failed_removal, with_status("1603")] {
+            let result = run(removed.clone(), &[msi]);
+            assert_eq!(result.kind, InstallEventKind::Uninstalled);
+            assert_eq!(result.detected_by, PackageSourceKind::Msi);
+        }
+    }
+
+    #[test]
+    fn a_success_in_the_window_wins_over_a_failure() {
+        let mut failure = with_status("1603");
+        failure.ts_unix_ms = T - 200;
+        for success in [parse(STATUS_SUCCESS), parse(SUCCESS_11707)] {
+            let result = run(installed(), &[failure.clone(), success]);
+            assert_eq!(result.kind, InstallEventKind::Installed);
+            assert_eq!(result.ts_unix_ms, T);
+        }
+    }
+
+    #[test]
+    fn another_product_code_does_not_match_an_overlapping_name() {
+        let sibling = installed();
+        let other = change(
+            PackageKey::product_code("{99999999-2222-3333-4444-555555555555}"),
+            "Contoso Tool Helper",
+            InstallEventKind::Installed,
+        );
+        let result = run(other.clone(), &[with_status("1603")]);
+        assert_eq!(result, other);
+        assert_eq!(run(sibling, &[with_status("1603")]).kind, failed(1603));
+    }
+
+    #[test]
+    fn the_product_code_matches_when_the_name_cannot_be_read() {
+        let localised = parse(&SUCCESS_11707.replace("Product: ", "Produkt: "));
+        assert_eq!(localised.product_hint(), None);
+        assert_eq!(
+            run(installed(), &[localised]).detected_by,
+            PackageSourceKind::Msi
+        );
+    }
+
+    #[test]
+    fn an_exact_product_name_wins_over_a_closer_overlapping_one() {
+        let mut helper = with_status("1603");
+        helper.data[0] = "Contoso Tool Helper".into();
+        helper.product_code = None;
+        helper.ts_unix_ms = T - 200;
+        let result = run(updated(), &[helper, parse(STATUS_SUCCESS)]);
+        assert_eq!(result.ts_unix_ms, T);
+        assert_eq!(result.kind, updated().kind);
+    }
+
+    #[test]
+    fn events_outside_the_window_or_of_another_name_are_ignored() {
+        let mut too_far = parse(STATUS_1605);
+        too_far.ts_unix_ms = T + 100_000;
+        assert_eq!(run(updated(), &[too_far]), updated());
+
+        let other = change(
+            PackageKey::name_publisher("Totally Different App", None),
+            "Totally Different App",
+            InstallEventKind::Installed,
+        );
+        assert_eq!(run(other.clone(), &[parse(STATUS_1605)]), other);
+    }
+
+    #[test]
     fn unrelated_event_ids_are_ignored() {
-        let event = xml(9999, "2024-03-05T10:00:00.0000000Z", &["My App"]);
-        assert!(parse_msi_event(&event).is_none());
-    }
-
-    #[test]
-    fn correlate_upgrades_matching_event_precision_and_source() {
-        let diff = vec![diff_event("My App", 1_000)];
-        let msi = vec![MsiEvent {
-            event_id: EVENT_INSTALL_SUCCESS,
-            ts_unix_ms: 1_200,
-            data: vec!["My App".into()],
-        }];
-        let result = correlate(diff, &msi, 5_000);
-        assert_eq!(result[0].ts_unix_ms, 1_200);
-        assert_eq!(result[0].precision, TimestampPrecision::Exact);
-        assert_eq!(result[0].detected_by, PackageSourceKind::Msi);
-        assert_eq!(result[0].kind, InstallEventKind::Installed);
-    }
-
-    #[test]
-    fn correlate_marks_failure_from_status_event() {
-        let diff = vec![diff_event("My App", 1_000)];
-        let msi = vec![MsiEvent {
-            event_id: EVENT_INSTALL_STATUS,
-            ts_unix_ms: 1_100,
-            data: vec!["My App".into(), "1603".into()],
-        }];
-        let result = correlate(diff, &msi, 5_000);
-        assert_eq!(
-            result[0].kind,
-            InstallEventKind::Failed {
-                reason: "MSI installer error 1603".into()
-            }
-        );
-    }
-
-    #[test]
-    fn correlate_prefers_an_exact_product_name_over_a_closer_substring_match() {
-        let diff = vec![diff_event("My App", 1_000)];
-        let msi = vec![
-            MsiEvent {
-                event_id: EVENT_INSTALL_STATUS,
-                ts_unix_ms: 1_010,
-                data: vec!["My App Helper".into(), "1603".into()],
-            },
-            MsiEvent {
-                event_id: EVENT_INSTALL_SUCCESS,
-                ts_unix_ms: 1_900,
-                data: vec!["my app".into()],
-            },
-        ];
-        let result = correlate(diff, &msi, 5_000);
-        assert_eq!(result[0].ts_unix_ms, 1_900);
-        assert_eq!(result[0].kind, InstallEventKind::Installed);
-    }
-
-    #[test]
-    fn correlate_ignores_events_outside_the_window_or_with_no_name_match() {
-        let diff = vec![diff_event("My App", 1_000)];
-        let too_far = vec![MsiEvent {
-            event_id: EVENT_INSTALL_SUCCESS,
-            ts_unix_ms: 100_000,
-            data: vec!["My App".into()],
-        }];
-        assert_eq!(
-            correlate(diff.clone(), &too_far, 5_000)[0].detected_by,
-            PackageSourceKind::WindowsRegistry
-        );
-
-        let wrong_name = vec![MsiEvent {
-            event_id: EVENT_INSTALL_SUCCESS,
-            ts_unix_ms: 1_100,
-            data: vec!["Totally Different App".into()],
-        }];
-        assert_eq!(
-            correlate(diff, &wrong_name, 5_000)[0].detected_by,
-            PackageSourceKind::WindowsRegistry
-        );
+        let xml = STATUS_SUCCESS.replace(">1033</EventID>", ">9999</EventID>");
+        assert!(parse_msi_event(&RenderedEvent { xml }).is_none());
     }
 }

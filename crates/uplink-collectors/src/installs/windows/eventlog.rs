@@ -283,6 +283,11 @@ pub fn extract_all_data(xml: &str) -> Vec<String> {
     values
 }
 
+/// Extracts the hex text of a classic event's `<Binary>` data.
+pub fn extract_binary(xml: &str) -> Option<String> {
+    extract_element_text(xml, "Binary")
+}
+
 fn extract_element_text(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}");
     let start = xml.find(&open)?;
