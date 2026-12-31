@@ -1597,7 +1597,6 @@ Used by:
   kurbo 0.10.4 (MIT OR Apache-2.0) - https://github.com/linebender/kurbo
   kurbo 0.11.3 (Apache-2.0 OR MIT) - https://github.com/linebender/kurbo
   lru-slab 0.1.3 (MIT OR Apache-2.0 OR Zlib) - https://github.com/Ralith/lru-slab
-  mundy 0.2.3 (Apache-2.0) - https://github.com/tautropfli/mundy
   ntapi 0.4.3 (Apache-2.0 OR MIT) - https://github.com/MSxDOS/ntapi
   quinn 0.11.12 (MIT OR Apache-2.0) - https://github.com/quinn-rs/quinn
   quinn-proto 0.11.19 (MIT OR Apache-2.0) - https://github.com/quinn-rs/quinn
@@ -22643,7 +22642,6 @@ Crates without a licence file in their package (licence per SPDX expression)
   objc2-core-location 0.3.2 (Zlib OR Apache-2.0 OR MIT)
   objc2-core-services 0.3.2 (Zlib OR Apache-2.0 OR MIT)
   objc2-core-text 0.3.2 (Zlib OR Apache-2.0 OR MIT)
-  objc2-core-video 0.3.2 (Zlib OR Apache-2.0 OR MIT)
   objc2-encode 4.1.0 (MIT)
   objc2-foundation 0.2.2 (MIT)
   objc2-foundation 0.3.2 (MIT)

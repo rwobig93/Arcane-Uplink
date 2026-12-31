@@ -35,7 +35,6 @@ tracing-appender = "0.2"
 time.workspace = true
 serde_json.workspace = true
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
-keyring = "4.2.0"
 lettre = { version = "0.11.26", default-features = false, features = ["tokio1", "tokio1-rustls-tls", "smtp-transport", "builder"] }
 parking_lot.workspace = true
 regex.workspace = true
@@ -49,6 +48,11 @@ zeroize = "1"
 semver = "1.0.28"
 minisign-verify = "0.2.5"
 sha2 = "0.11"
+
+# The OS secret store. Linux keeps secrets in a file instead; see
+# `src/alerts/secrets.rs`.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+keyring = "4.2.0"
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8.1"

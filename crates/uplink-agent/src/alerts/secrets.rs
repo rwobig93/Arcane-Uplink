@@ -6,17 +6,15 @@
 //! ## Backend choice, and why Linux does not default to the OS keyring
 //!
 //! Preferred backend: the `keyring` crate's `v1` API (Windows Credential
-//! Manager, macOS Keychain, Linux Secret Service over D-Bus via `zbus`).
-//! **Linux is the documented exception.** `keyring` 4.x's own crate docs
-//! state plainly that its Linux `v1` backend (`zbus-secret-service`) needs a
-//! D-Bus session bus plus an unlocked login keyring, and that "headless
-//! Linux daemons and non-interactive service accounts may lack a usable
-//! secret-service/keyring session" - exactly the situation for
-//! `arcane-uplink-agent` running as a systemd system-mode daemon (see
-//! `crates/uplink-agent/dist/linux/arcane-uplink-agent.service`), not a
-//! logged-in user session.
+//! Manager, macOS Keychain). **Linux is the documented exception**, and the
+//! Linux build does not depend on `keyring` at all. Its Linux `v1` backend
+//! (Secret Service over D-Bus) needs a session bus plus an unlocked login
+//! keyring, which `arcane-uplink-agent` does not have when it runs as a
+//! systemd system-mode daemon (see
+//! `crates/uplink-agent/dist/linux/arcane-uplink-agent.service`) rather than
+//! in a logged-in user session.
 //!
-//! [`default_secret_store`] therefore picks [`KeyringSecretStore`] on
+//! [`default_secret_store`] therefore picks `KeyringSecretStore` on
 //! Windows/macOS and [`FileSecretStore`] on Linux: one JSON file under the
 //! same root `uplink-store` uses for its database
 //! (`/var/lib/arcane-uplink`), `0600`-permissioned and owned by the service
@@ -24,8 +22,8 @@
 //! filesystem permissions plus the directory already being restricted to
 //! the service account (the same trust boundary the SQLite database and the
 //! agent's own config already sit behind) - but it is a strictly better
-//! fallback than either refusing to store secrets at all or silently
-//! failing every `secret-service` call. The fallback is deliberate: an
+//! fallback than either refusing to store secrets at all or failing every
+//! call to a keyring that is not there. The fallback is deliberate: an
 //! agent-protected config file with restrictive ACL/`0600`, documented here.
 //!
 //! Non-secret channel configuration (URLs where not secret, recipient
@@ -49,6 +47,7 @@ use crate::runtime::proxy::LOGIN_KEY;
 
 #[derive(Debug, Error)]
 pub enum SecretStoreError {
+    #[cfg(not(target_os = "linux"))]
     #[error("keyring error: {0}")]
     Keyring(#[from] keyring::Error),
     #[error("io error: {0}")]
@@ -87,7 +86,7 @@ impl ReservedIds {
 
     /// Whether `channel_id` could reach an internal entry in any store.
     /// Credential Manager ignores ASCII case and ends a name at the first NUL,
-    /// which would cut off the service part [`KeyringSecretStore`] relies on.
+    /// which would cut off the service part `KeyringSecretStore` relies on.
     pub fn contains(channel_id: &str) -> bool {
         let id = channel_id.trim();
         id.contains('\0')
@@ -104,12 +103,15 @@ impl ReservedIds {
     }
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 pub(crate) const KEYRING_SERVICE: &str = BuildIdentity::current().keyring_service;
 
 /// OS keyring-backed store (`keyring` crate, `v1` API). See module docs for
 /// why this is not the Linux default.
+#[cfg(not(target_os = "linux"))]
 pub struct KeyringSecretStore;
 
+#[cfg(not(target_os = "linux"))]
 impl SecretStore for KeyringSecretStore {
     fn set(&self, channel_id: &str, value: &str) -> Result<(), SecretStoreError> {
         keyring::Entry::new(KEYRING_SERVICE, channel_id)?.set_password(value)?;

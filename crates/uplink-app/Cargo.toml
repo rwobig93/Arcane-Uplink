@@ -18,7 +18,23 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-iced = { version = "0.14", features = ["advanced", "canvas", "tokio", "svg", "lazy"] }
+# The defaults are listed to leave out `linux-theme-detection`: the app always
+# sets its own theme, and the feature is all that needs `mundy` (and zbus 5).
+iced = { version = "0.14", default-features = false, features = [
+  "advanced",
+  "canvas",
+  "tokio",
+  "svg",
+  "lazy",
+  # Defaults of iced 0.14.
+  "wgpu",
+  "tiny-skia",
+  "crisp",
+  "web-colors",
+  "thread-pool",
+  "x11",
+  "wayland",
+] }
 uplink-host = { path = "../uplink-host" }
 uplink-proto = { path = "../uplink-proto" }
 uplink-core = { path = "../uplink-core" }
