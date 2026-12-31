@@ -206,11 +206,17 @@ pub fn dpkg_owner_is_ours(stdout: &str, binary: &str) -> bool {
     }
 }
 
-/// `true` when `rpm -qf --queryformat '%{NAME}\n' <binary>` printed exactly
-/// one package, [`PACKAGE_NAME`].
+/// `true` when `rpm -qf --queryformat '%{NAME}\n' <binary>` named
+/// [`PACKAGE_NAME`] and no other package. The name repeats while the database
+/// lists two versions of it, as it does when an upgrade or reinstall restarts
+/// the agent.
 pub fn rpm_owner_is_ours(stdout: &str) -> bool {
-    let mut names = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
-    matches!((names.next(), names.next()), (Some(PACKAGE_NAME), None))
+    let mut names = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .peekable();
+    names.peek().is_some() && names.all(|name| name == PACKAGE_NAME)
 }
 
 /// Package format that installed `binary`, from the package DB. `None` =
@@ -1609,11 +1615,14 @@ mod tests {
     #[test]
     fn rpm_query_output_must_name_exactly_our_package() {
         assert!(rpm_owner_is_ours("arcane-uplink\n"));
+        assert!(rpm_owner_is_ours("arcane-uplink\narcane-uplink\n"));
         for other in [
             "",
+            "\n",
             "file /usr/bin/uplink-agent is not owned by any package\n",
             "arcane-uplink-0.1.0-1.x86_64\n",
             "arcane-uplink\nother\n",
+            "other\narcane-uplink\n",
         ] {
             assert!(!rpm_owner_is_ours(other), "{other:?}");
         }
