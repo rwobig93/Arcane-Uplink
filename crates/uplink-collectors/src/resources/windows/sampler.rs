@@ -283,8 +283,7 @@ impl ResourceSampler for WindowsResourceSampler {
     ) -> Result<ResourceSnapshot, SourceError> {
         self.system.refresh_cpu_all();
         self.system.refresh_memory();
-        self.disks
-            .refresh_specifics(true, DiskRefreshKind::everything());
+        refresh_disks(&mut self.disks, DiskRefreshKind::everything());
         self.networks.refresh(true);
         if gather_processes {
             self.system.refresh_processes_specifics(
@@ -615,8 +614,15 @@ fn mark_system_disk(disks: &mut [DiskStats], system_drive: Option<&str>) {
     }
 }
 
+/// The sampler's disk refresh, also timed by the CPU-cost benchmark.
+fn refresh_disks(disks: &mut Disks, kind: DiskRefreshKind) {
+    disks.refresh_specifics(true, kind);
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use uplink_proto::resources::{EffectiveLinkSpeed, GpuStats, LinkSpeedSource};
 
     use super::super::gpu::ProcessGpuUsage;
@@ -1424,5 +1430,81 @@ mod tests {
             sampler.die_skipped,
             None | Some(CpuTempCause::AgentNotPrivileged)
         ));
+    }
+
+    /// CPU time of the calling thread, kernel and user together. Windows
+    /// advances it in 15.6 ms steps.
+    fn thread_cpu_time() -> Duration {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+
+        let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+        unsafe {
+            GetThreadTimes(
+                GetCurrentThread(),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        }
+        .expect("thread times");
+        let units = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+        Duration::from_nanos((units(kernel) + units(user)) * 100)
+    }
+
+    /// Repeats `call` until it has used enough CPU time for the clock steps
+    /// not to matter, then prints the mean cost of one call.
+    fn report_cpu_per_call(label: &str, mut call: impl FnMut()) {
+        const CPU_TARGET: Duration = Duration::from_secs(3);
+        const WALL_LIMIT: Duration = Duration::from_secs(60);
+
+        call();
+        let wall = Instant::now();
+        let start = thread_cpu_time();
+        let mut calls = 0u32;
+        let cpu = loop {
+            call();
+            calls += 1;
+            let cpu = thread_cpu_time() - start;
+            if cpu >= CPU_TARGET || wall.elapsed() >= WALL_LIMIT {
+                break cpu;
+            }
+        };
+        println!(
+            "{label}: {:.3} ms CPU per call ({calls} calls, {:.2} s CPU)",
+            cpu.as_secs_f64() * 1000.0 / f64::from(calls),
+            cpu.as_secs_f64()
+        );
+    }
+
+    /// Calls run back to back, so caches are warmer than at one call per
+    /// tick.
+    #[test]
+    #[ignore = "manual CPU-cost measurement of the disk refresh; run on an idle machine"]
+    fn disk_refresh_cpu_time() {
+        let io_only = DiskRefreshKind::nothing().with_io_usage();
+        let mut disks = Disks::new();
+        refresh_disks(&mut disks, DiskRefreshKind::everything());
+        println!("disks: {}", disks.list().len());
+        for (index, disk) in disks.list().iter().enumerate() {
+            println!(
+                "disk {index}: {:?}, removable: {}",
+                disk.kind(),
+                disk.is_removable()
+            );
+        }
+
+        report_cpu_per_call("full refresh", || {
+            refresh_disks(&mut disks, DiskRefreshKind::everything());
+        });
+        report_cpu_per_call("I/O only, disk list re-read", || {
+            refresh_disks(&mut disks, io_only);
+        });
+        report_cpu_per_call("I/O only, known disks", || {
+            for disk in disks.list_mut() {
+                disk.refresh_specifics(io_only);
+            }
+        });
     }
 }
