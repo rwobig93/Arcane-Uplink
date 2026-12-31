@@ -133,6 +133,20 @@ Findings:
 - The widget wgpu rows use the Basic Render Driver (WARP), a software adapter, so they are not a hardware GPU number
 - Not run: a 100k-row table route (no harness or route for it exists in `scripts/perf/`), N=4 widget counts, the `gauges` and `network-map` kinds
 
+## Disk refresh in the resource sampler (2026-12-31)
+
+Question: is it worth reading free space less often than disk I/O? Limit set beforehand: only if the disk refresh takes more than 25% of the agent's idle CPU time (1.87% of one core, so about 4.7 ms per 1 s tick)
+
+Measured with `cargo test --release -p uplink-collectors --lib disk_refresh_cpu_time -- --ignored --nocapture` on an idle virtual machine with Windows 11 and one disk, three runs, CPU time per call:
+
+| Refresh | CPU per call |
+|---|---|
+| Everything, as the sampler does each tick | 0.47-0.48 ms |
+| I/O only, disk list read again | 0.32-0.34 ms |
+| I/O only, known disks | 0.04 ms |
+
+Result: about 2.6% of the idle CPU time, so the refresh is not split. Machines with many disks and Linux were not measured
+
 ## Memory grid widget (2026-12-31)
 
 Release build with the `dev-identity` feature, `Measure-WidgetPerf.ps1 -Kind memory-grid` with its defaults (`-Feed Agent -Counts 0,1,2,4 -Repeats 3 -WindowSeconds 30 -Mode window`), fed by its own `console-agent`. Machine: Xeon Platinum 8168 virtual machine over remote desktop, tiny-skia software renderer. Windows animation effects were off in that session, so "animations on" was forced with `{"version":1,"reduced_motion":"full"}` in the dev app's `ui.json`; the script has no switch for it.
