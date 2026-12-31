@@ -338,17 +338,20 @@ updater testing only - CI never reads it and it is never a real release key
 ## Upgrade from published releases
 
 `tests/Test-UpgradeFromRelease.ps1` installs a published setup.exe silently, writes a data marker, installs the
-candidate over it and asserts the result. It installs and uninstalls the product for real, so it needs an elevated
-prompt on a clean, disposable Windows VM (Windows PowerShell 5.1):
+candidate over it and asserts the result. `tests/Invoke-UpgradeMatrix.ps1` runs it for every pair in a folder of
+installers. Both install and uninstall the product for real, so they need an elevated prompt on a clean, disposable
+Windows VM (Windows PowerShell 5.1). Copy both scripts into one folder on the VM and run:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\tests\Test-UpgradeFromRelease.ps1 `
-    -OldInstaller C:\vm\arcane-uplink_0.5.0_windows_x86_64-setup.exe `
-    -CandidateInstaller C:\vm\arcane-uplink_1.0.0_windows_x86_64-setup.exe -AsUpdate
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\vm\Invoke-UpgradeMatrix.ps1 -InstallerDir C:\vm\installers
 ```
 
-Run it once per published tag (v0.1.0, v0.5.0), with and without `-AsUpdate` (`/S /UPDATE`, as the in-app updater
-runs it). Assertions: one Add/Remove entry at the candidate version, service running with delayed auto start and
+The highest version in the folder is the candidate. Each older version is upgraded to it twice, without and with
+`-AsUpdate` (`/S /UPDATE`, as the in-app updater runs it). Use v0.5.0, v1.8.0 and v1.9.0, plus the candidate when one
+exists. The matrix refuses to start when the app, its service or `%ProgramData%\ArcaneUplink` is present, and deletes
+that folder between runs. A transcript and a result table are written to `<InstallerDir>\results`.
+
+Assertions: one Add/Remove entry at the candidate version, service running with delayed auto start and
 the new binary path, marker and `store.db` intact (row counts with `-Sqlite3Path`), no write access for
 Users/Authenticated Users/Everyone on the install directory and `resources\scripts`, exactly the two route-trace
 firewall rules and no legacy ones, the PawnIO payload present, `uplink-ui.exe` started through `explorer.exe`
@@ -364,9 +367,10 @@ there), and verify them with
 
 1. On the clean VM install the published 0.5.0 setup.exe interactively and sign in; open the UI and change a
    setting (the marker setting), let it collect a few minutes of history.
-2. Serve a `latest.json` that points 0.5.0 at the candidate (signed with the key behind `packaging/updater/updater.pub`
-   in CI, or sign with `packaging/windows/dev-keys/` and a build whose embedded public key matches; see
-   `packaging/updater/README.md`) and trigger the update from Settings, Updates.
+2. Trigger the update from Settings, Updates. It offers the newest published release. To test an unpublished
+   candidate instead, serve a `latest.json` that points 0.5.0 at it (signed with the key behind
+   `packaging/updater/updater.pub` in CI, or sign with `packaging/windows/dev-keys/` and a build whose embedded public
+   key matches; see `packaging/updater/README.md`).
 3. Observe: the still-running 0.5.0 UI during the update (it must either keep connecting inside the N-1 protocol
    window or show the version guidance, never hang), the agent restart, and the UI relaunching into the user
    session unelevated (Task Manager, Details, "Elevated: No").
@@ -392,23 +396,24 @@ there), and verify them with
 
 | Date | From | To | Host | Result |
 | --- | --- | --- | --- | --- |
-| pending | v0.1.0 | 1.0.0 candidate | clean Windows VM | not run yet |
-| pending | v0.5.0 | 1.0.0 candidate | clean Windows VM | not run yet |
-| pending | v0.5.0 (in-app update) | 1.0.0 candidate | clean Windows VM | not run yet |
+| pending | v0.5.0 | v1.9.0 | clean Windows VM | not run yet |
+| pending | v0.5.0 (-AsUpdate) | v1.9.0 | clean Windows VM | not run yet |
+| pending | v1.8.0 | v1.9.0 | clean Windows VM | not run yet |
+| pending | v1.8.0 (-AsUpdate) | v1.9.0 | clean Windows VM | not run yet |
+| pending | v0.5.0 (in-app update) | v1.9.0 | clean Windows VM | not run yet |
 
 ## Known follow-ups
 
-- The clean-VM install, upgrade and uninstall runs (`tests/Test-UpgradeFromRelease.ps1`, see "Upgrade from
+- The clean-VM install, upgrade and uninstall runs (`tests/Invoke-UpgradeMatrix.ps1`, see "Upgrade from
   published releases") have not been run yet; the Results table there stays "not run yet" until they are.
 - Defender clean-scan record for the release candidate installer (fill in
   one row per release; a custom scan of the setup exe, e.g. `MpCmdRun.exe
   -Scan -ScanType 3 -File <setup.exe>`, and `Get-MpComputerStatus` for the
-  signature version). No row exists yet because the 1.0 candidate installer
-  has not been scanned:
+  signature version). No scan is recorded yet:
 
   | Version | Date | Defender signature version | Result |
   | --- | --- | --- | --- |
-  | 1.0.0 | pending | pending | pending |
+  | pending | pending | pending | pending |
 - Third-party notices (`THIRD_PARTY_NOTICES`, regenerated by `cargo xtask notices`) ship next to `LICENSE`;
   nothing else is installed at the top level.
 - Install directory permissions and the finish-page launch are only verified
