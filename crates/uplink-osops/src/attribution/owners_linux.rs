@@ -3,7 +3,7 @@
 //! requested paths are kept, so memory follows the request, not the
 //! database.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -142,7 +142,7 @@ impl PackageOwners {
         let found = match self.db {
             Some(PackageDb::Dpkg) => self.dpkg(&wanted),
             Some(PackageDb::Pacman) => self.pacman(&wanted),
-            Some(PackageDb::Rpm) => self.rpm(paths),
+            Some(PackageDb::Rpm) => self.rpm(&wanted),
             None => Err("No supported package database was found".to_string()),
         };
         match found {
@@ -238,11 +238,18 @@ impl PackageOwners {
         }
     }
 
-    fn rpm(&self, paths: &[String]) -> Result<HashMap<String, String>, String> {
+    /// Asks which packages own the paths, then matches their file lists. The
+    /// first answer cannot be paired with the paths by line: a missing file
+    /// prints nothing and a shared one prints a line per owner.
+    fn rpm(
+        &self,
+        wanted: &HashMap<String, Vec<&String>>,
+    ) -> Result<HashMap<String, String>, String> {
         if self.root != Path::new("/") {
             return Err("rpm is only queried on the running system".into());
         }
-        let mut owners = HashMap::new();
+        let paths: Vec<&String> = wanted.values().flatten().copied().collect();
+        let mut names = BTreeSet::new();
         for batch in paths.chunks(RPM_BATCH) {
             let output = run_with_timeout(
                 Command::new("rpm")
@@ -250,19 +257,84 @@ impl PackageOwners {
                     .args(batch),
                 RPM_TIMEOUT,
             )?;
-            let lines: Vec<&str> = output.lines().collect();
-            // A file owned by two packages prints two lines, which breaks the
-            // pairing; such a batch is skipped rather than guessed.
-            if lines.len() != batch.len() {
+            rpm_names(&output, &mut names);
+        }
+        let mut wanted = wanted.clone();
+        add_resolved_dirs(&mut wanted, |dir| std::fs::canonicalize(dir).ok());
+        let names: Vec<String> = names.into_iter().collect();
+        let mut owners = HashMap::new();
+        for batch in names.chunks(RPM_BATCH) {
+            let output = run_with_timeout(
+                Command::new("rpm")
+                    .args(["-q", "--queryformat", "[%{=NAME}\t%{FILENAMES}\n]"])
+                    .args(batch),
+                RPM_TIMEOUT,
+            )?;
+            self.match_rpm_files(&output, &wanted, &mut owners);
+        }
+        Ok(owners)
+    }
+
+    /// Reads `name<TAB>path` lines. A shared path goes to the first name in
+    /// byte order, so the answer does not depend on the order rpm lists them.
+    fn match_rpm_files(
+        &self,
+        output: &str,
+        wanted: &HashMap<String, Vec<&String>>,
+        owners: &mut HashMap<String, String>,
+    ) {
+        for line in output.lines() {
+            let Some((package, path)) = line.split_once('\t') else {
                 continue;
-            }
-            for (path, line) in batch.iter().zip(lines) {
-                if !line.contains(' ') && !line.is_empty() {
-                    owners.insert(path.clone(), line.to_string());
+            };
+            let Some(requests) = wanted.get(&self.merge.canonical(path)) else {
+                continue;
+            };
+            for request in requests {
+                let owner = owners
+                    .entry((*request).clone())
+                    .or_insert_with(|| package.to_string());
+                if package < owner.as_str() {
+                    *owner = package.to_string();
                 }
             }
         }
-        Ok(owners)
+    }
+}
+
+/// Package names from `rpm -qf`. Lines with spaces are messages, such as
+/// "file ... is not owned by any package".
+fn rpm_names(output: &str, names: &mut BTreeSet<String>) {
+    names.extend(
+        output
+            .lines()
+            .filter(|line| !line.is_empty() && !line.contains(' '))
+            .map(str::to_string),
+    );
+}
+
+/// `rpm -qf` follows linked directories (`/usr/sbin` links to `bin` on
+/// Fedora) but file lists name the real one, so each request is also indexed
+/// under its resolved directory.
+fn add_resolved_dirs(
+    wanted: &mut HashMap<String, Vec<&String>>,
+    resolve: impl Fn(&Path) -> Option<PathBuf>,
+) {
+    let mut resolved = Vec::new();
+    for (path, requests) in wanted.iter() {
+        let Some((dir, name)) = path.rsplit_once('/') else {
+            continue;
+        };
+        let Some(real) = resolve(Path::new(dir)) else {
+            continue;
+        };
+        let real = format!("{}/{name}", real.to_string_lossy().trim_end_matches('/'));
+        if real != *path {
+            resolved.push((real, requests.clone()));
+        }
+    }
+    for (path, requests) in resolved {
+        wanted.entry(path).or_default().extend(requests);
     }
 }
 
@@ -395,6 +467,77 @@ mod tests {
         assert_eq!(dpkg_package("libc6.md5sums"), None);
         assert_eq!(strip_version("lib32-glibc-2.39-1"), "lib32-glibc");
         assert_eq!(strip_version("plain"), "plain");
+    }
+
+    /// Matches `files` (`rpm -q` output) against the requested paths.
+    fn rpm_match(paths: &[String], files: &str) -> HashMap<String, String> {
+        let db = PackageOwners::at("/", Some(PackageDb::Rpm), merged());
+        let mut wanted: HashMap<String, Vec<&String>> = HashMap::new();
+        for path in paths {
+            wanted
+                .entry(db.merge.canonical(path))
+                .or_default()
+                .push(path);
+        }
+        add_resolved_dirs(&mut wanted, |dir| {
+            (dir == Path::new("/usr/sbin")).then(|| PathBuf::from("/usr/bin"))
+        });
+        let mut owners = HashMap::new();
+        db.match_rpm_files(files, &wanted, &mut owners);
+        owners
+    }
+
+    fn strings<const N: usize>(values: [&str; N]) -> [String; N] {
+        values.map(str::to_string)
+    }
+
+    #[test]
+    fn rpm_messages_are_not_package_names() {
+        let mut names = BTreeSet::new();
+        rpm_names(
+            "coreutils\nlibpwquality\npam\n\
+             file /opt/unowned is not owned by any package\nbash\npam\n",
+            &mut names,
+        );
+        assert_eq!(
+            Vec::from_iter(names),
+            ["bash", "coreutils", "libpwquality", "pam"]
+        );
+    }
+
+    #[test]
+    fn rpm_owners_follow_paths_not_line_positions() {
+        let paths = strings([
+            "/usr/bin/ls",
+            "/nonexistent",
+            "/etc/security",
+            "/opt/unowned",
+            "/usr/bin/bash",
+        ]);
+        let owners = rpm_match(
+            &paths,
+            "bash\t/usr/bin/bash\ncoreutils\t/usr/bin/ls\n\
+             pam\t/etc/security\nlibpwquality\t/etc/security\n",
+        );
+        assert_eq!(owners.len(), 3);
+        assert_eq!(owners["/usr/bin/ls"], "coreutils");
+        assert_eq!(owners["/etc/security"], "libpwquality");
+        assert_eq!(owners["/usr/bin/bash"], "bash");
+    }
+
+    #[test]
+    fn rpm_owners_resolve_linked_directories() {
+        let paths = strings(["/bin/ls", "/sbin/ldconfig", "/usr/sbin/ldconfig"]);
+        let owners = rpm_match(&paths, "coreutils\t/usr/bin/ls\nglibc\t/usr/bin/ldconfig\n");
+        assert_eq!(owners["/bin/ls"], "coreutils");
+        assert_eq!(owners["/sbin/ldconfig"], "glibc");
+        assert_eq!(owners["/usr/sbin/ldconfig"], "glibc");
+    }
+
+    #[test]
+    fn a_package_without_files_owns_nothing() {
+        let paths = strings(["/usr/bin/ls"]);
+        assert!(rpm_match(&paths, "gpg-pubkey\t(none)\n").is_empty());
     }
 
     #[cfg(unix)]
