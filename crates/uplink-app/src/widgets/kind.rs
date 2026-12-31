@@ -95,6 +95,12 @@ impl WidgetKind {
         }
     }
 
+    /// Whether an open widget of this kind keeps the shared resource feed running. The memory
+    /// grid reads its own data, so the feed would only make its window redraw.
+    pub fn reads_snapshots(self) -> bool {
+        self != Self::MemoryGrid
+    }
+
     /// Lower sorts first in pickers.
     pub fn order(self) -> u32 {
         match self {
@@ -189,6 +195,8 @@ impl WidgetKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::widgets::bodies::Body;
+    use crate::widgets::lib::feed::FeedState;
 
     #[test]
     fn ids_round_trip_and_match_the_host_kind_rules() {
@@ -268,6 +276,28 @@ mod tests {
         assert!(map.strip().is_none());
         assert!(!map.expands_to_display_width());
         assert_eq!(WidgetKind::ALL.last(), Some(&map));
+    }
+
+    #[test]
+    fn every_kind_that_shows_the_feed_keeps_it_running() {
+        let feed = FeedState {
+            problem: Some("feed".into()),
+            ..FeedState::default()
+        };
+        let mut idle = Vec::new();
+        for kind in WidgetKind::ALL {
+            let shows_feed = Body::new(kind.id(), &kind.default_settings())
+                .problem(&feed)
+                .is_some();
+            assert!(
+                !shows_feed || kind.reads_snapshots(),
+                "{kind:?} gets no data"
+            );
+            if !kind.reads_snapshots() {
+                idle.push(kind);
+            }
+        }
+        assert_eq!(idle, [WidgetKind::MemoryGrid]);
     }
 
     #[test]

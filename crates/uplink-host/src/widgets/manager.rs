@@ -181,8 +181,13 @@ impl ManagerState {
             .ok_or_else(|| unknown(id))
     }
 
-    fn feed_demand(&self) -> bool {
-        self.visible() && !self.effective.is_empty()
+    fn feed_demand(&self, reads_feed: fn(&str) -> bool) -> bool {
+        self.visible()
+            && self
+                .effective
+                .keys()
+                .filter_map(|id| self.file.get(id))
+                .any(|widget| reads_feed(&widget.kind))
     }
 }
 
@@ -253,6 +258,8 @@ pub struct WidgetManager {
     store: ConfigStore,
     host: Arc<dyn WidgetWindowHost>,
     feed: Arc<dyn SnapshotFeed>,
+    /// Whether a widget of this kind shows the feed.
+    reads_feed: fn(&str) -> bool,
     ids: IdGenerator,
     save_requested: Notify,
 }
@@ -275,11 +282,18 @@ impl WidgetManager {
             store,
             host,
             feed,
+            reads_feed: |_| true,
             ids: IdGenerator {
                 counter: AtomicU32::new(0),
             },
             save_requested: Notify::new(),
         }
+    }
+
+    /// Runs the feed only while a widget whose kind `reads_feed` accepts is open.
+    pub fn feed_only_for(mut self, reads_feed: fn(&str) -> bool) -> Self {
+        self.reads_feed = reads_feed;
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, ManagerState> {
@@ -304,7 +318,7 @@ impl WidgetManager {
 
     /// Re-evaluates broadcast demand and tells the main window.
     fn changed(&self) {
-        let demand = self.lock().feed_demand();
+        let demand = self.lock().feed_demand(self.reads_feed);
         self.feed.set_active(demand);
         self.host.announce_changed();
     }
@@ -1443,6 +1457,34 @@ mod tests {
         let reopened = h.manager.set_open(&view.id, true).unwrap();
         assert!(reopened.open);
         assert_eq!(reopened.effective_mode, Some(WidgetMode::Window));
+    }
+
+    #[test]
+    fn the_feed_runs_only_while_an_open_widget_reads_it() {
+        let mut h = harness("feed-readers", FakeHost::default(), None);
+        h.manager = h.manager.feed_only_for(|kind| kind != "quiet");
+        let quiet = |mode| NewWidget {
+            kind: "quiet".to_string(),
+            ..new_widget(mode)
+        };
+        h.manager.add(quiet(WidgetMode::Window)).unwrap();
+        assert!(!h.feed.active.load(Ordering::Relaxed));
+        let reader = h.manager.add(new_widget(WidgetMode::Window)).unwrap();
+        assert!(h.feed.active.load(Ordering::Relaxed));
+        let active = || h.feed.active.load(Ordering::Relaxed);
+        h.manager.on_user_closed(&reader.id);
+        assert!(!active(), "closed by the user");
+        h.manager.set_open(&reader.id, true).unwrap();
+        assert!(active(), "reopened beside a quiet widget");
+        h.manager.toggle_hidden();
+        assert!(!active(), "hidden");
+        h.manager.toggle_hidden();
+        assert!(active(), "shown again");
+        h.manager.set_open(&reader.id, false).unwrap();
+        assert!(!active(), "closed from the Widgets page");
+        h.manager.set_open(&reader.id, true).unwrap();
+        h.manager.remove(&reader.id).unwrap();
+        assert!(!active(), "removed");
     }
 
     #[test]

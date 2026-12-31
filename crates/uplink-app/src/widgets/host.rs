@@ -18,6 +18,8 @@ use uplink_host::widgets::{
     WidgetWindowHost,
 };
 
+use super::kind::WidgetKind;
+
 /// Quiet period before dragged or resized geometry is written.
 const GEOMETRY_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
@@ -162,7 +164,11 @@ impl WidgetsHandle {
             queue: Arc::clone(&queue),
             desktop: Arc::clone(&desktop),
         });
-        let manager = Arc::new(WidgetManager::new(ConfigStore::in_dir(&dir), host, feed));
+        let manager =
+            WidgetManager::new(ConfigStore::in_dir(&dir), host, feed).feed_only_for(|kind| {
+                WidgetKind::from_id(kind).is_none_or(WidgetKind::reads_snapshots)
+            });
+        let manager = Arc::new(manager);
         Self {
             manager,
             queue,
@@ -221,6 +227,10 @@ mod tests {
         let _guard = runtime.enter();
         let host = Arc::new(uplink_host::ipc::HostHandle::start(Arc::new(NoEvents)));
         let feed = Arc::new(WidgetFeedHub::new(host, runtime.handle().clone()));
+        handle_on(name, feed)
+    }
+
+    fn handle_on(name: &str, feed: Arc<WidgetFeedHub>) -> WidgetsHandle {
         let dir = std::env::temp_dir().join(format!(
             "uplink-app-widget-host-{name}-{}",
             std::process::id()
@@ -238,6 +248,35 @@ mod tests {
 
     impl uplink_host::events::HostEvents for NoEvents {
         fn emit(&self, _event: uplink_host::events::HostEvent) {}
+    }
+
+    #[test]
+    fn only_a_widget_that_reads_the_feed_starts_it() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let host = Arc::new(uplink_host::ipc::HostHandle::start(Arc::new(NoEvents)));
+        let hub = Arc::new(WidgetFeedHub::new(host, runtime.handle().clone()));
+        let handle = handle_on("feed", Arc::clone(&hub));
+        let add = |kind: WidgetKind| {
+            let manager = handle.manager();
+            manager
+                .add(NewWidget {
+                    kind: kind.id().into(),
+                    mode: WidgetMode::Window,
+                    width: 440.0,
+                    height: 240.0,
+                    min_size: None,
+                    settings: kind.default_settings(),
+                })
+                .unwrap()
+        };
+        // A refresh is taken only while the feed runs.
+        add(WidgetKind::MemoryGrid);
+        assert!(!hub.request_refresh());
+        let reader = add(WidgetKind::Gauges);
+        assert!(hub.request_refresh());
+        handle.manager().remove(&reader.id).unwrap();
+        assert!(!hub.request_refresh());
     }
 
     #[test]

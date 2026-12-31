@@ -6,7 +6,8 @@
 //! one square of its true share. Shares ease between readings, so squares sweep from one
 //! category to the next.
 
-use std::time::Instant;
+use std::cell::RefCell;
+use std::ops::Range;
 
 use iced::mouse::{self, Cursor};
 use iced::widget::canvas::{self, Action, Event, Frame, Geometry, Path, Stroke, Text};
@@ -169,6 +170,19 @@ impl Layout {
         self.rows
     }
 
+    /// The squares of `row`.
+    fn row_cells(&self, row: usize) -> Range<usize> {
+        row * self.cols..(row + 1) * self.cols
+    }
+
+    /// The band `row` takes across a canvas `width` wide.
+    fn row_bounds(&self, row: usize, width: f32) -> Rectangle {
+        Rectangle::new(
+            Point::new(0.0, self.origin.y + row as f32 * self.pitch),
+            Size::new(width, self.pitch),
+        )
+    }
+
     /// The square drawn for `cell`, inset from its slot by the gap.
     pub fn cell_rect(&self, cell: usize) -> Rectangle {
         let gap = (self.pitch * 0.12).max(1.0);
@@ -301,12 +315,15 @@ struct WellKey {
     palette: Palette,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct CellKey {
-    revision: u64,
-    moving: Option<Instant>,
+/// A number of neighbouring squares and the colour they share.
+type Run = (usize, Color);
+
+/// What one row of squares shows. It holds neither the reading nor the time, so a row whose
+/// squares keep their colours is not painted again.
+#[derive(Debug, Clone, PartialEq)]
+struct RowKey {
     size: Size,
-    palette: Palette,
+    runs: Vec<Run>,
 }
 
 /// Owned grid state: the categories and their eased shares of memory.
@@ -315,9 +332,8 @@ pub struct MemoryGridState {
     slices: Vec<Slice>,
     total: u64,
     shares: EasedPoints,
-    revision: u64,
     wells: KeyedCache<WellKey>,
-    cells: KeyedCache<CellKey>,
+    rows: RefCell<Vec<KeyedCache<RowKey>>>,
 }
 
 impl Default for MemoryGridState {
@@ -326,9 +342,8 @@ impl Default for MemoryGridState {
             slices: Vec::new(),
             total: 0,
             shares: EasedPoints::new(CHART_DURATION, CHART_EASING),
-            revision: 0,
             wells: KeyedCache::default(),
-            cells: KeyedCache::default(),
+            rows: RefCell::default(),
         }
     }
 }
@@ -359,18 +374,30 @@ impl MemoryGridState {
         self.shares.rebuild(&shown, &goals, clock);
         self.slices = slices;
         self.total = total;
-        self.revision += 1;
     }
 
     /// Squares per slice on screen when the grid holds `n`.
     pub fn counts(&self, n: usize, clock: &MotionClock) -> Vec<usize> {
-        let weights: Vec<f64> = self
-            .shares
-            .shown(clock)
+        Self::counts_of(&self.shares.shown(clock), n)
+    }
+
+    /// Squares per slice once the shares have settled.
+    fn settled_counts(&self, n: usize) -> Vec<usize> {
+        Self::counts_of(&self.shares.goals(), n)
+    }
+
+    fn counts_of(shares: &[Option<f32>], n: usize) -> Vec<usize> {
+        let weights: Vec<f64> = shares
             .iter()
             .map(|share| f64::from(share.unwrap_or(0.0)))
             .collect();
         allocate_cells(&weights, n)
+    }
+
+    /// Whether a square of a grid of `n` still has to change colour. Shares keep easing long
+    /// after the last square they are worth has changed.
+    fn squares_move(&self, n: usize, clock: &MotionClock) -> bool {
+        self.is_animating(clock) && self.counts(n, clock) != self.settled_counts(n)
     }
 
     /// Swatch, name and size of every slice, wrapped over as many lines as the width needs.
@@ -473,9 +500,10 @@ impl MemoryGrid<'_> {
     }
 
     /// Whether the window needs another redraw: squares are moving and motion is allowed.
-    fn wants_redraw(&self, clock: &MotionClock, gate: ScrollGate) -> bool {
+    fn wants_redraw(&self, clock: &MotionClock, gate: ScrollGate, size: Size) -> bool {
         self.pace.is_some_and(|pace| {
-            self.state.is_animating(clock) && pace.scroll_allowed(gate, clock.reduced())
+            pace.scroll_allowed(gate, clock.reduced())
+                && self.state.squares_move(Layout::fit(size).len(), clock)
         })
     }
 
@@ -490,26 +518,28 @@ impl MemoryGrid<'_> {
         }
     }
 
-    fn paint_cells(&self, frame: &mut Frame, layout: &Layout, counts: &[usize]) {
-        let mut slice = 0;
-        let mut end = counts.first().copied().unwrap_or(0);
-        let colors: Vec<Color> = self
-            .state
-            .slices
+    /// The colours of `cells`, in runs, when the slices take `counts` squares.
+    fn runs(&self, counts: &[usize], cells: Range<usize>) -> Vec<Run> {
+        let mut start = 0;
+        counts
             .iter()
-            .map(|owner| (owner.color)(&self.palette))
-            .collect();
-        for cell in 0..layout.len() {
-            while cell >= end && slice + 1 < counts.len() {
-                slice += 1;
-                end += counts[slice];
-            }
-            if cell >= end {
-                break;
-            }
-            let Some(&color) = colors.get(slice) else {
-                break;
-            };
+            .zip(&self.state.slices)
+            .filter_map(|(&count, slice)| {
+                let end = start + count;
+                let inside = end.min(cells.end).saturating_sub(start.max(cells.start));
+                start = end;
+                (inside > 0).then(|| (inside, (slice.color)(&self.palette)))
+            })
+            .collect()
+    }
+
+    fn paint_runs(frame: &mut Frame, layout: &Layout, first: usize, runs: &[Run]) {
+        #[cfg(test)]
+        tests::ROW_PAINTS.with(|paints| paints.set(paints.get() + 1));
+        let colors = runs
+            .iter()
+            .flat_map(|&(count, color)| std::iter::repeat_n(color, count));
+        for (cell, color) in (first..).zip(colors) {
             let rect = layout.cell_rect(cell);
             frame.fill(
                 &Path::rounded_rectangle(rect.position(), rect.size(), (rect.width * 0.25).into()),
@@ -599,7 +629,7 @@ impl<M> canvas::Program<M> for MemoryGrid<'_> {
                 pointer
                     .frame
                     .on_event(self.pace, event, &self.clock, |clock| {
-                        self.wants_redraw(clock, gate)
+                        self.wants_redraw(clock, gate, bounds.size())
                     })
             }
         }
@@ -621,20 +651,24 @@ impl<M> canvas::Program<M> for MemoryGrid<'_> {
             size,
             palette: self.palette,
         };
-        let cells_key = CellKey {
-            revision: self.state.revision,
-            moving: self.state.is_animating(&clock).then(|| clock.now()),
-            size,
-            palette: self.palette,
-        };
-        let mut layers = vec![
+        let mut layers = Vec::with_capacity(layout.rows() + 2);
+        layers.push(
             self.state
                 .wells
                 .draw(renderer, size, wells_key, |f| self.paint_wells(f, &layout)),
-            self.state.cells.draw(renderer, size, cells_key, |f| {
-                self.paint_cells(f, &layout, &counts)
-            }),
-        ];
+        );
+        let mut rows = self.state.rows.borrow_mut();
+        rows.resize_with(layout.rows(), KeyedCache::default);
+        layers.extend(rows.iter().enumerate().map(|(row, cache)| {
+            let cells = layout.row_cells(row);
+            let key = RowKey {
+                size,
+                runs: self.runs(&counts, cells.clone()),
+            };
+            cache.draw_in(renderer, layout.row_bounds(row, size.width), key, |f| {
+                Self::paint_runs(f, &layout, cells.start, &self.runs(&counts, cells));
+            })
+        }));
         if let Some(cursor) = pointer.hover.filter(|_| self.hover_tooltip) {
             layers.extend(self.paint_tooltip(renderer, size, &layout, &counts, cursor));
         }
@@ -680,11 +714,16 @@ pub(crate) fn test_readings(slices: &[Slice]) -> Vec<(Vec<Slice>, u64)> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    use iced::advanced::graphics::geometry::Renderer as _;
+    use iced::advanced::renderer::{Headless, Renderer as _};
 
     use uplink_proto::resources::{allocate, MemoryBreakdown, MemoryCategory, ProcessMemory};
 
     use super::*;
+    use crate::kit::modal::test_layout::Layouter;
 
     fn red(_: &Palette) -> Color {
         Color::from_rgb(1.0, 0.0, 0.0)
@@ -880,27 +919,175 @@ mod tests {
         let paced = state
             .view(&start, &palette)
             .paced(Some(FramePace::for_chart()));
-        assert!(paced.wants_redraw(&start, open));
+        let size = Size::new(420.0, 170.0);
+        assert!(paced.wants_redraw(&start, open, size));
         assert!(!paced.wants_redraw(
             &start,
             ScrollGate {
                 focused: false,
                 ..open
-            }
+            },
+            size
         ));
         assert!(!paced.wants_redraw(
             &start,
             ScrollGate {
                 effects_off: true,
                 ..open
-            }
+            },
+            size
         ));
         let settled = MotionClock::new(t0 + CHART_DURATION.as_duration(), false);
-        assert!(!paced.wants_redraw(&settled, open));
+        assert!(!paced.wants_redraw(&settled, open, size));
         assert!(
-            !state.view(&start, &palette).wants_redraw(&start, open),
+            !state
+                .view(&start, &palette)
+                .wants_redraw(&start, open, size),
             "unpaced"
         );
+    }
+
+    #[test]
+    fn a_change_too_small_to_move_a_square_asks_for_no_frames() {
+        let start = clock_at(Instant::now(), 0, false);
+        let mut state = MemoryGridState::new();
+        state.set(vec![slice("a", 5000), slice("b", 5000)], 10_000, &start);
+        state.set(vec![slice("a", 5002), slice("b", 4998)], 10_000, &start);
+        assert!(state.is_animating(&start));
+        assert!(!state.squares_move(640, &start));
+        state.set(vec![slice("a", 5100), slice("b", 4900)], 10_000, &start);
+        assert!(state.squares_move(640, &start));
+    }
+
+    thread_local! {
+        pub(super) static ROW_PAINTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    const CANVAS: Size = Size::new(420.0, 170.0);
+
+    fn muted(palette: &Palette) -> Color {
+        palette.text_muted
+    }
+
+    fn accent(palette: &Palette) -> Color {
+        palette.accent
+    }
+
+    fn reading(parts: &[u64]) -> (Vec<Slice>, u64) {
+        let colors: [fn(&Palette) -> Color; 3] = [red, accent, muted];
+        let slices = parts
+            .iter()
+            .zip(colors)
+            .map(|(&bytes, color)| Slice::new("s", bytes, color))
+            .collect();
+        (slices, parts.iter().sum())
+    }
+
+    /// The pixels of the grid as `state` draws it on a canvas of `size`.
+    fn picture(
+        renderer: &mut Renderer,
+        state: &MemoryGridState,
+        palette: &Palette,
+        size: Size,
+        scale: f32,
+    ) -> Vec<u8> {
+        let clock = clock_at(Instant::now(), 0, true);
+        let layers = canvas::Program::<()>::draw(
+            &state.view(&clock, palette),
+            &GridPointer::default(),
+            renderer,
+            &Theme::Dark,
+            Rectangle::new(Point::ORIGIN, size),
+            Cursor::Unavailable,
+        );
+        renderer.reset(Rectangle::with_size(size));
+        for layer in layers {
+            renderer.draw_geometry(layer);
+        }
+        let pixels = |length: f32| (length * scale).ceil() as u32;
+        renderer.screenshot(
+            iced::Size::new(pixels(size.width), pixels(size.height)),
+            scale,
+            Color::BLACK,
+        )
+    }
+
+    #[test]
+    fn cached_rows_never_show_what_is_no_longer_there() {
+        let mut renderer = Layouter::new().0;
+        let clock = clock_at(Instant::now(), 0, true);
+        let dark = Palette::default();
+        let recoloured = Palette {
+            accent: dark.accent2,
+            text_muted: dark.success,
+            ..dark
+        };
+        let large = Size::new(900.0, 300.0);
+        let small = Size::new(200.0, 60.0);
+        let steps: [(&[u64], &Palette, Size, f32); 10] = [
+            (&[50, 30, 20], &dark, CANVAS, 1.0),
+            (&[20, 30, 50], &dark, CANVAS, 1.0),
+            (&[20, 30, 50], &dark, large, 1.0),
+            (&[20, 30, 50], &dark, small, 1.0),
+            (&[20, 30, 50], &dark, CANVAS, 1.0),
+            (&[20, 30, 50], &dark, CANVAS, 1.5),
+            (&[20, 30, 50], &recoloured, CANVAS, 1.0),
+            (&[60, 40], &recoloured, CANVAS, 1.0),
+            (&[0, 0], &recoloured, CANVAS, 1.0),
+            (&[50, 30, 20], &dark, CANVAS, 1.0),
+        ];
+        let mut before = Vec::new();
+        let mut kept = MemoryGridState::new();
+        for (step, (parts, palette, size, scale)) in steps.into_iter().enumerate() {
+            let (slices, total) = reading(parts);
+            kept.set(slices.clone(), total, &clock);
+            let mut fresh = MemoryGridState::new();
+            fresh.set(slices, total, &clock);
+            let shown = picture(&mut renderer, &kept, palette, size, scale);
+            let wanted = picture(&mut renderer, &fresh, palette, size, scale);
+            assert!(shown == wanted, "stale squares at step {step}");
+            assert!(
+                step != 1 || shown != before,
+                "the pictures tell readings apart"
+            );
+            before = shown;
+            assert_eq!(kept.rows.borrow().len(), Layout::fit(size).rows());
+        }
+    }
+
+    #[test]
+    fn a_reading_repaints_only_the_rows_whose_squares_change() {
+        let mut renderer = Layouter::new().0;
+        let clock = clock_at(Instant::now(), 0, true);
+        let palette = Palette::default();
+        let cells = Layout::fit(CANVAS).len() as u64;
+        let rows = Layout::fit(CANVAS).rows();
+        let mut state = MemoryGridState::new();
+        let mut painted = |first: u64| {
+            let (slices, total) = reading(&[first, cells - first]);
+            state.set(slices, total, &clock);
+            ROW_PAINTS.with(|paints| paints.set(0));
+            picture(&mut renderer, &state, &palette, CANVAS, 1.0);
+            ROW_PAINTS.with(Cell::get)
+        };
+        assert_eq!(painted(1), rows);
+        assert_eq!(painted(1), 0, "the same reading again");
+        assert_eq!(painted(2), 1, "one square of the first row");
+    }
+
+    #[test]
+    fn a_row_takes_its_part_of_every_slice() {
+        let clock = clock_at(Instant::now(), 0, true);
+        let mut state = MemoryGridState::new();
+        state.set(vec![slice("a", 1), slice("b", 0), slice("c", 1)], 2, &clock);
+        let palette = Palette::default();
+        let grid = state.view(&clock, &palette);
+        let color = red(&palette);
+        let counts = [7, 0, 8];
+        assert_eq!(grid.runs(&counts, 0..5), vec![(5, color)]);
+        assert_eq!(grid.runs(&counts, 5..10), vec![(2, color), (3, color)]);
+        assert_eq!(grid.runs(&counts, 10..15), vec![(5, color)]);
+        assert!(grid.runs(&[0, 0, 0], 0..5).is_empty(), "nothing to show");
     }
 
     #[test]
