@@ -101,7 +101,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-agent/src/alerts/target_watch.rs` - closes alerts of removed targets; alerts held back by a cooldown live in `alerts/lifecycle.rs`.
 - `crates/uplink-store/src/upgrade_copy.rs` - `store.db.pre-upgrade`, the copy made before migrations.
 - `crates/uplink-agent/src/updates/launch.rs` - installer launch saved across the restart: outcome and unattended block; retries are in `updates/scheduler.rs`.
-- `crates/uplink-store/migrations/` - SQL migrations (0001 init .. 0016 alert conditions; 0014 reachability incident analysis, 0015 process_usage); never edit applied migrations. `tests/fixtures/released/` + `tests/upgrade_from_released.rs` upgrade a store captured from a released build (generator `scripts/fixtures/released_store_fixture.py`).
+- `crates/uplink-store/migrations/` - SQL migrations (0001 init .. 0017 false install failure repair; 0014 reachability incident analysis, 0015 process_usage, 0016 alert conditions); never edit applied migrations. `tests/fixtures/released/` + `tests/upgrade_from_released.rs` upgrade a store captured from a released build (generator `scripts/fixtures/released_store_fixture.py`).
 - `crates/uplink-store/tests/` - `bench_writer.rs` (writer CPU/bytes), `bench_maintenance.rs` (rollup/retention/size-cap durations, ingest probe, query plans; env-scaled seed), `common/` (process CPU and I/O helpers), `upgrade_from_released.rs`
 - `docker/ebpf-build/` - eBPF build and Linux network test harness.
 - `docker/reachability-lab/` - netns lab for reachability hop-blame tests.

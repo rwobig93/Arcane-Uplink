@@ -49,6 +49,9 @@ fn migrations() -> &'static Migrations<'static> {
             )),
             M::up(include_str!("../migrations/0015_process_usage.sql")),
             M::up(include_str!("../migrations/0016_alert_conditions.sql")),
+            M::up(include_str!(
+                "../migrations/0017_false_install_failures.sql"
+            )),
         ])
     })
 }
@@ -208,8 +211,8 @@ mod tests {
                     .is_ok_and(|e| e.path().extension().is_some_and(|x| x == "sql"))
             })
             .count();
-        assert_eq!(files, 16);
-        assert_eq!(latest_user_version(), 16);
+        assert_eq!(files, 17);
+        assert_eq!(latest_user_version(), 17);
     }
 
     #[test]
@@ -1438,6 +1441,130 @@ mod tests {
             })
             .unwrap();
         assert_eq!(left_over, 0, "the migration drops its working tables");
+    }
+
+    /// Rows stored as failed because of a misread Windows Installer status
+    /// are repaired or removed; real failures and everything else stay.
+    #[test]
+    fn migration_0017_repairs_false_install_failures() {
+        const FALSE: &str = "MSI installer error (NULL)";
+        const REAL: &str = "MSI installer error 1603";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut conn = Connection::open(dir.path().join("store.db")).expect("open");
+        apply_common_pragmas(&conn).expect("pragmas");
+        migrations()
+            .to_version(&mut conn, 16)
+            .expect("apply to 0016");
+
+        // id, time, package key, change, reason
+        let history = [
+            (1, 100, "msi:present", "failed", Some(FALSE)),
+            (2, 200, "msi:present", "failed", Some(FALSE)),
+            (3, 100, "msi:gone", "failed", Some(FALSE)),
+            (4, 100, "msi:later", "failed", Some(FALSE)),
+            (5, 200, "msi:later", "uninstalled", None),
+            (6, 100, "msi:real", "failed", Some(REAL)),
+            (7, 100, "msi:good", "installed", None),
+        ];
+        for (id, ts, key, change, reason) in history {
+            conn.execute(
+                "INSERT INTO installs_events
+                     (id, ts_unix_ms, change_kind, precision, detected_by, source, package_key,
+                      name, failure_reason)
+                 VALUES (?1, ?2, ?3, 'exact', 'msi', 'windows_registry', ?4, ?4, ?5)",
+                rusqlite::params![id, ts, change, key, reason],
+            )
+            .expect("seed history");
+        }
+        for (ordinal, key) in ["msi:present", "msi:real"].into_iter().enumerate() {
+            conn.execute(
+                "INSERT INTO install_inventory
+                     (scan_source, ordinal, package_key, name, source, package_json)
+                 VALUES ('windows_registry', ?1, ?2, ?2, 'windows_registry', '{}')",
+                rusqlite::params![ordinal as i64, key],
+            )
+            .expect("seed inventory");
+        }
+        for (id, kind, reason) in [
+            (1, "install_failed", FALSE),
+            (2, "install_failed", REAL),
+            (3, "install_added", FALSE),
+        ] {
+            conn.execute(
+                "INSERT INTO events (id, ts_unix_ms, kind, criticality, title, summary)
+                 VALUES (?1, 1, ?2, 3, 't', 'App failed to install: ' || ?3)",
+                rusqlite::params![id, kind, reason],
+            )
+            .expect("seed event");
+            conn.execute(
+                "INSERT INTO event_reads (user_key, event_id, read_at_unix_ms)
+                 VALUES ('u', ?1, 1)",
+                [id],
+            )
+            .expect("seed read");
+        }
+        // rule, event id, reason; event 9 was already pruned
+        for (rule, event_id, reason) in [
+            ("builtin:events:install_failed", 1, FALSE),
+            ("builtin:events:install_failed", 2, REAL),
+            ("builtin:events:install_failed", 9, FALSE),
+            ("builtin:events:install_added", 3, FALSE),
+        ] {
+            let context = serde_json::json!({ "context": {
+                "summary": format!("App failed to install: {reason}"),
+                "dedup_key": format!("{rule}:{event_id}"),
+            }});
+            conn.execute(
+                "INSERT INTO alerts (rule_id, fired_at_unix_ms, severity, context_json)
+                 VALUES (?1, 1, 'warning', ?2)",
+                rusqlite::params![rule, context.to_string()],
+            )
+            .expect("seed alert");
+        }
+        conn.execute(
+            "INSERT INTO alerts (rule_id, fired_at_unix_ms, severity, context_json)
+             VALUES ('builtin:events:install_failed', 1, 'warning', '{broken')",
+            [],
+        )
+        .expect("seed unreadable alert");
+
+        migrations().to_latest(&mut conn).expect("apply 0017");
+
+        let rows: Vec<(i64, String, Option<String>)> = conn
+            .prepare("SELECT id, change_kind, failure_reason FROM installs_events ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let row = |id, change: &str, reason: Option<&str>| {
+            (id, change.to_string(), reason.map(str::to_string))
+        };
+        assert_eq!(
+            rows,
+            [
+                row(2, "installed", None),
+                row(5, "uninstalled", None),
+                row(6, "failed", Some(REAL)),
+                row(7, "installed", None),
+            ]
+        );
+        let ids = |sql: &str| -> Vec<i64> {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(ids("SELECT id FROM events ORDER BY id"), [2, 3]);
+        assert_eq!(ids("SELECT event_id FROM event_reads ORDER BY 1"), [2, 3]);
+        assert_eq!(ids("SELECT id FROM alerts ORDER BY id"), [2, 4, 5]);
+        assert_eq!(
+            ids("SELECT COUNT(*) FROM temp.sqlite_master"),
+            [0],
+            "the migration drops its working tables"
+        );
     }
 
     #[test]
