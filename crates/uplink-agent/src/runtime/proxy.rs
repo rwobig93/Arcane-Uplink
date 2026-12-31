@@ -16,7 +16,8 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 use uplink_collectors::service::{settings_key, SettingsStore};
 use uplink_core::net_guard::{
-    BypassList, GuardError, ProxyConfigError, ProxyLogin, ProxyOrigin, ProxyServer, ProxySetting,
+    BypassList, GuardError, ProxyConfigError, ProxyError, ProxyLogin, ProxyOrigin, ProxyServer,
+    ProxySetting,
 };
 use uplink_proto::agent::{
     self, EffectiveProxy, ProxyChange, ProxyConfig, ProxyLoginChange, ProxyMode, ProxyTest,
@@ -293,6 +294,19 @@ impl ProxyService {
         }
     }
 
+    /// Whether the test failed before anything was sent.
+    fn unsent(outcome: &Result<Response, FetchError>) -> bool {
+        matches!(
+            outcome,
+            Err(FetchError::Proxy(
+                ProxyError::Unusable
+                    | ProxyError::Unreadable
+                    | ProxyError::Blocked { .. }
+                    | ProxyError::NotFound
+            ))
+        )
+    }
+
     fn timed_out() -> String {
         "The update server did not answer in time.".into()
     }
@@ -368,6 +382,7 @@ impl ProxyControl for ProxyService {
         .unwrap_or(Err(FetchError::TimedOut));
         Ok(ProxyTest {
             proxied: proxied || matches!(outcome, Err(FetchError::Proxy(_))),
+            unsent: Self::unsent(&outcome),
             problem: Self::problem(outcome),
         })
     }

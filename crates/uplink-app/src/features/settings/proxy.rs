@@ -114,7 +114,11 @@ fn test_summary(test: &ProxyTest) -> String {
             let mut chars = problem.trim_end_matches('.').chars();
             let first = chars.next().into_iter().flat_map(char::to_uppercase);
             let problem: String = first.chain(chars).collect();
-            format!("The test {route} failed. {problem}.")
+            if test.unsent {
+                format!("The test failed. {problem}.")
+            } else {
+                format!("The test {route} failed. {problem}.")
+            }
         }
     }
 }
@@ -131,6 +135,9 @@ impl State {
     }
 
     fn adopt(&mut self, view: ProxyView) {
+        if self.view.as_ref() != Some(&view) {
+            self.tested = None;
+        }
         self.view = Some(view);
         self.unsupported = false;
         self.unavailable = false;
@@ -730,6 +737,7 @@ mod tests {
         let test = ProxyTest {
             proxied: true,
             problem: Some("the proxy could not be reached".into()),
+            unsent: false,
         };
         assert_eq!(
             test_summary(&test),
@@ -737,6 +745,37 @@ mod tests {
         );
         let _ = state.update(Message::Tested(Ok(test)), &client, &mut ctx);
         assert!(state.tested.is_some());
+    }
+
+    #[test]
+    fn a_test_that_sent_nothing_names_no_route() {
+        let mut test = ProxyTest {
+            proxied: true,
+            problem: Some("the name of the proxy could not be resolved".into()),
+            unsent: true,
+        };
+        let expected = "The test failed. The name of the proxy could not be resolved.";
+        assert_eq!(test_summary(&test), expected);
+        test.proxied = false;
+        assert_eq!(test_summary(&test), expected);
+    }
+
+    #[test]
+    fn a_reload_drops_the_result_only_when_the_setting_changed() {
+        let (rt, client, mut ctx) = fixture();
+        let _guard = rt.enter();
+        let view = saved(ProxyMode::Manual, false);
+        let mut state = loaded(view.clone());
+        let test = ProxyTest {
+            proxied: true,
+            ..ProxyTest::default()
+        };
+        let _ = state.update(Message::Tested(Ok(test)), &client, &mut ctx);
+        let _ = state.update(Message::Loaded(Ok(view)), &client, &mut ctx);
+        assert!(state.tested.is_some());
+        let changed = saved(ProxyMode::Off, false);
+        let _ = state.update(Message::Loaded(Ok(changed)), &client, &mut ctx);
+        assert!(state.tested.is_none());
     }
 
     #[test]

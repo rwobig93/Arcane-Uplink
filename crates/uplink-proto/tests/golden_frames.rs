@@ -248,6 +248,7 @@ fn proxy_test() -> agent::ProxyTest {
     agent::ProxyTest {
         proxied: true,
         problem: Some("the proxy could not be reached".into()),
+        unsent: false,
     }
 }
 
@@ -853,4 +854,42 @@ fn reply_body_of(response: &Response) -> &[u8] {
         Response::Ok { body } => body,
         other => panic!("expected an Ok reply, got {other:?}"),
     }
+}
+
+/// The proxy test result as it was before `unsent`, standing in for an older
+/// app or service.
+mod before_unsent {
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    pub struct ProxyTest {
+        pub proxied: bool,
+        pub problem: Option<String>,
+    }
+}
+
+#[test]
+fn proxy_test_results_cross_to_and_from_a_peer_without_unsent() {
+    let old = before_unsent::ProxyTest {
+        proxied: true,
+        problem: Some("the proxy could not be reached".into()),
+    };
+    let current: agent::ProxyTest = FrameCodec::decode(&encode(&old)).unwrap();
+    assert_eq!(current, proxy_test());
+    assert_eq!(
+        encode(&current),
+        encode(&old),
+        "the field stays off the wire at its default"
+    );
+
+    let unsent = agent::ProxyTest {
+        unsent: true,
+        ..proxy_test()
+    };
+    let read: before_unsent::ProxyTest = FrameCodec::decode(&encode(&unsent)).unwrap();
+    assert_eq!(read, old);
+    assert_eq!(
+        FrameCodec::decode::<agent::ProxyTest>(&encode(&unsent)).unwrap(),
+        unsent
+    );
 }

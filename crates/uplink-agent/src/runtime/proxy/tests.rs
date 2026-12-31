@@ -182,7 +182,8 @@ async fn the_setting_and_the_login_survive_a_restart() {
         test,
         ProxyTest {
             proxied: true,
-            problem: None
+            problem: None,
+            unsent: false
         }
     );
     assert_eq!(proxy.requests(), [REQUEST]);
@@ -487,6 +488,27 @@ async fn a_test_requests_only_the_update_address_and_is_rate_limited() {
     tokio::time::resume();
     service.test().await.unwrap();
     assert_eq!(proxy.requests(), [REQUEST, REQUEST]);
+}
+
+#[tokio::test]
+async fn a_failed_test_says_whether_anything_was_sent() {
+    let machine = Machine::default();
+    machine
+        .settings
+        .save(&ProxyService::settings_key(), b"\xc1damaged".to_vec())
+        .await
+        .unwrap();
+    let test = machine.start().await.test().await.unwrap();
+    assert!(test.unsent, "{test:?}");
+
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let service = Machine::default().start().await;
+    service.set(change(&url, login())).await.unwrap();
+    let test = service.test().await.unwrap();
+    assert!(test.proxied && !test.unsent, "{test:?}");
+    assert!(test.problem.is_some());
 }
 
 #[tokio::test]

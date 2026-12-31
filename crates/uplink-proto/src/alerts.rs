@@ -8,11 +8,12 @@
 //! only exist in this crate.
 //!
 //! Secrets (webhook URLs, tokens, SMTP passwords) are write-only over IPC:
-//! set via [`ConfigureCommand::SetChannelSecret`], stored in the OS keyring,
-//! and reported back only as [`ChannelView::secret_set`]. Configuration
-//! fields that also grant access to a channel (ntfy topic, server URL path,
-//! SMTP username) are withheld from `Read`-tier responses and reported by
-//! their own `*_set` flag on [`ChannelKind`].
+//! set via [`ConfigureCommand::SetChannelSecret`], stored in the OS keyring
+//! (on Linux in the agent's own file store), and reported back only as
+//! [`ChannelView::secret_set`]. Configuration fields that also grant access to a
+//! channel (ntfy topic, server URL path, SMTP username) are withheld from
+//! `Read`-tier responses and reported by their own `*_set` flag on
+//! [`ChannelKind`].
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -123,7 +124,8 @@ pub enum ConfigureCommand {
     DeleteChannel {
         channel_id: String,
     },
-    /// Stores the channel's secret in the OS keyring.
+    /// Stores the channel's secret in the OS keyring, or on Linux in the
+    /// agent's own file store.
     SetChannelSecret {
         channel_id: String,
         secret: Secret,

@@ -615,6 +615,10 @@ pub struct ProxyTest {
     pub proxied: bool,
     /// Why the update address was not reached; `None` when it was.
     pub problem: Option<String>,
+    /// The test failed before anything was sent, on the proxy setting or on the
+    /// proxy's address.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unsent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
