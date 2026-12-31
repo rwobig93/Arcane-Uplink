@@ -24,7 +24,8 @@ pub fn known_keys(route: Route) -> &'static [&'static str] {
         Route::Reachability => &["open", "target", "hop"],
         Route::Alerts => &["edit"],
         Route::Events => &["open", "search", "expand"],
-        Route::Widgets | Route::Settings | Route::About => &[],
+        Route::Settings => &["focus"],
+        Route::Widgets | Route::About => &[],
     }
 }
 
@@ -264,6 +265,8 @@ mod tests {
         assert_eq!(selection.get("nope"), None);
         assert_eq!(selection.get("edit"), None);
         assert!(Selection::parse_for(Route::Settings, "open=first").is_empty());
+        let selection = Selection::parse_for(Route::Settings, "focus=disk-health&open=first");
+        assert_eq!(selection.encode(), "focus=disk-health");
     }
 
     #[test]

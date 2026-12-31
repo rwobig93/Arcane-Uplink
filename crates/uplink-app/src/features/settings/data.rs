@@ -7,7 +7,8 @@
 
 use std::ops::RangeInclusive;
 
-use iced::widget::{column, row, text};
+use iced::widget::operation::focus;
+use iced::widget::{column, row, text, Id};
 use iced::{Alignment, Element, Subscription, Task};
 use uplink_proto::agent::{
     StorageSettings, DETAILED_HISTORY_HOURS, EVENT_LOG_DAYS, HOURLY_HISTORY_DAYS, MAX_DATABASE_GB,
@@ -23,17 +24,22 @@ use super::agent::disk_health_supported;
 use super::client::{Failure, SettingsClient};
 use super::compact;
 use super::disk_setup;
-use super::form::{action, error_line, field, hint, panel, scroll_page, text_field, Save};
+use super::form::{action, error_line, field, hint, panel, scroll_page_with_id, text_field, Save};
 use super::validation::{parse_number, seconds_text, validate_sampling_seconds, validate_whole_in};
 use crate::kit::checkbox;
+use crate::kit::focus_reveal::reveal_focused;
 use crate::kit::modal::{self, Modal};
 use crate::kit::toast::ToastOptions;
 use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::shell::selection::Progress;
 use crate::theme::{ButtonKind, Palette};
 
 const LOAD_FAILED: &str = "Could not load the data storage settings from the Arcane Uplink \
                            service. If the service is an older version, update it and reopen \
                            this page.";
+/// The tab's scroll page.
+const PAGE: Id = Id::new("settings-data");
+const DISK_HEALTH_SWITCH: Id = Id::new("disk-health-switch");
 const SAVE_FAILED: &str = "Could not save the data storage settings";
 const HISTORY_FAILED: &str = "Could not save the history limits";
 const HISTORY_SAVED: &str = "History limits saved";
@@ -452,6 +458,23 @@ impl State {
             .then(|| problem.filter(|_| self.inputs.disk_health))
     }
 
+    /// Focuses the disk health switch and scrolls it into view. Waits while what decides the
+    /// switch is still on its way, and gives up where the switch is not offered.
+    pub fn focus_disk_health<M: Send + 'static>(
+        &self,
+        connection: &ConnectionStatus,
+    ) -> Progress<M> {
+        let offered = self.disk_health_switch(connection).is_some();
+        if !disk_health_supported(connection) || (self.capabilities.is_some() && !offered) {
+            return Progress::done(Task::none());
+        }
+        // A disabled switch cannot take the focus.
+        if !offered || !self.editable() {
+            return Progress::waiting();
+        }
+        Progress::done(focus(DISK_HEALTH_SWITCH).chain(reveal_focused()))
+    }
+
     fn start_save(&mut self, client: &SettingsClient) -> Task<Message> {
         let (Some((storage, ms)), Some(loaded)) = (self.pending_change(), self.loaded.as_ref())
         else {
@@ -633,7 +656,13 @@ impl State {
         if let Some(problem) = self.disk_health_switch(ctx.connection) {
             let label = "Read disk health";
             let toggle = if editable {
-                checkbox::labelled(&p, label, self.inputs.disk_health, Message::DiskHealth)
+                checkbox::labelled_with_id(
+                    &p,
+                    DISK_HEALTH_SWITCH,
+                    label,
+                    self.inputs.disk_health,
+                    Message::DiskHealth,
+                )
             } else {
                 checkbox::disabled(&p, self.inputs.disk_health, Some(label.to_owned()))
             };
@@ -677,7 +706,7 @@ impl State {
         if let Some(database) = self.compact.view(ctx) {
             panels = panels.push(database.map(Message::Compact));
         }
-        scroll_page(panels, p)
+        scroll_page_with_id(PAGE, panels, p)
     }
 
     fn disk_health_problem(&self) -> bool {
@@ -905,6 +934,47 @@ mod tests {
         assert_eq!(state.disk_health_switch(&ctx.connection), None);
         let _ = state.update(capabilities(true, None), &client, &mut ctx);
         assert_eq!(state.disk_health_switch(&ctx.connection), Some(None));
+    }
+
+    #[test]
+    fn the_disk_health_switch_is_focused_once_it_is_offered_and_usable() {
+        let (_rt, client, mut ctx) = fixture();
+        let mut state = State::default();
+        let progress = |state: &State, ctx: &AppCtx| {
+            let progress = state.focus_disk_health::<Message>(&ctx.connection);
+            (progress.done, progress.task.units() > 0)
+        };
+        assert_eq!(
+            progress(&state, &ctx),
+            (false, false),
+            "nothing has arrived"
+        );
+        let _ = state.update(capabilities(true, None), &client, &mut ctx);
+        assert_eq!(
+            progress(&state, &ctx),
+            (false, false),
+            "the switch is disabled"
+        );
+        let _ = state.update(Message::Loaded(Ok(loaded())), &client, &mut ctx);
+        assert_eq!(progress(&state, &ctx), (true, true));
+    }
+
+    #[test]
+    fn focusing_gives_up_where_the_disk_health_switch_is_not_offered() {
+        let (_rt, client, mut ctx) = fixture();
+        let mut state = ready(&client, &mut ctx);
+        let progress = |state: &State, ctx: &AppCtx| {
+            let progress = state.focus_disk_health::<Message>(&ctx.connection);
+            (progress.done, progress.task.units() > 0)
+        };
+        let _ = state.update(capabilities(false, None), &client, &mut ctx);
+        assert_eq!(progress(&state, &ctx), (true, false));
+
+        ctx.connection = ConnectionStatus::Connected {
+            protocol_version: 1,
+            agent_version: "1.8.0".into(),
+        };
+        assert_eq!(progress(&State::default(), &ctx), (true, false), "too old");
     }
 
     #[test]

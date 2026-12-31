@@ -1,5 +1,6 @@
 //! View helpers shared by the settings sections.
 
+use iced::widget::Id;
 use iced::widget::{column, container, row, text, text_input, Row};
 use iced::{Alignment, Element, Length};
 
@@ -180,7 +181,18 @@ pub fn setting_row<'a, M: 'a>(
 
 /// Scrolls a tab's content inside the page padding.
 pub fn scroll_page<'a, M: 'a>(content: impl Into<Element<'a, M>>, p: Palette) -> Element<'a, M> {
-    container(ScrollPage::new(content).view(p))
-        .padding(16)
-        .into()
+    padded(ScrollPage::new(content), p)
+}
+
+/// [`scroll_page`] whose scrollable carries `id`, so focus reveal can scroll it.
+pub fn scroll_page_with_id<'a, M: 'a>(
+    id: Id,
+    content: impl Into<Element<'a, M>>,
+    p: Palette,
+) -> Element<'a, M> {
+    padded(ScrollPage::new(content).id(id), p)
+}
+
+fn padded<'a, M: 'a>(page: ScrollPage<'a, M>, p: Palette) -> Element<'a, M> {
+    container(page.view(p)).padding(16).into()
 }

@@ -38,6 +38,7 @@ use crate::features::{updates, Route};
 use crate::kit::modal;
 use crate::kit::tabs::{TabItem, Tabs, TabsState};
 use crate::shell::ctx::{AppCtx, ViewCtx};
+use crate::shell::selection::{Progress, Selection};
 use crate::theme::ButtonKind;
 
 /// The settings tabs, in display order.
@@ -159,6 +160,21 @@ impl State {
 
     pub fn tab(&self) -> Tab {
         self.tab
+    }
+
+    /// Applies a deep link's selection. It only counts on the tab that holds its target, so
+    /// switching tabs while it waits ends it.
+    pub fn apply_selection(
+        &mut self,
+        selection: &Selection,
+        ctx: &mut AppCtx,
+    ) -> Progress<Message> {
+        if selection.get("focus") != Some("disk-health") || self.tab != Tab::Data {
+            return Progress::done(Task::none());
+        }
+        self.data
+            .focus_disk_health(&ctx.connection)
+            .map(Message::Data)
     }
 
     pub fn update(&mut self, message: Message, ctx: &mut AppCtx) -> Task<Message> {
@@ -519,6 +535,17 @@ mod tests {
         );
         let _ = state.update(Message::Tab(99), &mut ctx);
         assert_eq!(state.tab(), Tab::Network);
+    }
+
+    #[test]
+    fn a_disk_health_selection_waits_only_on_the_data_tab() {
+        let (rt, mut ctx, mut state) = fixture();
+        let _guard = rt.enter();
+        let selection = Selection::parse("focus=disk-health");
+        state.tab = Tab::Data;
+        assert!(!state.apply_selection(&selection, &mut ctx).done);
+        state.tab = Tab::Appearance;
+        assert!(state.apply_selection(&selection, &mut ctx).done);
     }
 
     #[test]

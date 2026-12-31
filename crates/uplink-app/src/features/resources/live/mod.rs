@@ -34,6 +34,7 @@ use crate::motion::{Animate, MotionClock};
 use crate::shell::ctx::{AppCtx, ViewCtx};
 use crate::shell::destination::Destination;
 use crate::shell::pillar::PillarEvent;
+use crate::shell::selection::Selection;
 use crate::theme::Palette;
 use uplink_core::time::now_unix_ms;
 
@@ -240,7 +241,8 @@ impl State {
                 Task::none()
             }
             Message::OpenDiskHealthSettings => {
-                let settings = Destination::with_tab(Route::Settings, "data");
+                let settings = Destination::with_tab(Route::Settings, "data")
+                    .with_selection(Selection::parse("focus=disk-health"));
                 ctx.navigate_destination(settings);
                 Task::none()
             }
@@ -521,7 +523,9 @@ mod tests {
 
         let _ = state.update(Message::OpenDiskHealthSettings, &mut ctx);
         assert_eq!(ctx.take_route_request(), Some(Route::Settings));
-        assert_eq!(ctx.take_tab_request().and_then(|to| to.tab), Some("data"));
+        let to = ctx.take_tab_request().expect("a destination");
+        assert_eq!(to.tab, Some("data"));
+        assert_eq!(to.selection.get("focus"), Some("disk-health"));
     }
 
     #[test]

@@ -190,9 +190,11 @@ impl Features {
                 .events
                 .apply_selection(selection, ctx)
                 .map(|m| wrap(FeatureMessage::Events(m))),
-            Route::Overview | Route::Widgets | Route::Settings | Route::About => {
-                Progress::done(Task::none())
-            }
+            Route::Settings => self
+                .settings
+                .apply_selection(selection, ctx)
+                .map(|m| wrap(FeatureMessage::Settings(m))),
+            Route::Overview | Route::Widgets | Route::About => Progress::done(Task::none()),
         }
     }
 

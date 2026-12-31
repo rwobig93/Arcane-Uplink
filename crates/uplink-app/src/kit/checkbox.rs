@@ -8,7 +8,7 @@
 use std::rc::Rc;
 
 use iced::widget::checkbox::{self, Status, Style};
-use iced::widget::{button, row};
+use iced::widget::{button, row, Id};
 use iced::{Background, Border, Color, Element};
 
 use crate::kit::focus_button::focus_button;
@@ -26,7 +26,7 @@ pub fn checkbox<'a, M: Clone + 'a>(
     checked: bool,
     on_toggle: impl Fn(bool) -> M + 'a,
 ) -> Element<'a, M> {
-    build(p, checked, None, Some(Rc::new(on_toggle)))
+    build(p, None, checked, None, Some(Rc::new(on_toggle)))
 }
 
 /// A checkbox with a label beside the box.
@@ -36,7 +36,25 @@ pub fn labelled<'a, M: Clone + 'a>(
     checked: bool,
     on_toggle: impl Fn(bool) -> M + 'a,
 ) -> Element<'a, M> {
-    build(p, checked, Some(label.into()), Some(Rc::new(on_toggle)))
+    build(
+        p,
+        None,
+        checked,
+        Some(label.into()),
+        Some(Rc::new(on_toggle)),
+    )
+}
+
+/// [`labelled`] with an id that `operation::focus` can target.
+pub fn labelled_with_id<'a, M: Clone + 'a>(
+    p: &Palette,
+    id: Id,
+    label: impl Into<String>,
+    checked: bool,
+    on_toggle: impl Fn(bool) -> M + 'a,
+) -> Element<'a, M> {
+    let on_toggle = Some(Rc::new(on_toggle) as Handler<'a, M>);
+    build(p, Some(id), checked, Some(label.into()), on_toggle)
 }
 
 /// A checkbox that ignores input.
@@ -45,13 +63,14 @@ pub fn disabled<'a, M: Clone + 'a>(
     checked: bool,
     label: Option<String>,
 ) -> Element<'a, M> {
-    build(p, checked, label, None)
+    build(p, None, checked, label, None)
 }
 
 type Handler<'a, M> = Rc<dyn Fn(bool) -> M + 'a>;
 
 fn build<'a, M: Clone + 'a>(
     p: &Palette,
+    id: Option<Id>,
     checked: bool,
     label: Option<String>,
     on_toggle: Option<Handler<'a, M>>,
@@ -68,7 +87,11 @@ fn build<'a, M: Clone + 'a>(
     if let Some(f) = on_toggle {
         inner = inner.on_toggle(move |v| f(v));
     }
-    focus_button(palette, row![inner])
+    let mut button = focus_button(palette, row![inner]);
+    if let Some(id) = id {
+        button = button.id(id);
+    }
+    button
         .padding(2)
         .ring_radius(RADIUS + 2.0)
         .style(|_, _| button::Style::default())
