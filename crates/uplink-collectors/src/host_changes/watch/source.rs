@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::pending;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -289,7 +290,7 @@ fn classify(event: &Event) -> Vec<(PathBuf, FileChangeKind)> {
 struct Armed {
     backend: RecommendedWatcher,
     registered: BTreeMap<PathBuf, bool>,
-    reported: BTreeSet<PathBuf>,
+    unarmed: UnarmedReports,
     refused: BTreeSet<PathBuf>,
 }
 
@@ -298,7 +299,7 @@ impl Armed {
         Self {
             backend,
             registered: BTreeMap::new(),
-            reported: BTreeSet::new(),
+            unarmed: UnarmedReports::default(),
             refused: BTreeSet::new(),
         }
     }
@@ -338,7 +339,18 @@ impl Armed {
             self.registered.remove(&path);
         }
 
-        let mut unarmed: BTreeSet<PathBuf> = registrations.missing.into_iter().collect();
+        let mut unarmed: BTreeMap<PathBuf, Option<notify::Error>> = registrations
+            .missing
+            .into_iter()
+            .map(|path| {
+                // A path inside a closed folder looks missing.
+                let denied = std::fs::metadata(&path)
+                    .err()
+                    .filter(|error| error.kind() == ErrorKind::PermissionDenied)
+                    .map(notify::Error::io);
+                (path, denied)
+            })
+            .collect();
         for want in registrations.wanted {
             if self.registered.contains_key(&want.path) {
                 continue;
@@ -353,20 +365,71 @@ impl Armed {
                     self.registered.insert(want.path, want.recursive);
                 }
                 Err(error) => {
-                    if !self.reported.contains(&want.path) {
-                        tracing::warn!(path = %want.path.display(), %error, "cannot watch system path");
-                    }
-                    unarmed.insert(want.path);
+                    unarmed.insert(want.path, Some(error));
                 }
             }
         }
 
-        for path in &unarmed {
-            if self.reported.insert(path.clone()) {
-                tracing::info!(path = %path.display(), "system path not watched yet");
+        for notice in self.unarmed.update(unarmed) {
+            notice.log();
+        }
+    }
+}
+
+/// What to log about a path that could not be armed.
+#[derive(Debug, PartialEq, Eq)]
+enum Notice {
+    NoPermission(PathBuf),
+    Failed(PathBuf, String),
+    Waiting(PathBuf),
+}
+
+impl Notice {
+    fn log(&self) {
+        match self {
+            Notice::NoPermission(path) => tracing::warn!(
+                path = %path.display(),
+                "system path contents not watched: no permission to read it"
+            ),
+            Notice::Failed(path, error) => {
+                tracing::warn!(path = %path.display(), %error, "cannot watch system path")
+            }
+            Notice::Waiting(path) => {
+                tracing::info!(path = %path.display(), "system path not watched yet")
             }
         }
-        self.reported.retain(|path| unarmed.contains(path));
+    }
+}
+
+/// The unarmed paths already reported, and whether for lack of permission, so
+/// each is reported once until that changes.
+#[derive(Debug, Default)]
+struct UnarmedReports(BTreeMap<PathBuf, bool>);
+
+impl UnarmedReports {
+    /// Takes every path that is unarmed now, with the error of arming it if
+    /// there was one, and returns what is new to report.
+    fn update(&mut self, unarmed: BTreeMap<PathBuf, Option<notify::Error>>) -> Vec<Notice> {
+        let mut notices = Vec::new();
+        self.0.retain(|path, _| unarmed.contains_key(path));
+        for (path, error) in unarmed {
+            let denied = matches!(
+                error.as_ref().map(|error| &error.kind),
+                Some(notify::ErrorKind::Io(io)) if io.kind() == ErrorKind::PermissionDenied
+            );
+            if self.0.insert(path.clone(), denied) == Some(denied) {
+                continue;
+            }
+            if denied {
+                notices.push(Notice::NoPermission(path));
+                continue;
+            }
+            if let Some(error) = error {
+                notices.push(Notice::Failed(path.clone(), error.to_string()));
+            }
+            notices.push(Notice::Waiting(path));
+        }
+        notices
     }
 }
 
@@ -472,6 +535,50 @@ mod tests {
             let _ = self.task.await;
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    fn refused(path: &str, kind: ErrorKind) -> BTreeMap<PathBuf, Option<notify::Error>> {
+        let error = notify::Error::io(std::io::Error::from(kind));
+        BTreeMap::from([(PathBuf::from(path), Some(error))])
+    }
+
+    #[test]
+    fn permission_denied_is_reported_once_and_not_as_not_watched_yet() {
+        let mut reports = UnarmedReports::default();
+        let path = PathBuf::from("closed");
+        let denied = || refused("closed", ErrorKind::PermissionDenied);
+        assert_eq!(
+            reports.update(denied()),
+            vec![Notice::NoPermission(path.clone())]
+        );
+        assert!(reports.update(denied()).is_empty());
+
+        assert!(reports.update(BTreeMap::new()).is_empty());
+        assert_eq!(reports.update(denied()), vec![Notice::NoPermission(path)]);
+    }
+
+    #[test]
+    fn a_missing_path_or_another_error_is_reported_as_before() {
+        let mut reports = UnarmedReports::default();
+        let path = PathBuf::from("late");
+        let missing = || BTreeMap::from([(path.clone(), None)]);
+        assert_eq!(
+            reports.update(missing()),
+            vec![Notice::Waiting(path.clone())]
+        );
+        assert!(reports.update(missing()).is_empty());
+        assert_eq!(
+            reports.update(refused("late", ErrorKind::PermissionDenied)),
+            vec![Notice::NoPermission(path.clone())],
+            "a path that appears closed is reported"
+        );
+
+        let mut reports = UnarmedReports::default();
+        let notices = reports.update(refused("late", ErrorKind::Other));
+        assert!(
+            matches!(&notices[..], [Notice::Failed(..), Notice::Waiting(_)]),
+            "{notices:?}"
+        );
     }
 
     #[tokio::test]

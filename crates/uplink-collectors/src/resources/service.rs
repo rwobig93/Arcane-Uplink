@@ -440,7 +440,11 @@ impl ResourceRuntime {
                 tracing::warn!(collector = self.name, %reason, "resources collector degraded")
             }
             CollectorHealth::Unavailable { reason } => {
-                tracing::error!(collector = self.name, %reason, "resources collector unavailable")
+                if unavailable_level(reason) == tracing::Level::INFO {
+                    tracing::info!(collector = self.name, "resources collector stopped")
+                } else {
+                    tracing::error!(collector = self.name, %reason, "resources collector unavailable")
+                }
             }
             CollectorHealth::Unsupported { reason } => {
                 tracing::info!(collector = self.name, %reason, "resources collector not supported here")
@@ -660,13 +664,27 @@ impl Collector for ResourceRuntime {
         // of the process, so a paused (`RunningAgent::pause`) or stopped
         // agent still reported a healthy collector that was sampling nothing.
         self.set_health(CollectorHealth::Unavailable {
-            reason: "stopped".into(),
+            reason: STOPPED_REASON.into(),
         });
         Ok(())
     }
 
     fn health(&self) -> CollectorHealth {
         self.health.read().clone()
+    }
+}
+
+/// Health reason of a collector that was stopped on purpose. Clients receive
+/// it and the agent's service health compares against this exact text.
+const STOPPED_REASON: &str = "stopped";
+
+/// How loudly an unavailable collector is logged: a deliberate stop is not a
+/// fault.
+fn unavailable_level(reason: &str) -> tracing::Level {
+    if reason == STOPPED_REASON {
+        tracing::Level::INFO
+    } else {
+        tracing::Level::ERROR
     }
 }
 
@@ -903,6 +921,15 @@ mod tests {
     use crate::resources::common::{
         AppKey, AppKind, MetricSample, ProcessUsageRow, ProcessUsageTick, UsageTickRows,
     };
+
+    #[test]
+    fn only_a_deliberate_stop_is_logged_below_error() {
+        assert_eq!(unavailable_level(STOPPED_REASON), tracing::Level::INFO);
+        assert_eq!(
+            unavailable_level("sampler panicked: stopped"),
+            tracing::Level::ERROR
+        );
+    }
 
     struct CountingSampler(Arc<AtomicU32>);
 
