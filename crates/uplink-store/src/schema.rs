@@ -52,6 +52,9 @@ fn migrations() -> &'static Migrations<'static> {
             M::up(include_str!(
                 "../migrations/0017_false_install_failures.sql"
             )),
+            M::up(include_str!(
+                "../migrations/0018_false_install_rule_alerts.sql"
+            )),
         ])
     })
 }
@@ -211,8 +214,8 @@ mod tests {
                     .is_ok_and(|e| e.path().extension().is_some_and(|x| x == "sql"))
             })
             .count();
-        assert_eq!(files, 17);
-        assert_eq!(latest_user_version(), 17);
+        assert_eq!(files, 18);
+        assert_eq!(latest_user_version(), 18);
     }
 
     #[test]
@@ -1565,6 +1568,132 @@ mod tests {
             [0],
             "the migration drops its working tables"
         );
+    }
+
+    /// A user rule's install failure alert goes when nothing records that
+    /// failure; every alert that may be right stays.
+    #[test]
+    fn migration_0018_removes_false_install_alerts_of_user_rules() {
+        const RULE: &str = "my_rule%1";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut conn = Connection::open(dir.path().join("store.db")).expect("open");
+        apply_common_pragmas(&conn).expect("pragmas");
+        migrations()
+            .to_version(&mut conn, 17)
+            .expect("apply to 0017");
+
+        // time, package key, change
+        for (ts, key, change) in [
+            (100, "np:repaired|", "installed"),
+            (200, "np:genuine|", "failed"),
+            (400, "np:normal|", "installed"),
+            (500, "np:other|", "failed"),
+            (601, "np:later|", "failed"),
+        ] {
+            conn.execute(
+                "INSERT INTO installs_events
+                     (ts_unix_ms, change_kind, precision, detected_by, source, package_key, name)
+                 VALUES (?1, ?2, 'exact', 'msi', 'windows_registry', ?3, ?3)",
+                rusqlite::params![ts, change, key],
+            )
+            .expect("seed history");
+        }
+        for (ts, kind) in [(300, "install_failed"), (400, "install_added")] {
+            conn.execute(
+                "INSERT INTO events (ts_unix_ms, kind, criticality, title, summary)
+                 VALUES (?1, ?2, 3, 't', 's')",
+                rusqlite::params![ts, kind],
+            )
+            .expect("seed event");
+        }
+
+        let context = |rule: &str, summary: &str, package: &str, condition: &str| {
+            serde_json::json!({ "context": {
+                "summary": summary,
+                "dedup_key": format!("{rule}|{package}|{condition}"),
+            }})
+            .to_string()
+        };
+        let failed =
+            |rule: &str, package: &str| context(rule, "Install failed: App", package, "failed");
+        let builtin = "builtin:events:install_failed";
+        // rule, time, context
+        let alerts = [
+            // 1: its history row was repaired
+            (RULE, 100, failed(RULE, "np:repaired|")),
+            // 2: its history row was deleted
+            (RULE, 150, failed(RULE, "np:deleted|")),
+            // 3: a failed history row
+            (RULE, 200, failed(RULE, "np:genuine|")),
+            // 4: only the event
+            (RULE, 300, failed(RULE, "np:event|")),
+            // 5: the same rule on a normal install
+            (
+                RULE,
+                400,
+                context(RULE, "Installed package App", "np:normal|", "installed"),
+            ),
+            // 6: the failed row of that time is another package's
+            (RULE, 500, failed(RULE, "np:mismatch|")),
+            // 7: the failed row of that package is of another time
+            (RULE, 600, failed(RULE, "np:later|")),
+            // 8, 9: other rule types
+            (
+                "cpu",
+                700,
+                serde_json::json!({ "context": {
+                    "summary": "Install failed: 95% is above your limit of 90%",
+                    "dedup_key": "cpu",
+                }})
+                .to_string(),
+            ),
+            (
+                "net",
+                700,
+                context("net", "App connected", "app-1", "failed"),
+            ),
+            // 10: a key that is not this rule's
+            (RULE, 700, failed("myXrule-1", "np:deleted|")),
+            // 11: a built-in rule
+            (builtin, 700, failed(builtin, "np:deleted|")),
+            // 12, 13: unreadable
+            (RULE, 700, "{broken".to_string()),
+            (RULE, 700, "[]".to_string()),
+        ];
+        for (rule, fired, context) in &alerts {
+            conn.execute(
+                "INSERT INTO alerts (rule_id, fired_at_unix_ms, severity, context_json)
+                 VALUES (?1, ?2, 'warning', ?3)",
+                rusqlite::params![rule, fired, context],
+            )
+            .expect("seed alert");
+        }
+        conn.execute(
+            "INSERT INTO alerts (rule_id, fired_at_unix_ms, severity) VALUES ('r', 1, 'warning')",
+            [],
+        )
+        .expect("seed alert without context");
+        conn.execute(
+            "INSERT INTO actions_log (rule_id, action_kind, fired_at_unix_ms)
+             VALUES (?1, 'notify', 100)",
+            [RULE],
+        )
+        .expect("seed audit entry");
+
+        migrations().to_latest(&mut conn).expect("apply 0018");
+
+        let ids: Vec<i64> = conn
+            .prepare("SELECT id FROM alerts ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(ids, [3, 4, 5, 8, 9, 10, 11, 12, 13, 14]);
+        let audit: i64 = conn
+            .query_row("SELECT COUNT(*) FROM actions_log", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(audit, 1, "the audit trail stays");
     }
 
     #[test]
