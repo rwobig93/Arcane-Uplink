@@ -64,13 +64,17 @@ pub struct WidgetMenu<'a> {
 impl WidgetMenu<'_> {
     pub fn build(&self) -> ContextMenu<Message> {
         let id = &self.view.id;
-        let mut menu = ContextMenu::new()
-            .item(MenuItem::new(
-                REFRESH,
-                widget(WidgetMessage::Refresh(id.clone())),
-            ))
-            .separator()
-            .header(MODE_HEADER);
+        let kind = WidgetKind::from_id(&self.view.kind);
+        let mut menu = ContextMenu::new();
+        if kind.is_none_or(WidgetKind::offers_refresh) {
+            menu = menu
+                .item(MenuItem::new(
+                    REFRESH,
+                    widget(WidgetMessage::Refresh(id.clone())),
+                ))
+                .separator();
+        }
+        menu = menu.header(MODE_HEADER);
         for mode in WidgetMode::ALL {
             let available = self
                 .modes
@@ -91,8 +95,7 @@ impl WidgetMenu<'_> {
         menu = menu.separator();
         if self.can_fit_width
             && self.view.effective_mode != Some(WidgetMode::Dock)
-            && WidgetKind::from_id(&self.view.kind)
-                .is_some_and(WidgetKind::expands_to_display_width)
+            && kind.is_some_and(WidgetKind::expands_to_display_width)
         {
             let label = if self.expanded {
                 RESTORE_WIDTH
@@ -231,7 +234,12 @@ mod tests {
         for kind in WidgetKind::ALL {
             let view = view(kind.id(), WidgetMode::Window, false);
             let menu = menu_for(&view, &modes, false);
-            for label in [REFRESH, CLICK_THROUGH, SETTINGS, CLOSE] {
+            assert_eq!(
+                item(&menu, REFRESH).is_some(),
+                kind != WidgetKind::NetworkMap,
+                "{kind:?}"
+            );
+            for label in [CLICK_THROUGH, SETTINGS, CLOSE] {
                 assert!(item(&menu, label).is_some(), "{kind:?} lacks {label}");
             }
             assert_eq!(

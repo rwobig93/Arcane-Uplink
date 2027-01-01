@@ -2,7 +2,7 @@
 //!
 //! Each configured widget runs in its own frameless window fed only by the host's widget
 //! broadcast; widget windows never call the agent or open pillar subscriptions themselves.
-//! Two kinds are exceptions to the broadcast. The network map draws the Network screen's shared
+//! Two kinds are exceptions and do not keep the broadcast running. The network map draws the Network screen's shared
 //! live feed ([`crate::features::network::SharedLiveFeed`]), whose one subscription the screen
 //! keeps open while a map shows. The memory grid needs the memory breakdown, which the broadcast
 //! does not carry, so [`memory_feed`] polls for it while a memory widget shows.

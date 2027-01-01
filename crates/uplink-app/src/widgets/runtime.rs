@@ -1166,6 +1166,31 @@ mod tests {
         assert!(plotted(&widgets, &map.id), "the last view stays");
     }
 
+    #[test]
+    fn a_lone_map_plots_without_running_the_resource_feed() {
+        use uplink_host::ipc::RouteMode;
+
+        use crate::features::network::live_view_fixture as live_view;
+        use crate::features::network::map::located_flow;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let mut ctx = scratch_ctx(&runtime, "map-lone");
+        let mut widgets = Runtime::new(&ctx);
+        let mut shell = HashMap::new();
+        let map = ctx.widgets.manager().add(map_widget()).unwrap();
+        let _ = widgets.sync(&mut ctx, &mut shell);
+        ctx.network_live.on_event(
+            RouteMode::Agent,
+            live_view(vec![located_flow("1.1.1.1", 59.0, 18.0)], 1),
+            10,
+        );
+        let _ = widgets.sync(&mut ctx, &mut shell);
+
+        assert!(!ctx.feed_hub.request_refresh(), "the feed is not running");
+        assert!(plotted(&widgets, &map.id));
+    }
+
     fn memory_widget() -> NewWidget {
         NewWidget {
             kind: "memory-grid".into(),

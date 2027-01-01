@@ -137,7 +137,7 @@ The color is used for the item's border and chart in strip layouts, and for the 
 
 Right-click a widget to open its menu:
 
-- Refresh now
+- Refresh now (not for the Network map, which is always live)
 - Mode: Window, Always on top, On desktop or Docked at top (unavailable modes are greyed out)
 - Fit to screen width / Restore width, for the Full strip layout when it is not docked
 - Click-through

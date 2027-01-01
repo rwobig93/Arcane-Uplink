@@ -96,9 +96,14 @@ impl WidgetKind {
     }
 
     /// Whether an open widget of this kind keeps the shared resource feed running. The memory
-    /// grid reads its own data, so the feed would only make its window redraw.
+    /// grid and the network map draw other data, so the feed would be work they never show.
     pub fn reads_snapshots(self) -> bool {
-        self != Self::MemoryGrid
+        !matches!(self, Self::MemoryGrid | Self::NetworkMap)
+    }
+
+    /// Whether "Refresh now" has anything to re-read. The network map's data is pushed live.
+    pub fn offers_refresh(self) -> bool {
+        self != Self::NetworkMap
     }
 
     /// Lower sorts first in pickers.
@@ -297,7 +302,7 @@ mod tests {
                 idle.push(kind);
             }
         }
-        assert_eq!(idle, [WidgetKind::MemoryGrid]);
+        assert_eq!(idle, [WidgetKind::MemoryGrid, WidgetKind::NetworkMap]);
     }
 
     #[test]
