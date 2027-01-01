@@ -17,18 +17,6 @@ impl ActivationToken {
     pub fn new(token: String) -> Option<Self> {
         (!token.is_empty() && !token.contains('\0')).then_some(Self(token))
     }
-
-    /// The token the desktop sent with the tray event being handled. Only has one inside the
-    /// tray's own event handler.
-    ///
-    /// There is no point in waiting for a late one: the tray handles D-Bus messages on a single
-    /// thread, so none can arrive while its handler runs. Plasma sends the token first.
-    pub fn of_tray_event() -> Option<Self> {
-        #[cfg(target_os = "linux")]
-        return ksni::current_xdg_activation_token().and_then(Self::new);
-        #[cfg(not(target_os = "linux"))]
-        None
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -141,10 +129,5 @@ mod tests {
             ActivationToken::new("kwin-1".to_owned()),
             Some(ActivationToken("kwin-1".to_owned()))
         );
-    }
-
-    #[test]
-    fn there_is_no_token_outside_a_tray_event() {
-        assert_eq!(ActivationToken::of_tray_event(), None);
     }
 }

@@ -301,6 +301,41 @@ check_notification() {
 
 window_viewable() { [[ "$(main_window_state)" == IsViewable ]]; }
 
+window_hidden() { [[ "$(main_window_state)" != IsViewable ]]; }
+
+tray_tokens() { grep -c 'tray: click came with an activation token' "$(ui_log)" || true; }
+
+tray_tokens_above() { [[ "$(tray_tokens)" -gt "$1" ]]; }
+
+# Hides the main window through the tray menu, then shows it with the given click
+# and expects the click's activation token to reach the app.
+check_tray_event() { # name fake-desktop-arguments...
+	local name=$1 before
+	shift
+	python3 "$SCRIPT_DIR/fake_desktop.py" refresh
+	if ! python3 "$SCRIPT_DIR/fake_desktop.py" tray-menu --label 'Hide window' || ! wait_for window_hidden; then
+		fail "$name" "the 'Hide window' row did not hide the main window"
+		return
+	fi
+	before="$(tray_tokens)"
+	if ! python3 "$SCRIPT_DIR/fake_desktop.py" "$@"; then
+		fail "$name" "the fake desktop found nothing to click"
+	elif ! wait_for window_viewable; then
+		fail "$name" "main window stayed $(main_window_state)"
+	elif ! wait_for tray_tokens_above "$before"; then
+		fail "$name" "the app logged no activation token"
+	else
+		pass "$name" "main window hidden -> IsViewable, token received"
+	fi
+}
+
+check_tray_events() {
+	check_tray_event tray-click tray-click --token fake-tray-1
+	# Some hosts send the token just after the click it belongs to.
+	check_tray_event tray-click-late-token tray-click --token fake-tray-2 --late
+	check_tray_event tray-menu-click tray-menu --label 'Open Arcane Uplink' --token fake-tray-3
+}
+
 DEVICE_SQL="select count(*) from events where kind in ('device_added','device_removed') or kind like 'hardware_changed.%'"
 
 device_event_count() { sqlite3 "file:$WORK/data/store.db?mode=ro" "$DEVICE_SQL"; }
@@ -352,6 +387,7 @@ main() {
 	start_stack
 	check_tray
 	check_notification
+	check_tray_events
 	check_device_events
 	check_no_panic
 	jq -s . "$RESULTS" >/dev/null

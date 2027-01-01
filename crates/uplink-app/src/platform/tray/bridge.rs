@@ -8,7 +8,9 @@ use crate::shell::popup::{ScreenPoint, ScreenRect};
 use iced::futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 use iced::futures::{Stream, StreamExt};
 use iced::Subscription;
+#[cfg(windows)]
 use tray_icon::menu::MenuEvent;
+#[cfg(windows)]
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 use uplink_host::startup::{TrayButton, TrayButtonState};
 
@@ -34,6 +36,9 @@ pub enum BridgeEvent {
         id: String,
         token: Option<ActivationToken>,
     },
+    /// The tray failed or ended after it had been reported as created.
+    #[cfg(not(windows))]
+    Lost(String),
 }
 
 struct Channel {
@@ -52,6 +57,7 @@ fn channel() -> &'static Channel {
     })
 }
 
+#[cfg(windows)]
 fn button(button: MouseButton) -> TrayButton {
     match button {
         MouseButton::Left => TrayButton::Left,
@@ -60,6 +66,7 @@ fn button(button: MouseButton) -> TrayButton {
     }
 }
 
+#[cfg(windows)]
 fn state(state: MouseButtonState) -> TrayButtonState {
     match state {
         MouseButtonState::Up => TrayButtonState::Up,
@@ -75,6 +82,7 @@ impl Bridge {
     }
 
     /// Routes tray-icon and menu callbacks into the channel. Call before creating the tray.
+    #[cfg(windows)]
     pub fn install_handlers() {
         TrayIconEvent::set_event_handler(Some(|event: TrayIconEvent| {
             if let TrayIconEvent::Click {
@@ -95,14 +103,14 @@ impl Bridge {
                         rect.size.width,
                         rect.size.height,
                     ),
-                    token: ActivationToken::of_tray_event(),
+                    token: None,
                 });
             }
         }));
         MenuEvent::set_event_handler(Some(std::sync::Arc::new(|event: MenuEvent| {
             Bridge::send(BridgeEvent::Menu {
                 id: event.id.0,
-                token: ActivationToken::of_tray_event(),
+                token: None,
             });
         })));
     }

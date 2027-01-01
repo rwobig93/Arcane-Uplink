@@ -55,7 +55,6 @@ rfd = "0.18.0"
 geojson = "1.0.0"
 interprocess = { version = "2.4.11", features = ["tokio"] }
 auto-launch = "0.6.0"
-tray-icon = { version = "0.28", default-features = false }
 png = "0.18"
 sha2 = "0.11"
 semver = "1.0.28"
@@ -93,14 +92,13 @@ windows = { version = "0.62", features = [
 window-vibrancy = "0.8.1"
 widestring = "1.2"
 tauri-winrt-notification = "0.8.1"
+tray-icon = { version = "0.28", default-features = false }
 
 [target."cfg(target_os = \"linux\")".dependencies]
 # Notifications: one connection sends them and hears their signals.
 zbus = { version = "6", default-features = false, features = ["tokio"] }
-tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
+ksni = { version = "0.4.1", default-features = false, features = ["tokio", "blocking"] }
 rustix = { version = "1", features = ["fs", "process"] }
-# Only for the activation token of a tray event. Must stay the version `tray-icon` uses.
-ksni = { version = "0.3.9", default-features = false, features = ["async-io"] }
 # These share winit's Wayland connection, so they must stay the versions winit uses.
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }

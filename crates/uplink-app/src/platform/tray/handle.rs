@@ -3,18 +3,19 @@
 
 use std::time::{Duration, Instant};
 
-#[cfg(not(windows))]
-use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
+#[cfg(windows)]
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
-#[cfg(not(windows))]
-use uplink_host::hostlog::HostLog;
 
 use super::badge::{badge_label, base_icon, render_badged_icon, BadgeStyle};
+#[cfg(windows)]
 use super::bridge::Bridge;
 use super::menu::MenuInputs;
+#[cfg(not(windows))]
+use super::sni::{Icon, TrayIcon};
 use crate::config::TrayBadgeColours;
 use crate::theme::Palette;
 
+const ID: &str = "main-tray";
 const TOOLTIP: &str = "Arcane Uplink";
 
 /// Tray tooltip; the count is in the text because the badge on the icon is only a picture.
@@ -111,20 +112,23 @@ impl TrayHandle {
         palette: &Palette,
         colours: TrayBadgeColours,
     ) -> Result<Self, String> {
+        #[cfg(windows)]
         Bridge::install_handlers();
 
         let rendered = Rendered::current(unread, palette, colours);
-        let builder = TrayIconBuilder::new()
-            .with_id("main-tray")
-            .with_tooltip(TOOLTIP)
-            .with_icon(Self::icon_for(unread, rendered.style, rendered.size)?);
+        let icon = Self::icon_for(unread, rendered.style, rendered.size)?;
         // Windows has no native menu: right clicks arrive as click events and open the themed
         // popup. Other platforms keep their native menu, installed by `set_menu`.
         #[cfg(windows)]
-        let builder = builder.with_menu_on_right_click(false);
+        let icon = TrayIconBuilder::new()
+            .with_id(ID)
+            .with_tooltip(TOOLTIP)
+            .with_icon(icon)
+            .with_menu_on_right_click(false)
+            .build();
         #[cfg(not(windows))]
-        let builder = builder.with_menu_on_left_click(false);
-        let icon = builder.build().map_err(|e| e.to_string())?;
+        let icon = TrayIcon::start(ID, icon, TOOLTIP.to_owned());
+        let icon = icon.map_err(|e| e.to_string())?;
         Ok(Self {
             icon,
             rendered,
@@ -164,24 +168,12 @@ impl TrayHandle {
     /// Replaces the native menu when its inputs changed.
     #[cfg(not(windows))]
     pub fn set_menu(&mut self, inputs: MenuInputs) {
-        use super::menu::{entries, native_rows, NativeRow};
+        use super::menu::{entries, native_rows};
 
         if self.menu == Some(inputs) {
             return;
         }
-        let menu = Menu::new();
-        for row in native_rows(&entries(&inputs)) {
-            let appended = match row {
-                NativeRow::Item { id, label, enabled } => {
-                    menu.append(&MenuItem::with_id(id, label, enabled, None))
-                }
-                NativeRow::Separator => menu.append(&PredefinedMenuItem::separator()),
-            };
-            if let Err(err) = appended {
-                HostLog::record(format_args!("tray: menu item failed ({err})"));
-            }
-        }
-        self.icon.set_menu(Some(Box::new(menu)));
+        self.icon.set_menu(native_rows(&entries(&inputs)));
         self.menu = Some(inputs);
     }
 

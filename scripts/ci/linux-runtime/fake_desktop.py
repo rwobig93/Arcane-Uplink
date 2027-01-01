@@ -15,6 +15,11 @@ a desktop environment. Needs `python3-dbus` and `python3-gi`.
       Clicks notification N (default: the latest) through the running server:
       ActivationToken, ActionInvoked and NotificationClosed, sent like GNOME
       sends them, only to the connection that sent the notification.
+  fake_desktop.py tray-click [--token TOKEN] [--late]
+      Left-clicks the first tray item like a panel does: the activation token,
+      then Activate. --late sends the token after Activate.
+  fake_desktop.py tray-menu --label LABEL [--token TOKEN]
+      Clicks the menu row LABEL of the first tray item, with the token first.
   fake_desktop.py refresh
       Asks the running server to re-read every registered tray item now.
 """
@@ -185,6 +190,7 @@ class Notifications(dbus.service.Object):
 class Control(dbus.service.Object):
     def __init__(self, bus, state, notifications, refresh):
         super().__init__(bus, CONTROL_PATH)
+        self.bus = bus
         self.state = state
         self.notifications = notifications
         self.refresh = refresh
@@ -203,6 +209,40 @@ class Control(dbus.service.Object):
     @dbus.service.method(CONTROL)
     def Refresh(self):
         self.refresh()
+
+    @dbus.service.method(CONTROL, in_signature="sb", out_signature="b")
+    def TrayClick(self, token, late):
+        item = self._tray_item()
+        if not item:
+            return False
+        calls = [("Activate", "ii", (0, 0))]
+        if token:
+            calls.insert(1 if late else 0, ("ProvideXdgActivationToken", "s", (token,)))
+        for member, signature, args in calls:
+            self._send(item, item["path"], ITEM_IFACE, member, signature, args)
+        return True
+
+    @dbus.service.method(CONTROL, in_signature="ss", out_signature="b")
+    def TrayMenu(self, label, token):
+        item = self._tray_item() or {}
+        rows = [row["id"] for row in item.get("menu", []) if row["label"] == label]
+        if not rows:
+            return False
+        if token:
+            self._send(item, item["path"], ITEM_IFACE, "ProvideXdgActivationToken", "s", (token,))
+        self._send(item, item["menu_path"], MENU_IFACE, "Event", "isvu",
+                   (rows[0], "clicked", dbus.String("", variant_level=1), dbus.UInt32(0)))
+        return True
+
+    def _tray_item(self):
+        return next(iter(self.state.data["tray"]["items"]), None)
+
+    def _send(self, item, path, interface, member, signature, args):
+        """Sends without waiting, so the messages stay in order on one connection."""
+        message = dbus.lowlevel.MethodCallMessage(item["service"], path, interface, member)
+        message.set_no_reply(True)
+        message.append(*args, signature=signature)
+        self.bus.send_message(message)
 
 
 class Introspector:
@@ -316,6 +356,12 @@ def main():
     invoke = sub.add_parser("invoke")
     invoke.add_argument("--id", type=int, default=0)
     invoke.add_argument("--action", default="default")
+    tray_click = sub.add_parser("tray-click")
+    tray_click.add_argument("--token", default="")
+    tray_click.add_argument("--late", action="store_true")
+    tray_menu = sub.add_parser("tray-menu")
+    tray_menu.add_argument("--label", required=True)
+    tray_menu.add_argument("--token", default="")
     sub.add_parser("refresh")
     args = parser.parse_args()
 
@@ -324,6 +370,14 @@ def main():
     elif args.command == "invoke":
         if not call("Invoke", dbus.UInt32(args.id), args.action):
             print("fake-desktop: no notification to invoke", file=sys.stderr)
+            return 1
+    elif args.command == "tray-click":
+        if not call("TrayClick", args.token, args.late):
+            print("fake-desktop: no tray item to click", file=sys.stderr)
+            return 1
+    elif args.command == "tray-menu":
+        if not call("TrayMenu", args.label, args.token):
+            print(f"fake-desktop: no tray menu row '{args.label}'", file=sys.stderr)
             return 1
     else:
         call("Refresh")

@@ -48,8 +48,8 @@ Hard-won facts about third-party libraries this repo uses, confirmed against the
 
 ## wgpu / cargo
 - If `wgpu-hal` fails to compile with E0308/E0277, pin `gpu-allocator`: `cargo update -p gpu-allocator --precise 0.27.0`. Never run a bare `cargo update`.
-- `tray-icon` 0.27 needs the `ksni` feature for a Linux tray (StatusNotifierItem); without it the Linux tray reports unavailable and close-to-tray is vetoed.
-- `ksni::current_xdg_activation_token()` only answers inside the tray or menu event handler, which `tray-icon` and `muda` call synchronously. Its `async-io` build (the one `tray-icon` selects) handles all D-Bus messages on one thread, so sleeping in the handler for a late token can never help. Plasma 6 sends `ProvideXdgActivationToken` before `Activate` on the same connection; ksni drops tokens older than 100 ms.
+- The Linux tray is `ksni` 0.4 directly (`platform/tray/sni.rs`); `tray-icon` is a Windows-only dependency. `ksni::blocking` runs on one static current-thread tokio runtime, which may be entered under iced's runtime guard but not inside a task. Its `spawn` and `Handle::update` wait for the tray host's D-Bus replies with no time limit, so they are only called from the `tray` thread, never from the UI thread. Release builds use `panic = "abort"`, so a panic on a tray thread ends the app.
+- `ksni` 0.4 passes the activation token to the click and menu callbacks as `Option<String>`. It waits up to 20 ms for one before the callback, without holding its state, so a token sent just after the click still arrives; it drops tokens older than 1 s. Plasma 6 sends `ProvideXdgActivationToken` before `Activate` on the same connection.
 - A desktop sends a notification's `ActivationToken` signal only to the connection that called `Notify`, before `ActionInvoked` (spec; GNOME Shell unicasts all three signals). `notify-rust` 4.19 ignores the signal and keeps its connection private, so `platform/notifications/linux.rs` speaks to the server on its own `zbus` connection, with one match rule for all signals to keep their order.
 
 ## Windows thermal zones

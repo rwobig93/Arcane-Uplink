@@ -181,7 +181,7 @@ Format: `path - what lives here / when to look here`.
 - `crates/uplink-app/src/motion/pace.rs` - per-window animation frame pacing.
 - `crates/uplink-app/src/copy.rs` - shared UI phrases.
 - `crates/uplink-app/src/effects/` - ambient scene host plus `scenes/` (aurora ribbons for the glass theme, soft bokeh for the haze theme, code rain, grid, bubbles, runes, embers for Dragonfire); `UPLINK_EFFECTS_SCENE`/`UPLINK_EFFECTS_TIER` diagnostics.
-- `crates/uplink-app/src/platform/` - tray, notifications, single instance, autostart, renderer selection, icon, UI-thread bridge. `uninstall.rs`, `elevated_request.rs` (UAC helper launch for entity actions).
+- `crates/uplink-app/src/platform/` - tray (`tray/handle.rs` shared owner over `tray-icon` on Windows and `tray/sni.rs` = `ksni` on its own thread on Linux), notifications, single instance, autostart, renderer selection, icon, UI-thread bridge. `uninstall.rs`, `elevated_request.rs` (UAC helper launch for entity actions).
 - `crates/uplink-app/src/platform/relaunch.rs` - unelevated self-restart (AppImage, "(deleted)" exe, start-up environment); `platform/elevation.rs` holds `ProcessToken`, `AdminAccess` and the off-thread UAC relaunch.
 - `crates/uplink-app/src/platform/display_server.rs` - applies the XWayland opt-in (clears Wayland env vars) before iced starts
 - `crates/uplink-app/src/platform/wayland_activation.rs` - `ActivationToken` of a tray click and raising an open window with it on native Wayland; the choice between activate, reopen and nothing is `Reveal` in `shell/app/windows.rs`.

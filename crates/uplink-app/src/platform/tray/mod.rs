@@ -10,6 +10,8 @@ mod badge;
 mod bridge;
 mod handle;
 mod menu;
+#[cfg(not(windows))]
+mod sni;
 mod stats;
 
 use std::time::Duration;
@@ -169,6 +171,23 @@ pub fn update(message: Message, ctx: &mut AppCtx) -> Task<crate::shell::Message>
             TrayClickAction::Delegate => Task::none(),
         },
         Message::Bridge(BridgeEvent::Menu { id, token }) => on_menu(&id, token, ctx),
+        #[cfg(not(windows))]
+        Message::Bridge(BridgeEvent::Lost(reason)) => on_lost(&reason, ctx),
+    }
+}
+
+/// Gives up the tray and brings back a window that only the tray could have shown.
+#[cfg(not(windows))]
+fn on_lost(reason: &str, ctx: &mut AppCtx) -> Task<crate::shell::Message> {
+    HostLog::record(format_args!(
+        "tray: icon lost ({reason}) - close-to-tray stays disabled"
+    ));
+    ctx.tray.phase = Phase::Unavailable;
+    ctx.startup.set_tray_created(false);
+    if ctx.main_visible {
+        Task::none()
+    } else {
+        Task::done(crate::shell::Message::ShowMain)
     }
 }
 
@@ -375,6 +394,24 @@ mod tests {
         // Already attempted, so no second creation and no change.
         ensure_created(&mut ctx);
         assert!(!ctx.startup.tray_created());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_lost_tray_brings_a_hidden_window_back() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let mut ctx = AppCtx::detached(runtime.handle().clone());
+        for (visible, asks_for_window) in [(false, true), (true, false)] {
+            ctx.main_visible = visible;
+            ctx.startup.set_tray_created(true);
+            let lost = Message::Bridge(BridgeEvent::Lost("no reply".to_owned()));
+            assert_eq!(update(lost, &mut ctx).units() > 0, asks_for_window);
+            assert!(matches!(ctx.tray.phase, Phase::Unavailable));
+            assert!(!ctx.startup.tray_created());
+        }
     }
 
     #[test]
