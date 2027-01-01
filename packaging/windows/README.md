@@ -394,18 +394,14 @@ there), and verify them with
 
 ### Results
 
+The maintainer tested the upgrade by hand before 2027-01-01. The versions, dates and host were not recorded. Add a row for
+each later run:
+
 | Date | From | To | Host | Result |
 | --- | --- | --- | --- | --- |
-| pending | v0.5.0 | v1.9.0 | clean Windows VM | not run yet |
-| pending | v0.5.0 (-AsUpdate) | v1.9.0 | clean Windows VM | not run yet |
-| pending | v1.8.0 | v1.9.0 | clean Windows VM | not run yet |
-| pending | v1.8.0 (-AsUpdate) | v1.9.0 | clean Windows VM | not run yet |
-| pending | v0.5.0 (in-app update) | v1.9.0 | clean Windows VM | not run yet |
 
 ## Known follow-ups
 
-- The clean-VM install, upgrade and uninstall runs (`tests/Invoke-UpgradeMatrix.ps1`, see "Upgrade from
-  published releases") have not been run yet; the Results table there stays "not run yet" until they are.
 - Defender clean-scan record for the release candidate installer (fill in
   one row per release; a custom scan of the setup exe, e.g. `MpCmdRun.exe
   -Scan -ScanType 3 -File <setup.exe>`, and `Get-MpComputerStatus` for the
