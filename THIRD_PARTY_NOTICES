@@ -2809,12 +2809,12 @@ DEALINGS IN THE SOFTWARE.
 
 --------------------------------------------------------------------------------
 Used by:
-  zbus 5.19.2 (MIT) - https://github.com/z-galaxy/zbus/
-  zbus 6.11.0 (MIT) - https://github.com/z-galaxy/zbus/
-  zbus_macros 5.19.2 (MIT) - https://github.com/z-galaxy/zbus/
-  zbus_macros 6.11.0 (MIT) - https://github.com/z-galaxy/zbus/
+  zbus 5.19.3 (MIT) - https://github.com/z-galaxy/zbus/
+  zbus 6.12.0 (MIT) - https://github.com/z-galaxy/zbus/
+  zbus_macros 5.19.3 (MIT) - https://github.com/z-galaxy/zbus/
+  zbus_macros 6.12.0 (MIT) - https://github.com/z-galaxy/zbus/
   zbus_names 4.3.5 (MIT) - https://github.com/z-galaxy/zbus/
-  zbus_utils 6.2.1 (MIT) - https://github.com/z-galaxy/zbus/
+  zbus_utils 6.3.0 (MIT) - https://github.com/z-galaxy/zbus/
   zvariant 5.15.2 (MIT) - https://github.com/z-galaxy/zbus/
   zvariant_derive 5.15.1 (MIT) - https://github.com/z-galaxy/zbus/
 
