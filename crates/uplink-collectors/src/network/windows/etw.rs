@@ -18,6 +18,9 @@
 //!   into a fixed-size [`FlowEvent`], folds byte events per flow key in a
 //!   [`FlowCoalescer`] (flushed by age, count, a timer and on stop) and
 //!   `try_send`s the result; drops are counted per raw observation.
+//!   Payloads are read at fixed offsets once [`LayoutChecks`] has confirmed
+//!   them against the schema parser for that event id. Until then, and for
+//!   other event versions or short payloads, the much slower parser decides.
 //!   A pid's start time comes from its recorded start event, else from a
 //!   cache (one `OpenProcess` per new PID per revalidation window).
 //!   Attribution, service names, signer and enrichment run later on the
@@ -44,12 +47,15 @@ use windows::Win32::System::Diagnostics::Etw::{
 
 use super::super::common::{DnsObservation, DnsObserver, FlowCoalescer, FlowEvent, FlowSource};
 use super::events::{
-    classify, decode_dns, decode_kernel_network, decode_kernel_process, filetime_to_unix_ms,
-    ip_from_bytes, kernel_network_event_ids, to_flow_event, ConnectionDirections, EventProperties,
-    ProcessLifecycleEvent, DNS_CLIENT_PROVIDER, DNS_RESULT_EVENT_IDS, KERNEL_NETWORK_PROVIDER,
-    KERNEL_PROCESS_KEYWORD, KERNEL_PROCESS_PROVIDER, PROCESS_START_EVENT_ID, PROCESS_STOP_EVENT_ID,
+    classify, decode_dns, decode_kernel_network, decode_kernel_network_fixed,
+    decode_kernel_process, filetime_to_unix_ms, ip_from_bytes, kernel_network_event_ids,
+    to_flow_event, ConnectionDirections, EventProperties, KernelNetEvent, ProcessLifecycleEvent,
+    DNS_CLIENT_PROVIDER, DNS_RESULT_EVENT_IDS, KERNEL_NETWORK_PROVIDER, KERNEL_PROCESS_KEYWORD,
+    KERNEL_PROCESS_PROVIDER, PROCESS_START_EVENT_ID, PROCESS_STOP_EVENT_ID,
 };
+use super::layout_check::{CheckOutcome, LayoutChecks};
 use super::lifecycle::ProcessLifecycle;
+use super::payload::user_data;
 use super::process::{ProcessKeyCache, Win32ProcessInfo};
 use crate::error::SourceError;
 
@@ -102,6 +108,10 @@ impl EventProperties for ParserProps<'_, '_> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EtwCounters {
     pub net_events: u64,
+    /// Network events that took the slow schema parser. A few per event id at
+    /// the start of a session are normal; growth in step with `net_events`
+    /// means the fixed offsets are not in use.
+    pub net_parser_events: u64,
     pub dns_events: u64,
     /// Kernel-Process start/stop events.
     pub process_events: u64,
@@ -136,6 +146,7 @@ struct Shared {
     process_capture: AtomicBool,
     process_capture_warned: AtomicBool,
     net_events: AtomicU64,
+    net_parser_events: AtomicU64,
     dns_events: AtomicU64,
     process_events: AtomicU64,
     decode_errors: AtomicU64,
@@ -169,9 +180,13 @@ impl Shared {
         }
     }
 
-    fn on_kernel_network(&self, record: &EventRecord, locator: &SchemaLocator) {
-        let event_id = record.event_id();
-        if classify(event_id).is_none() {
+    fn on_kernel_network(
+        &self,
+        record: &EventRecord,
+        locator: &SchemaLocator,
+        layouts: &LayoutChecks,
+    ) {
+        if classify(record.event_id()).is_none() {
             return;
         }
         let flows = lock(&self.flows);
@@ -179,18 +194,8 @@ impl Shared {
             return;
         };
         self.net_events.fetch_add(1, Ordering::Relaxed);
-        let Ok(schema) = locator.event_schema(record) else {
-            self.decode_errors.fetch_add(1, Ordering::Relaxed);
+        let Some(decoded) = self.decode_network(record, locator, layouts) else {
             return;
-        };
-        let props = ParserProps(Parser::create(record, &schema));
-        let decoded = match decode_kernel_network(event_id, record.process_id(), &props) {
-            Ok(Some(decoded)) => decoded,
-            Ok(None) => return,
-            Err(_) => {
-                self.decode_errors.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
         };
         let ts_unix_ms = filetime_to_unix_ms(record.raw_timestamp());
         let now = Instant::now();
@@ -211,6 +216,47 @@ impl Shared {
         if let Some(event) = event {
             lock(&self.coalescer).push(event, now, |out| self.send_flow(sender, out));
         }
+    }
+
+    /// Decodes a kept Kernel-Network event; `None` when it resolves to PID 0 or
+    /// cannot be decoded (counted).
+    fn decode_network(
+        &self,
+        record: &EventRecord,
+        locator: &SchemaLocator,
+        layouts: &LayoutChecks,
+    ) -> Option<KernelNetEvent> {
+        let event_id = record.event_id();
+        let version = record.version();
+        let header_pid = record.process_id();
+        let payload = user_data(record);
+        if layouts.is_confirmed(event_id) {
+            if let Ok(decoded) = decode_kernel_network_fixed(event_id, version, header_pid, payload)
+            {
+                return decoded;
+            }
+        }
+        self.net_parser_events.fetch_add(1, Ordering::Relaxed);
+        let Ok(schema) = locator.event_schema(record) else {
+            self.decode_errors.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let props = ParserProps(Parser::create(record, &schema));
+        let parsed = decode_kernel_network(event_id, header_pid, &props);
+        let outcome = layouts.check(event_id, version, header_pid, payload, &parsed, || {
+            decode_kernel_network(event_id, 0, &props)
+        });
+        if outcome == CheckOutcome::Rejected {
+            tracing::warn!(
+                event_id,
+                payload_len = payload.len(),
+                "network event layout differs from the expected one; using the slower parser for this event id"
+            );
+        }
+        parsed.unwrap_or_else(|_| {
+            self.decode_errors.fetch_add(1, Ordering::Relaxed);
+            None
+        })
     }
 
     /// Drops are counted per raw observation so health stays truthful when a
@@ -289,6 +335,7 @@ impl EtwSession {
                 process_capture: AtomicBool::new(false),
                 process_capture_warned: AtomicBool::new(false),
                 net_events: AtomicU64::new(0),
+                net_parser_events: AtomicU64::new(0),
                 dns_events: AtomicU64::new(0),
                 process_events: AtomicU64::new(0),
                 decode_errors: AtomicU64::new(0),
@@ -324,6 +371,7 @@ impl EtwSession {
     pub fn counters(&self) -> EtwCounters {
         EtwCounters {
             net_events: self.shared.net_events.load(Ordering::Relaxed),
+            net_parser_events: self.shared.net_parser_events.load(Ordering::Relaxed),
             dns_events: self.shared.dns_events.load(Ordering::Relaxed),
             process_events: self.shared.process_events.load(Ordering::Relaxed),
             decode_errors: self.shared.decode_errors.load(Ordering::Relaxed),
@@ -380,10 +428,14 @@ impl EtwSession {
 
     fn start_trace(&self, with_process: bool) -> Result<UserTrace, TraceError> {
         let net = Arc::clone(&self.shared);
+        // Owned by this trace's callback: every session checks afresh, and a
+        // callback still running when its session stops cannot touch the next
+        // one's state.
+        let layouts = LayoutChecks::new();
         let net_provider = Provider::by_guid(KERNEL_NETWORK_PROVIDER)
             .add_filter(EventFilter::ByEventIds(kernel_network_event_ids()))
             .add_callback(move |record: &EventRecord, locator: &SchemaLocator| {
-                net.on_kernel_network(record, locator)
+                net.on_kernel_network(record, locator, &layouts)
             })
             .build();
         let dns = Arc::clone(&self.shared);
@@ -419,6 +471,13 @@ impl EtwSession {
             return Ok(());
         }
         if let Some(running) = trace.take() {
+            let counters = self.counters();
+            tracing::debug!(
+                net_events = counters.net_events,
+                net_parser_events = counters.net_parser_events,
+                decode_errors = counters.decode_errors,
+                "stopping the network ETW session"
+            );
             running.stop().map_err(map_trace_error)?;
         }
         Ok(())
@@ -639,5 +698,208 @@ impl DnsObserver for EtwDnsObserver {
             .dns_attached
             .store(false, Ordering::Relaxed);
         self.session.release_blocking().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::hint::black_box;
+
+    use super::super::payload::SyntheticRecord;
+    use super::*;
+
+    const HEADER_PID: u32 = 77;
+
+    fn record(event_id: u16, version: u8, header_pid: u32, payload: &[u8]) -> SyntheticRecord {
+        SyntheticRecord::new(
+            KERNEL_NETWORK_PROVIDER,
+            event_id,
+            version,
+            header_pid,
+            payload.to_vec(),
+        )
+    }
+
+    /// The schema parser alone. Needs no ETW session: TDH finds the template
+    /// in the registered manifest.
+    fn parse(
+        record: &EventRecord,
+        locator: &SchemaLocator,
+    ) -> Result<Option<KernelNetEvent>, String> {
+        let schema = locator
+            .event_schema(record)
+            .map_err(|err| format!("{err:?}"))?;
+        let props = ParserProps(Parser::create(record, &schema));
+        decode_kernel_network(record.event_id(), record.process_id(), &props)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Long enough for every template, each byte different.
+    fn distinct_payload() -> Vec<u8> {
+        (1..=100).collect()
+    }
+
+    /// xorshift64: repeatable bytes without a dependency.
+    struct Bytes(u64);
+
+    impl Bytes {
+        fn payload(&mut self, len: usize) -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    self.0 ^= self.0 << 13;
+                    self.0 ^= self.0 >> 7;
+                    self.0 ^= self.0 << 17;
+                    self.0 as u8
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn fixed_offsets_give_the_parser_result_for_the_registered_manifest() {
+        let locator = SchemaLocator::default();
+        let mut bytes = Bytes(0x9e37_79b9_7f4a_7c15);
+        for id in kernel_network_event_ids() {
+            let mut mapped = distinct_payload();
+            for address in [8, 24] {
+                mapped[address..address + 10].fill(0);
+                mapped[address + 10..address + 12].fill(0xff);
+            }
+            let mut payloads = vec![distinct_payload(), vec![0; 100], mapped];
+            payloads.extend((0..200).map(|_| bytes.payload(100)));
+            let without_pid = payloads.clone().into_iter().map(|mut payload| {
+                payload[..4].fill(0);
+                payload
+            });
+            payloads.extend(without_pid.collect::<Vec<_>>());
+            for payload in &payloads {
+                for header_pid in [0, HEADER_PID] {
+                    let synthetic = record(id, 0, header_pid, payload);
+                    let fixed = decode_kernel_network_fixed(id, 0, header_pid, payload).unwrap();
+                    assert_eq!(
+                        parse(synthetic.record(), &locator),
+                        Ok(fixed),
+                        "id {id} payload {payload:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_parser_needs_as_many_bytes_as_the_fixed_offsets() {
+        let locator = SchemaLocator::default();
+        for (ids, needed) in [
+            ([10, 11, 12, 13, 15, 42, 43], 20),
+            ([26, 27, 28, 29, 31, 58, 59], 44),
+        ] {
+            for id in ids {
+                for len in 0..needed {
+                    let synthetic = record(id, 0, HEADER_PID, &distinct_payload()[..len]);
+                    let parsed = parse(synthetic.record(), &locator);
+                    assert!(parsed.is_err(), "id {id} length {len}");
+                }
+                let synthetic = record(id, 0, HEADER_PID, &distinct_payload()[..needed]);
+                let fixed =
+                    decode_kernel_network_fixed(id, 0, HEADER_PID, user_data(synthetic.record()));
+                assert_eq!(
+                    parse(synthetic.record(), &locator),
+                    Ok(fixed.unwrap()),
+                    "id {id}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn each_id_moves_from_the_parser_to_the_fixed_offsets() {
+        let session = EtwSession::new("unit-test, never started");
+        let shared = &session.shared;
+        let (locator, layouts) = (SchemaLocator::default(), LayoutChecks::new());
+        let payload = distinct_payload();
+        let needed = u64::from(LayoutChecks::REQUIRED_AGREEMENTS);
+        for (index, id) in kernel_network_event_ids().into_iter().enumerate() {
+            let synthetic = record(id, 0, HEADER_PID, &payload);
+            let expected = parse(synthetic.record(), &locator).unwrap();
+            assert!(expected.is_some());
+            for _ in 0..needed + 10 {
+                let decoded = shared.decode_network(synthetic.record(), &locator, &layouts);
+                assert_eq!(decoded, expected);
+            }
+            assert!(layouts.is_confirmed(id));
+            let parsed = session.counters().net_parser_events;
+            assert_eq!(parsed, needed * (index as u64 + 1));
+        }
+        assert_eq!(session.counters().decode_errors, 0);
+
+        // A confirmed id still sends what the offsets do not cover to the parser.
+        let before = session.counters();
+        let short = record(10, 0, HEADER_PID, &payload[..19]);
+        let other_version = record(10, 9, HEADER_PID, &payload);
+        for synthetic in [short, other_version] {
+            let decoded = shared.decode_network(synthetic.record(), &locator, &layouts);
+            assert_eq!(decoded, None);
+        }
+        let after = session.counters();
+        assert_eq!(after.net_parser_events, before.net_parser_events + 2);
+        assert_eq!(after.decode_errors, before.decode_errors + 2);
+        assert!(layouts.is_confirmed(10));
+    }
+
+    /// Timing record: one event decoded through each path.
+    #[test]
+    #[ignore = "timing"]
+    fn timing_parser_and_fixed_offsets() {
+        const BATCHES: usize = 101;
+        const ROUNDS: u32 = 10_000;
+
+        /// Returns the median; the fastest batch is the one least disturbed by
+        /// other work on the machine.
+        fn time(label: &str, mut decode: impl FnMut() -> Option<KernelNetEvent>) -> f64 {
+            let mut batches: Vec<f64> = (0..BATCHES)
+                .map(|_| {
+                    let start = Instant::now();
+                    for _ in 0..ROUNDS {
+                        black_box(decode());
+                    }
+                    start.elapsed().as_nanos() as f64 / f64::from(ROUNDS)
+                })
+                .collect();
+            batches.sort_by(f64::total_cmp);
+            let (fastest, median) = (batches[0], batches[BATCHES / 2]);
+            eprintln!("{label}: median {median:.1}, fastest {fastest:.1} ns per event");
+            median
+        }
+
+        let session = EtwSession::new("unit-test, never started");
+        let shared = &session.shared;
+        let locator = SchemaLocator::default();
+        for (family, id, address_len) in [("IPv4", 11, 4), ("IPv6", 27, 16)] {
+            let payload = &distinct_payload()[..60];
+            let synthetic = record(id, 0, HEADER_PID, payload);
+            let event = synthetic.record();
+            let parser = time(&format!("{family} parser"), || {
+                parse(black_box(event), &locator).unwrap()
+            });
+            let fixed = time(&format!("{family} fixed offsets"), || {
+                decode_kernel_network_fixed(id, 0, HEADER_PID, user_data(black_box(event))).unwrap()
+            });
+            let layouts = LayoutChecks::new();
+            let confirmed = time(&format!("{family} callback decode, confirmed"), || {
+                shared.decode_network(black_box(event), &locator, &layouts)
+            });
+            assert!(layouts.is_confirmed(id));
+
+            // Equal addresses never pin their fields, so this stays unconfirmed.
+            let mut loopback = payload.to_vec();
+            loopback.copy_within(8..8 + address_len, 8 + address_len);
+            let loopback = record(id, 0, HEADER_PID, &loopback);
+            let layouts = LayoutChecks::new();
+            time(&format!("{family} callback decode, unconfirmed"), || {
+                shared.decode_network(black_box(loopback.record()), &locator, &layouts)
+            });
+            assert!(!layouts.is_confirmed(id));
+            assert!(fixed < parser && confirmed < parser);
+        }
     }
 }

@@ -111,6 +111,10 @@ Hard-won facts about third-party libraries this repo uses, confirmed against the
 
 ## ferrisetw (Windows ETW)
 - ferrisetw 1.2 `try_parse::<uN>` checks only byte length and uses native-endian reads; `try_parse::<IpAddr>` requires an IPv4/IPv6 out-type. Test fakes with inherent methods named `u32`/`u64`/`string` shadow trait methods - use UFCS (`EventProperties::u32(&props, ..)`).
+- `EventRecord::user_buffer()` is private (1.2.0 and 1.2.1). `network/windows/payload.rs` casts `&EventRecord` to `&EVENT_RECORD` instead (`#[repr(transparent)]`, a crate detail; size and alignment are asserted at compile time). Recheck that cast on every ferrisetw update, and keep 1.2.0: 1.2.1 changes trace start/stop and its `windows` version.
+- `Parser` copies a `String` per property walked and `SchemaLocator` locks per event, so Kernel-Network events are read at fixed offsets (`events.rs`) once `layout_check.rs` has confirmed them against the parser, per event id and trace session. `EtwCounters::net_parser_events` counts events that still took the parser.
+- Parser tests need no elevation or session: `SchemaLocator::default()` plus an in-memory `EVENT_RECORD` with provider, id, version and payload resolves through the registered manifest (`SyntheticRecord` in `payload.rs`).
+- ferrisetw delivers from one thread per trace, but `UserTrace::stop` does not wait for a running callback, so it can overlap a new session; keep per-session state in the callback closure, not in shared fields.
 
 ## regex
 - `size_limit` caps the compiled NFA; Unicode `\w+` is ~50 KiB and `\w{50}` ~2.5 MiB, so bound user patterns with `RegexBuilder::size_limit`.

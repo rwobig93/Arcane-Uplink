@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ops::Range;
 
 use uplink_core::identity::ProcessKey;
 use uplink_proto::network::{Direction, Transport};
@@ -90,26 +91,57 @@ pub enum NetOp {
     Disconnect,
 }
 
-/// Kernel-Network event ids the collector keeps, with their transport and
-/// operation. Ids not listed are ignored on purpose: 14/30 retransmit (not
+/// Byte ranges of the fields read from a version 0 Kernel-Network payload.
+/// Payloads are packed, and `sport` is the last of the six.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PayloadLayout {
+    pub pid: Range<usize>,
+    pub size: Range<usize>,
+    pub daddr: Range<usize>,
+    pub saddr: Range<usize>,
+    pub dport: Range<usize>,
+    pub sport: Range<usize>,
+}
+
+const IPV4: PayloadLayout = PayloadLayout {
+    pid: 0..4,
+    size: 4..8,
+    daddr: 8..12,
+    saddr: 12..16,
+    dport: 16..18,
+    sport: 18..20,
+};
+
+const IPV6: PayloadLayout = PayloadLayout {
+    pid: 0..4,
+    size: 4..8,
+    daddr: 8..24,
+    saddr: 24..40,
+    dport: 40..42,
+    sport: 42..44,
+};
+
+/// Kernel-Network event ids the collector keeps, with their transport,
+/// operation and version 0 payload layout (registered manifest of Windows
+/// build 26300). Ids not listed are ignored on purpose: 14/30 retransmit (not
 /// application bytes), 16/32 reconnect, 17/49 failures, 18/34 protocol copy
 /// (would double count received bytes). The same table feeds the provider's
 /// event-id filter, so the session never delivers an id [`classify`] drops.
-const KERNEL_NETWORK_EVENTS: [(u16, Transport, NetOp); 14] = [
-    (10, Transport::Tcp, NetOp::Send),
-    (26, Transport::Tcp, NetOp::Send),
-    (11, Transport::Tcp, NetOp::Recv),
-    (27, Transport::Tcp, NetOp::Recv),
-    (12, Transport::Tcp, NetOp::Connect),
-    (28, Transport::Tcp, NetOp::Connect),
-    (13, Transport::Tcp, NetOp::Disconnect),
-    (29, Transport::Tcp, NetOp::Disconnect),
-    (15, Transport::Tcp, NetOp::Accept),
-    (31, Transport::Tcp, NetOp::Accept),
-    (42, Transport::Udp, NetOp::Send),
-    (58, Transport::Udp, NetOp::Send),
-    (43, Transport::Udp, NetOp::Recv),
-    (59, Transport::Udp, NetOp::Recv),
+pub(super) static KERNEL_NETWORK_EVENTS: [(u16, Transport, NetOp, PayloadLayout); 14] = [
+    (10, Transport::Tcp, NetOp::Send, IPV4),
+    (26, Transport::Tcp, NetOp::Send, IPV6),
+    (11, Transport::Tcp, NetOp::Recv, IPV4),
+    (27, Transport::Tcp, NetOp::Recv, IPV6),
+    (12, Transport::Tcp, NetOp::Connect, IPV4),
+    (28, Transport::Tcp, NetOp::Connect, IPV6),
+    (13, Transport::Tcp, NetOp::Disconnect, IPV4),
+    (29, Transport::Tcp, NetOp::Disconnect, IPV6),
+    (15, Transport::Tcp, NetOp::Accept, IPV4),
+    (31, Transport::Tcp, NetOp::Accept, IPV6),
+    (42, Transport::Udp, NetOp::Send, IPV4),
+    (58, Transport::Udp, NetOp::Send, IPV6),
+    (43, Transport::Udp, NetOp::Recv, IPV4),
+    (59, Transport::Udp, NetOp::Recv, IPV6),
 ];
 
 /// Event ids for the Kernel-Network provider's event-id filter.
@@ -123,7 +155,14 @@ pub fn classify(event_id: u16) -> Option<(Transport, NetOp)> {
     KERNEL_NETWORK_EVENTS
         .iter()
         .find(|(id, ..)| *id == event_id)
-        .map(|(_, transport, op)| (*transport, *op))
+        .map(|(_, transport, op, _)| (*transport, *op))
+}
+
+/// Position of an event id in [`KERNEL_NETWORK_EVENTS`].
+pub(super) fn kernel_network_slot(event_id: u16) -> Option<usize> {
+    KERNEL_NETWORK_EVENTS
+        .iter()
+        .position(|(id, ..)| *id == event_id)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,6 +231,69 @@ pub fn decode_kernel_network(
         remote_ip: decode_addr(props, "daddr")?,
         remote_port: decode_port(props, "dport")?,
     }))
+}
+
+/// A payload the fixed offsets do not describe: another event version, or too
+/// short to hold every field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotFixedLayout;
+
+/// [`decode_kernel_network`] from fixed offsets instead of TDH properties. For
+/// a payload in the layout of [`KERNEL_NETWORK_EVENTS`] the result is the same.
+pub fn decode_kernel_network_fixed(
+    event_id: u16,
+    version: u8,
+    header_pid: u32,
+    payload: &[u8],
+) -> Result<Option<KernelNetEvent>, NotFixedLayout> {
+    let Some(slot) = kernel_network_slot(event_id) else {
+        return Ok(None);
+    };
+    if version != 0 {
+        return Err(NotFixedLayout);
+    }
+    let (_, transport, op, layout) = &KERNEL_NETWORK_EVENTS[slot];
+    // All fields are read before the PID is judged, so a short payload is
+    // never mistaken for an ignored event.
+    let payload_pid = u32::from_le_bytes(field(payload, &layout.pid)?);
+    let size = u32::from_le_bytes(field(payload, &layout.size)?);
+    let remote_ip = address_field(payload, &layout.daddr)?;
+    let local_ip = address_field(payload, &layout.saddr)?;
+    let remote_port = u16::from_be_bytes(field(payload, &layout.dport)?);
+    let local_port = u16::from_be_bytes(field(payload, &layout.sport)?);
+
+    let pid = match payload_pid {
+        0 => header_pid,
+        pid => pid,
+    };
+    if pid == 0 {
+        return Ok(None);
+    }
+    Ok(Some(KernelNetEvent {
+        pid,
+        transport: *transport,
+        op: *op,
+        size: u64::from(size),
+        local_ip,
+        local_port,
+        remote_ip,
+        remote_port,
+    }))
+}
+
+fn field<const N: usize>(payload: &[u8], at: &Range<usize>) -> Result<[u8; N], NotFixedLayout> {
+    payload
+        .get(at.clone())
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or(NotFixedLayout)
+}
+
+fn address_field(payload: &[u8], at: &Range<usize>) -> Result<IpAddr, NotFixedLayout> {
+    payload
+        .get(at.clone())
+        .and_then(ip_from_bytes)
+        .map(|ip| ip.to_canonical())
+        .ok_or(NotFixedLayout)
 }
 
 /// A 4 or 8 byte unsigned property, read without copying the payload.
@@ -686,6 +788,99 @@ mod tests {
             decode_kernel_network(10, 4, &no_addr),
             Err(DecodeError::MissingProperty("saddr"))
         );
+    }
+
+    const IPV4_IDS: [u16; 7] = [10, 11, 12, 13, 15, 42, 43];
+    const IPV6_IDS: [u16; 7] = [26, 27, 28, 29, 31, 58, 59];
+
+    /// Every byte differs, so a wrong offset or byte order changes a field.
+    fn distinct_payload() -> Vec<u8> {
+        (1..=60).collect()
+    }
+
+    #[test]
+    fn fixed_offsets_decode_every_kept_ipv4_event() {
+        for id in IPV4_IDS {
+            let (transport, op) = classify(id).unwrap();
+            let expected = KernelNetEvent {
+                pid: 0x0403_0201,
+                transport,
+                op,
+                size: 0x0807_0605,
+                remote_ip: IpAddr::from([9, 10, 11, 12]),
+                local_ip: IpAddr::from([13, 14, 15, 16]),
+                remote_port: 0x1112,
+                local_port: 0x1314,
+            };
+            let payload = distinct_payload();
+            for payload in [&payload[..], &payload[..20]] {
+                let decoded = decode_kernel_network_fixed(id, 0, 4, payload);
+                assert_eq!(decoded, Ok(Some(expected)), "id {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_offsets_decode_every_kept_ipv6_event() {
+        for id in IPV6_IDS {
+            let (transport, op) = classify(id).unwrap();
+            let expected = KernelNetEvent {
+                pid: 0x0403_0201,
+                transport,
+                op,
+                size: 0x0807_0605,
+                remote_ip: IpAddr::from(std::array::from_fn::<u8, 16, _>(|i| 9 + i as u8)),
+                local_ip: IpAddr::from(std::array::from_fn::<u8, 16, _>(|i| 25 + i as u8)),
+                remote_port: 0x292a,
+                local_port: 0x2b2c,
+            };
+            let payload = distinct_payload();
+            for payload in [&payload[..], &payload[..44]] {
+                let decoded = decode_kernel_network_fixed(id, 0, 4, payload);
+                assert_eq!(decoded, Ok(Some(expected)), "id {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn short_payloads_and_other_versions_are_not_decoded_from_offsets() {
+        let zeros = [0; 60];
+        for (ids, needed) in [(IPV4_IDS, 20), (IPV6_IDS, 44)] {
+            for id in ids {
+                for len in 0..needed {
+                    for payload in [&distinct_payload()[..len], &zeros[..len]] {
+                        let decoded = decode_kernel_network_fixed(id, 0, 4, payload);
+                        assert_eq!(decoded, Err(NotFixedLayout), "id {id} length {len}");
+                    }
+                }
+                let decoded = decode_kernel_network_fixed(id, 1, 4, &distinct_payload());
+                assert_eq!(decoded, Err(NotFixedLayout), "id {id}");
+            }
+        }
+        assert_eq!(decode_kernel_network_fixed(14, 0, 4, &zeros), Ok(None));
+    }
+
+    #[test]
+    fn fixed_offsets_fall_back_to_the_header_pid() {
+        for id in IPV4_IDS.into_iter().chain(IPV6_IDS) {
+            let mut payload = distinct_payload();
+            payload[..4].fill(0);
+            let decoded = decode_kernel_network_fixed(id, 0, 77, &payload).unwrap();
+            assert_eq!(decoded.unwrap().pid, 77);
+            assert_eq!(decode_kernel_network_fixed(id, 0, 0, &payload), Ok(None));
+        }
+    }
+
+    #[test]
+    fn fixed_offsets_turn_v4_mapped_addresses_into_ipv4() {
+        let mut payload = distinct_payload();
+        payload[8..24].copy_from_slice(&Ipv4Addr::new(93, 184, 216, 34).to_ipv6_mapped().octets());
+        payload[24..40].copy_from_slice(&Ipv4Addr::new(10, 0, 0, 5).to_ipv6_mapped().octets());
+        let event = decode_kernel_network_fixed(26, 0, 4, &payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.remote_ip, IpAddr::from([93, 184, 216, 34]));
+        assert_eq!(event.local_ip, IpAddr::from([10, 0, 0, 5]));
     }
 
     /// Fails the test if a decode reaches for `raw`.

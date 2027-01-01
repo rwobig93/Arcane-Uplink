@@ -6,6 +6,8 @@
 //!   snapshots ("connections only", no byte counts).
 //! - [`select`] - automatic source selection and health reasons.
 //! - [`events`] - ETW property decoding (fixture-testable).
+//! - `payload`, `layout_check` - borrowed event payloads and the per-session
+//!   check that the fixed offsets match the schema parser.
 //! - [`lifecycle`] - process start/stop records from ETW Kernel-Process.
 //! - [`process`], [`services`], [`signer`], [`attribution`] - process
 //!   identity, svchost service names, Authenticode signer, `AppIdentity`.
@@ -25,9 +27,11 @@ pub mod attribution;
 pub mod etw;
 pub mod events;
 pub mod hosts;
+mod layout_check;
 pub mod lifecycle;
 pub mod live;
 pub mod monitor;
+mod payload;
 pub mod process;
 pub mod select;
 pub mod services;
