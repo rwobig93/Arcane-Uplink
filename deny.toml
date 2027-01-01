@@ -82,13 +82,6 @@ ignore = [
   # release. Remove when an iced release replaces rustybuzz and ttf-parser.
   { id = "RUSTSEC-2026-0206", reason = "unmaintained - rustybuzz via iced 0.14 resvg/usvg; bundled fonts only; remove when iced replaces rustybuzz" },
   { id = "RUSTSEC-2026-0192", reason = "unmaintained - ttf-parser via iced 0.14 cosmic-text/fontdb; bundled fonts only; remove when iced replaces ttf-parser" },
-
-  # zvariant, zbus_names and zvariant_derive from zbus 5.19 via ksni 0.3.9 (tray-icon 0.28).
-  # ksni 0.4.0 is on zbus 6, but the latest tray-icon still needs 0.3. Our own zbus use is on
-  # zbus 6, which has no advisory. Remove when tray-icon moves to ksni 0.4.
-  { id = "RUSTSEC-2026-0370", reason = "unmaintained - zvariant via zbus 5 (tray-icon); remove on zbus 6" },
-  { id = "RUSTSEC-2026-0371", reason = "unmaintained - zbus_names via zbus 5 (tray-icon); remove on zbus 6" },
-  { id = "RUSTSEC-2026-0372", reason = "unmaintained - zvariant_derive via zbus 5 (tray-icon); remove on zbus 6" },
 ]
 
 [sources]
