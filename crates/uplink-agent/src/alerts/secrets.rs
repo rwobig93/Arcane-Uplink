@@ -5,17 +5,17 @@
 //!
 //! ## Backend choice, and why Linux does not default to the OS keyring
 //!
-//! Preferred backend: the `keyring` crate's `v1` API (Windows Credential
-//! Manager, macOS Keychain). **Linux is the documented exception**, and the
-//! Linux build does not depend on `keyring` at all. Its Linux `v1` backend
-//! (Secret Service over D-Bus) needs a session bus plus an unlocked login
+//! Preferred backend: Windows Credential Manager, through `keyring-core` and
+//! `windows-native-keyring-store`. **Linux is the documented exception**, and
+//! the Linux build depends on neither. Its OS keyring (Secret Service over
+//! D-Bus) needs a session bus plus an unlocked login
 //! keyring, which `arcane-uplink-agent` does not have when it runs as a
 //! systemd system-mode daemon (see
 //! `crates/uplink-agent/dist/linux/arcane-uplink-agent.service`) rather than
 //! in a logged-in user session.
 //!
 //! [`default_secret_store`] therefore picks `KeyringSecretStore` on
-//! Windows/macOS and [`FileSecretStore`] on Linux: one JSON file under the
+//! Windows and [`FileSecretStore`] on Linux: one JSON file under the
 //! same root `uplink-store` uses for its database
 //! (`/var/lib/arcane-uplink`), `0600`-permissioned and owned by the service
 //! account. This is *not* encryption-at-rest - it relies entirely on
@@ -49,7 +49,7 @@ use crate::runtime::proxy::LOGIN_KEY;
 pub enum SecretStoreError {
     #[cfg(not(target_os = "linux"))]
     #[error("keyring error: {0}")]
-    Keyring(#[from] keyring::Error),
+    Keyring(#[from] keyring_core::Error),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("serialisation error: {0}")]
@@ -106,29 +106,49 @@ impl ReservedIds {
 #[cfg(any(not(target_os = "linux"), test))]
 pub(crate) const KEYRING_SERVICE: &str = BuildIdentity::current().keyring_service;
 
-/// OS keyring-backed store (`keyring` crate, `v1` API). See module docs for
-/// why this is not the Linux default.
+/// OS keyring-backed store. See module docs for why this is not the Linux
+/// default.
 #[cfg(not(target_os = "linux"))]
 pub struct KeyringSecretStore;
 
 #[cfg(not(target_os = "linux"))]
+impl KeyringSecretStore {
+    fn entry(channel_id: &str) -> Result<keyring_core::Entry, keyring_core::Error> {
+        Self::register_store()?;
+        keyring_core::Entry::new(KEYRING_SERVICE, channel_id)
+    }
+
+    /// `keyring_core` has no store until one is set for the whole process. A
+    /// failed attempt is tried again on the next call.
+    fn register_store() -> Result<(), keyring_core::Error> {
+        static REGISTERED: Mutex<bool> = Mutex::new(false);
+        let mut registered = REGISTERED.lock();
+        if !*registered {
+            keyring_core::set_default_store(windows_native_keyring_store::Store::new()?);
+            *registered = true;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 impl SecretStore for KeyringSecretStore {
     fn set(&self, channel_id: &str, value: &str) -> Result<(), SecretStoreError> {
-        keyring::Entry::new(KEYRING_SERVICE, channel_id)?.set_password(value)?;
+        Self::entry(channel_id)?.set_password(value)?;
         Ok(())
     }
 
     fn get(&self, channel_id: &str) -> Result<Option<String>, SecretStoreError> {
-        match keyring::Entry::new(KEYRING_SERVICE, channel_id)?.get_password() {
+        match Self::entry(channel_id)?.get_password() {
             Ok(value) => Ok(Some(value)),
-            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
             Err(err) => Err(err.into()),
         }
     }
 
     fn delete(&self, channel_id: &str) -> Result<(), SecretStoreError> {
-        match keyring::Entry::new(KEYRING_SERVICE, channel_id)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        match Self::entry(channel_id)?.delete_credential() {
+            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
             Err(err) => Err(err.into()),
         }
     }
